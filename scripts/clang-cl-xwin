@@ -1,0 +1,17 @@
+#!/bin/sh
+# clang-cl with the cargo-xwin CRT/SDK include paths, for cc-rs build scripts.
+#
+# cc-rs appends `--` before the source file, so the -imsvc flags must come
+# before the arguments it passes; this wrapper puts them first.
+#   export CC_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"
+#   export CXX_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"
+#   export AR_x86_64_pc_windows_msvc=llvm-lib
+#   export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
+X="${XWIN_CACHE:-$HOME/.cache/cargo-xwin/xwin}"
+exec clang-cl \
+  -imsvc"$X/crt/include" \
+  -imsvc"$X/sdk/include/ucrt" \
+  -imsvc"$X/sdk/include/um" \
+  -imsvc"$X/sdk/include/shared" \
+  -imsvc"$X/sdk/include/winrt" \
+  "$@"

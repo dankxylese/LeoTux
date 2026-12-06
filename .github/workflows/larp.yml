@@ -1,0 +1,83 @@
+# Builds the runtime this tree actually has, on a machine without Windows:
+# the pure crates' tests run on the Linux host, and `larp` is checked for
+# x86_64-pc-windows-msvc with cargo-xwin (the toolchain rust-toolchain.toml
+# pins: 1.98.1 + that target).
+#
+# `docs/linux.md` is the long form of what the second job does by hand. The
+# replacement shaders are compiled by `apps/larp/build.rs`, which needs `dxc`
+# even for a check, so it is fetched from DirectXShaderCompiler's releases;
+# the tag is the one this tree was built with (1.8.2505.1). The asset's name
+# carries its release date, so the URL is resolved rather than written out.
+name: larp
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: larp-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # A check compiles C++ through cc-rs; without this the build is serialised
+  # on one core and the Windows job times out before it proves anything.
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  tests:
+    # The crates with no Windows dependency: they run on any host.
+    name: pure-crate tests (Linux host)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.98.1
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          key: host-tests
+      - name: Test
+        run: |
+          cargo test --locked -p larp-core -p larp-pe -p larp-formats -p larp-shader -p larp-pipeline
+
+  windows-check:
+    name: cargo xwin check -p larp (x86_64-pc-windows-msvc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DXC_TAG: v1.8.2505.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cross-compile tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.98.1
+      - name: dxc (DirectXShaderCompiler ${{ env.DXC_TAG }})
+        run: |
+          url=$(curl -sSfL "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/tags/$DXC_TAG" \
+                | jq -r '.assets[] | select(.name | test("^linux_dxc_.*x86_64\\.tar\\.gz$")) | .browser_download_url' \
+                | head -1)
+          test -n "$url" || { echo "no Linux dxc asset in $DXC_TAG" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/dxc"
+          curl -sSfL "$url" | tar -xz -C "$RUNNER_TEMP/dxc" --strip-components=1
+          echo "DXC=$RUNNER_TEMP/dxc/bin/dxc" >> "$GITHUB_ENV"
+      - name: cargo-xwin
+        # Pinned like every action above: `--locked` alone takes whatever the registry has today.
+        run: cargo install cargo-xwin --version 0.24.2 --locked
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          key: windows-check
+      - name: Check
+        run: cargo xwin check --locked -p larp --target x86_64-pc-windows-msvc

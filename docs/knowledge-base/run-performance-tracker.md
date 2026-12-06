@@ -1,0 +1,170 @@
+# Performance tracker
+
+Every accepted run gets one record here: the conditions, the layer's own frame split and the
+verdict. The record is the evidence behind any claim in the README or the queue; a run without a
+record does not count.
+
+The machine-readable store is `docs/knowledge-base/performance.jsonl` (one JSON object a line,
+appended by `scripts/larp_run.py record`); this page is its readable view. The old tree's store
+(`run-dirs/performance.jsonl`, 57 records, victory-trace schema) is not extended any more.
+
+## What a record contains
+
+- Run name, date, base and commit, binary SHA-256, game executable BLAKE3.
+- Console, output size, ray tracing, upscaler and scale, frame generation, frame cap.
+- Samples: the layer resets its frame counters about once a second (`host.rs:12806-12814`) and
+  prints one line about every five seconds (`host.rs:12972`), so **each printed line is a ~1 s
+  mean** and 87 lines cover about 87 s of measurement inside the run's in-world span. The
+  companion line ("times between presents over N frames ... longest") covers the whole print
+  interval and carries the frame count; interval statistics are computed from it, and a record
+  states which population it reports: **sample** (the printed ~1 s means) or **interval** (the
+  ~5 s between prints).
+- Fps and frame ms: sample median/mean/p90/max, interval median/mean (frame-weighted), preparing,
+  copies ms and MB, GPU, copy-back ms and MB, draws median, samples over 60 ms, intervals over
+  60 ms, the longest single frame, and the frames actually counted.
+- Percentiles over 87 one-second samples are not percentiles over 13,595 frames; the record says
+  which it is.
+- Verdict (`valid-world-run`, `rejected-crash`, `menu-only`, ...), evidence path (log, journal),
+  and what would have invalidated it.
+
+## Acceptance
+
+- At least 32 in-world samples for a controlled comparison — about 160 s of in-world span, of
+  which ~32 s is printed sample time — from the reference spot (prologue, standing); a first look
+  at a new base may be a shorter exploratory run and says so.
+- Stopped, not played; the window closed by the owner counts as a stop.
+- The layer's printed ~1 s mean is the sample; the companion line's frame count and longest frame
+  are the interval, and both are reported because the sample hides stalls.
+- Ray tracing and frame generation are stated; a number without them is not comparable.
+- A run that crashes before the sample count is a rejected run, not a slow one.
+
+## Runs on this base (larp)
+
+### run run5-n3-reference — 2026-12-06 — the controlled reference; the stutter did not recur
+
+| | |
+|---|---|
+| Base | master `1b2ff042`: v1.1.8 + `0aa793` shader + `44b6a8dd`'s `half_sum` + our keys, launcher and harness |
+| Binary | `478de504c8a3c0aa7198df5d91991f27a69d8ccbff73b5192178101e4cdf0f4a` (16,253,952 B) |
+| Configuration | series-x, 3840×2160, RT on, FG off, upscaler auto, cap 60, overlay off, preload 8 |
+| Samples | **50** (gate 32 met), span 254.1 s of 249.1 s elapsed (gap 0.0), 9,763 frames |
+| Frame | sample median **27.4 ms / 36.6 fps**; sample mean 27.2, p90 32.5, max 37.6; interval median 27.0 ms; frame-weighted mean **26.0 ms**; interval p90 30.7 |
+| Stutter | **0 samples over 60 ms, 0 intervals over 60 ms**; 1 interval with a frame over 600 ms, 0 over 1,000; longest frame **738.9 ms** (a second, 779.5 ms, lies in a loading dip at 10 draws and is filtered) |
+| Draws | median **3,168** (p10 1,304, p90 3,996); run3 3,066 |
+| Verdict | **valid-world-run** — the reference number this base is judged against |
+| Evidence | `run-dirs/leotux-larp/run5/{run5.log,summary.json,conditions.md}` |
+
+The mean is now *below* the run3 median: 26.0 ms frame-weighted against 30.3, and the tail that
+defined run3 (a 6.11 s frame, six intervals over 600 ms, six samples over 60 ms) is gone — no
+sample over 60 ms at all. Run3 was the first run carrying the `half_sum` programs, with no
+pipelines for them in the cache; run4 and run5 reuse the warm cache the same binary filled. That is
+consistent with S1's finding below: the multi-second freezes are first use, not a lock.
+
+### probe run4-stall-probe — 2026-12-06 — S1 diagnostics (not a record)
+
+`LARP_STALL_S=3 LARP_CARD_TIMES=1`, same spot and configuration; 51 in-world samples, span 259.7 s,
+draws median 3,148. Not quotable against run3 (the accounting is on), but: sample median 29.3 ms,
+mean 28.9, p90 35.1; worst in-run frame **390 ms**; 0 samples over 60 ms. `stalls.log` holds two
+notes, both at frame 281 during load — 3.06 s and 9.08 s, submitting thread between submissions,
+**no thread of ours noting a wait** — and none after the world. Card split over 202 frames: GPU
+21.3 ms of a 28.3 ms frame, submissions sent and not begun 3.2 ms, between lists 3.7 ms,
+ExecuteCommandLists 6.06 ms, present 0.11 ms, the title's fence wait ~21 ms.
+
+### arms run6-pipeline-wait / run7-staging-128 — 2026-12-06 — S1 isolation
+
+| | run5 (reference) | run6 (`LARP_PIPELINE_WAIT_MS=8`) | run7 (`LARP_DSTORAGE_STAGING_MB=128`) |
+|---|---|---|---|
+| Samples / span | 50 / 254 s | 53 / 269 s | 47 / 239 s |
+| Sample median | **27.4 ms** | 27.4 | 28.0 |
+| Sample mean | 27.2 | 28.1 | 27.8 |
+| Interval frame-weighted mean | **26.0** | 27.0 | 27.3 |
+| Sample p90 / max | 32.5 / 37.6 | 33.6 / 53.9 | 32.3 / 38.2 |
+| Samples over 60 ms | 0 | 0 | 0 |
+| Worst frame | 738.9 ms | **474.6 ms** | 1,107.7 ms |
+| Intervals over 600 / 1,000 ms | 1 / 0 | 0 / 0 | 1 / 1 |
+| Draws median | 3,168 | 3,200 | 3,116 |
+
+No arm beats the reference beyond the run-to-run spread (medians 27.4-28.0 across the three). The
+wait budget cut the one large frame by a third and removed the >600 ms interval, at about 1 ms of
+frame-weighted mean; the 128 MiB staging buffer produced the worst tail of the three. With zero
+samples over 60 ms in each of three consecutive runs at this spot, the class S1 was opened for is
+now rare here; what is left is a single frame in the 0.5-1.1 s range whose presence varies run to
+run, which one 4-minute run per arm cannot resolve. **Defaults stay** (wait budget unset, staging
+32); the budget would have to win two more alternating pairs before it is worth its mean.
+
+### run run3-halvesum — 2026-12-06 — the masked wave-sum port; mouth correct
+
+| | |
+|---|---|
+| Base | master `98fbc9ff`: v1.1.8 + `0aa793` shader + `44b6a8dd`'s `half_sum` port + our keys + N5/N6 |
+| Binary | `478de504c8a3c0aa7198df5d91991f27a69d8ccbff73b5192178101e4cdf0f4a` (16,253,952 B) |
+| Configuration | series-x, 3840×2160, RT on, FG off, upscaler auto, cap 60, overlay off |
+| Refusals | **0** — `a26a38…` and `b22a16…` translated; `0aa793…` replaced on the wide heap |
+| Samples | **48** (gate 32 met), span 248.1 s, 8,186 frames |
+| Frame | sample median **27.6 ms / 36.2 fps**; sample mean 166.0 (the stalls); interval median 28.7 ms; frame-weighted mean 30.3 ms; interval p90 45.3 ms |
+| Stutter | 6 samples / 4 intervals over 60 ms; 6 intervals with a frame over 600 ms, 3 over 1,000 ms; longest frame **6,109.9 ms** |
+| Draws | median 3,066 (reference 3,383) |
+| Verdict | **valid-world-run** — the owner reports no defects; the mouth is correct |
+| Evidence | `run-dirs/leotux-larp/run3/{run3.log,summary.json,conditions.md}` |
+
+### run run2-main-prologue — 2026-12-06 — first run with the animation shader (exploratory)
+
+| | |
+|---|---|
+| Base | master `5e8833d4`: larp v1.1.8 + `44b6a8dd`'s `0aa793….compute.hlsl` + our keys + N5/N6 |
+| Binary | `4b730a1d4badcabd650d8e40651da45e51914a4910269cef8f28a9c24e0dfdbd` (16,248,832 B) |
+| Configuration | series-x, 3840×2160, RT on, FG off, upscaler auto, cap 60, overlay off |
+| Shader set | `usable=86`, `with_interface=7`, `refused=0`, `0aa793…` replaced on the animation graph's first dispatch, `missing_wide_variants=0` |
+| Samples | **13** (gate 32 not met), span 76.2 s, 1,906 frames |
+| Frame | sample median **29.0 ms / 34.4 fps**; sample mean 102.6 ms (the stalls); interval median 30.9 ms; frame-weighted mean 40.0 ms |
+| Stutter | 4 samples / 2 intervals over 60 ms; 5 intervals with a frame over 600 ms, 4 over 1,000 ms; longest frame **7,331.9 ms** |
+| Verdict | **exploratory** — scene moving (draws 726–5,361), not the standing reference spot; the gate was not met |
+| Evidence | `run-dirs/leotux-larp/run2/{run2.log,summary.json,conditions.md}` |
+
+### run cnf-compare-run1 — 2026-12-06 — the base's first measurement
+
+| | |
+|---|---|
+| Base | larp v1.1.8, binary SHA-256 `58ffa64b334d6ed1363106fe675bf487b6d67ae12792121748ecf0937de99ac9` (16,390,656 B) |
+| Runner | umu-run, GE-Proton 11-14, fresh prefix, cold pipeline cache |
+| Console / output | series-x, 3840×2160 |
+| Ray tracing / FG / upscaler / cap | on (layer default) / off / off — the layer does not override, the title's own runs / 60 (not binding) |
+| Game | `GTA6.Xbox.v1.0.2.1-CYBERLEEK`, exe BLAKE3 `b99f876b…`, `ttdb_graphics.ttpf` 34,411,776 B |
+| Samples | **87** in-world samples (~1 s means printed ~5 s apart), 13:00:21–13:10:32Z; span 459.5 s, 2,553 printed frames, 161.4 s covered by no paired interval (a 166.5 s menu excursion, 5.1 s of it inside an interval) |
+| Frame | **sample median 30.7 ms / 32.5 fps** (sample mean 54.3 ms); interval median 32.3 ms; interval frame-weighted mean 33.8 ms (13,595 frames / 459.455 s); sample p90 111.2 ms; sample max 365.2 ms |
+| Longest frame | **9,570.6 ms** (in an interval whose sample mean was 365.2 ms) |
+| Preparing | 5.2 ms |
+| Copies | **0.1 ms / 0.2 MB** |
+| GPU (layer passes) | 0.9 ms |
+| Copy-back | 0.0 ms / 0.0 MB |
+| Draws | **3,318** median |
+| Stutter | **18 samples over 60 ms**; 10 intervals average over 60 ms; 22 intervals contain a frame over 600 ms, 10 over 1,000 ms |
+| Verdict | valid-world-run; exploratory (prologue, not the controlled spot; scene moves) |
+| Evidence | `run-dirs/cnf-comparison/{conditions.md,report.md,run1.log}` |
+
+### Reference — old base run143 (not this base)
+
+| | |
+|---|---|
+| Base | LeoTux `3f1b07c3`, binary at `9bf04f64`; branch `old-leotux-base` |
+| Console / output | series-x, 3840×2160 |
+| Ray tracing / FG / upscaler / cap | **off** / off / the title's own / none |
+| Samples | 34 in-world, reference spot |
+| Frame | **87.2 ms median**, mean 88.3, p90 98.0 |
+| Copies / copy-back | 26.1 ms (44 MB) / 21.5 ms |
+| Draws | 3,383 |
+| Verdict | valid (old instrumentation) |
+| Evidence | `run-dirs/leotux-t047/run143-merged2/` |
+
+Same title build, same console output and effectively the same draw count: 30.7 ms against
+87.2 ms, with ray tracing **on** here and off there. The gap is the coherence model (copies 0.1 ms
+against 26.1 ms), not the shader path.
+
+## Pending
+
+- **S1 — closed at the variable level (2026-12-06).** Three runs at the reference spot (50/53/47
+  samples) each show 0 samples over 60 ms; what remains is one frame of 0.5–1.1 s, varying run to
+  run. `LARP_PIPELINE_WAIT_MS=8` cut it 739 → 475 ms for ~1 ms of frame-weighted mean;
+  `LARP_DSTORAGE_STAGING_MB=128` had the worst tail of the three (1,108 ms). Defaults stay. The
+  remaining first-use events are S2/S3 work, not an environment variable.
+- **F1 — frame generation** and **F2 — LARP_RT=0 / RT parity** runs, each stating the switch state.
