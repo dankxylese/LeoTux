@@ -128,8 +128,10 @@ launcher warns when they are missing rather than letting the layer refuse quietl
 five sizes the launcher offers are `3840x2160`, `5120x1440`, `2560x1440`,
 `1920x1080` and `3440x1440`; `resolution=title` (and the default, `3840x2160`) export
 no `LARP_RESOLUTION` at all. `preload` defaults to `auto`: `LARP_PRELOAD_THREADS` stays
-unset so larp's RAM- and CPU-aware worker cap applies. `--warm` composes `LARP_PRELOAD=1` for that
-one process and is never written to
+unset so larp's RAM- and CPU-aware worker cap applies. `budget` (`off`, or milliseconds, default
+`8`) bounds the wait for a first-use pipeline: that one draw is dropped instead of the frame
+freezing (`LARP_PIPELINE_WAIT_MS`; `off` exports nothing). `--warm` composes `LARP_PRELOAD=1` for
+that one process and is never written to
 `play.conf`. The launcher appends `dxgi=n,b;d3dcompiler_47=n,b` to `WINEDLLOVERRIDES` and keeps
 whatever you had set there.
 

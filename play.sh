@@ -24,7 +24,8 @@
 #   scale native|ultra-quality|quality|balanced|performance
 #   fg off|2x|3x|4x             generator fsr|dlss|mvfg|ditto
 #   overlay 0|1                 cap 30|40|60
-#   preload auto|1..32          extra: space-separated argv words
+#   preload auto|1..32          budget off|ms (first-use pipeline wait, 8)
+#   extra: space-separated argv words
 #
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
 # D3D12.X device, which answers D3D12_OPTIONS5 with E_NOTIMPL, and ray tracing
@@ -48,7 +49,8 @@ SCALES=( native ultra-quality quality balanced performance )
 FGS=( off 2x 3x 4x )
 GENERATORS=( fsr dlss mvfg ditto )
 CAPS=( 30 40 60 )
-KEYS=( game console resolution gpu upscaler scale fg generator rt overlay cap preload extra )
+BUDGETS=( off 4 8 12 16 )
+KEYS=( game console resolution gpu upscaler scale fg generator rt overlay cap preload budget extra )
 
 declare -A CFG=(
   [game]=""
@@ -63,6 +65,7 @@ declare -A CFG=(
   [overlay]=0
   [cap]=60
   [preload]=""
+  [budget]=8
   [extra]=""
 )
 
@@ -143,6 +146,8 @@ validate() {
     preload)    [ -z "$v" ] || [ "$v" = auto ] \
                   || { [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 1 && v <= 32 )); } \
                   || bad "$k" "$v" "auto or 1..32" "$from" ;;
+    budget)     [ "$v" = off ] || { [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 0 && v <= 200 )); } \
+                  || bad "$k" "$v" "off or 0..200" "$from" ;;
     *)          die "unknown setting '$k' (${KEYS[*]})" ;;
   esac
 }
@@ -278,6 +283,12 @@ compose() {
   # One-shot warm run: compile the pipelines earlier runs listed and leave
   # before input. Never written to play.conf, so the next start is a normal run.
   [ "${WARM:-0}" = 1 ] && ENVV+=( "LARP_PRELOAD=1" )
+  # Bounds the wait for a first-use pipeline: the draw is dropped once
+  # instead of the frame freezing. off/0 exports nothing.
+  case "${CFG[budget]}" in
+    off|0) ;;
+    *) ENVV+=( "LARP_PIPELINE_WAIT_MS=${CFG[budget]}" ) ;;
+  esac
   case "${CFG[upscaler]}" in
     # auto: export neither, so run.sh's own detection (and the title) decide.
     auto) ;;
@@ -335,6 +346,11 @@ show() {
   else
     printf "preload     auto (larp's, by CPU and memory)\n"
   fi
+  if [ "${CFG[budget]}" = off ] || [ "${CFG[budget]}" = 0 ]; then
+    printf 'budget      off (a first-use pipeline holds the frame until it is made)\n'
+  else
+    printf 'budget      %s ms a frame for a first-use pipeline, then that draw is dropped once (LARP_PIPELINE_WAIT_MS)\n' "${CFG[budget]}"
+  fi
   if [ "${WARM:-0}" = 1 ]; then
     printf 'warm run    on for this run only (LARP_PRELOAD=1: compile the listed pipelines, then exit before input)\n'
   else
@@ -375,6 +391,7 @@ menu() {
   7 frame generation   8 frame generator   9 overlay at start
  10 frame cap         11 preload threads  12 extra larp args
  13 warm cache for this run (LARP_PRELOAD=1, exits before input; never saved)
+ 15 first-use pipeline budget (off|4|8|12|16 ms)
   s save   r run   q quit   (ray tracing is automatic)
 EOF
     read -r -p "> " c || exit 0
@@ -393,6 +410,7 @@ EOF
       12) ask "extra larp args (space-separated, after --)" extra ;;
       13) if [ "${WARM:-0}" = 1 ]; then WARM=0; else WARM=1; fi
           [ "$WARM" = 1 ] && echo "warm cache for this run (LARP_PRELOAD=1)" || echo "warm cache off" ;;
+      15) ask "first-use pipeline budget (${BUDGETS[*]})" budget ;;
       s) save_conf; SAVED="$(snapshot)"; echo "saved to $CONF" ;;
       r) if is_dirty; then save_conf; SAVED="$(snapshot)"; echo "saved to $CONF"; fi
          [ -n "${CFG[game]}" ] || { echo "set the game folder first"; continue; }
@@ -692,6 +710,12 @@ self_test() {
   else
     ok warm_not_saved
   fi
+
+  # The first-use pipeline budget: 8 ms by default, off exports nothing.
+  expect_word   budget_default "LARP_PIPELINE_WAIT_MS=8" --print
+  expect_absent budget_off "LARP_PIPELINE_WAIT_MS" --set budget=off --print
+  expect_word   budget_4 "LARP_PIPELINE_WAIT_MS=4" --set budget=4 --print
+  refuse bad_budget budget --set budget=-1 --print
 
   rm -rf "$tmp"
   if [ "$fail" -eq 0 ]; then echo "self-test: ok"; else echo "self-test: FAILED"; fi

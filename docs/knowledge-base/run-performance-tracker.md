@@ -40,6 +40,22 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 
 ## Runs on this base (larp)
 
+### diagnostic pair run10-dip / run11-pipeline-budget — 2026-12-06 — a checkpoint freeze and its bound
+
+| | run10 (probe) | run11 (budget 8 ms) |
+|---|---|---|
+| Play | from the reference save into a further checkpoint | the same stretch |
+| Worst in-run frame | **1,101.8 ms** — `stalls.log`: 1 s, `thread 732 PipelineMake … 100 ms`, the submitting thread between submissions 397 ms | **269.8 ms**, then 194.2, 140.2, 133.7, 96.8 |
+| In-run windows over 600 ms | not visible to the old meter (means only) | none |
+| Dropped draws | 0 | **2**, one each at a new pipeline's first use |
+| Configuration | upscaler off, FG off, `LARP_STALL_S=1`, `LARP_CARD_TIMES=1` | upscaler off, FG off, `LARP_PIPELINE_WAIT_MS=8` |
+| Verdict | diagnostic: a first-use pipeline compiled on a title thread, not a lock, not textures | mitigation: the same class costs at most 270 ms plus one dropped draw |
+
+Both runs' largest windows are load, not play: 9,019 / 10,481.7 ms at world entry and 711.8 ms just
+after. The meter gained the window line in this pair (commits `e2df87da`, `86a03114`): it fires on a
+window whose longest frame is over 600 ms, so a dip now has a line of its own instead of vanishing
+between the five-second prints.
+
 ### run run5-n3-reference — 2026-12-06 — the controlled reference; the stutter did not recur
 
 | | |
