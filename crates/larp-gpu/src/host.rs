@@ -12795,6 +12795,27 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The worst frame-rate window (about a second) since the last logged
+    /// line. The counters reset each window but the line is printed every
+    /// few, so without this four windows in five have no line of their own
+    /// and a dip can vanish between them (`Meter::window_line`).
+    worst: Option<Window>,
+}
+
+/// One frame-rate window, as the frame line's figures for about a second:
+/// kept to name the worst of the windows a logged line covers.
+#[derive(Clone, Copy)]
+struct Window {
+    ms: f64,
+    preparing_ms: f64,
+    copies_ms: f64,
+    copies_mb: f64,
+    gpu_ms: f64,
+    copy_back_ms: f64,
+    copy_back_mb: f64,
+    draws: f64,
+    frames: u32,
+    seconds: f64,
 }
 
 impl Meter {
@@ -12811,6 +12832,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            worst: None,
         }
     }
 
@@ -12886,6 +12908,21 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        let window = Window {
+            ms,
+            preparing_ms: cpu,
+            copies_ms: copy_ms,
+            copies_mb: copy_mb,
+            gpu_ms: gpu,
+            copy_back_ms: back_ms,
+            copy_back_mb: back_mb,
+            draws,
+            frames: frames as u32,
+            seconds: elapsed.as_secs_f64(),
+        };
+        if self.worst.is_none_or(|w| window.ms > w.ms) {
+            self.worst = Some(window);
+        }
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -13141,6 +13178,27 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            if let Some(w) = self.worst.take()
+                && w.ms > 60.0
+                && w.ms > ms * 1.5
+            {
+                tracing::info!(
+                    target: "larp_gpu::window",
+                    "frame window: {:.1} ms, {:.1} ms preparing (copies {:.1} ms {:.1} MB; {:.1} ms on the GPU; \
+                     {:.1} ms copying back {:.1} MB), {:.0} draws, {} frames in {:.2} s — the worst of the windows \
+                     this line covers (the counters reset every one)",
+                    w.ms,
+                    w.preparing_ms,
+                    w.copies_ms,
+                    w.copies_mb,
+                    w.gpu_ms,
+                    w.copy_back_ms,
+                    w.copy_back_mb,
+                    w.draws,
+                    w.frames,
+                    w.seconds
+                );
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
