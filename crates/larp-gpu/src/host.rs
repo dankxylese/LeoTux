@@ -12798,8 +12798,12 @@ struct Meter {
     /// The worst frame-rate window (about a second) since the last logged
     /// line. The counters reset each window but the line is printed every
     /// few, so without this four windows in five have no line of their own
-    /// and a dip can vanish between them (`Meter::window_line`).
+    /// and a dip can vanish between them.
     worst: Option<Window>,
+    /// The longest wait between presents since the last window closed, in
+    /// microseconds: a single frame can be seconds while its window's mean
+    /// stays under any threshold, so the worst window is chosen by it too.
+    gap_worst_us: u32,
 }
 
 /// One frame-rate window, as the frame line's figures for about a second:
@@ -12816,6 +12820,8 @@ struct Window {
     draws: f64,
     frames: u32,
     seconds: f64,
+    /// The longest single frame in the window, in ms.
+    worst_frame_ms: f64,
 }
 
 impl Meter {
@@ -12833,6 +12839,7 @@ impl Meter {
             caption: None,
             plots: Plots::new(),
             worst: None,
+            gap_worst_us: 0,
         }
     }
 
@@ -12873,7 +12880,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let gap = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(gap);
+            self.gap_worst_us = self.gap_worst_us.max(gap);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -12919,8 +12928,13 @@ impl Meter {
             draws,
             frames: frames as u32,
             seconds: elapsed.as_secs_f64(),
+            worst_frame_ms: f64::from(self.gap_worst_us) / 1000.0,
         };
-        if self.worst.is_none_or(|w| window.ms > w.ms) {
+        self.gap_worst_us = 0;
+        if self
+            .worst
+            .is_none_or(|w| (window.worst_frame_ms, window.ms) > (w.worst_frame_ms, w.ms))
+        {
             self.worst = Some(window);
         }
         let dropped = crate::draw::take_dropped() as f64 / frames;
@@ -13179,15 +13193,15 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             if let Some(w) = self.worst.take()
-                && w.ms > 60.0
-                && w.ms > ms * 1.5
+                && (w.worst_frame_ms > 600.0 || (w.ms > 60.0 && w.ms > ms * 1.5))
             {
                 tracing::info!(
                     target: "larp_gpu::window",
-                    "frame window: {:.1} ms, {:.1} ms preparing (copies {:.1} ms {:.1} MB; {:.1} ms on the GPU; \
-                     {:.1} ms copying back {:.1} MB), {:.0} draws, {} frames in {:.2} s — the worst of the windows \
-                     this line covers (the counters reset every one)",
+                    "frame window: {:.1} ms, longest frame {:.1} ms, {:.1} ms preparing (copies {:.1} ms {:.1} MB; \
+                     {:.1} ms on the GPU; {:.1} ms copying back {:.1} MB), {:.0} draws, {} frames in {:.2} s — the \
+                     worst of the windows this line covers (the counters reset every one)",
                     w.ms,
+                    w.worst_frame_ms,
                     w.preparing_ms,
                     w.copies_ms,
                     w.copies_mb,
