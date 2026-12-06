@@ -511,7 +511,7 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            stats::timed(Phase::Land, || larp_gpu::mips::landed(into, result.is_ok()));
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -542,6 +542,7 @@ impl Lanes {
             return None;
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        stats::oldest(queued);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);

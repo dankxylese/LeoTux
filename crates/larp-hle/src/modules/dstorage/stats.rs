@@ -3,11 +3,12 @@
 //! (`larp_gpu::on_report`). Requests by kind (zlib, BCPack by BC format,
 //! both, plain) with their destination bytes, destination sizes, the
 //! sources (file or memory), each request's time by phase (exclusive:
-//! the phase a stretch is in when it ends is charged it alone), the waits
-//! (in the queue before a worker takes the request; from the title's
-//! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! the phase a stretch is in when it ends is charged it alone, the detile
+//! that lands a read in its buffer among them), the waits (in the queue
+//! before a worker takes the request, and the longest of them; from the
+//! title's Submit to the status entry it polls), the queue's depth, the
+//! staging refusals and the decoded-result store's counts. A release build
+//! keeps the same calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -23,6 +24,9 @@ pub(super) enum Phase {
     /// Looking up and reading the decoded-result store, and copying a
     /// decoded result for it.
     Store,
+    /// Landing the read in its destination: the detile of the buffer it
+    /// completes, and the copies it queues (`larp_gpu::mips::landed`).
+    Land,
 }
 
 /// How a request was served.
@@ -61,6 +65,7 @@ mod off {
         f()
     }
     pub(crate) fn started(_: Stamp) {}
+    pub(crate) fn oldest(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
@@ -87,7 +92,7 @@ mod on {
         }
     }
 
-    const PHASES: usize = 5;
+    const PHASES: usize = 6;
     /// Plain, decoded, stored (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
@@ -112,6 +117,9 @@ mod on {
     /// from its Submit.
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// Microseconds: the longest wait any request had in a queue before a
+    /// worker took it.
+    static OLDEST_US: AtomicU64 = AtomicU64::new(0);
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
     thread_local! {
@@ -147,6 +155,13 @@ mod on {
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+    }
+
+    /// A worker takes a request submitted at `queued`: keeps the longest a
+    /// request has waited in a queue.
+    pub(crate) fn oldest(queued: Stamp) {
+        let us = queued.0.elapsed().as_micros();
+        OLDEST_US.fetch_max(us.min(u128::from(u64::MAX)) as u64, Relaxed);
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
@@ -281,14 +296,15 @@ mod on {
                 busy += ns.iter().sum::<u64>();
                 let per = |p: usize| ns[p] as f64 / 1e6 / n.max(1) as f64;
                 format!(
-                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2} \
-                     ({:.1} s in all)",
+                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2}, \
+                     land {:.2} ({:.1} s in all)",
                     mb(b),
                     per(0),
                     per(1),
                     per(2),
                     per(3),
                     per(4),
+                    per(5),
                     ns.iter().sum::<u64>() as f64 / 1e9
                 )
             })
@@ -300,10 +316,11 @@ mod on {
         );
         let (waiting, running) = super::super::depth_now();
         tracing::debug!(
-            "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+            "dstorage waits: in the queue {}; Submit to status entry {}; oldest unstarted {:.1} ms; queue now \
+             {waiting} waiting, {running} running, most waiting after a Submit {}; staging refusals {}",
             spread(&QUEUE_US),
             spread(&STATUS_US),
+            take(&OLDEST_US) as f64 / 1e3,
             take(&DEPTH),
             take(&REFUSED)
         );
