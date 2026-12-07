@@ -398,3 +398,24 @@ retention, and everything in dstorage is bounded by one batch and one drain.
 - A `dstorage: workers` line in the first diagnostics run contradicting §1.6 (e.g. 16 workers because
   the run did not come through `linux/run.sh`) → the makespan arithmetic in §2 and §1.6 moves by 60%,
   but the ranking does not: it only makes R2 less attractive and R3/R4 more so.
+
+## 6. The run (2026-12-06, run12)
+
+One diagnostics build (`Phase::Land`, oldest unstarted) at the same save, driving into the prologue
+cut. The build is roughly twice as slow (15-16 fps against ~30): the stats code takes a lock per
+request. The numbers, from the windows around and after the cut:
+
+- **The pool is idle**: `workers busy on average 0.08-0.38` of 10, `queue now 0 waiting, 0 running`,
+  `staging refusals 0`, in-queue wait median 0.20 ms, worst 13.6 ms, `oldest unstarted 13.6 ms`.
+- **The kept store already holds the cut**: `reads not made 1.22` a frame (0.13 MB), `from a kept
+  one 1.39`, `dropped for the limit 0.00`, 18,720 kept textures / 1,833.9 MB.
+- **The card is at its budget**: 13,981 MB in use against a target of 13,556 MB (budget 14,460, the
+  reserve 903), host heaps 4,160 MB with 1,328 MB asked free.
+- Per request (decoded, 617 in the window): read 0.39 ms, inflate 0.18, land 0.03; from the store
+  (77): store 0.57, land 0.02.
+
+So at this cut **R1, R2 and R3 are not indicated**: the store is not thrashing, the workers are not
+the limit, staging never refuses. The layer's path is idle while the title waits — R8, with the
+addition this run found: the card is at its texture budget, which is what its streamer/LOD ramp is
+working against. The levers left are the title's own texture settings, the layer's texture-drop
+(`cardmem`, coarser for headroom), or less VRAM pressure (output size, RT) — not dstorage.
