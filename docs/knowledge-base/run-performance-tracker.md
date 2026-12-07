@@ -56,6 +56,23 @@ after. The meter gained the window line in this pair (commits `e2df87da`, `86a03
 window whose longest frame is over 600 ms, so a dip now has a line of its own instead of vanishing
 between the five-second prints.
 
+### A/B run14-texture-full / run15-texture-1down — 2026-12-06 — texture detail against the tail
+
+| | run14 (`texture_detail=full`) | run15 (`1 level down`) |
+|---|---|---|
+| Samples / in-world span | 49 / 248.6 s | 23 / 116.9 s |
+| In-world draws median | 4,736 | 3,987 |
+| Sample median / mean / p90 | 28.2 / 29.3 / 31.6 ms | 29.7 / 30.2 / 33.1 ms |
+| Worst in-run interval | **721.6 ms** (55.3 ms preparing), then 552.8, 368.1, 299.4 | **343.6 ms**, then 315.3, 309.2, 211.4, 168.8 |
+| Intervals over 600 / 1,000 ms | 0 / 0 | 0 / 0 |
+
+The coarser arm's tail is about half, and its worst three intervals all sit under the finer arm's
+second — but it also ran a 16% lighter scene (3,987 against 4,736 draws) and for half the time, so
+this is suggestive, not conclusive. Both arms are free of intervals over 600 ms: the 8 ms pipeline
+budget is doing most of that work, and the texture-detail lever only moves what is left. Default
+stays `full` (sharpness) until a draw-matched pair says otherwise; `1 level down` is a reasonable
+choice for VRAM headroom, not a proven fix.
+
 ### run run5-n3-reference — 2026-12-06 — the controlled reference; the stutter did not recur
 
 | | |
