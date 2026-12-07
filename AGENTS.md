@@ -119,8 +119,8 @@ python3 -I scripts/check_no_game_data.py    # no game data in any tracked file
    decisions, pending runs (ticket, candidate, next gate, blocker, green light still needed), and
    every active lane's HEAD, worktree and next gate.
 3. Run the relevant gate; name every pre-existing failure instead of calling it new.
-4. Propose the commit unless the owner said "without committing"; commit it. There is no remote
-   (local-only), so there is nothing to push.
+4. Propose the commit unless the owner said "without committing"; commit it, and push (the
+   repository is published at `github.com/dankxylese/LeoTux`).
 
 ## Traps
 
