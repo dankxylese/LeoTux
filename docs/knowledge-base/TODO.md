@@ -194,8 +194,16 @@ a base would drop everything after the fork. Detail and porting hazards:
   (never past its own), with the pause probe wired from larp-hle's menu flags. Reachable here only
   with a lowered budget (`--stream-budget` or the F10 menu's saved `stream_budget`); the automatic
   path needs card-memory figures vkd3d-proton does not report.
-- **A6 — HDR display selection.** `877c2b3`: read every display's luminance; larpcity reads
-  adapter 0 / output 0 only.
+- **A6 — HDR display selection (not observable here; do not port now, 2026-12-08).** `877c2b3` reads
+  every adapter's outputs and prefers an HDR one (larpcity reads adapter 0 / output 0). On this box
+  there is nothing to select: one adapter, which *is* the card (`EnumAdapterByGpuPreference`, our
+  run's own line), two displays both SDR (`HDR: incapable` in kscreen-doctor, no CTA-861 HDR block
+  in either EDID); `LARP_HDR` is unset so `display_info()` returns before `output_desc()`; the dxgi
+  the prefix loads is DXVK's, whose `GetDesc1` colour space is one per-factory global (identical for
+  every output); and the swap chain is 8-bit R8G8B8A8, so `apply_swap_chain` would discard any
+  luminance. Revisit only with a second adapter or an HDR display **and** `LARP_HDR=1` + `DXVK_HDR=1`
+  + the title asking for R10G10B10A2; the better port then is the presenting adapter's own output
+  (`Host.adapter` / `EnumAdapterByLuid`, matched by the swap chain's monitor), not a scan of all.
 - **A7 — dstorage read cap.** `40a2ad9`: `LARP_DSTORAGE_FILE_READS`, opt-in.
 - Not ported: `76d0bb8`, `2d92bfd`, `a8ec6b5`, `45cc4f6`, `663cd53`, `493d193`/`719755d`,
   `3891806` (reverted by `ac1bae2`); ultrawide `f3db608` only as the decal constant.
