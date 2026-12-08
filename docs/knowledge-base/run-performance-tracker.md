@@ -13,29 +13,37 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 - Run name, date, base and commit, binary SHA-256, game executable BLAKE3.
 - Console, output size, ray tracing, upscaler and scale, frame generation, frame cap.
 - Samples: the layer resets its frame counters about once a second (`host.rs:12806-12814`) and
-  prints one line about every five seconds (`host.rs:12972`), so **each printed line is a ~1 s
-  mean** and 87 lines cover about 87 s of measurement inside the run's in-world span. The
-  companion line ("times between presents over N frames ... longest") covers the whole print
-  interval and carries the frame count; interval statistics are computed from it, and a record
-  states which population it reports: **sample** (the printed ~1 s means) or **interval** (the
+  prints one line about every five seconds (`host.rs:12972`), so **each printed line is a mean**
+  and 87 lines cover about 87 s of measurement inside the run's in-world span. How much one line
+  covers is the base's: v1.1.8 prints the second it just closed (a ~1 s mean), while larpcity
+  `3990964` prints every second since the previous line (a ~5 s aggregate), so 87 tip lines cover
+  about 435 s. The record's `frame_line_mean_seconds` says which — the operator states it with
+  `--frame-line-mean-seconds` when parsing, the harness never infers it from the line's shape,
+  because the two eras word the line identically. Records written before the field existed
+  (`cnf-compare-run1`, `run2`–`run15`) carry none, and every one of them was taken on v1.1.8's
+  ~1 s line. The companion line ("times between presents over N frames ... longest") covers the
+  whole print interval and carries the frame count; interval statistics are computed from it, and a
+  record states which population it reports: **sample** (the printed means) or **interval** (the
   ~5 s between prints).
 - Fps and frame ms: sample median/mean/p90/max, interval median/mean (frame-weighted), samples over
   60 ms, intervals over 60 ms, the longest single frame, and the frames actually counted. The
   preparing, copies, GPU and copy-back split and the draw count are read from the run's log: the
   harness does not parse them into the record.
-- Percentiles over 87 one-second samples are not percentiles over 13,595 frames; the record says
-  which it is.
+- Percentiles over 87 printed samples are not percentiles over 13,595 frames; the record says
+  which it is, and `frame_line_mean_seconds` says what one sample covers.
 - Verdict (`valid-world-run`, `rejected-crash`, `menu-only`, ...), evidence path (log, journal),
   and what would have invalidated it.
 
 ## Acceptance
 
 - At least 32 in-world samples for a controlled comparison — about 160 s of in-world span, of
-  which ~32 s is printed sample time — from the reference spot (prologue, standing); a first look
-  at a new base may be a shorter exploratory run and says so.
+  which ~32 s is printed sample time on a ~1 s line (the whole span on a ~5 s one) — from the
+  reference spot (prologue, standing); a first look at a new base may be a shorter exploratory run
+  and says so.
 - Stopped, not played; the window closed by the owner counts as a stop.
-- The layer's printed ~1 s mean is the sample; the companion line's frame count and longest frame
-  are the interval, and both are reported because the sample hides stalls.
+- The layer's printed mean is the sample — a ~1 s mean on v1.1.8, a ~5 s aggregate from larpcity
+  `3990964`, whichever `frame_line_mean_seconds` says — and the companion line's frame count and
+  longest frame are the interval; both are reported because the sample hides stalls.
 - Ray tracing and frame generation are stated; a number without them is not comparable.
 - A run that crashes before the sample count is a rejected run, not a slow one.
 

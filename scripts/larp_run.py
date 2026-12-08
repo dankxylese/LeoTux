@@ -3,6 +3,7 @@
 
     python3 scripts/larp_run.py parse RUN.log [--min-draws N] [--slow-ms MS]
                                               [--min-samples N]
+                                              [--frame-line-mean-seconds S]
     python3 scripts/larp_run.py record SUMMARY.json [--store PATH] [--supersede RUN]
                                               <conditions>
     python3 scripts/larp_run.py conditions --out FILE <conditions>
@@ -11,12 +12,16 @@
 
 **Two populations, and every field says which one it is.**
 
-- A **sample** is one printed frame line. The layer resets its frame counters
-  about once a second — `crates/larp-gpu/src/host.rs:12806-12814` runs on any
-  `frame()` call with ≥ 1 s elapsed and computes `ms = elapsed * 1000 /
-  frames` over that short interval — and prints the line about every five
-  seconds (`host.rs:12972`). A printed line is therefore a **~1 s mean printed
-  every ~5 s**, not a five-second average.
+- A **sample** is one printed frame line. How much one line covers is the
+  layer's age, and the tool is told rather than guessing: on our base (v1.1.8)
+  the counters reset after >= 1 s and the line reports that second
+  (`crates/larp-gpu/src/host.rs:12806-12814`), a **~1 s mean**; from larpcity
+  `3990964` each second adds its totals to a headline and the line divides
+  them out, so it is a **mean of every second since the last print** — a ~5 s
+  aggregate at the ~5 s print. `--frame-line-mean-seconds` states which
+  (default 1, the v1.1.8 line; pass 5 for a tip log); the summary records it as
+  `scope.frame_line_mean_seconds`, the basis text is written from it, and
+  `record` carries it, so a later reader knows the population.
 - An **interval** is the ~5 s between prints. Its frame count and longest
   frame come from the companion line the layer prints immediately before each
   frame line, `times between presents over N frames: ... longest X`
@@ -24,6 +29,13 @@
   That is the five-second mean, and it is the one that agrees with the frame
   count. `worst_frame_ms` and the counts of intervals holding a frame over
   600 ms / 1000 ms come from the same line, because a mean hides a stall.
+
+Lines from the same target that are not reports are excused **by name** in
+`EXCUSED`: the build banner, the once-a-run device and swap-chain lifecycle
+lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
+copy-queue-per-frame line. Anything else naming `larp_gpu::host:` is
+corruption and is counted in `source.malformed_lines`, so a mangled frame line
+still fails the gate.
 
 The headline `frame_ms.mean` is the true frame mean
 `span_seconds * 1000 / frames_counted`, frame-weighted over the intervals; the
@@ -66,7 +78,11 @@ SCHEMA_VERSION = 3
 DEFAULT_MIN_DRAWS = 100
 DEFAULT_SLOW_MS = 60.0
 DEFAULT_MIN_SAMPLES = 32
-NOMINAL_SAMPLE_SECONDS = 1.0
+# What one printed frame line covers. v1.1.8 prints the last second's counters
+# (1.0); from larpcity 3990964 it prints every second since the last line, a
+# ~5 s aggregate. Stated by the operator, never inferred from a line's shape:
+# the two eras' lines are worded identically.
+DEFAULT_FRAME_LINE_MEAN_SECONDS = 1.0
 NOMINAL_INTERVAL_SECONDS = 5.0
 FRAME_OVER_THRESHOLDS = (600, 1000)
 DEFAULT_STORE_SUFFIX = os.path.join("docs", "knowledge-base", "performance.jsonl")
@@ -94,10 +110,26 @@ INTERVALS_RE = re.compile(
     rf"median {NUMBER}, 95th percentile {NUMBER}, 99th (?:percentile )?{NUMBER}, "
     rf"longest (?P<longest_ms>{NUMBER});"
 )
-# The same target's once-per-run lifecycle lines; they are not reports and are
-# not corruption. Anything else that names the target and does not parse is.
-LIFECYCLE_RE = re.compile(
-    HOST_PREFIX + r"(?:host device:|swap chain:|card memory\b)"
+# The same target's other lines: not reports, and not corruption. Each entry is
+# named, with what writes it, so that excusing a line is a decision somebody can
+# read and test — an unknown line naming the target is still corruption.
+#   build:        the once-a-run banner, `LarpCity (github.com/larpcity/larp):
+#                 larp build …` (part of the tip; v1.1.8 has no such line).
+#   lifecycle:    once a run, when the device and the swap chain are made
+#                 (`host device: …`, `swap chain: …`).
+#   card memory:  the capability line (`card memory the CPU maps …`) and d5b8b74's
+#                 per-print `card memory, the system's count: …`.
+#   copy queue:   4e27c79's per-second `the copy queue per frame: …`, at INFO
+#                 when LARP_CARD_TIMES is set — which we set.
+EXCUSED = (
+    ("build", re.compile(
+        HOST_PREFIX + r"LarpCity \(github\.com/larpcity/larp\): larp build ")),
+    ("lifecycle", re.compile(
+        HOST_PREFIX + r"(?:host device:|swap chain:)")),
+    ("card memory", re.compile(
+        HOST_PREFIX + r"card memory\b")),
+    ("copy queue", re.compile(
+        HOST_PREFIX + r"the copy queue per frame: ")),
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BLAKE3_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -138,6 +170,7 @@ RECORD_KEYS = (
     "scale",
     "cap",
     "basis",
+    "frame_line_mean_seconds",
     "samples",
     "sample_seconds",
     "sample_ms",
@@ -196,21 +229,52 @@ BASIS = {
                        "not 1000 / sample_ms.mean",
 }
 
-DEFAULT_GATES = (
-    "At least 32 in-world samples (each a ~1 s mean printed every ~5 s) at the "
-    "reference spot (prologue, standing), spanning at least ~160 s; stopped "
-    "rather than played.",
-    "The printed sample is the measurement, not an overlay average; the print "
-    "interval's frame-weighted mean and its longest frame are reported beside "
-    "it, because the sample hides stalls.",
-    "Ray tracing and frame generation states are recorded here; a number "
-    "without them is not comparable.",
-    "0 unhandled faults and a clean stop; a crash before the sample count "
-    "rejects the run.",
-    "The record names sample and interval statistics separately, the preparing, "
-    "copy, GPU and copy-back split, the median draw count, the frames counted, "
-    "and the longest single frame.",
-)
+
+def sample_words(frame_line_mean_seconds: float) -> str:
+    """What one printed frame line covers, in words: v1.1.8's second or the tip's aggregate."""
+    if frame_line_mean_seconds == DEFAULT_FRAME_LINE_MEAN_SECONDS:
+        return "a ~1 s mean"
+    return ("a ~%g s mean of every second since the last print"
+            % frame_line_mean_seconds)
+
+
+def basis_for(frame_line_mean_seconds: float) -> dict:
+    """`BASIS` in the words of the era whose printed line covers that many seconds."""
+    basis = dict(BASIS)
+    if frame_line_mean_seconds == DEFAULT_FRAME_LINE_MEAN_SECONDS:
+        return basis
+    span = "~%g s" % frame_line_mean_seconds
+    basis["sample"] = (
+        "one printed line: a mean of every second since the last print (%s, "
+        "larpcity 3990964), not the last second's; the counters reset at >= 1 s "
+        "(host.rs:12806-12814)" % span)
+    basis["sample_ms"] = "the printed ms value, one %s mean per line" % span
+    basis["sample_seconds"] = (
+        "estimated as samples * %s; the exact per-sample interval is not "
+        "printed" % span)
+    return basis
+
+
+def default_gates(frame_line_mean_seconds: float) -> tuple:
+    """The acceptance gates in the words of the era's printed line."""
+    return (
+        "At least 32 in-world samples (each %s, printed every ~5 s) at the "
+        "reference spot (prologue, standing), spanning at least ~160 s; stopped "
+        "rather than played." % sample_words(frame_line_mean_seconds),
+        "The printed sample is the measurement, not an overlay average; the print "
+        "interval's frame-weighted mean and its longest frame are reported beside "
+        "it, because the sample hides stalls.",
+        "Ray tracing and frame generation states are recorded here; a number "
+        "without them is not comparable.",
+        "0 unhandled faults and a clean stop; a crash before the sample count "
+        "rejects the run.",
+        "The record names sample and interval statistics separately, the preparing, "
+        "copy, GPU and copy-back split, the median draw count, the frames counted, "
+        "and the longest single frame.",
+    )
+
+
+DEFAULT_GATES = default_gates(DEFAULT_FRAME_LINE_MEAN_SECONDS)
 
 DEFAULT_STOP_RULE = (
     "Stop at the reference spot after at least 32 in-world samples spanning "
@@ -282,6 +346,14 @@ def default_store() -> str:
     return os.path.join(repo, DEFAULT_STORE_SUFFIX)
 
 
+def excused_by(line: str):
+    """The name of the entry that excuses this line, or None when none does."""
+    for name, pattern in EXCUSED:
+        if pattern.match(line):
+            return name
+    return None
+
+
 def read_windows(path: str):
     """Every printed sample, its print interval, and its companion line."""
     windows = []
@@ -329,10 +401,10 @@ def read_windows(path: str):
                     "longest_ms": float(intervals.group("longest_ms")),
                 }
                 continue
-            if LIFECYCLE_RE.match(plain):
+            if excused_by(plain):
                 continue
             # Any other line naming the target is corruption, including one cut
-            # before its "fps," token.
+            # before its "fps," token and one mangled inside the counted fields.
             malformed += 1
     return windows, malformed, lines
 
@@ -350,13 +422,19 @@ def p90(values):
 
 
 def parse_log(path: str, min_draws: int, slow_ms: float,
-              min_samples: int = DEFAULT_MIN_SAMPLES) -> dict:
+              min_samples: int = DEFAULT_MIN_SAMPLES,
+              frame_line_mean_seconds: float = DEFAULT_FRAME_LINE_MEAN_SECONDS,
+              ) -> dict:
     if min_draws < 0:
         raise HarnessError("--min-draws must not be negative")
     if slow_ms <= 0:
         raise HarnessError("--slow-ms must be positive")
     if min_samples < 1:
         raise HarnessError("--min-samples must be at least 1")
+    if frame_line_mean_seconds <= 0:
+        raise HarnessError(
+            "--frame-line-mean-seconds must be positive: it is what one printed "
+            "line covers, and a line covers at least some time")
     try:
         windows, malformed, lines = read_windows(path)
     except OSError as error:
@@ -412,18 +490,19 @@ def parse_log(path: str, min_draws: int, slow_ms: float,
             "frame_lines": len(windows),
             "malformed_lines": malformed,
         },
-        "basis": dict(BASIS),
+        "basis": basis_for(frame_line_mean_seconds),
         "scope": {
             "min_draws": min_draws,
             "slow_ms": round3(slow_ms),
+            "frame_line_mean_seconds": float(frame_line_mean_seconds),
             "samples": len(world),
             "intervals": len(interval_pairs),
             "filtered_out": len(windows) - len(world),
             "sample_seconds": {
-                "nominal": NOMINAL_SAMPLE_SECONDS,
+                "nominal": float(frame_line_mean_seconds),
                 "count": len(world),
-                "estimated": round3(len(world) * NOMINAL_SAMPLE_SECONDS),
-                "frames": round(sum(sample_fps)),
+                "estimated": round3(len(world) * frame_line_mean_seconds),
+                "frames": round(sum(sample_fps) * frame_line_mean_seconds),
             },
             "interval_seconds": {
                 "nominal": NOMINAL_INTERVAL_SECONDS,
@@ -545,6 +624,11 @@ def validate_summary(summary: dict) -> None:
         raise HarnessError("scope.min_draws must not be negative")
     if _need(scope, "slow_ms", "number", "scope") <= 0:
         raise HarnessError("scope.slow_ms must be positive")
+    mean_seconds = _need(scope, "frame_line_mean_seconds", "number", "scope")
+    if mean_seconds <= 0:
+        raise HarnessError(
+            "scope.frame_line_mean_seconds must be positive: it is what one "
+            "printed line covers")
     samples = _need(scope, "samples", "int", "scope")
     if samples < 1:
         raise HarnessError("scope.samples must be at least 1")
@@ -555,7 +639,12 @@ def validate_summary(summary: dict) -> None:
         raise HarnessError("scope.filtered_out must not be negative")
 
     sample_seconds = _need(scope, "sample_seconds", "dict", "scope")
-    _need(sample_seconds, "nominal", "number", "scope.sample_seconds")
+    nominal = _need(sample_seconds, "nominal", "number", "scope.sample_seconds")
+    if nominal != mean_seconds:
+        raise HarnessError(
+            "scope.sample_seconds.nominal (%r) must be "
+            "scope.frame_line_mean_seconds (%r): one population, one number"
+            % (nominal, mean_seconds))
     _need(sample_seconds, "count", "int", "scope.sample_seconds")
     _need(sample_seconds, "estimated", "number", "scope.sample_seconds")
     _need(sample_seconds, "frames", "int", "scope.sample_seconds")
@@ -624,6 +713,18 @@ def validate_summary(summary: dict) -> None:
                 "%s is not ISO 8601: %s" % (key, error)) from error
 
 
+def fill_missing_era(summary: dict) -> None:
+    """Give a schema-3 summary written before the field its era: v1.1.8's second.
+
+    Only the parser that did not know the population could have written one, and
+    it only knew the one-second line; the field arrives without a schema bump, so
+    an older summary is read rather than refused.
+    """
+    scope = summary.get("scope")
+    if isinstance(scope, dict) and "frame_line_mean_seconds" not in scope:
+        scope["frame_line_mean_seconds"] = DEFAULT_FRAME_LINE_MEAN_SECONDS
+
+
 def load_summary(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as handle:
@@ -643,6 +744,7 @@ def load_summary(path: str) -> dict:
     if missing:
         raise HarnessError(
             "summary is missing %s" % ", ".join(missing))
+    fill_missing_era(summary)
     validate_summary(summary)
     return summary
 
@@ -776,6 +878,7 @@ def record_command(args) -> dict:
         "scale": args.scale,
         "cap": args.cap,
         "basis": summary["basis"],
+        "frame_line_mean_seconds": scope["frame_line_mean_seconds"],
         "samples": scope["samples"],
         "sample_seconds": scope["sample_seconds"],
         "sample_ms": summary["sample_ms"],
@@ -838,12 +941,17 @@ def conditions_text(args) -> str:
     digest = binary_digest(args.binary, args.binary_sha256)
     commit = check_commit(args.commit)
     check_blake3(args.game_exe_blake3)
+    if args.frame_line_mean_seconds <= 0:
+        raise HarnessError(
+            "--frame-line-mean-seconds must be positive: it is what one printed "
+            "line covers, and a line covers at least some time")
     started = args.started_at or now()
     try:
         moment(started)
     except ValueError as error:
         raise HarnessError("--started-at is not ISO 8601: %s" % error) from error
-    gates = list(DEFAULT_GATES) + list(args.gate or ())
+    mean_seconds = args.frame_line_mean_seconds
+    gates = list(default_gates(mean_seconds)) + list(args.gate or ())
     invalidations = list(DEFAULT_INVALIDATIONS) + list(args.invalidate or ())
     environment = []
     for assignment in args.set or ():
@@ -903,9 +1011,12 @@ def conditions_text(args) -> str:
         "",
         "## Measurement",
         "",
-        "- Sample: one printed frame line, a ~1 s mean; the layer resets its "
-        "counters at >= 1 s (`host.rs:12806-12814`) and prints every ~5 s "
-        "(`host.rs:12972`).",
+        "- Sample: one printed frame line, %s; the layer resets its counters at "
+        ">= 1 s (`host.rs:12806-12814`) and prints every ~5 s "
+        "(`host.rs:12972`)." % sample_words(mean_seconds),
+        "- The population is stated, not inferred: parse this run's log with "
+        "`--frame-line-mean-seconds %g`, and the record carries the number."
+        % mean_seconds,
         "- Interval: the ~5 s between prints. The companion `times between "
         "presents over N frames` line covers it and carries the frame count "
         "and the longest single frame.",
@@ -966,6 +1077,12 @@ def add_conditions_arguments(parser, binary_required: bool, out: bool = False):
 
 
 def add_conditions_only_arguments(parser):
+    parser.add_argument("--frame-line-mean-seconds", type=float,
+                        default=DEFAULT_FRAME_LINE_MEAN_SECONDS, metavar="SECONDS",
+                        help="what one printed frame line will cover for a run "
+                             "briefed by this file: 1 for v1.1.8 (default), 5 "
+                             "for a larpcity 3990964 tip build; `record` takes "
+                             "it from the summary instead")
     parser.add_argument("--host", help="host description; defaults to this machine")
     parser.add_argument("--kernel", help="kernel; defaults to this machine's")
     parser.add_argument("--gpu")
@@ -999,6 +1116,12 @@ def build_parser():
     parse.add_argument("--min-samples", type=int, default=DEFAULT_MIN_SAMPLES,
                        help="the comparison gate the summary reports "
                             "(default 32)")
+    parse.add_argument("--frame-line-mean-seconds", type=float,
+                       default=DEFAULT_FRAME_LINE_MEAN_SECONDS, metavar="SECONDS",
+                       help="what one printed frame line covers: 1 for a "
+                            "v1.1.8 log (default), 5 for a larpcity 3990964 "
+                            "tip log, whose line is every second since the "
+                            "last print")
 
     record = subs.add_parser(
         "record", help="append one run record to the tracker's JSONL store")
@@ -1017,7 +1140,8 @@ def main(argv=None) -> int:
     try:
         if args.command == "parse":
             summary = parse_log(args.log, args.min_draws, args.slow_ms,
-                                args.min_samples)
+                                args.min_samples,
+                                args.frame_line_mean_seconds)
             print(json.dumps(summary, indent=2, ensure_ascii=False))
         elif args.command == "record":
             record_command(args)
