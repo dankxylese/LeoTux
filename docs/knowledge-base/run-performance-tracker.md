@@ -13,11 +13,11 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 - Run name, date, base and commit, binary SHA-256, game executable BLAKE3.
 - Console, output size, ray tracing, upscaler and scale, frame generation, frame cap.
 - Samples: the layer resets its frame counters about once a second (`host.rs:12806-12814`) and
-  prints one line about every five seconds (`host.rs:12972`), so **each printed line is a mean**
-  and 87 lines cover about 87 s of measurement inside the run's in-world span. How much one line
-  covers is the base's: v1.1.8 prints the second it just closed (a ~1 s mean), while larpcity
-  `3990964` prints every second since the previous line (a ~5 s aggregate), so 87 tip lines cover
-  about 435 s. The record's `frame_line_mean_seconds` says which — the operator states it with
+  prints one line about every five seconds (`host.rs:12972`), so **each printed line is a mean**.
+  How much one line covers is the base's: v1.1.8 prints the second it just closed (a ~1 s mean,
+  so 87 lines cover 87 s of measurement inside the run's in-world span), while larpcity `3990964`
+  prints every second since the previous line (a ~5 s aggregate, so 87 tip lines cover about
+  435 s). The record's `frame_line_mean_seconds` says which — the operator states it with
   `--frame-line-mean-seconds` when parsing, the harness never infers it from the line's shape,
   because the two eras word the line identically. Records written before the field existed
   (`cnf-compare-run1`, `run2`–`run15`) carry none, and every one of them was taken on v1.1.8's
