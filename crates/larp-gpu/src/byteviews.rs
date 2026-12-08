@@ -160,3 +160,138 @@ pub(crate) fn srv(
         });
     }
 }
+
+/// The range arithmetic of a view made by element, and the null view that stands for one the
+/// runtime does not take (A3: larp-amd `05e4140` + `f5642cc`).
+///
+/// A device without byte-offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, which
+/// AMD's RDNA 2 drivers do not report) makes every buffer view by element, and Microsoft's
+/// runtime removes the device for one that ends past the buffer's first 4 GiB: a raw view
+/// ending at byte `0xFFFFFFC0` is taken, one ending at `0xFFFFFFF0` is not (the module above).
+/// The fork saturates the element range, so a range whose product overflows `u64` is past the
+/// limit instead of being wrapped back inside it, and puts a null view in the slot — one element
+/// at byte 0, of the title's format, mapping, stride and flags — said once.
+///
+/// What is pinned here is the arithmetic alone, because it is all of the decision: the view is
+/// made through `ID3D12Device::CreateShaderResourceView`, so a test that saw the slot's
+/// descriptor would need a live device, and these make none. This box is not exposed to the
+/// removal at all: its runtime reports the byte-offset views (a run's own line, `device15=true
+/// asked=None supported=true` on RADV NAVI32), so `by_offset` is `Some` and every buffer view
+/// here is made by byte offset, which takes a 64-bit offset and any range. The branch pinned
+/// here is a device without them, and `LARP_BYTE_VIEWS=0`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_UNKNOWN,
+    };
+
+    /// A buffer SRV description, as `descriptor/host.rs` builds the title's: format, component
+    /// mapping, first element, count, stride, flags.
+    fn buffer_srv(
+        format: DXGI_FORMAT,
+        mapping: u32,
+        first: u64,
+        count: u32,
+        stride: u32,
+        flags: D3D12_BUFFER_SRV_FLAGS,
+    ) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: mapping,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: stride,
+                    Flags: flags,
+                },
+            },
+        }
+    }
+
+    /// The measured boundary is `0xFFFF_FFC0`, and a view's end is `first + count` elements of
+    /// `element` bytes: a raw view of `0x3FFF_FFF0` dwords ends there and is taken, one dword
+    /// more ends past it. Safer to get this from the constant than to repeat the number.
+    #[test]
+    fn a_views_by_element_range_is_first_plus_count_elements() {
+        assert_eq!(LIMIT, 0xFFFF_FFC0, "the last byte the runtime takes");
+        assert_eq!(element_view_end(0, 1, 4), 4);
+        // The limit's own boundary, and one raw element past it, from either end of the range.
+        assert_eq!(element_view_end(0, 0x3FFF_FFF0, 4), LIMIT);
+        assert_eq!(element_view_end(0, 0x3FFF_FFF1, 4), 0xFFFF_FFC4);
+        assert_eq!(element_view_end(0x3FFF_FFF0, 1, 4), 0xFFFF_FFC4);
+        // Sixteen-byte elements reach the same byte at a quarter of the count.
+        assert_eq!(element_view_end(0x0FFF_FFFC, 0, 16), LIMIT);
+        assert_eq!(element_view_end(0x0FFF_FFFC, 1, 16), 0xFFFF_FFD0);
+        // No element size, no byte range to measure.
+        assert_eq!(element_view_end(100, 50, 0), 0);
+    }
+
+    /// A product that overflows is the end of the address space, not a small number: wrapping
+    /// would put a view past the limit back inside it and make it as the range arithmetic says.
+    #[test]
+    fn a_range_that_overflows_saturates_at_the_end_of_the_address_space() {
+        assert_eq!(element_view_end(u64::MAX - 2, 4, 4), u64::MAX);
+        assert_eq!(element_view_end(u64::MAX / 2, 0, 4), u64::MAX);
+        assert_eq!(element_view_end(u64::MAX, 1, 1), u64::MAX);
+        assert!(element_view_end(u64::MAX / 2, 0, 4) > LIMIT);
+    }
+
+    /// A view ending at the limit is inside it; one element more is past it, wherever it starts;
+    /// and a view of no element size is not measured (it is made as it was).
+    #[test]
+    fn only_a_view_that_ends_past_the_limit_is_past_it() {
+        assert!(!past_limit(0, 0x3FFF_FFF0, 4), "ends at the last byte taken");
+        assert!(past_limit(0, 0x3FFF_FFF1, 4), "one raw element past it");
+        assert!(past_limit(0x3FFF_FFF0, 1, 4), "starts at its last element");
+        assert!(past_limit(0x4000_0000, 1, 4), "a view of the byte past 4 GiB");
+        assert!(!past_limit(0, 1, 8), "a typed element well inside it");
+        assert!(!past_limit(100, 50, 0), "no element size: not measured");
+        // Saturated, a range the description overflows is still past it.
+        assert!(past_limit(u64::MAX - 3, 2, 8));
+    }
+
+    /// What stands in the slot instead: one element at byte 0, keeping the title's format,
+    /// component mapping, stride and flags, so a translated shader reads the kind of handle it
+    /// reads that buffer through (raw, structured, typed) and reads zeros.
+    #[test]
+    fn a_null_view_keeps_the_kind_of_the_view_it_stands_for() {
+        let views = [
+            buffer_srv(
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                0x4000_0000,
+                1024,
+                0,
+                D3D12_BUFFER_SRV_FLAG_RAW,
+            ),
+            buffer_srv(DXGI_FORMAT_R32G32B32A32_FLOAT, 0x0053, 0x1000_0000, 512, 0, D3D12_BUFFER_SRV_FLAG_NONE),
+            buffer_srv(
+                DXGI_FORMAT_UNKNOWN,
+                D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                0x0400_0000,
+                256,
+                64,
+                D3D12_BUFFER_SRV_FLAG_NONE,
+            ),
+        ];
+        for view in views {
+            // SAFETY: the caller's view is a buffer's.
+            let buffer = unsafe { view.Anonymous.Buffer };
+            let null = null_buffer_srv_desc(&view);
+            assert_eq!(null.Format, view.Format);
+            assert_eq!(null.ViewDimension, D3D12_SRV_DIMENSION_BUFFER, "still a buffer view");
+            assert_eq!(null.Shader4ComponentMapping, view.Shader4ComponentMapping);
+            // SAFETY: as above.
+            let at_zero = unsafe { null.Anonymous.Buffer };
+            assert_eq!(at_zero.FirstElement, 0);
+            assert_eq!(at_zero.NumElements, 1);
+            assert_eq!(at_zero.StructureByteStride, buffer.StructureByteStride);
+            assert_eq!(at_zero.Flags.0, buffer.Flags.0);
+            // The null is not itself a view the limit refuses.
+            assert!(!past_limit(at_zero.FirstElement, at_zero.NumElements, 4));
+        }
+    }
+}
