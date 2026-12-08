@@ -55,6 +55,9 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The image, for the pause flags the pager's pause probe reads (`paused_for_streaming`): set by
+/// [`install`] whatever the camera choice, since the flags need no look hook.
+static PAUSED_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -332,16 +335,47 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title is on a pause menu, the map or a front-end screen, with a player in the world
+/// (for `larp_gpu` `pager`'s loan past a lowered stream budget, which it registers at [`install`]).
+///
+/// The flags are the ones [`is_radial_wheel_active`] reads, without the HUD table walk: a menu, the
+/// map or a front-end screen is up while the title evicts nothing, and before there is a local
+/// player (a load) nothing is lent - the pose the fork calls `no_local_player`.
+fn paused_for_streaming() -> bool {
+    let base = PAUSED_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `PAUSED_BASE` is set only for a mapped title image; the RVAs lie in its `.data`.
+    unsafe {
+        ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+            && (*((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+                || *((base + USER_PAUSE) as *const u8) != 0
+                || *((base + MENU_PAUSE) as *const u8) != 0
+                || *((base + SYS_PAUSE) as *const u8) != 0)
+    }
+}
+
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    // The look function's bytes say this is the build the RVAs below belong to; the pause flags are
+    // read on the same image.
+    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
+    if found == LOOK_PULL_PROLOGUE {
+        // The pager lends past a lowered stream budget while the title is on a menu or the map, and
+        // asks this module's flags: registered before the camera choice and the hook, because the
+        // flags need neither. (The fork registers it after both, under `LARP_MOUSE_CAMERA=direct`
+        // alone, which leaves no probe at all when the camera is `stick` or `off`.)
+        PAUSED_BASE.store(base, Ordering::Release);
+        crate::pager::set_paused_probe(paused_for_streaming);
+    }
     if !*WANTED {
         return;
     }
-    let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
         tracing::warn!(
             ?found,
