@@ -3157,10 +3157,10 @@ fn create() -> windows::core::Result<Host> {
         // The translator's other form for a pixel program's killed lanes past a kill
         // (`LARP_NO_LIVE_QUADS`): the reports behind it are AMD's Windows driver's, and under
         // Wine/Proton the form gave RDNA 4 cards rainbow glass and glow (larpcity 1087), so
-        // unset it is taken nowhere else. `adapter` is None when `CreateDXGIFactory2` fails or
-        // `EnumAdapterByLuid` does not name the device's adapter: a Windows AMD card then
-        // leaves the bit clear, the five take the live-quad form the reports fault on, and the
-        // only sign of it is the missing start line below.
+        // unset it is taken nowhere else. The bit stays clear when `CreateDXGIFactory2` fails,
+        // when `EnumAdapterByLuid` does not name the device's adapter, or when `GetDesc1`
+        // fails: a Windows AMD card then takes the live-quad form the reports fault on, and
+        // the only sign of it is the missing start line below.
         let windows_amd = !on_wine()
             && adapter
                 .as_ref()
