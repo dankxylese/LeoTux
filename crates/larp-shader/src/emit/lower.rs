@@ -1311,6 +1311,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
                     let mut ops = v.src.clone();
@@ -1334,10 +1335,17 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                // a scalar is one value per dword; a lane mask is not, unless a compare of such
+                // values made it
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords)).all(|c| {
+                        inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                    })
                 }
+                // VCCZ, EXECZ, SCC and LDS_DIRECT are the host wave's conditions, which two
+                // host waves of one console wave need not share; an interpolation attribute is
+                // each lane's.
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -5491,9 +5499,11 @@ impl<'a> Lower<'a> {
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// wave holds a 32-aligned run of console lanes - the `exchange` layout, and a console wave
+    /// the host cuts in two without exchanging it (`halves`: a wave of 32 for code that reads no
+    /// other lane). Without either, the host's waves are the console's and it is the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -10322,10 +10332,16 @@ impl<'a> Lower<'a> {
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes, 0..3 across a 64-lane console wave) and bank (4 lanes of a row)
-            // write masks. The console lane: lanes 32..63 of a console wave sit in the other
-            // host wave, where the host lane would test rows 0..1 instead of 2..3
-            // (larp-amd `5f4426e`).
-            let clane = self.console_lane();
+            // write masks, by console lane: lanes 32..63 of a console wave sit in the other
+            // host wave, where the host lane would test rows 0..1 instead of 2..3 (larp-amd
+            // `5f4426e`). A console wave of 32 lanes has two rows, and a host wave of 64 holds
+            // two of its waves: the lane is taken to its own console wave, as `v_mbcnt`'s lane
+            // is (a pixel program cannot declare a wave size, so its waves are the host's).
+            let mut clane = self.console_lane();
+            if !self.x.native.wave64 {
+                let k31 = self.s.m.i32(31);
+                clane = self.s.m.bin(c, Bin::And, clane, k31);
+            }
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
             let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
