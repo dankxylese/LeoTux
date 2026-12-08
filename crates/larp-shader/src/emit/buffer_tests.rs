@@ -920,6 +920,29 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
+    /// On an AMD host under Windows the skip is not taken wave-wide (larp-amd `9c7e942`): the
+    /// widened form crashes `amdxc64` while it makes the pipeline (issue 348), so each lane
+    /// keeps its own descriptor (non-uniform) and the program is still translated. Where the
+    /// bit is clear — this box, an AMD card under Wine/Proton, where `vkd3d-proton` compiles
+    /// the DXIL — the join is widened as it is today.
+    #[test]
+    fn a_join_on_a_windows_amd_host_falls_back_to_non_uniform() {
+        let cases = [(per_lane_skip(), 32, false), (per_lane_skip64(), 64, true)];
+        for (body, threads, wave64) in cases {
+            let case = format!("{threads} threads, wave64 {wave64}");
+            let clear = lower::TEST_HOST_WINDOWS_AMD.replace(Some(false));
+            let (handles, widened) = translated(&body, threads, wave64, false);
+            lower::TEST_HOST_WINDOWS_AMD.set(clear);
+            assert_eq!(widened, 1, "{case}, no Windows AMD host: {handles:?}");
+            assert!(all_uniform(&handles), "{case}, no Windows AMD host: {handles:?}");
+            let amd = lower::TEST_HOST_WINDOWS_AMD.replace(Some(true));
+            let (handles, widened) = translated(&body, threads, wave64, false);
+            lower::TEST_HOST_WINDOWS_AMD.set(amd);
+            assert_eq!(widened, 0, "{case}, Windows AMD host: {handles:?}");
+            assert!(all_non_uniform(&handles), "{case}, Windows AMD host: {handles:?}");
+        }
+    }
+
     /// The same joins in groups of several console waves (four of 32 lanes, on either host;
     /// two of 64 on a wave64 host): each wave would take the skip on its own, so it is not
     /// taken wave-wide. Each lane keeps its own descriptor (non-uniform), nothing is asked of
