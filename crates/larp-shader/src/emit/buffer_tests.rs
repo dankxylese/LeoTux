@@ -927,6 +927,10 @@ mod gpu {
     /// the DXIL — the join is widened as it is today.
     #[test]
     fn a_join_on_a_windows_amd_host_falls_back_to_non_uniform() {
+        assert!(
+            std::env::var_os("LARP_AMD_SPLIT_JOINS").is_none(),
+            "unset LARP_AMD_SPLIT_JOINS: read once, it takes the per-lane form on any host"
+        );
         let cases = [(per_lane_skip(), 32, false), (per_lane_skip64(), 64, true)];
         for (body, threads, wave64) in cases {
             let case = format!("{threads} threads, wave64 {wave64}");

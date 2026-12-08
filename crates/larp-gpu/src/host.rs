@@ -3173,6 +3173,18 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS)"
             );
         }
+        // A scalar descriptor joined after a per-lane skip: the skip is taken wave-wide and the
+        // handle is the wave's, unless this host is an AMD card under Windows, where `amdxc64`
+        // faults on the widened form (larp-amd issue 348), or `LARP_AMD_SPLIT_JOINS` asks for the
+        // per-lane one. The bit above is what the unset answer reads. This start line is the one
+        // place a run is told which form it takes here (a warm cache translates nothing, so a
+        // per-program line would not always appear).
+        if let Some(when) = larp_shader::emit::split_joins_per_lane_note() {
+            tracing::info!(
+                when = %when,
+                "shader translation: a descriptor joined after a per-lane skip keeps each lane's own handle (LARP_AMD_SPLIT_JOINS)"
+            );
+        }
         Ok(Host {
             device,
             queues: [queue, compute],

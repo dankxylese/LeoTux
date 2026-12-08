@@ -45,7 +45,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
+/// end of the title's slots there, the clean-up passes, whether a join is kept per lane
+/// (`larp_shader::emit::split_joins_per_lane`), and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
@@ -74,6 +75,11 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And whether a scalar descriptor joined after a per-lane skip keeps each
+        // lane's own handle (`split_joins_per_lane`: the Windows AMD host bit,
+        // which is no switch, and `LARP_AMD_SPLIT_JOINS`): the widened form and
+        // the per-lane one are different code.
+        hash.update(&[u8::from(larp_shader::emit::split_joins_per_lane())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -117,6 +123,7 @@ fn translation(
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
+            larp_shader::emit::split_joins_per_lane(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
             container,
@@ -141,8 +148,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 1 did not distinguish translations made for 32-lane hosts; 2 did not
+        // distinguish a join kept per lane from one taken wave-wide (`split_joins_per_lane`).
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -152,13 +160,14 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+/// The key's bytes before the container: the build, the host's wave mode and its join
+/// form, the diagnostics mark and the rules.
+const KEYED: usize = 32 + 1 + 1 + 1 + 32;
 
-/// `diagnostics`: whether this build's translation of the container is one a
-/// build without the diagnostics feature does not make
-/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
+/// `split_joins`: whether a joined descriptor is kept per lane on this host
+/// (`larp_shader::emit::split_joins_per_lane`). `diagnostics`: whether this build's
+/// translation of the container is one a build without the diagnostics feature does
+/// not make (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`larp_shader::emit::rules_for`).
@@ -167,12 +176,14 @@ fn cached(
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
+    split_joins: bool,
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let host = [u8::from(wave32), u8::from(split_joins)];
+    let input = [&build[..], &host, &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -442,6 +453,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             "shader.dxil",
             build,
             emit::host_uses_wave32(),
+            emit::split_joins_per_lane(),
             emit::differs_by_diagnostics(container),
             &emit::rules_for(container),
             container,

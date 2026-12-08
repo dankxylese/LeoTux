@@ -2310,6 +2310,27 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_windows_amd`] as given (`Some(true)`/`Some(false)`),
+    /// whatever [`super::set_host_windows_amd`] said (`None`): [`TEST_HOST_WAVE32`]'s
+    /// discipline, and a test puts it back before it asserts so a failure leaves the thread as
+    /// it found it.
+    pub(super) static TEST_HOST_WINDOWS_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host is an AMD card under Windows ([`super::set_host_windows_amd`]): where
+/// `amdxc64` makes the pipelines, and so where a descriptor joined after a per-lane skip keeps
+/// each lane's own handle instead of the skip being taken wave-wide ([`Lower::split_join`],
+/// [`super::AmdSplitJoins`]).
+pub(super) fn host_windows_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_WINDOWS_AMD.get() {
+        return amd;
+    }
+    super::HOST_WINDOWS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -9369,8 +9390,17 @@ impl<'a> Lower<'a> {
     /// console waves; a wave64 program on a host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
-    /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
-    /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
+    /// known; an AMD host under Windows, below), or where the retry failed
+    /// ([`with_split_joins`]), each lane keeps its own descriptor and the handle is
+    /// non-uniform (`NonUniformResourceIndex`).
+    ///
+    /// An AMD host under Windows is left out whatever else holds: `amdxc64` faults on what the
+    /// widening makes of such a program while it makes the pipeline (an access violation, RX
+    /// 9070 XT, larp-amd issue 348), where the per-lane form compiles ([`super::AmdSplitJoins`]).
+    /// That is the compiler's defect, not a rule about uniform indices — the widened handle is
+    /// the wave's by construction — and under Wine/Proton the DXIL is compiled by
+    /// `vkd3d-proton` and never by `amdxc64`, so the widened form stays there, and
+    /// `LARP_AMD_SPLIT_JOINS` can ask for the per-lane one on any host.
     fn whole_blocks(&self) -> Option<&[bool]> {
         self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
     }
@@ -9388,6 +9418,7 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            && !super::split_joins_per_lane()
             && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
