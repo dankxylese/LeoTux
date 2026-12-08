@@ -8,17 +8,13 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check() {
+pub fn check(heap: Option<Option<u32>>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
+    if let Some(heap_mb) = heap {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
@@ -32,7 +28,7 @@ pub fn check() {
 }
 
 #[cfg(not(windows))]
-pub fn check() {}
+pub fn check(_heap: Option<Option<u32>>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -85,7 +81,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
                 && mem_size != 0xFFFF
                 && (2400..20000).contains(&rated)
                 && configured >= 1600
-                && configured + 200 < rated
+                && configured.saturating_add(200) < rated
             {
                 worst = Some(match worst {
                     Some((c, r)) if c <= configured => (c, r),
@@ -154,6 +150,14 @@ mod tests {
         table.extend_from_slice(&type17(0, 3200, 2133, &[]));
         table.extend_from_slice(&type17(0xFFFF, 3200, 2133, &[]));
         assert_eq!(parse_smbios_ram_below_rated(&table), None);
+    }
+
+    #[test]
+    fn ignores_out_of_range_configured_speeds_without_overflowing() {
+        for configured in [u16::MAX - 100, u16::MAX] {
+            let table = type17(16384, 3200, configured, &[]);
+            assert_eq!(parse_smbios_ram_below_rated(&table), None);
+        }
     }
 
     #[test]

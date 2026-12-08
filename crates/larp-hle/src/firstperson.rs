@@ -1,6 +1,6 @@
 //! The title's first-person view, which no control of its reaches
 //! (`larp_game::hooks::FirstPerson`): the settings' `first_person`, its
-//! row of the menu, or F11.
+//! row of the menu, or F7.
 //!
 //! The title's own test for that view is true when its view mode is 2; its
 //! camera selector then picks the first-person camera. While the option is
@@ -57,9 +57,6 @@ mod tests {
 
     #[test]
     fn holds_first_person_and_gives_the_titles_mode_back() {
-        // The settings' own tests load a file, which sets this option off
-        // (`crate::settings::one_at_a_time`).
-        let _one = crate::settings::one_at_a_time();
         let mut mode = 1u32;
         // SAFETY: a u32 of the test's own.
         let mut select = || unsafe {
