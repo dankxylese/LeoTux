@@ -592,6 +592,22 @@ class ParseEras(Harness):
         self.assertIn("every second since the last print", sample)
         self.assertNotIn("~1 s", summary["basis"]["sample_ms"])
 
+    def test_parse_warns_when_a_tip_log_is_labelled_one_second(self):
+        """Read as v1.1.8, a tip log says so on stderr — with one JSON summary still on stdout."""
+        log = self.write("tip.log", TIP_LOG)
+        code, out, err = self.cli("parse", log)
+        self.assertEqual(code, 0, err)
+        self.assertIn("--frame-line-mean-seconds 5", err)
+        self.assertEqual(json.loads(out)["scope"]["frame_line_mean_seconds"], 1.0)
+
+    def test_parse_is_quiet_for_a_v118_log_and_for_a_stated_tip(self):
+        v118 = self.write("run.log", WORLD_LOG)
+        tip = self.write("tip.log", TIP_LOG)
+        for argv in ((v118,), (tip, "--frame-line-mean-seconds", "5")):
+            code, _, err = self.cli("parse", *argv)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err, "", argv)
+
     def test_parse_refuses_a_non_positive_frame_line_mean(self):
         log = self.write("run.log", WORLD_LOG)
         code, out, err = self.cli("parse", log, "--frame-line-mean-seconds", "0")
