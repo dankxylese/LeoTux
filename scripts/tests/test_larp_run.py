@@ -14,11 +14,12 @@ temporary directory is written. `TIP_LOG` is the same thing for larpcity
 Two populations, and the names say which is which:
 
 - a **sample** is one printed frame line. How much one line covers is the
-  layer's age: on v1.1.8 the counters reset about once a second
-  (`host.rs:12806-12814`) and the line reports that second, a ~1 s mean;
-  larpcity `3990964` makes it a mean of every second since the last print — a
-  ~5 s aggregate at the ~5 s print (`host.rs:12972`). `--frame-line-mean-seconds`
-  says which, and the record carries the answer.
+  layer's age: on v1.1.8 the counters reset about once a second and the line
+  reports that second, a ~1 s mean; larpcity `3990964` makes it a mean of every
+  second since the last print — a ~5 s aggregate at the ~5 s print. Both are
+  the meter in `host.rs` (the per-second bucket and the ~5 s print, whose line
+  numbers move between bases). `--frame-line-mean-seconds` says which, and the
+  record carries the answer.
 - an **interval** is the ~5 s between prints. Its frame count and longest
   frame come from the companion `times between presents over N frames` line;
   `interval_ms = interval_seconds * 1000 / presents`.
@@ -36,7 +37,9 @@ set, which is between the frame lines; and the run opens with the build banner
 at INFO in the same target. None of those is corruption and none is a sample.
 `TIP_LOG` holds all of them, so a tip log parses end to end — measured against
 the orchestrator's own `645cc19` log, where the banner was the one line left
-counted as malformed.
+counted as malformed. The banner and the busy share are also the two marks that
+date a log as a tip's when it is read as a ~1 s line: `TIP_LOG[1:]` is the same
+log with the banner scrolled out of it, and the tail alone still warns.
 """
 
 import contextlib
@@ -206,6 +209,14 @@ def card_memory(stamp):
         f"{stamp}  INFO {HOST}:   card memory, the system's count: the card's "
         "own in use 12043 MB of a budget of 16368 MB, the PC's shared with the "
         "card in use 812 MB of 8177 MB"
+    )
+
+
+def display_mode(stamp):
+    """The once-a-run line when LARP_DISPLAY_MODE names borderless or fullscreen; both eras."""
+    return (
+        f"{stamp}  INFO {HOST}: display mode: borderless fullscreen queued on "
+        "window thread"
     )
 
 
@@ -507,6 +518,7 @@ class ParseRobustness(Harness):
             larp_run.excused_by(
                 f"{t(4)}  INFO {HOST}: swap chain: presenting to a window"),
             "lifecycle")
+        self.assertEqual(larp_run.excused_by(display_mode(t(4))), "display mode")
         self.assertEqual(larp_run.excused_by(card_memory(t(4))), "card memory")
         self.assertEqual(larp_run.excused_by(copy_queue(t(4))), "copy queue")
         # A frame line is not an excuse, and neither is a frame line cut short.
@@ -527,6 +539,15 @@ class ParseRobustness(Harness):
         log = self.write("run.log", window(
             t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)
             + [card_memory(t(5))])
+        summary = self.parse(log)
+        self.assertEqual(summary["source"]["malformed_lines"], 0)
+        self.assertEqual(summary["scope"]["samples"], 1)
+
+    def test_parse_excuses_the_display_mode_line(self):
+        """LARP_DISPLAY_MODE=borderless writes one INFO line here; it is not corruption."""
+        log = self.write("run.log", window(
+            t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)
+            + [display_mode(t(5))])
         summary = self.parse(log)
         self.assertEqual(summary["source"]["malformed_lines"], 0)
         self.assertEqual(summary["scope"]["samples"], 1)
@@ -600,10 +621,22 @@ class ParseEras(Harness):
         self.assertIn("--frame-line-mean-seconds 5", err)
         self.assertEqual(json.loads(out)["scope"]["frame_line_mean_seconds"], 1.0)
 
+    def test_parse_warns_when_a_tip_log_has_scrolled_past_its_banner(self):
+        """A tail with no banner is still dated by the frame line's busy share."""
+        log = self.write("tail.log", TIP_LOG[1:])
+        code, out, err = self.cli("parse", log)
+        self.assertEqual(code, 0, err)
+        self.assertIn("--frame-line-mean-seconds 5", err)
+        self.assertIn("busy share", err)
+        self.assertNotIn("LarpCity", err)
+        self.assertEqual(json.loads(out)["scope"]["frame_line_mean_seconds"], 1.0)
+
     def test_parse_is_quiet_for_a_v118_log_and_for_a_stated_tip(self):
         v118 = self.write("run.log", WORLD_LOG)
         tip = self.write("tip.log", TIP_LOG)
-        for argv in ((v118,), (tip, "--frame-line-mean-seconds", "5")):
+        tail = self.write("tail.log", TIP_LOG[1:])
+        for argv in ((v118,), (tip, "--frame-line-mean-seconds", "5"),
+                     (tail, "--frame-line-mean-seconds", "5")):
             code, _, err = self.cli("parse", *argv)
             self.assertEqual(code, 0, err)
             self.assertEqual(err, "", argv)
@@ -766,6 +799,22 @@ class Record(Harness):
         code, _, err = self.record(path, store)
         self.assertEqual(code, 0, err)
         self.assertEqual(self.store_record(store)["frame_line_mean_seconds"], 1.0)
+
+    def test_record_refuses_a_nominal_that_disagrees_with_the_population(self):
+        """One population, one number: the field and its nominal cannot say two things."""
+        path = self.summary_file()
+        with open(path, encoding="utf-8") as handle:
+            summary = json.load(handle)
+        summary["scope"]["sample_seconds"]["nominal"] = 5.0
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle)
+        store = os.path.join(self.tmp, "performance.jsonl")
+        code, out, err = self.record(path, store)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("one population, one number", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(os.path.exists(store))
 
     def test_record_hashes_binary_file(self):
         store = os.path.join(self.tmp, "performance.jsonl")

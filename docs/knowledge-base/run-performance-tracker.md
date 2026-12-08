@@ -12,19 +12,21 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 
 - Run name, date, base and commit, binary SHA-256, game executable BLAKE3.
 - Console, output size, ray tracing, upscaler and scale, frame generation, frame cap.
-- Samples: the layer resets its frame counters about once a second (`host.rs:12806-12814`) and
-  prints one line about every five seconds (`host.rs:12972`), so **each printed line is a mean**.
-  How much one line covers is the base's: v1.1.8 prints the second it just closed (a ~1 s mean,
-  so 87 lines cover 87 s of measurement inside the run's in-world span), while larpcity `3990964`
-  prints every second since the previous line (a ~5 s aggregate, so 87 tip lines cover about
-  435 s). The record's `frame_line_mean_seconds` says which — the operator states it with
-  `--frame-line-mean-seconds` when parsing, the harness never infers it from the line's shape,
-  because the two eras word the line identically. Records written before the field existed
-  (`cnf-compare-run1`, `run2`–`run15`) carry none, and every one of them was taken on v1.1.8's
-  ~1 s line. The companion line ("times between presents over N frames ... longest") covers the
-  whole print interval and carries the frame count; interval statistics are computed from it, and a
-  record states which population it reports: **sample** (the printed means) or **interval** (the
-  ~5 s between prints).
+- Samples: the layer counts its frame rate a second at a time and prints one line about every five
+  seconds (`host.rs`, the meter's per-second bucket and its ~5 s print; the line numbers move
+  between bases), so **each printed line is a mean**. How much one line covers is the base's:
+  v1.1.8 prints the second it just closed (a ~1 s mean, so 87 lines cover 87 s of measurement
+  inside the run's in-world span), while larpcity `3990964` prints every second since the previous
+  line (a ~5 s aggregate, so 87 tip lines cover about 435 s). The record's
+  `frame_line_mean_seconds` says which — the operator states it with `--frame-line-mean-seconds`
+  when parsing, and the harness never infers it from the counted fields, which both eras word
+  identically. It does read the two marks only a tip writes — the build banner, and the busy share
+  `f9d5a35` appends to the frame line (`; the card about N% busy`, or the no-card-clock wording) —
+  and warns on stderr when a log carrying either is read as a ~1 s line. Records written before the
+  field existed carry none, and every one of them was taken on v1.1.8's ~1 s line. The companion
+  line ("times between presents over N frames ... longest") covers the whole print interval and
+  carries the frame count; interval statistics are computed from it, and a record states which
+  population it reports: **sample** (the printed means) or **interval** (the ~5 s between prints).
 - Fps and frame ms: sample median/mean/p90/max, interval median/mean (frame-weighted), samples over
   60 ms, intervals over 60 ms, the longest single frame, and the frames actually counted. The
   preparing, copies, GPU and copy-back split and the draw count are read from the run's log: the

@@ -14,26 +14,30 @@
 
 - A **sample** is one printed frame line. How much one line covers is the
   layer's age, and the tool is told rather than guessing: on our base (v1.1.8)
-  the counters reset after >= 1 s and the line reports that second
-  (`crates/larp-gpu/src/host.rs:12806-12814`), a **~1 s mean**; from larpcity
-  `3990964` each second adds its totals to a headline and the line divides
-  them out, so it is a **mean of every second since the last print** — a ~5 s
-  aggregate at the ~5 s print. `--frame-line-mean-seconds` states which
+  the counters reset after >= 1 s and the line reports that second, a **~1 s
+  mean**; from larpcity `3990964` each second adds its totals to a headline and
+  the line divides them out, so it is a **mean of every second since the last
+  print** — a ~5 s aggregate at the ~5 s print. Both eras' sites are in
+  `crates/larp-gpu/src/host.rs` (the meter's per-second bucket and its ~5 s
+  print); the line numbers move between bases, so they are named by what they
+  do and never by number. `--frame-line-mean-seconds` states which
   (default 1, the v1.1.8 line; pass 5 for a tip log); the summary records it as
   `scope.frame_line_mean_seconds`, the basis text is written from it, and
   `record` carries it, so a later reader knows the population.
 - An **interval** is the ~5 s between prints. Its frame count and longest
   frame come from the companion line the layer prints immediately before each
   frame line, `times between presents over N frames: ... longest X`
-  (`host.rs:12760-12781`); `interval_ms = interval_seconds * 1000 / presents`.
+  (the meter's `intervals_line()`); `interval_ms = interval_seconds * 1000 /
+  presents`.
   That is the five-second mean, and it is the one that agrees with the frame
   count. `worst_frame_ms` and the counts of intervals holding a frame over
   600 ms / 1000 ms come from the same line, because a mean hides a stall.
 
 Lines from the same target that are not reports are excused **by name** in
-`EXCUSED`: the build banner (which also dates a tip log: read one as a ~1 s
-line and `parse` says so on stderr), the once-a-run device and swap-chain
-lifecycle lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
+`EXCUSED`: the build banner and the frame line's busy-share tail (both only a
+tip-era host writes, and either one dates a log: read it as a ~1 s line and
+`parse` says so on stderr), the once-a-run device, swap-chain and display-mode
+lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
 copy-queue-per-frame line. Anything else naming `larp_gpu::host:` is
 corruption and is counted in `source.malformed_lines`, so a mangled frame line
 still fails the gate.
@@ -81,8 +85,10 @@ DEFAULT_SLOW_MS = 60.0
 DEFAULT_MIN_SAMPLES = 32
 # What one printed frame line covers. v1.1.8 prints the last second's counters
 # (1.0); from larpcity 3990964 it prints every second since the last line, a
-# ~5 s aggregate. Stated by the operator, never inferred from a line's shape:
-# the two eras' lines are worded identically.
+# ~5 s aggregate. Stated by the operator, never inferred from the counted
+# fields: those are worded identically in both eras. Only the tip's extras date
+# a log — the build banner, and the busy share `f9d5a35` appends to the frame
+# line — and an extra is enough to warn, not to decide the population.
 DEFAULT_FRAME_LINE_MEAN_SECONDS = 1.0
 NOMINAL_INTERVAL_SECONDS = 5.0
 FRAME_OVER_THRESHOLDS = (600, 1000)
@@ -118,6 +124,9 @@ INTERVALS_RE = re.compile(
 #                 larp build …` (part of the tip; v1.1.8 has no such line).
 #   lifecycle:    once a run, when the device and the swap chain are made
 #                 (`host device: …`, `swap chain: …`).
+#   display mode: once a run, when `LARP_DISPLAY_MODE` names borderless or
+#                 fullscreen (`display mode: borderless fullscreen queued on
+#                 window thread`); both eras write it, at this target.
 #   card memory:  the capability line (`card memory the CPU maps …`) and d5b8b74's
 #                 per-print `card memory, the system's count: …`.
 #   copy queue:   4e27c79's per-second `the copy queue per frame: …`, at INFO
@@ -127,11 +136,19 @@ EXCUSED = (
         HOST_PREFIX + r"LarpCity \(github\.com/larpcity/larp\): larp build ")),
     ("lifecycle", re.compile(
         HOST_PREFIX + r"(?:host device:|swap chain:)")),
+    ("display mode", re.compile(
+        HOST_PREFIX + r"display mode: borderless fullscreen queued on window thread")),
     ("card memory", re.compile(
         HOST_PREFIX + r"card memory\b")),
     ("copy queue", re.compile(
         HOST_PREFIX + r"the copy queue per frame: ")),
 )
+# f9d5a35's tail on the frame line, after the counted fields and the dropped
+# ones: the card's busy share, or the wording it uses when no card clock answers
+# (`host.rs`, `busy_text()`). v1.1.8's line ends at "indirect executions", so a
+# frame line ending here dates the log without needing the banner.
+BUSY_TAIL_RE = re.compile(
+    r"; the card (?:about [0-9]+% busy|'s busy share unknown \(no card clock\))$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BLAKE3_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -201,10 +218,11 @@ RECORD_KEYS = (
 BASIS = {
     "unit": "sample over interval",
     "sample": "one printed line: a ~1 s mean; the layer's counters reset at "
-              ">= 1 s (host.rs:12806-12814)",
-    "print_interval": "one line per ~5 s (host.rs:12972); the companion "
-                      "'times between presents over N frames' line covers the "
-                      "print interval and carries its frame count",
+              ">= 1 s (host.rs, the meter's per-second bucket; line numbers "
+              "move between bases)",
+    "print_interval": "one line per ~5 s (host.rs, the meter's print); the "
+                      "companion 'times between presents over N frames' line "
+                      "covers the print interval and carries its frame count",
     "sample_ms": "the printed ms value, one ~1 s mean per line",
     "interval_ms": "interval_seconds * 1000 / presents",
     "frame_ms_mean": "span_seconds * 1000 / frames_counted, frame-weighted "
@@ -247,8 +265,9 @@ def basis_for(frame_line_mean_seconds: float) -> dict:
     span = "~%g s" % frame_line_mean_seconds
     basis["sample"] = (
         "one printed line: a mean of every second since the last print (%s, "
-        "larpcity 3990964), not the last second's; the counters reset at >= 1 s "
-        "(host.rs:12806-12814)" % span)
+        "larpcity 3990964), not the last second's; each second's counters are "
+        "added to a headline at >= 1 s and divided out at the ~5 s print "
+        "(host.rs, the meter; line numbers move between bases)" % span)
     basis["sample_ms"] = "the printed ms value, one %s mean per line" % span
     basis["sample_seconds"] = (
         "estimated as samples * %s; the exact per-sample interval is not "
@@ -356,12 +375,14 @@ def excused_by(line: str):
 
 
 def read_windows(path: str):
-    """Every printed sample, its print interval, its companion line, and whether
-    the log names a LarpCity build (a line only a tip-era host writes)."""
+    """Every printed sample, its print interval, its companion line, and the two
+    things only a tip-era host writes: a LarpCity build banner and a frame
+    line's busy share."""
     windows = []
     malformed = 0
     lines = 0
     tip_banner = False
+    tip_busy = False
     pending = None
     previous = None
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -389,6 +410,8 @@ def read_windows(path: str):
                         if previous is not None else None
                     ),
                 })
+                if BUSY_TAIL_RE.search(plain.rstrip()):
+                    tip_busy = True
                 pending = None
                 previous = stamp
                 continue
@@ -411,7 +434,24 @@ def read_windows(path: str):
             # Any other line naming the target is corruption, including one cut
             # before its "fps," token and one mangled inside the counted fields.
             malformed += 1
-    return windows, malformed, lines, tip_banner
+    return windows, malformed, lines, tip_banner, tip_busy
+
+
+def tip_dating(tip_banner: bool, tip_busy: bool) -> str:
+    """What dates a log as a tip's, in the words of a sentence, or '' for none.
+
+    Two independent marks, because a log handed to the tool may be an excerpt:
+    the build banner can scroll out of the file, and a frame line's busy share
+    survives as long as one frame line does.
+    """
+    if tip_banner and tip_busy:
+        return "names a LarpCity build and carries a frame line's busy share"
+    if tip_banner:
+        return "names a LarpCity build"
+    if tip_busy:
+        return ("carries a frame line's busy share, which only a 3990964-or-later "
+                "line has")
+    return ""
 
 
 def statistics_of(values):
@@ -441,20 +481,22 @@ def parse_log(path: str, min_draws: int, slow_ms: float,
             "--frame-line-mean-seconds must be positive: it is what one printed "
             "line covers, and a line covers at least some time")
     try:
-        windows, malformed, lines, tip_banner = read_windows(path)
+        windows, malformed, lines, tip_banner, tip_busy = read_windows(path)
     except OSError as error:
         raise HarnessError("cannot read %s: %s" % (path, error)) from error
-    if tip_banner and frame_line_mean_seconds == DEFAULT_FRAME_LINE_MEAN_SECONDS:
-        # The banner is the one line in the target that only a tip-era host
-        # writes, so it dates the log if not the numbers. Said, not acted on:
-        # the population stays what the operator passed, and the record keeps it.
-        print(
-            "larp_run: %s names a LarpCity build, and a 3990964-or-later build "
-            "prints a mean of every second since the last line (a ~5 s "
-            "aggregate at the ~5 s print). This summary is labelled a ~1 s "
-            "line; pass --frame-line-mean-seconds 5 if this log is from such a "
-            "build, or the record will understate what each sample covers."
-            % path, file=sys.stderr)
+    if frame_line_mean_seconds == DEFAULT_FRAME_LINE_MEAN_SECONDS:
+        dating = tip_dating(tip_banner, tip_busy)
+        if dating:
+            # Either extra is something only a tip-era host writes, so it dates
+            # the log if not the numbers. Said, not acted on: the population
+            # stays what the operator passed, and the record keeps it.
+            print(
+                "larp_run: %s %s, and a 3990964-or-later build prints a mean of "
+                "every second since the last line (a ~5 s aggregate at the ~5 s "
+                "print). This summary is labelled a ~1 s line; pass "
+                "--frame-line-mean-seconds 5 if this log is from such a build, "
+                "or the record will understate what each sample covers."
+                % (path, dating), file=sys.stderr)
     world = [window for window in windows if window["draws"] > min_draws]
     if not world:
         raise HarnessError(
@@ -1027,9 +1069,10 @@ def conditions_text(args) -> str:
         "",
         "## Measurement",
         "",
-        "- Sample: one printed frame line, %s; the layer resets its counters at "
-        ">= 1 s (`host.rs:12806-12814`) and prints every ~5 s "
-        "(`host.rs:12972`)." % sample_words(mean_seconds),
+        "- Sample: one printed frame line, %s; the layer counts a second at a "
+        "time and prints every ~5 s (host.rs, the frame-rate meter: the "
+        "per-second bucket and the ~5 s print; line numbers move between "
+        "bases)." % sample_words(mean_seconds),
         "- The population is stated, not inferred: parse this run's log with "
         "`--frame-line-mean-seconds %g`, and the record carries the number."
         % mean_seconds,
