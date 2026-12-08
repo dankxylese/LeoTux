@@ -8,6 +8,11 @@ The machine-readable store is `docs/knowledge-base/performance.jsonl` (one JSON 
 appended by `scripts/larp_run.py record`); this page is its readable view. The old tree's store
 (`run-dirs/performance.jsonl`, 57 records, victory-trace schema) is not extended any more.
 
+**Every run, one table per base, is under [Every run at a glance](#every-run-at-a-glance)** —
+run name, start, commit, launch configuration and levers, the sample statistics, the layer's split
+and the verdict, with *N/T* where a field did not exist when the run was taken. The detailed
+entries below the tables stay the long form of each record.
+
 ## What a record contains
 
 - Run name, date, base and commit, binary SHA-256, game executable BLAKE3.
@@ -51,6 +56,69 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
   longest frame are the interval; both are reported because the sample hides stalls.
 - Ray tracing and frame generation are stated; a number without them is not comparable.
 - A run that crashes before the sample count is a rejected run, not a slow one.
+
+## Every run at a glance
+
+One table per base, so the defaults in the configuration column only change where a lever does.
+**N/T** means *not tracked*: the field did not exist when the run was taken, and no value is
+invented for it. Every row is a record in `performance.jsonl` unless its verdict says *not
+recorded*; those exist only as logs and are named by their file. Times are UTC, the run's start.
+
+Columns: **median** is the printed sample's median (each printed line is a mean — of the last
+second on v1.1.8, of every second since the previous print on larpcity `3990964`; the span column
+says which line the run had). **p90** is over samples, not frames. **S/I** is samples over 60 ms /
+intervals (the ~5 s between prints) over 60 ms. **Draws** is the median over in-world samples,
+computed from the log; it follows the scene the operator stood in, so it is not a control between
+runs. **prep · copies · GPU** are the medians of the layer's own split, in ms, with the copies' MB.
+**Worst** is the longest single frame in the run; a number over 600 ms is an entry or load stall
+unless the note says otherwise.
+
+### Base larpcity/larp `645cc19` + our delta (2026-12-08, master `c3321854`, binary `81a7c64c…` from `cd6c9620`)
+
+| Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| base-645cc19-validation | 2026-12-08 15:34 | `669b86ef` | series-x 3840×2160 · RT auto · FG off · upscaler off · scale quality · cap 60 · preload 8 · pipeline wait 8 · **cold pipeline cache** | 24 · 122 s · 5 s | 29.4 | 34.0 | 30.8 | 320 | 0/0 | 3,933 | 5.1 · 0.1 · 0.3 (0.2 MB) | exploratory — 24 samples, under the gate |
+| base-645cc19-rebaseline | 2026-12-08 19:28 | `da272d9b` | as above, **warm cache** | 18 · 92 s · 5 s | 30.0 | 33.3 | 32.2 | 125 | 0/0 | 3,690 | 5.1 · 0.1 · 0.6 (0.2 MB) | exploratory — 18 samples |
+| u4-rebaseline | 2026-12-08 21:12 | `cd6c9620` | defaults · **borderless** (`LARP_DISPLAY_MODE=borderless`) | 42 · 213 s · 5 s | 27.8 | 36.0 | 29.6 | 286 | 0/0 | 5,115 | 4.8 · 0.1 · 0.7 (0.3 MB) | valid-world-run — U4 anchor; window closed, no title-exit line |
+| u1-entry-default-1 | 2026-12-08 21:19 | `cd6c9620` | defaults · borderless | 53 · 269 s · 5 s | 28.3 | 35.3 | 29.1 | 236 | 0/0 | 5,690 | 4.5 · 0.1 · 0.7 (0.3 MB) | valid-world-run — U1 A/1; the entry interval is the worst |
+| u1-entry-default-2 | 2026-12-08 21:26 | `cd6c9620` | defaults · borderless | 51 · 259 s · 5 s | 28.9 | 34.6 | 31.4 | 929 | 0/0 | 6,789 | 5.2 · 0.1 · 0.4 (0.3 MB) | valid-world-run — U1 A/2; entry worst, one interval over 600 ms |
+| u1-entry-keepworld-1 | 2026-12-08 21:31 | `cd6c9620` | defaults · borderless · `LARP_KEEP_WORLD_LOAD=1` | 39 · 198 s · 5 s | 28.5 | 35.1 | 31.0 | 348 | 0/0 | 5,125 | 5.3 · 0.1 · 0.6 (0.3 MB) | valid-world-run — U1 B/1; kept 217 of 256 world-load PSOs, entry not worst |
+| u1-entry-keepworld-2 | 2026-12-08 21:37 | `cd6c9620` | defaults · borderless · `LARP_KEEP_WORLD_LOAD=1` | 42 · 213 s · 5 s | 28.4 | 35.1 | 32.9 | 313 | 0/0 | 5,394 | 5.2 · 0.1 · 0.4 (0.3 MB) | valid-world-run — U1 B/2; kept 217/256, entry worst, no interval over 600 ms |
+| u6-present-1 | 2026-12-08 21:42 | `cd6c9620` | defaults · borderless | 37 · 189 s · 5 s | 28.1 | 35.5 | 31.4 | 990 | 0/0 | 5,352 | 5.4 · 0.1 · 0.1 (0.3 MB) | valid-world-run — U6 pair 1; interval medians 24.2 / p90 28.1 |
+| u6-present-2 | 2026-12-08 21:48 | `cd6c9620` | defaults · borderless | 57 · 290 s · 5 s | 29.8 | 33.5 | 33.0 | 558 | 0/0 | 5,576 | 5.4 · 0.1 · 1.0 (0.3 MB) | valid-world-run — U6 pair 2; interval medians 25.9 / p90 29.5 |
+| u5-keptmips-cut | 2026-12-08 21:55 | `cd6c9620` | defaults · borderless · `LARP_KEPT_MIPS_MB=256` | 47 · 239 s · 5 s | 28.8 | 34.7 | 30.5 | 422 | 0/0 | 5,389 | 5.1 · 0.1 · 0.4 (0.3 MB) | valid-world-run — U5; ceiling line `mb=256`; no streamed-memory refusals; VRAM peak 12,976 of 14,531 MB (cut not confirmed reached) |
+| u7-refusals-cold | 2026-12-08 22:17 | `cd6c9620` | defaults · **cold pipeline cache** (`cold-u7`, empty at start) | 57 · 290 s · 5 s | 29.3 | 34.2 | 30.7 | 298 | 0/0 | 5,790 | 4.6 · 0.1 · 1.3 (0.3 MB) | valid-world-run — U7; **0 refusals**, `made=6062`, 5.7 GB of blobs written |
+| n2-keys | 2026-12-08 22:23 | `cd6c9620` | defaults · borderless · keys F8 ×2, F11, F12 ×5 | 42 · 214 s · 5 s | 30.5 | 32.8 | 35.4 | 1,505 | 0/0 | 5,422 | 5.7 · 0.1 · 1.7 (0.3 MB) | valid-world-run — F11 printed `first_person off -> on` (written to settings.ini), F12 printed five cycles; F8's panel prints nothing (visual only) |
+| a5-paused-loan-2 | 2026-12-08 22:24 | `cd6c9620` | defaults · borderless · `--stream-budget 2000` | 42 · 213 s · 5 s | 29.0 | 34.6 | 32.0 | 213 | 0/0 | 5,888 | 5.5 · 0.1 · 0.8 (0.3 MB) | valid-world-run — A5; pool lowered 6236 → 2000 MB, refusals counted (243,423 at the start), and on the Esc pause `lending past the budget in_use_mb=1999 … loan_mb=384`, ended on unpause |
+| features | 2026-12-08 19:32 | `da272d9b` | defaults + `LARP_NO_LIVE_QUADS=1` · `LARP_AMD_SPLIT_JOINS=1` · `--stream-budget 2000` | 42 · 213 s · 5 s | 29.4 | 34.0 | 31.6 | 280 | 0/0 | 4,723 | 4.6 · 0.1 · 2.0 (0.3 MB) | not recorded — lever exercise; the lowered pool refused 37,902 requests / 4,817 MB (quality visibly down) |
+| features-nobudget | 2026-12-08 19:42 | `da272d9b` | as above, the title's own budget | 72 · 365 s · 5 s | 28.3 | 35.4 | 30.1 | 150 | 0/0 | 5,099 | 3.7 · 0.1 · 0.5 (0.3 MB) | not recorded — same levers clean, quality back to normal; the budget was the whole cause |
+| fsr-fg | 2026-12-08 19:52 | `da272d9b` | `LARP_UPSCALER=fsr` · `LARP_FSR_PATH=…/Larp/bin/fsr` · generator FSR · F7 → 2x → off | 29 · 148 s · 5 s | 36.6 | 27.3 | 39.6 | 232 | 0/0 | 4,807 | 6.0 · 0.1 · 1.1 (0.3 MB) | not recorded — 2x presented 50.4 fps; artifacts on quick camera moves, FG stays off (F1) |
+
+Not in the table, for the record: `u4-rebaseline-attempt0` (windowed, stopped on the switch to borderless after 37 in-world samples, killed, unrecorded — `u4-rebaseline-attempt0-windowed.log`) and `a5-paused-loan` attempt 1 (the budget lever did not take; its content is the `n2-keys` row, and the arm itself is answered by `a5-paused-loan-2`).
+
+### Base larp v1.1.8 (2026-12-06/07), the tree's history before the rebase
+
+| Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| cnf-compare-run1 | 2026-12-06 12:36 | `84241f6d` | series-x 3840×2160 · RT on (layer default) · FG off · upscaler off · cap 60 · cold cache | 87 · 459 s · 1 s | 30.7 | 32.5 | 111.2 | 9,571 | 18/10 | 3,318 | 5.2 · 0.1 · 0.9 (0.2 MB) | valid-world-run — exploratory (prologue, scene moves) |
+| run2-main-prologue | 2026-12-06 16:35 | `5e8833d4` | RT on · FG off · upscaler auto · cap 60 | 13 · 76 s · 1 s | 29.0 | 34.4 | 133.7 | 7,332 | 4/2 | 726–5,361 (moving) | 5.7 · 0.1 · 0.7 (0.3 MB) | exploratory — under the gate, scene moving |
+| run3-halvesum | 2026-12-06 17:57 | `98fbc9ff` | + `half_sum` + `0aa793` replacement | 48 · 248 s · 1 s | 27.6 | 36.2 | 68.2 | 6,110 | 6/4 | 3,066 | 5.3 · 0.1 · 1.6 (0.3 MB) | valid-world-run — first cold run with the new programs |
+| run5-n3-reference | 2026-12-06 19:37 | `1b2ff042` | reference spot | 50 · 254 s · 1 s | 27.4 | 36.6 | 32.5 | 739 | 0/0 | 3,168 | 5.5 · 0.1 · 1.2 (0.3 MB) | valid-world-run — **the v1.1.8 reference** |
+| run6-pipeline-wait | 2026-12-06 19:54 | `1b2ff042` | `LARP_PIPELINE_WAIT_MS=8` | 53 · 269 s · 1 s | 27.4 | 36.5 | 33.6 | 475 | 0/0 | 3,200 | 5.4 · 0.1 · 1.9 (0.3 MB) | valid-world-run — halved the one large frame |
+| run7-staging-128 | 2026-12-06 19:54 | `1b2ff042` | `LARP_DSTORAGE_STAGING_MB=128` | 47 · 239 s · 1 s | 28.0 | 35.7 | 32.3 | 1,108 | 0/0 | 3,116 | 5.4 · 0.1 · 2.2 (0.3 MB) | valid-world-run — the worst tail of the three |
+| run10-dip-probe | 2026-12-06 | N/T | `LARP_STALL_S=1` · `LARP_CARD_TIMES=1` | N/T · N/T · 1 s | N/T | N/T | N/T | 1,102 | N/T | N/T | N/T | not recorded — diagnostic probe; a pipeline made on the title's thread |
+| run11-pipeline-budget | 2026-12-06 | N/T | `LARP_PIPELINE_WAIT_MS=8` | 19 · N/T · 1 s | N/T | N/T | N/T | 270 | N/T | N/T | N/T | not recorded — mitigation, 2 dropped draws |
+| run14-texture-full | 2026-12-07 00:08 | `2f31dd8f` | `texture_detail=full` | 49 · 249 s · 1 s | 28.2 | 35.4 | 31.6 | 553 | 0/0 | 4,736 | 4.6 · 0.1 · 0.0 (0.3 MB) | valid-world-run — A/B pair with run15 |
+| run15-texture-1down | 2026-12-07 00:15 | `2f31dd8f` | `texture_detail=1 level down` | 23 · 117 s · 1 s | 29.7 | 33.7 | 33.1 | 315 | 0/0 | 3,987 | 4.7 · 0.1 · 0.0 (0.3 MB) | exploratory — under the gate, 16% lighter scene |
+
+### Old base, for the copies
+
+| Run | Started | Commit | Launch config | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| run143 (old tree) | 2026-12-06 | `3f1b07c3` | series-x 3840×2160 · **RT off** · upscaler the title's own · no cap | 34 · N/T · N/T | 87.2 | N/T | 98.0 | N/T | N/T | 3,383 | N/T · 26.1 · N/T (44 MB) · copy-back 21.5 | valid (old instrumentation) |
+
+The old tree's own store (`run-dirs/performance.jsonl`, 57 records on the victory-trace schema) is
+not extended and is not tabulated here; `run143` is the one number it contributes to this page.
 
 ## Runs on this base (larp)
 
