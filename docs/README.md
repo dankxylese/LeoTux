@@ -12,6 +12,8 @@ our engineering queue and decision record.
 | [troubleshooting-and-crashes.md](troubleshooting-and-crashes.md) | Known crashes and their fixes, including the AMD crash and cache deletion. |
 | [faq.md](faq.md) | Ray tracing and resolution defaults, the 8 GB crash fix, UMA notes. |
 | [releases.md](releases.md) | Channels (NVIDIA, AMD test, Linux/Proton), FULL vs UPDATE zips, cache labels, checksums. |
+| [backlog-maintenance.md](backlog-maintenance.md) | The maintainers' backlog rules: who may post, claims, merging duplicates, how an issue is closed, posting rules. |
+| [dstorage-submit-benchmark.md](dstorage-submit-benchmark.md) | The ignored pending-command (`Lanes::submit`) capacity benchmark: how to run it and how to read what it reports. |
 | [controls-and-input.md](controls-and-input.md), [controls.example.ini](controls.example.ini) | Keyboard, mouse and pad bindings; `controls.ini`. |
 | [launchers/](launchers/) | The Windows launcher scripts. |
 | [linux.md](linux.md) | The Linux/Proton track in full: build, prefix setup, d3dcompiler, running, environment. |
