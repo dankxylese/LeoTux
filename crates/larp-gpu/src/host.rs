@@ -3154,6 +3154,25 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
+        // The translator's other form for a pixel program's killed lanes past a kill
+        // (`LARP_NO_LIVE_QUADS`): the reports behind it are AMD's Windows driver's, and under
+        // Wine/Proton the form gave RDNA 4 cards rainbow glass and glow (larpcity 1087), so
+        // unset it is taken nowhere else. The bit stays clear when `CreateDXGIFactory2` fails,
+        // when `EnumAdapterByLuid` does not name the device's adapter, or when `GetDesc1`
+        // fails: a Windows AMD card then takes the live-quad form the reports fault on, and
+        // the only sign of it is the missing start line below.
+        let windows_amd = !on_wine()
+            && adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| d.VendorId == 0x1002);
+        larp_shader::emit::set_host_windows_amd(windows_amd);
+        if let Some(programs) = larp_shader::emit::no_live_quads_programs() {
+            tracing::info!(
+                programs = %programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS)"
+            );
+        }
         Ok(Host {
             device,
             queues: [queue, compute],

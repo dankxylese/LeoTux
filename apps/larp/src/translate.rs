@@ -78,6 +78,9 @@ struct Tally {
     live_quads: usize,
     live_quad_kills: [usize; 2],
     live_quads_before: usize,
+    /// Pixel programs `LARP_NO_LIVE_QUADS` took (`emit::takes_the_leaving_form`): translated
+    /// with their killed lanes leaving at the kill without the other form being tried.
+    live_quads_taken: usize,
     /// Compute programs emitted as console waves in two host waves that meet around their LDS
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
@@ -148,6 +151,7 @@ impl Tally {
         self.live_quad_kills[0] += other.live_quad_kills[0];
         self.live_quad_kills[1] += other.live_quad_kills[1];
         self.live_quads_before += other.live_quads_before;
+        self.live_quads_taken += other.live_quads_taken;
         self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
@@ -289,11 +293,19 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    // (the switch's share of the line, only where it took a program: inert, it says nothing)
+    let switched = match t.live_quads_taken {
+        0 => String::new(),
+        n => format!("; {n} with them leaving at the kill as the switch asks (LARP_NO_LIVE_QUADS)"),
+    };
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
-         translated with them leaving at the kill, as before",
-        t.live_quads, t.live_quad_kills[0], t.live_quad_kills[1], t.live_quads_before
+         translated with them leaving at the kill, as before{switched}",
+        t.live_quads,
+        t.live_quad_kills[0],
+        t.live_quad_kills[1],
+        t.live_quads_before
     );
     println!(
         "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
@@ -369,6 +381,34 @@ fn translate_programs(
     checks: &mut Checks,
 ) {
     for p in programs {
+        // The form `emit::translate` takes for this program (`LARP_NO_LIVE_QUADS`): the switch
+        // takes it, and it has a kill whose killed lanes would go on with their quad. The
+        // programs here are emitted by hand ([`translate_program`] and [`emit::emit`]), not by
+        // `emit::translate`, so the choice is asked for here and made here as `translate_built`
+        // makes it — of the program as this path emits it, its listed walks substituted.
+        let taken = larp_shader::spill::build(&p).is_ok_and(|q| {
+            let q = emit::sites::substituted(container, &p, &q).unwrap_or(q);
+            emit::takes_the_leaving_form(container, &p, &q)
+        });
+        if taken {
+            let mut only = Tally { list: t.list, ..Tally::default() };
+            let emitted = structure::without_live_quads(|| {
+                translate_program(container, hash, &p, example, &mut only, checks)
+            });
+            if emitted {
+                only.live_quads_taken += 1;
+                if only.list {
+                    only.lines.push(format!(
+                        "{} {:?}  killed lanes leave at the kill, as the switch asks \
+                         (LARP_NO_LIVE_QUADS)",
+                        example(),
+                        p.stage
+                    ));
+                }
+            }
+            t.merge(only);
+            continue;
+        }
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).
