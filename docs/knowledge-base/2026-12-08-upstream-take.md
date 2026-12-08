@@ -123,7 +123,7 @@ fps / 3,168 draws cannot be compared with a tip line. Also:
   be excused before the first tip run, or every run fails the corruption gate;
 - `d5b8b74`'s card-memory line is caught by the lifecycle pattern only by accident; test it;
 - `f9d5a35` appends the card's busy share after the counted fields — harmless to the anchored
-  regex;
+  regex, and one of the two marks that date a log as a tip's, the build banner being the other;
 - the presents line is unchanged: interval statistics from it remain comparable.
 
 Plan: re-baseline at the tip (32+ samples, reference spot) rather than converting the old

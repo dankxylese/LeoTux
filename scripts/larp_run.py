@@ -34,13 +34,14 @@
   600 ms / 1000 ms come from the same line, because a mean hides a stall.
 
 Lines from the same target that are not reports are excused **by name** in
-`EXCUSED`: the build banner, the once-a-run device, swap-chain and display-mode
-lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
-copy-queue-per-frame line. The banner is also one of the two marks that date a
-log as a tip's; the other is the busy share `f9d5a35` appends to the frame line
-itself, which is no separate line and no excuse — the line it rides on is a
-sample. Read either mark as a ~1 s line and `parse` says so on stderr. Anything
-else naming `larp_gpu::host:` is corruption and is counted in
+`EXCUSED`: the build banner, the once-a-run device and swap-chain lines, the
+display-mode line (once a run, and only when `LARP_DISPLAY_MODE` names
+borderless or fullscreen), the card-memory line, and — with `LARP_CARD_TIMES`
+set — the copy-queue-per-frame line. The banner is also one of the two marks
+that date a log as a tip's; the other is the busy share `f9d5a35` appends to
+the frame line itself, which is no separate line and no excuse — the line it
+rides on is a sample. Read either mark as a ~1 s line and `parse` says so on
+stderr. Anything else naming `larp_gpu::host:` is corruption and is counted in
 `source.malformed_lines`, so a mangled frame line still fails the gate.
 
 The headline `frame_ms.mean` is the true frame mean
@@ -454,7 +455,7 @@ def tip_dating(tip_banner: bool, tip_busy: bool) -> str:
         return "names a LarpCity build"
     if tip_busy:
         return ("carries a frame line's busy share (f9d5a35's tail, which predates "
-                "the aggregate line, so check the build)")
+                "3990964's aggregate, so check the build)")
     return ""
 
 

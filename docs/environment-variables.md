@@ -23,7 +23,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 
 ### Launcher (`./play.sh`)
 
-`./play.sh` writes only the variables below — a setting's only when it is not the one the launcher leaves alone, and `--warm` adds one for that run. `./play.sh --self-test` checks the composed command. Its settings live in `~/.config/leotux/play.conf` (`./play.sh --show` prints them), and where its list is narrower than the layer's own row below, the narrower list wins — the launcher refuses anything else by name.
+`./play.sh` writes only the variables below — a setting's only when it is not the one the launcher leaves alone, and `--warm` adds one for that run. `./play.sh --self-test` checks the composed command. Its settings live in `~/.config/leotux/play.conf` (`./play.sh --show` prints them); where a row below has a narrower list than the layer's own row for the same variable, the narrower list wins — the launcher refuses anything else by name. Not every row has one: `LARP_LINUX_GPU` belongs to the `linux/` harness and `WINEDLLOVERRIDES` is Wine's, so those rows stand on their own.
 
 | Variable | Values `play.sh` accepts | Default | Notes |
 |---|---|---|---|

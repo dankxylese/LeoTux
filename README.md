@@ -80,9 +80,11 @@ removes that cost; the shader path (RDNA2 → DXIL) is shared by both trees.
   `GetWriteWatch` (`watch.rs:287`).
 - **Toggles.** F8 shows the performance overlay (F9 also), **F7 cycles frame generation** through
   what the active generator offers: off → 2x → 3x → 4x → 5x → 6x → off with MVFG (five generated
-  frames), off ↔ 2x with FSR and DittoSR (one), and one to three generated frames with DLSS as NGX
-  reports them (2x to 4x) — 5x and 6x too once the MFG unlocker is on (`LARP_MFG_UNLOCKER=1` or an
-  external one). F11 is first-person view, F12 vehicle camera auto-center; F10 is the settings menu.
+  frames), off ↔ 2x with FSR and DittoSR (one), and with DLSS as many generated frames as NGX's own
+  `MultiFrameCountMax` reports — one to three (2x to 4x) where it reports four, up to five (6x) on a
+  Blackwell card that reports five, with or without the MFG unlocker (`LARP_MFG_UNLOCKER=1` or an
+  external one), which changes nothing there but is what raises the ceiling on Ada. F11 is
+  first-person view, F12 vehicle camera auto-center; F10 is the settings menu.
   F7's change is a settings change like the menu's: it is written to `settings.ini`, so it survives
   a restart. The `play.sh` launcher sets resolution, upscaler, frame generation, overlay and cap
   before launch. It can also pass a gpu; `gpu` and `upscaler` default to `auto`, which leaves both
