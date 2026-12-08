@@ -1483,6 +1483,8 @@ mod tests {
     /// The host's bit is set here as `larp-gpu`'s host sets it on a Windows AMD card
     /// (`emit::set_host_windows_amd`); under Wine the layer leaves it clear, which the control
     /// reproduces. The switch is parsed once per process, so the environment must not carry one.
+    /// A named program the cache holds whose kill does not go on with its quad is printed and
+    /// passed over: the two asserts tell that apart from a cache holding none of the five.
     #[test]
     #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn a_program_the_switch_names_leaves_at_the_kill() {
@@ -1505,10 +1507,15 @@ mod tests {
         ];
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
         let (stored, _) = ListedShaders::new(&bytes);
-        let (mut candidates, mut checked) = (0, 0);
+        let (mut present, mut candidates, mut checked) = (0, 0, 0);
         for (short, (_, container, _)) in &stored.0 {
             let name = format!("{short:016x}");
-            if !NAMED.contains(&name.as_str()) || live_quad_kills(container) == 0 {
+            if !NAMED.contains(&name.as_str()) {
+                continue;
+            }
+            present += 1;
+            if live_quad_kills(container) == 0 {
+                println!("{name}: in the cache, and no kill whose lanes go on with their quad");
                 continue;
             }
             candidates += 1;
@@ -1550,7 +1557,8 @@ mod tests {
         }
         assert!(
             candidates > 0,
-            "the cache holds none of the five programs the list names (LARP_LIST_BENCH_DIR)"
+            "no program of the five the list names is in this cache with a kill whose lanes go on \
+             with their quad ({present} of them stored; LARP_LIST_BENCH_DIR)"
         );
         assert!(
             checked > 0,

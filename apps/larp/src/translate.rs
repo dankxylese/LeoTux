@@ -293,16 +293,19 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    // (the switch's share of the line, only where it took a program: inert, it says nothing)
+    let switched = match t.live_quads_taken {
+        0 => String::new(),
+        n => format!("; {n} with them leaving at the kill as the switch asks (LARP_NO_LIVE_QUADS)"),
+    };
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
-         translated with them leaving at the kill, as before; {} with them leaving at the kill as \
-         the switch asks (LARP_NO_LIVE_QUADS)",
+         translated with them leaving at the kill, as before{switched}",
         t.live_quads,
         t.live_quad_kills[0],
         t.live_quad_kills[1],
-        t.live_quads_before,
-        t.live_quads_taken
+        t.live_quads_before
     );
     println!(
         "LDS meetings {} compute programs whose console waves are two host waves meeting around their \

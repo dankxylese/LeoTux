@@ -145,7 +145,13 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                // The switch's tell is this thread's, and a translation served from the shader
+                // cache runs none: cleared before and taken after, so what is read below is this
+                // program's translation's and nothing an earlier one on the thread left
+                // (`LARP_NO_LIVE_QUADS`).
+                let _ = larp_shader::emit::left_at_the_kill();
                 let mut done = translate(&self.container, false);
+                let took = larp_shader::emit::left_at_the_kill();
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -230,10 +236,13 @@ impl Shader {
                          with their quad"
                     );
                 }
-                if let Some(program) = larp_shader::emit::left_at_the_kill() {
+                if let (Ok(t), Some(program)) = (&done, took)
+                    && !t.replaced
+                {
                     // (INFO, and the only line a run has that `LARP_NO_LIVE_QUADS` did
-                    // anything: a program the switch took, named. Silent when the switch takes
-                    // nothing — every run here unless the switch asks.)
+                    // anything: a program the switch took, translated so. Not one whose
+                    // translation failed, and not a replacement's code — those took nothing
+                    // that is emitted here.)
                     tracing::info!(
                         hash = %self.hash,
                         program = format_args!("{program:016x}"),
