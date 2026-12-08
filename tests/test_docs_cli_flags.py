@@ -22,9 +22,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLAG = re.compile(r"(?<![\w-])(--[a-z][\w-]*)")
 SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", ".txt", ".cs", ".cjs", ".js", ".html",
                    ".bat", ".sh", ".yml", ".yaml", ".csproj", ".rs")
-# Flags of other programs the docs quote: gh (AGENTS.md), pip (docs/shader_validation.md), argparse itself,
-# and cargo's own `--test-threads` (tools/audio-tests/README.md).
-FOREIGN = {"--search", "--state", "--index-url", "--help", "--test-threads"}
+# Flags of other programs the docs quote: gh and git (AGENTS.md; docs/backlog-maintenance.md's
+# `gh issue close --duplicate-of`, `git tag --contains`, `gh api --jq`), pip (docs/shader_validation.md),
+# argparse itself, and cargo's own `--test-threads` (tools/audio-tests/README.md) and `--lib`
+# (docs/dstorage-submit-benchmark.md).
+FOREIGN = {
+    "--search", "--state", "--index-url", "--help", "--test-threads",
+    "--duplicate-of", "--contains", "--jq", "--lib",
+}
 # Pages that quote another project's tree (SCARAB, americas-recomp) — and the frozen forks, which keep
 # their own tools' documentation and are not this repository's.
 OTHER_PROJECTS = {"docs/fssm_crosscheck.md", "docs/d3d12_xs_surface.md"}
