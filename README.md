@@ -5,12 +5,13 @@ compatibility layer, through Proton/vkd3d-proton. No game files are in this repo
 your own copy of the game.
 
 The runtime is larp **v1.1.8** (`gamingwithhomie/larp`, tag `v1.1.8` = `33974a0b`, GPL-3.0 — a fork
-of VIctory by Marvisak), imported whole from that tag; our own work on top includes the F7/F8 keys
-and the `F11`/`F12` moves (`crates/larp-hle/src/modules/gameinput{,/mouse}.rs`), `asked_frames`
-(`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the `half_sum` translator
-fix from `44b6a8dd`, reads of title memory in place (`crates/larp-gpu/src/safecopy.rs`), the
-streamed-memory arena that stands in for the title's pager (`pager.rs`, `streamed.rs`) and the
-first-use pipeline wait budget (`LARP_PIPELINE_WAIT_MS`). The previous LeoTux runtime is kept
+of VIctory by Marvisak), imported whole from that tag. Our work on top is small and named: the
+F7/F8 keys and the `F11`/`F12` moves (`crates/larp-hle/src/modules/gameinput{,/mouse}.rs`),
+`asked_frames` (`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the
+`half_sum` translator fix from `44b6a8dd` with its `0aa793…` replacement shader, diagnostics-only
+run instrumentation, and this repository's launcher, run harness and docs. The rest of `crates/` —
+the fed heap, the in-place reads in `safecopy.rs`, the streamed-memory arena, the first-use
+pipeline wait budget (`LARP_PIPELINE_WAIT_MS`) — is larp's own v1.1.8, not ours. The previous LeoTux runtime is kept
 locally as the reference tree (87.2 ms median, 3,383 draws, 26.1 ms of copies); it is not published.
 This repository's history starts at the v1.1.8 import.
 
