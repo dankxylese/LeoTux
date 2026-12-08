@@ -383,4 +383,60 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
     }
+
+    /// A fan of threads at the last bytes: the room there was is granted whole
+    /// and not once more. A counter read then added (the code before
+    /// [`reserve_placement`]) lets every thread pass and over-reserves; a
+    /// reservation that admits one thread only under-reserves. The sum names
+    /// both defects, and the bytes are counted, not held, so the fan costs
+    /// nothing on a 31 GB host.
+    #[test]
+    fn threads_racing_for_the_last_bytes_take_exactly_what_fits() {
+        let placed = AtomicU64::new(0);
+        let (used, limit, bytes) = (64u64 << 20, 128u64 << 20, 8u64 << 20);
+        let barrier = std::sync::Barrier::new(16);
+        let taken: u64 = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..16).map(|_| s.spawn(|| {
+                barrier.wait();
+                let won = reserve_placement(&placed, used, limit, bytes);
+                // Read after its own try: what was reserved, by any thread,
+                // never passes the room there was.
+                let after = placed.load(Relaxed);
+                assert!(
+                    used + after <= limit,
+                    "{after} B reserved of the {} B there was",
+                    limit - used
+                );
+                u64::from(won) * bytes
+            })).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert_eq!(taken, limit - used);
+        assert_eq!(placed.load(Relaxed), limit - used);
+    }
+
+    /// Reservations repeated until refused stop at the room there was, with
+    /// less than one request left: the account is exact, not merely bounded.
+    #[test]
+    fn repeated_reservations_stop_at_the_room_there_was() {
+        let placed = AtomicU64::new(0);
+        let (used, limit, bytes) = (0u64, 100u64 << 20, 8u64 << 20);
+        let barrier = std::sync::Barrier::new(4);
+        let taken: u64 = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                barrier.wait();
+                let mut mine = 0u64;
+                while reserve_placement(&placed, used, limit, bytes) {
+                    mine += bytes;
+                }
+                mine
+            })).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        // Twelve requests of 8 MiB fit in 100 MiB; the last 4 MiB is no
+        // whole one.
+        assert_eq!(taken, 96u64 << 20);
+        assert_eq!(placed.load(Relaxed), taken);
+        assert!(limit - taken < bytes);
+    }
 }
