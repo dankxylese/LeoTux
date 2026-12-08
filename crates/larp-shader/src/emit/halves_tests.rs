@@ -166,6 +166,17 @@ fn translate(native: &NativeProgram, p: &ir::Program) -> Result<(), ShaderError>
     .map(|_| ())
 }
 
+/// [`translate`] on a host whose widest wave is 64 lanes (`wave32` false) or 32, as the tip's own
+/// tests say it (`buffer_tests`' `translated`): `lower::TEST_HOST_WAVE32` is per thread, so this
+/// test's wave is not another test's — `set_host_max_wave` is process-wide, and a lowering at 32
+/// that another thread reads mid-translation splits its waves and refuses this program.
+fn translate_on_host_wave(native: &NativeProgram, p: &ir::Program, wave32: bool) -> Result<(), ShaderError> {
+    let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+    let got = translate(native, p);
+    lower::TEST_HOST_WAVE32.set(was);
+    got
+}
+
 /// A wave sum of halves inside a per-lane branch, on a host of 64-lane waves: the lanes that are
 /// here read their partner run's partial sum from the first lane of it that is here, and the
 /// absent lanes count as the console's +0 (`half_sum`'s masked path). Two host waves of 32
@@ -180,14 +191,9 @@ fn a_sum_of_halves_where_not_every_lane_runs_translates_on_a_wave_of_64() {
         6,
         "the fixture is the compiler's six-step sum of halves"
     );
-    // (the host's widest wave is process-wide: 0, "not known", is the default put back at the
-    // end, for the tests that follow)
-    lower::set_host_max_wave(64);
-    let got = translate(&native, &p);
+    let got = translate_on_host_wave(&native, &p, false);
     // two host waves of 32: still refused, the partner run is in the other wave
-    lower::set_host_max_wave(32);
-    let halves = translate(&native, &p);
-    lower::set_host_max_wave(0);
+    let halves = translate_on_host_wave(&native, &p, true);
     assert!(
         got.is_ok(),
         "a sum of halves where not every lane runs, on a wave of 64: {got:?}"
@@ -211,10 +217,8 @@ fn a_sum_of_halves_where_not_every_lane_runs_translates_on_a_wave_of_64() {
 fn a_sum_of_halves_where_every_lane_runs_translates_on_waves_of_64_and_of_32() {
     let native = native_of(&sum_program(false));
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    for host in [64, 32] {
-        lower::set_host_max_wave(host);
-        let got = translate(&native, &p);
-        lower::set_host_max_wave(0);
+    for (host, wave32) in [(64, false), (32, true)] {
+        let got = translate_on_host_wave(&native, &p, wave32);
         assert!(got.is_ok(), "a sum of halves over the wave, on waves of {host}: {got:?}");
     }
 }
