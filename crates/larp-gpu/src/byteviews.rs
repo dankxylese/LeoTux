@@ -11,6 +11,10 @@
 //! host copy longer than 4 GiB needs a byte offset; the buffers of pieces
 //! (`crate::pieces`) are far shorter.
 //!
+//! A view made by element that would end past that boundary ([`LIMIT`]) is
+//! not made: the slot is made a null buffer view of the same kind, said once
+//! ([`past_limit`], [`null_buffer_srv_desc`]).
+//!
 //! `ID3D12Device15::TryCreateShaderResourceView` with
 //! `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET` places the view by a 64-bit
 //! byte offset and size (Microsoft's `D3D12RevisedCreateViews.md`), is
@@ -22,8 +26,10 @@
 //! by element as before.
 //!
 //! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
-//! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then refused again).
+//! without them, so a removal that goes with the byte offset path can be told
+//! from one that does not. It no longer puts a view past 4 GiB in front of the
+//! runtime: the guard below makes such a view null (as on a device that would
+//! refuse it; on vkd3d-proton, which takes any, nothing is asked of it).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -38,6 +44,11 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+/// A view by element may not end past this on Microsoft's runtime, at the conservative end of
+/// what was measured: a raw view ending at `0xFFFFFFC0` is taken and one ending at `0xFFFFFFF0`
+/// is not, so the boundary lies between them. A view ending past this may be one the runtime
+/// would still take, and is made null anyway (see the module notes).
+const LIMIT: u64 = 0xFFFF_FFC0;
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -111,34 +122,139 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Byte offset just past the last element of a buffer view, saturating on overflow: a range
+/// whose product leaves `u64` is past any limit rather than wrapped back inside it.
+fn element_view_end(first: u64, count: u32, element: u64) -> u64 {
+    first.saturating_add(u64::from(count)).saturating_mul(element)
+}
+
+/// Whether a view made by element ends past [`LIMIT`], the byte Microsoft's runtime does not
+/// take a view past (see the module notes: it removes the device for such a view). `element` 0
+/// is no element size, and a view of it has no byte range to measure. A device with the byte
+/// offset views and an element size makes no view by element at all ([`srv`]), so this is asked
+/// only on a device without them, or with `LARP_BYTE_VIEWS=0`.
+fn past_limit(first: u64, count: u32, element: u64) -> bool {
+    element > 0 && element_view_end(first, count, element) > LIMIT
+}
+
+/// A sanitized null buffer view description of `desc`'s: one element at byte 0, dimension
+/// BUFFER, keeping `Format`, `Shader4ComponentMapping`, `StructureByteStride` and `Flags` so the
+/// slot reads zeros through the same kind of handle (raw, structured, typed) the title's view
+/// would have been read through, and through a range no limit and no debug layer complains of.
+fn null_buffer_srv_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: desc.Shader4ComponentMapping,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: 1,
+                StructureByteStride: view.StructureByteStride,
+                Flags: view.Flags,
+            },
+        },
+    }
+}
+
+/// The byte-offset view of `desc`, or `None` where its byte range overflows `u64` (the offset,
+/// the size, or their sum): `FirstElement * element`, `NumElements * element`.
+fn byte_offset_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> Option<Desc> {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let offset = view.FirstElement.checked_mul(element)?;
+    let size = u64::from(view.NumElements).checked_mul(element)?;
+    offset.checked_add(size)?;
+    Some(Desc {
+        format: desc.Format,
+        dimension: BYTE_OFFSET,
+        mapping: desc.Shader4ComponentMapping,
+        offset,
+        size,
+        stride: view.StructureByteStride,
+        flags: view.Flags,
+    })
+}
+
+/// Makes `at` a null buffer view of the kind `desc` names: [`null_buffer_srv_desc`] of it, with
+/// no resource, so every read of the slot is zero. (The diagnostics count it as the path making
+/// it counts, `crate::nullviews` in a diagnostics build.)
+fn null_at(
+    device: &ID3D12Device,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let null = null_buffer_srv_desc(desc);
+    // SAFETY: a null resource is allowed with a description, and the slot is one of a heap of ours.
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at) };
+    crate::shows::wrote(at, None, "null");
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses by byte offset leaves the slot as it was, said once; one by element
+/// ending past [`LIMIT`], and one by byte offset whose range overflows `u64`,
+/// are made null views instead, and this answers false for those two (see
+/// `descriptor::host`'s `buffer_srv`, which counts a view made only when it
+/// shows the buffer).
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> bool {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // By element: a device without byte offset views (AMD's RDNA 2 among them), with
+        // `LARP_BYTE_VIEWS=0`, or a view of no element size. A view that ends past the
+        // buffer's first 4 GiB is one Microsoft's runtime does not take (see the module
+        // notes); on such a device it removed the device or left a view that faulted. It is
+        // made a null view instead, said once.
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if past_limit(view.FirstElement, view.NumElements, element) {
+            let end = element_view_end(view.FirstElement, view.NumElements, element);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    end = format_args!("{end:#x}"),
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past the buffer's first 4 GiB (no byte offset views on this \
+                     device): made null (said once)"
+                );
+            });
+            #[cfg(feature = "diagnostics")]
+            crate::nullviews::made_null(crate::descriptor::host::buffer_null::PAST_LIMIT);
+            null_at(device, desc, at);
+            return false;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
-        unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
+        unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) }
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return true;
     };
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
-    let by_bytes = Desc {
-        format: desc.Format,
-        dimension: BYTE_OFFSET,
-        mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
-        stride: view.StructureByteStride,
-        flags: view.Flags,
+    let Some(by_bytes) = byte_offset_desc(desc, element) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                first = view.FirstElement,
+                count = view.NumElements,
+                element,
+                "buffer view by byte offset: its byte range overflows u64, made null (said once)"
+            );
+        });
+        #[cfg(feature = "diagnostics")]
+        crate::nullviews::made_null(crate::descriptor::host::buffer_null::RANGE_OVERFLOWED);
+        null_at(device, desc, at);
+        return false;
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
@@ -159,6 +275,8 @@ pub(crate) fn srv(
             );
         });
     }
+    // A view the runtime refused the same as one made: counted, as before.
+    true
 }
 
 /// The range arithmetic of a view made by element, and the null view that stands for one the
@@ -211,12 +329,13 @@ mod tests {
         }
     }
 
-    /// The measured boundary is `0xFFFF_FFC0`, and a view's end is `first + count` elements of
-    /// `element` bytes: a raw view of `0x3FFF_FFF0` dwords ends there and is taken, one dword
-    /// more ends past it. Safer to get this from the constant than to repeat the number.
+    /// The boundary is pinned at the conservative `0xFFFF_FFC0` (a view ending at
+    /// `0xFFFFFFF0` is refused, so the true one is between them), and a view's end is
+    /// `first + count` elements of `element` bytes: a raw view of `0x3FFF_FFF0` dwords ends
+    /// there and is taken, one dword more ends past it.
     #[test]
     fn a_views_by_element_range_is_first_plus_count_elements() {
-        assert_eq!(LIMIT, 0xFFFF_FFC0, "the last byte the runtime takes");
+        assert_eq!(LIMIT, 0xFFFF_FFC0, "the conservative end of the measured boundary");
         assert_eq!(element_view_end(0, 1, 4), 4);
         // The limit's own boundary, and one raw element past it, from either end of the range.
         assert_eq!(element_view_end(0, 0x3FFF_FFF0, 4), LIMIT);
@@ -293,5 +412,77 @@ mod tests {
             // The null is not itself a view the limit refuses.
             assert!(!past_limit(at_zero.FirstElement, at_zero.NumElements, 4));
         }
+    }
+
+    /// A byte-offset view's range is checked before it is made: an offset
+    /// (`FirstElement * element`), a size (`NumElements * element`) or their sum that leaves
+    /// `u64` makes no view (`byte_offset_desc` is `None`, and `srv` makes a null view instead);
+    /// a range that fits is the description's, value for value. This is the half of the guard
+    /// this box can reach: its device reports the byte-offset views, so every buffer view here
+    /// is made by byte offset (larp-amd `f5642cc`).
+    #[test]
+    fn a_byte_offset_range_that_overflows_u64_is_no_view() {
+        let fits = buffer_srv(
+            DXGI_FORMAT_UNKNOWN,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            10,
+            20,
+            64,
+            D3D12_BUFFER_SRV_FLAG_NONE,
+        );
+        let built = byte_offset_desc(&fits, 64).expect("a range that fits");
+        assert_eq!(built.format, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(built.dimension, BYTE_OFFSET);
+        assert_eq!(built.mapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(built.offset, 640);
+        assert_eq!(built.size, 1280);
+        assert_eq!(built.stride, 64);
+        assert_eq!(built.flags, D3D12_BUFFER_SRV_FLAG_NONE);
+        // The top of the address space: a range that ends just under it is still a range. With
+        // four-byte elements `offset + size` is a multiple of 4, so the nearest end below
+        // u64::MAX is u64::MAX - 7.
+        let edge = buffer_srv(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u64::MAX / 4 - 2,
+            1,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        let built = byte_offset_desc(&edge, 4).expect("a range that fits below the top");
+        assert_eq!(built.offset, 0xFFFF_FFFF_FFFF_FFF4);
+        assert_eq!(built.size, 4);
+        assert_eq!(built.offset + built.size, u64::MAX - 7);
+
+        // The offset overflows.
+        let first = buffer_srv(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u64::MAX / 4 + 1,
+            1,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        assert!(byte_offset_desc(&first, 4).is_none(), "FirstElement * element");
+        // The size overflows.
+        let count = buffer_srv(
+            DXGI_FORMAT_UNKNOWN,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0,
+            2,
+            0,
+            D3D12_BUFFER_SRV_FLAG_NONE,
+        );
+        assert!(byte_offset_desc(&count, u64::MAX / 2 + 1).is_none(), "NumElements * element");
+        // Each fits, their sum does not.
+        let range = buffer_srv(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            u64::MAX / 4,
+            2,
+            0,
+            D3D12_BUFFER_SRV_FLAG_RAW,
+        );
+        assert!(byte_offset_desc(&range, 4).is_none(), "offset + size");
     }
 }
