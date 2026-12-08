@@ -39,8 +39,6 @@ __pycache__/
 *.exp
 *.log
 .vs/
-
-# Local Leonida/GTA6-btw artifacts
 runtime/build/
 leonida-wine-logs/
 *.log

@@ -6,7 +6,7 @@ layer) imported whole on 2026-12-06; the previous LeoTux runtime is frozen on th
 
 ## What this is
 
-A Linux/AMD path for the Xbox Series build of GTA VI, built on the player's own copy. The layer
+A Linux/AMD path for the Xbox Series build of a game, built on the player's own copy. The layer
 loads the console executable, translates its RDNA2 GPU programs to DXIL and runs them on host
 D3D12 through vkd3d-proton under Proton. The shader compiler is `dxc`; the runtime is in
 `apps/larp` and `crates/larp-*`.
@@ -71,7 +71,7 @@ with dashes, which bash cannot export; the wrapper adds the `-imsvc` paths befor
 
 `cargo test -p larp-core` (and the other pure crates) runs on the host. Windows-target tests are
 the orchestrator's: agents never run a Windows test binary under Wine, and never invoke cargo
-while a `gta6*` unit is active.
+while a <game> unit is active.
 
 Checks that need no game, run from the repository root:
 
@@ -112,7 +112,7 @@ python3 -I scripts/check_no_game_data.py    # no game data in any tracked file
 2. Read `docs/knowledge-base/2026-12-06-rebase-to-larp.md` (why this tree, what closed, what is
    being ported).
 3. Read the most recent session logs under `docs/knowledge-base/logs/` (if any).
-4. Read `/home/manse/A.Projects/GTA6-Emulation/run-dirs/review-queue/queue.md` and restore every
+4. Read `../run-dirs/review-queue/queue.md` and restore every
    active lane's branch, worktree and uncommitted diff rather than guessing from a branch name.
 5. Summarize the state and what is left.
 

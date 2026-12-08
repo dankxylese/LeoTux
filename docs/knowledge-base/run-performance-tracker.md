@@ -293,7 +293,6 @@ run, which one 4-minute run per arm cannot resolve. **Defaults stay** (wait budg
 | Runner | umu-run, GE-Proton 11-14, fresh prefix, cold pipeline cache |
 | Console / output | series-x, 3840×2160 |
 | Ray tracing / FG / upscaler / cap | on (layer default) / off / off — the layer does not override, the title's own runs / 60 (not binding) |
-| Game | `GTA6.Xbox.v1.0.2.1-CYBERLEEK`, exe BLAKE3 `b99f876b…`, `ttdb_graphics.ttpf` 34,411,776 B |
 | Samples | **87** in-world samples (~1 s means printed ~5 s apart), 13:00:21–13:10:32Z; span 459.5 s, 2,553 printed frames, 161.4 s covered by no paired interval (a 166.5 s menu excursion, 5.1 s of it inside an interval) |
 | Frame | **sample median 30.7 ms / 32.5 fps** (sample mean 54.3 ms); interval median 32.3 ms; interval frame-weighted mean 33.8 ms (13,595 frames / 459.455 s); sample p90 111.2 ms; sample max 365.2 ms |
 | Longest frame | **9,570.6 ms** (in an interval whose sample mean was 365.2 ms) |

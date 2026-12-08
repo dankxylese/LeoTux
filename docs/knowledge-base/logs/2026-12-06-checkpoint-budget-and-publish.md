@@ -88,5 +88,5 @@ public repository.
 ## Environment
 
 - `play.conf`: upscaler off, frame gen off, budget 8, preload 8, series-x, 3840x2160.
-- The diagnostics build lives at `GTA6-Emulation/leotux-diag-target`; nothing of it is in the repo.
+- The diagnostics build lives at `../leotux-diag-target`; nothing of it is in the repo.
 - The repo is published now; `/save` pushes (AGENTS.md updated).

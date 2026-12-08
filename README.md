@@ -1,6 +1,6 @@
 # LeoTux
 
-Running the Xbox Series build of GTA VI on Linux and AMD through **larp**, the Xbox → D3D12
+Running the Xbox Series build of a game on Linux and AMD through **larp**, the Xbox → D3D12
 compatibility layer, on Proton and vkd3d-proton. The tree is larp `645cc19` (GPL-3.0, a fork of
 VIctory by Marvisak) with a small delta of our own — the keys, the LeoTux window caption, the
 `half_sum` translator fix, the `0aa793…` replacement shader, and this repository's launcher, run
@@ -31,7 +31,7 @@ run, with its conditions, statistics and verdict, is in
 
 ## Requirements
 
-- Your own Xbox Series copy of GTA VI (build 1.0.2.1 here).
+- Your own Xbox Series copy of as game that you legally obtained
 - Proton through umu-launcher, and RADV/Mesa on an RDNA 2 or newer card. Ray tracing needs a device
   at DXR tier 1.1 and mesh shaders at shader model 6.6; the layer refuses to start without them.
 - `rustup` with the toolchain in `rust-toolchain.toml`, `cargo-xwin`, `clang-cl`, `lld-link` and
@@ -114,5 +114,4 @@ GPL-3.0-or-later. The runtime is larp's; its own README — the credits for VIct
 contributors and the licence — is [docs/larp-README.md](docs/larp-README.md), kept verbatim for
 attribution.
 
-For interoperability and research purposes only. Not affiliated with or endorsed by Rockstar Games,
-Take-Two or Microsoft.
+For interoperability and research purposes only. Not affiliated with or endorsed by anyone.

@@ -60,7 +60,7 @@ tickets. AGENTS.md governs correctness, test-first work, publication and runtime
   performance KEEP/REVERT decision remains separate from a correctness review PASS.
 
 Subagents never launch the game or run Windows-target test binaries. They do
-not invoke cargo while any `gta6*` unit is active; otherwise build checks use
+not invoke cargo while any <game> unit is active; otherwise build checks use
 `CARGO_BUILD_JOBS=2 nice -n 19`. The orchestrator applies the same active-unit
 rule to its own builds and tests.
 
@@ -77,7 +77,7 @@ another interacting production change into the same binary.
 
 ## Runtime queue
 
-The external queue is `/home/manse/A.Projects/GTA6-Emulation/run-dirs/review-queue/queue.md`.
+The external queue is `../run-dirs/review-queue/queue.md`.
 Each request names the ticket, branch/commit, preserved candidate and hash,
 complete launch deltas, correctness/mechanism gates and the evidence required
 for acceptance. The user can approve a queued request without reconstructing
