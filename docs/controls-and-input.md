@@ -42,9 +42,11 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Vehicle Camera Auto-Center** | **`F12`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
-> The four keys above are this tree's layout: stock larp puts diagnostics on `F7`/`F8` and
-> first-person on `F7`, which is why the runtime's own docs name them differently. `F11`/`F12`
-> are the settings-menu keys moved off `F7`/`F8`.
+> These keys are this tree's layout: stock larp puts diagnostics on `F7`/`F8` and first-person on
+> `F7`, which is why the runtime's own docs name them differently. `F11` is the first-person key the
+> settings menu also has (`F10` → Picture → *First-person view*), moved off `F7`; `F12` is the
+> vehicle camera's, cycled live when its hook is in (the menu's `F10` → Controls → *Vehicle
+> auto-center* row shows the mode), moved off `F8`.
 
 `F7`'s change is a settings change like the menu's: it is written to `settings.ini`, so it survives
 a restart.

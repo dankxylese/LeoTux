@@ -79,12 +79,14 @@ removes that cost; the shader path (RDNA2 → DXIL) is shared by both trees.
   none of them skips a title instruction — and `PAGEMAP_SCAN`, the write watch still asking
   `GetWriteWatch` (`watch.rs:287`).
 - **Toggles.** F8 shows the performance overlay (F9 also), **F7 cycles frame generation** through
-  what the active generator offers — off → 2x → 3x → 4x → off with MVFG or DLSS (three generated
-  frames), off ↔ 2x with FSR and DittoSR (one) — F11 first-person view, F12 vehicle camera
-  auto-center; F10 is the settings menu. F7's change is a settings change like the menu's: it is
-  written to `settings.ini`, so it survives a restart. The `play.sh` launcher sets resolution,
-  upscaler, frame generation, overlay and cap before launch. It can also pass a gpu; `gpu` and
-  `upscaler` default to `auto`, which leaves both to `run.sh`'s own detection.
+  what the active generator offers: off → 2x → 3x → 4x → 5x → 6x → off with MVFG (five generated
+  frames), off ↔ 2x with FSR and DittoSR (one), and one to three generated frames with DLSS as NGX
+  reports them (2x to 4x) — 5x and 6x too once the MFG unlocker is on (`LARP_MFG_UNLOCKER=1` or an
+  external one). F11 is first-person view, F12 vehicle camera auto-center; F10 is the settings menu.
+  F7's change is a settings change like the menu's: it is written to `settings.ini`, so it survives
+  a restart. The `play.sh` launcher sets resolution, upscaler, frame generation, overlay and cap
+  before launch. It can also pass a gpu; `gpu` and `upscaler` default to `auto`, which leaves both
+  to `run.sh`'s own detection.
 - **Comparability.** Ray tracing is on by default here; the old reference ran it off, so old frame
   numbers and this table are not directly comparable outside the draw-count match above.
 
