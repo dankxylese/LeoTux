@@ -180,8 +180,11 @@ a base would drop everything after the fork. Detail and porting hazards:
   (`WaveLaneCountMax == 32`): this box reports min=32/max=64, so neither runs here and a
   zero-refusal run proves nothing about them (see the take doc's §A2 for what a run can and
   cannot observe).
-- **A3 — Byte-view 4 GiB guard.** `05e4140` + `f5642cc`: saturate the element range and make a
-  null view past `0xFFFF_FFC0`; larpcity creates the view and only logs the limit.
+- **A3 — Byte-view 4 GiB guard (merged 2026-12-08, `82981902`).** `05e4140` + `f5642cc`:
+  saturate the element range and make a null view past `0xFFFF_FFC0`; larpcity creates the view
+  and only logs the limit. Also the fork's checked multiplications on the byte-offset path — the
+  half this box actually runs, since it reports `D3D12_OPTIONS22` byte-offset views and the
+  element branch cannot fire (the guard's gate is `LARP_BYTE_VIEWS=0` or a Windows/RDNA 2 device).
 - **A4 — Per-lane-skip descriptor on AMD.** `9c7e942`: keep each lane's handle after a per-lane
   skip on an AMD host; refines `0d2f75b`/`214411c`. Take with A2 as one translator change.
 - **A5 — Streamed-memory small categories.** `730235c`: 32 MiB-and-under categories keep the
