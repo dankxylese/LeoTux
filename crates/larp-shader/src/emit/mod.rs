@@ -107,6 +107,9 @@ mod halves_tests;
 /// `lane_uniform` and a VALU instruction's implicit read of its destination.
 #[cfg(test)]
 mod wave32_tests;
+/// The form a pixel program's killed lanes take past a kill (`LARP_NO_LIVE_QUADS`).
+#[cfg(test)]
+mod no_live_quads_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
