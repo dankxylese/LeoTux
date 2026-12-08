@@ -8,10 +8,15 @@ without the owner's green light for that exact candidate, and every run recorded
 
 **Status 2026-12-08.** U0 passed (a plain 645cc19 build starts; transcript in
 `run-dirs/upstream-tip-645cc19/`). U3 is merged at master `f2fbe4d1`: the tree is 645cc19 plus
-our delta, verified across four independent verifier rounds, so the upstream commits named under
-U1, U2 and U5-U9 are already in the tree — those items are measurements now, not ports. U4's
-harness half is merged (`scripts/larp_run.py` reads both eras and states the population); its
-re-baseline run is pending. The §A larp-amd patches are still to be written.
+our delta, verified across four independent verifier rounds, so every upstream commit named below
+is already in it: U1, U2 and U5-U9 are measurement items now, not ports. U4's harness half is
+merged; what remains is the re-baseline run. The A items are still patches to write.
+
+**How an item arrives: by cherry-pick (owner, 2026-12-08).** The base stays at `645cc19`; nothing
+here is taken by moving the base or rebasing our delta. A candidate is fetched into this
+repository, cherry-picked in a throwaway worktree on master and staged without committing,
+and only then opened as a lane. The 2026-12-08 tip review
+(`2026-12-08-upstream-tip-review.md`) holds the current candidate list and which of them apply.
 
 The evidence behind this page:
 

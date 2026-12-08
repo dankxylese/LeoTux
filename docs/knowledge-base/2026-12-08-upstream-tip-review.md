@@ -85,30 +85,44 @@ translation-error fallback to a form without live quads (`emit/mod.rs:667-671`),
 state through the environment and change the shader-cache key's honesty; the one check worth
 making is that a run log carries no live-quads start line on this box.
 
-## 3. Rebase plan: one step, one conflict
+## 3. Import plan: cherry-pick, never move the base
 
-- **Rebase the delta onto `4cca837` as one import**, not 30 cherry-picks. A machine three-way merge
-  of the whole delta produces exactly **one** code conflict: `crates/larp-hle/src/settings.rs`,
-  where `58a733c` (lod_scale) inserts right after `pub fn hooked`, the same seam as our F7
-  settings block. Keep both, ours first — no name or call-graph overlap.
-- **Re-read six auto-merged files by eye** (`host.rs`, `mouse.rs`, `vehicle.rs`, `emit/lower.rs`,
-  `dlssfg.rs`, `descriptor/host.rs`). The nearest miss is `c99392f`'s `host.rs` insert ending three
-  lines above our `struct Meter` hunk; and `c5afd02`'s null view and our own `buffer_null` reasons
-  describe the same mechanism from two sides.
-- **Docs last within the rebase**: our README/AGENTS/.gitignore text survives with upstream's new
-  lines folded in; `docs/knowledge-base/`, `scripts/` and `tests/` are ours alone.
-- **Then the fork**, in this order: `b53f699` (clean) → `be97eb5` (clean) → `d9a350d` (clean) →
-  `fdfe2bd`'s blobs/build/SEH half (clean) → `3db0348`'s `host.rs` half (clean) → `f3db608`'s
-  `hle/settings.rs` slice and replacement shader (clean). Resolve the fork's drift conflicts
-  (`descriptor/host.rs`, `dlssfg.rs`, `list.rs`, `larp-game/settings.rs`, `apps/larp/src/hooks.rs`)
-  by taking theirs and re-adding upstream's newer context — all nine reproduce identically on a
-  pristine `645cc19` control, so none is ours.
-- **Drop `434ceb0`.** **Defer `42f2cf5`, `bc065f6`, `4dad2cf`, `cf78829`** — they need fork-only
-  modules (`mnk.rs`, `antilag.rs`, `xefg.rs`) that neither tree has: real ports, not cherries.
+The owner's rule (2026-12-08): the base stays at `645cc19`; upstream and the fork are sources of
+individual commits, taken one at a time. No rebase, no base import. Each candidate is tested the
+same way — fetched into this repository, cherry-picked onto `master` in a throwaway worktree (staged, not committed) — and
+only then is a lane opened for it (test-first where it is code, a verifier per change).
 
-Cost in files: the delta is 80 files / 4,098 insertions; the 30 commits enter 13 of our files
-across 15 commits, and one of those files needs a hand resolution. One duplicate to discard, three
-fork ports to decide, five fork drift resolutions to accept-and-read, six of ours to re-read once.
+Tested this way on master, **11 of 14 apply clean**; three need hand work:
+
+| source | commit | onto our master |
+|---|---|---|
+| larp | `6e1c82a` fence refs | **clean** — 4 files |
+| larp | `c5afd02` sampler in a heap of views | **clean** — 2 files |
+| larp | `e94d3ce` packed index-buffer sizing | **clean** — 2 files |
+| larp | `9adc437` saturating element offset | **clean** — 3 files |
+| larp | `447b9cb` dstorage handles per worker | **clean** — 2 files |
+| larp | `e33e369` stage sweep outside the lock | **clean** — 3 files |
+| larp | `9b3d8db` v_rcp rounded | **clean** — 2 files |
+| larp | `43620b3` flight-claimed triggers | **clean** — 3 files |
+| larp | `58a733c` lod_scale hold | **conflict** — `hle/settings.rs`, the add/add at `pub fn hooked` against our F7 block; keep both, ours first |
+| fork | `b53f699` atomic placement budget | **clean** — 2 files |
+| fork | `be97eb5` graphics-behind-copies before tile maps | **clean** — 3 files |
+| fork | `d9a350d` button prompts see KB+M | **clean** — 2 files |
+| fork | `fdfe2bd` SEH compiler guard | **conflict** — `pipeline/make.rs` (worker-switch rename against a newer file) and the env-vars doc; its `pipeline/blobs.rs` + `build.rs` + `d3d12ma/seh_guard.c` half is where the value is and can be taken alone |
+| fork | `3db0348` multi-subresource layout | **conflict** — `list.rs:1643/1684`; the shape it patches does not exist in our newer `copy_into_block`, so this is a port, not a cherry-pick |
+
+What that means in practice: the four upstream correctness fixes and `b53f699` are three-command
+lanes (fetch, cherry-pick, test), not a merge campaign. `58a733c` is the only upstream item whose
+hunk sits on ours; the fork's two hard ones are optional (one is partial by design, the other a
+review question).
+
+**Order.** Correctness first (`6e1c82a`, `c5afd02`, `e94d3ce`, `9adc437`, `b53f699`), each with its
+test and verifier; then the two that are gated on a measurement (`447b9cb` one run for the
+seek-penalty answer, `be97eb5` one A/B with `LARP_TILES_AFTER_COPIES=0`); then `e33e369` once a
+descriptor-heavy baseline exists; `9b3d8db`/`43620b3` at leisure (no-op-expected shader change,
+mnk-only input). `58a733c` only if we set `lod_scale` at all. Never the duplicate `434ceb0` (our
+A1 gate says the same thing, differently and cache-honestly), and never the fork-only modules
+(`42f2cf5`, `bc065f6`, `4dad2cf`, `cf78829`) as cherries.
 
 ## 4. What this review could not settle
 
@@ -126,11 +140,13 @@ fork ports to decide, five fork drift resolutions to accept-and-read, six of our
 
 ## 5. Proposed next steps
 
-1. **The rebase** — larpcity `4cca837` as one import, delta re-applied, the `settings.rs` seam
-   resolved by hand, the six files re-read, then a build and the four TAKEs as separate lanes
-   (test-first each: fence lifetime, sampler-in-views, block-record sizing, saturating offset).
-2. **`b53f699`** — three lines and a test, either on the new base or now.
-3. **Two measurement runs**: `447b9cb` (does the seek-penalty answer?) and `be97eb5`
-   (`LARP_TILES_AFTER_COPIES=0` A/B at the reference spot).
-4. **`e33e369`** only after a descriptor-heavy baseline exists — it moves descriptor retirement
+1. **Correctness lanes, in order**: `6e1c82a`, `c5afd02`, `e94d3ce`, `9adc437`, `b53f699` — each
+   cherry-picked onto `master`, test-first where a test can be written, a fresh verifier per
+   change. `6e1c82a` is the only one with no run attached: the fix is correct whether or not the
+   title releases fences early.
+2. **Two measurement runs**: `447b9cb` (does Wine answer the seek-penalty query? one run, its own
+   debug line) and `be97eb5` (`LARP_TILES_AFTER_COPIES=0` A/B at the reference spot).
+3. **`e33e369`** only after a descriptor-heavy baseline exists — it moves descriptor retirement
    under load and wants p99 plus a long-session memory check.
+4. **`9b3d8db` / `43620b3`** at leisure; **`58a733c`** only if we set `lod_scale`; **`fdfe2bd`'s
+   blobs/build half** if a build-side crash ever appears.
