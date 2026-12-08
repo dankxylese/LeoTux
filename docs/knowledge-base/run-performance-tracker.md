@@ -54,6 +54,25 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 
 ## Runs on this base (larp)
 
+### run base-645cc19-rebaseline — 2026-12-08 — warm cache, the tree's first stable frame
+
+| | |
+|---|---|
+| Base | master `da272d9b`: larpcity/larp `645cc19` plus our delta and A1-A5 |
+| Binary | `45bdabad…` (18,224,640 B, `-C target-cpu=x86-64-v3`) |
+| Configuration | series-x, 3840×2160, the title's own upscaler, FG off, cap 60, `budget=8`, preload 8, overlay off |
+| Samples | **18** in-world (gate 32 not met; the operator stopped at ~3 minutes), span 91.5 s, 3,073 frames, 0 malformed |
+| Frame | sample median **30.0 ms / 33.3 fps**; interval median 30.0 ms; frame-weighted mean **29.8 ms** |
+| Stutter | 0 samples over 60 ms; 0 intervals over 600 ms; worst frame **125.0 ms** |
+| Shaders | zero refusals, zero `does not translate` |
+| Verdict | **exploratory** — under the sample gate; warm cache, so the first in-world frame is not first-use |
+| Evidence | `run-dirs/leotux-645cc19/{play-rebaseline.log,conditions-rebaseline.md}` |
+
+With the cache warm, the worst frame fell from 319.5 ms (the cold validation run) to 125.0 ms and
+the median moved 0.6 ms (30.0 against 29.4) — the entry cost is cache, not the tree. Against the
+v1.1.8 reference at 1 s samples (27.4 ms) the difference is 2.6 ms and the two populations are not
+the same measurement. A 32+ sample stretch is still owed for a controlled record.
+
 ### run base-645cc19-validation — 2026-12-08 — the rebased tree's first start
 
 | | |
