@@ -1452,9 +1452,9 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        // A sampler's record in a view heap is never made (`sampler_in_views`):
+        // A sampler's record in a view heap is never made (`null_instead_of_make`):
         // the null-view path below covers it.
-        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+        let kept = if null_instead_of_make(self.sampler, view, "a slot made for a list") {
             None
         } else {
             make(view, self.cpu(index))
@@ -1948,7 +1948,7 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
-            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+            } else if null_instead_of_make(self.sampler, &view, "a title slot mirrored") {
                 None
             } else {
                 make(&view, self.cpu(index))
@@ -3492,6 +3492,17 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
         tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
     }
     true
+}
+
+/// Whether `view` in the heap `sampler` names (a sampler heap, or a heap of
+/// views) is given a null view instead of being made: a sampler's record in
+/// a heap of views ([`sampler_in_views`]), which a sampler heap makes as it
+/// always did. The one place [`HostHeap::make_held`] and
+/// [`HostHeap::make_from`] decide it, and the null view they then leave is
+/// `null_for`'s plain one ([`null_kind_for`] says `NULL_KIND_OTHER` for a
+/// sampler).
+fn null_instead_of_make(sampler: bool, view: &View, place: &'static str) -> bool {
+    !sampler && sampler_in_views(view, place)
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -5241,6 +5252,28 @@ mod tests {
         assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
         assert!(!sampler_in_views(&View::Shader(0, None), "test"));
         assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+    }
+
+    /// A sampler's record at a slot of a heap of views is given the plain
+    /// null view and never made (a `CreateSampler` at a view slot is the
+    /// fault this guards against); a sampler heap makes it as before. Asks
+    /// what `make_held` and `make_from` each ask (`null_instead_of_make`),
+    /// and that the null a view heap's slot is then left is `null_for`'s
+    /// plain one: no buffer kind, so its last arm, the null view.
+    #[test]
+    fn a_sampler_record_in_a_view_heap_is_null_and_in_a_sampler_heap_made() {
+        for view in [View::Sampler([0; 13]), View::ConsoleSampler([0; 27])] {
+            assert!(
+                null_instead_of_make(false, &view, "test"),
+                "{view:?} in a heap of views is given a null view"
+            );
+            assert!(!null_instead_of_make(true, &view, "test"), "{view:?} is made in a sampler heap");
+            assert_eq!(null_kind_for(&view), NULL_KIND_OTHER, "{view:?} takes the plain null view");
+        }
+        for view in [View::Constant(0, 256), View::Shader(0, None), View::Unordered(0, 0, None)] {
+            assert!(!null_instead_of_make(false, &view, "test"), "{view:?} is made in a view heap");
+            assert!(!null_instead_of_make(true, &view, "test"), "{view:?} is made in a sampler heap");
+        }
     }
 
     /// A sampler's record at a slot of a heap of views, through both ways a
