@@ -19,9 +19,10 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
   interval and carries the frame count; interval statistics are computed from it, and a record
   states which population it reports: **sample** (the printed ~1 s means) or **interval** (the
   ~5 s between prints).
-- Fps and frame ms: sample median/mean/p90/max, interval median/mean (frame-weighted), preparing,
-  copies ms and MB, GPU, copy-back ms and MB, draws median, samples over 60 ms, intervals over
-  60 ms, the longest single frame, and the frames actually counted.
+- Fps and frame ms: sample median/mean/p90/max, interval median/mean (frame-weighted), samples over
+  60 ms, intervals over 60 ms, the longest single frame, and the frames actually counted. The
+  preparing, copies, GPU and copy-back split and the draw count are read from the run's log: the
+  harness does not parse them into the record.
 - Percentiles over 87 one-second samples are not percentiles over 13,595 frames; the record says
   which it is.
 - Verdict (`valid-world-run`, `rejected-crash`, `menu-only`, ...), evidence path (log, journal),
@@ -40,7 +41,7 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 
 ## Runs on this base (larp)
 
-### diagnostic pair run10-dip / run11-pipeline-budget — 2026-12-06 — a checkpoint freeze and its bound
+### diagnostic pair run10-dip / run11-pipeline-budget — 2026-12-06 — a checkpoint freeze and its bound (not a record)
 
 | | run10 (probe) | run11 (budget 8 ms) |
 |---|---|---|
@@ -56,6 +57,9 @@ after. The meter gained the window line in this pair (commits `e2df87da`, `86a03
 window whose longest frame is over 600 ms, so a dip now has a line of its own instead of vanishing
 between the five-second prints.
 
+No record is claimed for either: run10 was a probe, and run11's own conditions say it is not a
+performance record (`run11/conditions.md`), with 19 in-world samples against the gate of 32.
+
 ### A/B run14-texture-full / run15-texture-1down — 2026-12-06 — texture detail against the tail
 
 | | run14 (`texture_detail=full`) | run15 (`1 level down`) |
@@ -63,8 +67,14 @@ between the five-second prints.
 | Samples / in-world span | 49 / 248.6 s | 23 / 116.9 s |
 | In-world draws median | 4,736 | 3,987 |
 | Sample median / mean / p90 | 28.2 / 29.3 / 31.6 ms | 29.7 / 30.2 / 33.1 ms |
-| Worst in-run interval | **721.6 ms** (55.3 ms preparing), then 552.8, 368.1, 299.4 | **343.6 ms**, then 315.3, 309.2, 211.4, 168.8 |
+| Worst in-world interval | **552.8 ms**, then 368.1, 299.4 | **315.3 ms**, then 309.2, 211.4, 168.8 |
+| Longest frame in the log | 721.6 ms, at 12 draws and 55.3 ms preparing | 343.6 ms, at 11 draws — both in the load, outside the in-world set |
 | Intervals over 600 / 1,000 ms | 0 / 0 | 0 / 0 |
+
+Both arms are records in `performance.jsonl`: `run14-texture-full` (49 samples, `valid-world-run`,
+the draw count noted as the pair's own stretch rather than the reference's) and
+`run15-texture-1down` (23, `exploratory` — under the 32-sample gate, which is why this pair reads as
+suggestive).
 
 The coarser arm's tail is about half, and its worst three intervals all sit under the finer arm's
 second — but it also ran a 16% lighter scene (3,987 against 4,736 draws) and for half the time, so

@@ -18,35 +18,49 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   (`native 1.0`, `ultra-quality 0.77`, `quality 0.6667`, `balanced 0.58`, `performance 0.5`).
   `--print`, `--show` and a `--self-test` that checks the composed command. Every value from
   `play.conf` is validated on load. Ray tracing is not a toggle (see N4).
-- **N1 — Harness.** Wrap `linux/run.sh` in our run protocol: a conditions file per run, the
-  journal, and a parser for the layer's frame line
+- **N1 — Harness (done).** `scripts/larp_run.py` is the protocol: `conditions` writes the file a run
+  is briefed with, `parse` reads the layer's frame line
   (`N fps, M ms/frame (P preparing: copies C ms X MB; G ms on the GPU; B ms copying back Y MB),
-  D draws/frame`) into `docs/knowledge-base/performance.jsonl`, mirrored in
-  `run-performance-tracker.md`. The old `track_run.py`/`frame_budget.py` parsers expect the
-  victory trace and do not apply as written.
-- **N2 — Toggles (done, pending an in-game check).** F8 shows the performance overlay (F9 also),
-  F7 turns frame generation off and back to the last count (2x before it has run). F11 moved to
-  first-person and F12 to vehicle camera auto-center; diagnostics capture/passrec moved to F4/F3.
-  The key handler test passes under Wine (`larp-hle key_tests`); the live check needs a run.
+  D draws/frame`) into the two populations the tracker reports, and `record` appends one
+  schema-checked record to `docs/knowledge-base/performance.jsonl`, mirrored in
+  `run-performance-tracker.md`; `scripts/tests/test_larp_run.py` covers the harness. There is no
+  separate journal file: a record names its run's log and conditions file. The old
+  `track_run.py`/`frame_budget.py` parsers expect the victory trace and do not apply as written.
+- **N2 — Toggles (in the tree; F7 seen in a run, the rest not).** F8 shows the performance overlay
+  (F9 also, `gameinput.rs:336`), F7 cycles frame generation through what the run's generator offers
+  (`gameinput.rs:351`, `settings.rs:871`). F11 moved to first-person and F12 to vehicle camera
+  auto-center (`menu.rs:27`, `vehicle.rs:130`); diagnostics capture/passrec moved to F4/F3
+  (`gameinput.rs:368`). The key handler test passes under Wine (`larp-hle key_tests`). One of the
+  four has been seen live: run8's log carries the whole F7 cycle, off -> 2x -> 3x -> 4x -> off, each
+  step printed by the row and written to `settings.ini` (`run8.log:244-291`). No run in
+  `run8`-`run15` or `cnf-comparison` has a press of F11 or of F12, both of which would have printed
+  (`menu.rs:741`, `vehicle.rs:151`); run16, after them and with no conditions file of its own, does
+  cycle the camera auto-center, but its lines name the old key (`F8`), so it is not an F12 check
+  under this key map. F8's panel prints nothing at all, so no log can settle it: the live check for
+  F8, F11 and F12 still needs a run.
 - **N3 — Controlled reference measurement (done 2026-12-06).** Run `run5-n3-reference` at the
   prologue standing spot, series-x, RT on, no FG, cap 60: 50 in-world samples, sample median
   **27.4 ms / 36.6 fps**, sample mean 27.2, interval median 27.0 ms, frame-weighted mean **26.0 ms**,
   draws median 3,168; **0 samples over 60 ms**, one frame over 600 ms (738.9 ms), none over 1,000.
   Recorded in `performance.jsonl` and the tracker. This is the number every later change is judged
   against.
-- **N5 — upscaler-scale words are inert upstream.** `linux/run.sh` still defaults
-  `LARP_UPSCALER_SCALE=balanced` (both vendor branches), and `settings.rs` parses that variable as
-  an f64 in 0.33–1.0, so a direct `run.sh` launch ignores the word and keeps 0.5. The launcher now
-  sends numbers and is unaffected. Fix in `crates/larp-hle/src/settings.rs` `env()`: accept the
-  option's own texts (native 1.0, ultra quality 0.77, quality 2/3, balanced 0.58, performance 0.5,
-  ultra performance 1/3) beside the float, with a test per word; then `run.sh`'s defaults work.
-- **N6 — F7's state and the stale key texts.** `generation_key` starts LAST at 2, which is two
-  generated frames = 3x, not the documented 2x (the key verifier's F2); and it changes
-  `dlssfg::ASKED` behind the settings layer, so the F10 row keeps the saved value and re-selecting
-  the shown count is a no-op (F1). Set LAST=1, route the toggle through the settings state (or
-  make the row/status report the live ask), and fix the stale "F8" strings at
-  `settings/menu.rs:870`, `larp-game/settings.rs:422` and the six `docs/launchers/*.bat` banners
-  (F11 ↔ F12 ↔ F7/F8). Strengthen the key test so a hold-repeat would fail.
+- **N5 — upscaler-scale words (closed).** `settings.rs` `env()` takes the option's own texts beside
+  the float — a choice matched by its text, case-insensitively, else a number in 0.33–1.0
+  (`settings.rs:195-215`) — with a test per word: `native 1.0`, `ultra quality 0.77`, `quality 2/3`,
+  `balanced 0.58`, `performance 0.5`, `ultra performance 1/3` (`settings.rs:495-530`). So
+  `linux/run.sh`'s default `LARP_UPSCALER_SCALE=balanced` (`run.sh:226`, `run.sh:250`) now means
+  0.58 on a direct launch, not a value the layer drops. The launcher keeps sending numbers.
+- **N6 — F7's state and the stale key texts (closed).** The count starts at one generated frame
+  (`next_frame_generation`, `settings.rs:871`: off, then 2x; no `LAST`), and the key goes through
+  the menu's own change (`frame_generation_key`, `settings.rs:888`), so the row and its status line
+  follow it, with the ask made when the row was already at that count (`settings.rs:925`). The key
+  test holds the key down and asserts one press (`gameinput.rs:1864-1877`). The key texts are
+  current: `menu.rs` carries F10, F11 and F12 (`menu.rs:27`, `menu.rs:901`, `menu.rs:1047`), the
+  frame-generation line says F7 (`settings.rs:939`), and the six playable banners in
+  `docs/launchers/` read F10 = Settings, F8/F9 = Overlay, F7 = Frame gen, F11 = 1st-Person,
+  F12 = Camera (`3-Play-SeriesX-KBM.bat:51` and its five siblings). The old `settings/menu.rs:870`,
+  `larp-game/settings.rs:422` and `*.bat` references pointed at the frozen tree and are dropped. The
+  live check is N2's.
 - **N7 — the mouth (closed 2026-12-06).** Two causes, both fixed: the release's `0aa793`
   animation-graph shader (on the wide heap) removed most of the deformation, and `44b6a8dd`'s
   masked 16-bit wave sum (`half_sum`, lane/n7-halvesum) stopped `a26a38…` and
@@ -63,9 +77,20 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 
 ## Next — instruments ported from the old tree
 
-- **I1 — safecopy.** One in-process `rep movsb` with a fault handler for the layer's own copies,
-  replacing kernel calls (the old tree measured ~35,000 calls and 39 ms of submit-thread time a
-  frame). Test first: read-only source, overlap, fault mid-copy.
+- **I1 — safecopy (in the tree; what is left is its test and its split).**
+  `crates/larp-gpu/src/safecopy.rs` is the mechanism itself: one `rep movsb` in place, the source's
+  readability decided before the copy (`read`, `safecopy.rs:312` — a heap the title committed at its
+  reservation, a view the runtime mapped show whole, or the guards' rule), the kernel as the
+  fallback, and a vectored handler on the one copy instruction as the backstop (`safecopy.rs:86`).
+  It is on the read path (`host.rs:12393`) and the known-readable one (`copy_known`,
+  `safecopy.rs:273`, called from `heapfeed.rs:309`/`662`/`1297` and `draw.rs:6409`), with counters
+  for what still went to the kernel (`NOT_IN_PLACE`, `safecopy.rs:123`). Left: nothing tests it —
+  the module has no `#[cfg(test)]`, so a read-only source, an overlap and a fault mid-copy rest on
+  the runs alone — and the per-step split is printed only under the `diagnostics` feature
+  (`host.rs:13007`), which no recorded run builds, so how much of a frame reads in place and how
+  much through the kernel is unmeasured here. The frame line's copies (0.1 ms / 0.2 MB) are not a
+  safecopy figure: the coherence model is what removed the old tree's 26.1 ms, and no run separates
+  the two.
 - **I2 — skip family.** The five fail-closed null guards (vtable, chain, scan, small write, probe)
   and the per-site loop breaker, with their counters. Port the decision logic, not the old
   addresses.
@@ -118,8 +143,7 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 - **F3 — Long-run stability.** A multi-hour run with crash accounting and memory growth; the
   fork's own self-reported, unverified fleet figure is 1.47 crashes an hour (no sample or method
   behind it — ours is the number that counts).
-- **F4 — Tracker and docs.** Rewire the run tracker for this base and keep the README/AGENTS
-  numbers current.
+- **F4 — Docs.** Keep the README/AGENTS numbers current; the tracker itself was N1's.
 
 ## Closed by the model change
 

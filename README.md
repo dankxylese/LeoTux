@@ -5,12 +5,14 @@ compatibility layer, through Proton/vkd3d-proton. No game files are in this repo
 your own copy of the game.
 
 The runtime is larp **v1.1.8** (`gamingwithhomie/larp`, tag `v1.1.8` = `33974a0b`, GPL-3.0 — a fork
-of VIctory by Marvisak), imported whole from that tag; our own edits on top are the F7/F8 keys and
-the `F11`/`F12` moves (`crates/larp-hle/src/modules/gameinput{,/mouse}.rs`), `asked_frames`
-(`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`) and the `half_sum`
-translator fix from `44b6a8dd`. The previous LeoTux runtime is kept locally as the reference tree
-(87.2 ms median, 3,383 draws, 26.1 ms of copies); it is not published. This repository's history
-starts at the v1.1.8 import.
+of VIctory by Marvisak), imported whole from that tag; our own work on top includes the F7/F8 keys
+and the `F11`/`F12` moves (`crates/larp-hle/src/modules/gameinput{,/mouse}.rs`), `asked_frames`
+(`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the `half_sum` translator
+fix from `44b6a8dd`, reads of title memory in place (`crates/larp-gpu/src/safecopy.rs`), the
+streamed-memory arena that stands in for the title's pager (`pager.rs`, `streamed.rs`) and the
+first-use pipeline wait budget (`LARP_PIPELINE_WAIT_MS`). The previous LeoTux runtime is kept
+locally as the reference tree (87.2 ms median, 3,383 draws, 26.1 ms of copies); it is not published.
+This repository's history starts at the v1.1.8 import.
 
 ## Where it stands (2026-12-06)
 
@@ -54,8 +56,15 @@ removes that cost; the shader path (RDNA2 → DXIL) is shared by both trees.
   not as this tree's measured rate. Our single 38-minute run was
   clean. Our fault book and epoch verifier are not ported yet, so a long run's correctness is not
   yet guarded the way the old tree guarded it.
-- **Instruments.** The old tree's safecopy (one in-process `rep movsb` instead of ~35,000 kernel
-  calls a frame), the null-reference skip family and `PAGEMAP_SCAN` are not in this tree yet.
+- **Instruments.** `safecopy` is in this tree, not pending: `larp-gpu/src/safecopy.rs` copies in
+  place with one `rep movsb`, decides the source readable before the copy (a heap the title committed
+  at its reservation, a view the runtime mapped show whole, or the guards' rule) and keeps the
+  kernel as the fallback, with a vectored handler on the copy instruction as the backstop; it is on
+  the layer's read path (`host.rs:12393`) and the known-readable one (`copy_known`, in `heapfeed.rs`
+  and `draw.rs`). Not in this tree: the old tree's null-reference skip family — the handlers here
+  commit an alias pool's page, wait out a change of mapping and serve a demand-committed heap, and
+  none of them skips a title instruction — and `PAGEMAP_SCAN`, the write watch still asking
+  `GetWriteWatch` (`watch.rs:287`).
 - **Toggles.** F8 shows the performance overlay (F9 also), **F7 cycles frame generation** through
   what the active generator offers — off → 2x → 3x → 4x → off with MVFG or DLSS (three generated
   frames), off ↔ 2x with FSR and DittoSR (one) — F11 first-person view, F12 vehicle camera
