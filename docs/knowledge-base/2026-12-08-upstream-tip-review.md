@@ -20,7 +20,7 @@ TAKE — import as their own lanes; three are correctness, one is a one-line gua
 |---|---|---|---|
 | `6e1c82a` | a held queue wait/signal, or a late signal, kept only a raw fence address; it now holds a `FenceRef` (add_ref on construction, release on drop) | `fence.rs:87`, `queue.rs:969` | the set's only use-after-free; pure larp COM lifecycle, identical under vkd3d |
 | `c5afd02` | a `Sampler`/`ConsoleSampler` record landing in a heap of views becomes the null view instead of `CreateSampler` | `descriptor/host.rs:3463` | the path that faulted in the AMD driver's compiler; our vendor, our descriptor model |
-| `e94d3ce` | packed index-buffer sizing read only the first 4096 block records, under-sizing the host copy the decode pass then read past | `bvh.rs:55-77` | RT is on; silent geometry corruption. Log `blocks` once so we learn whether the title exceeds 4096 |
+| `e94d3ce` | packed index-buffer sizing read only the first 4096 block records, under-sizing the host copy the decode pass then read past | `bvh.rs:55-77` | RT is on. The lane's read of the decode pass qualifies it: DECODE selects its record with `tri >> 21`, so only records 0-2047 were ever addressable and the under-copy could not be hit through our path. Take it as a guard; its observable effects are a larger copy (up to ~2 MiB per >4096-record geometry) and a possible counted `Refusal::NoCopy`. No log token exists for the block count — the commit does not print one |
 | `9adc437` | `offset + bytes` on the input-element running offset saturates | `pipeline/host.rs:353` | one line, bit-identical in range; same family as our own A3 view-range guard |
 
 MEASURE — plausible, but each needs its own arm before it earns a lane:
@@ -96,10 +96,10 @@ Tested this way on master, **11 of 14 apply clean**; three need hand work:
 
 | source | commit | onto our master |
 |---|---|---|
-| larp | `6e1c82a` fence refs | **clean** — 4 files |
-| larp | `c5afd02` sampler in a heap of views | **clean** — 2 files |
-| larp | `e94d3ce` packed index-buffer sizing | **clean** — 2 files |
-| larp | `9adc437` saturating element offset | **clean** — 3 files |
+| larp | `6e1c82a` fence refs | **clean** — 3 files |
+| larp | `c5afd02` sampler in a heap of views | **clean** — 1 file |
+| larp | `e94d3ce` packed index-buffer sizing | **clean** — 1 file |
+| larp | `9adc437` saturating element offset | **clean** — 2 files |
 | larp | `447b9cb` dstorage handles per worker | **clean** — 2 files |
 | larp | `e33e369` stage sweep outside the lock | **clean** — 3 files |
 | larp | `9b3d8db` v_rcp rounded | **clean** — 2 files |
