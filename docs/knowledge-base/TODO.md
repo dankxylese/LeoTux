@@ -102,6 +102,73 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 - **I5 — CBV rescue/pattern.** Only if a counter shows the per-frame cross-format copies price;
   the old T047 cut its cost from 20.6 to ~2.3 ms, but this tree's fed heap may not have the term.
 
+## Next — the upstream take (larpcity/larp, tag v1.1.8 `33974a0` → main `645cc19`)
+
+The plan, the conflicts and the contract changes are `2026-12-08-upstream-take.md`; the evidence
+is `upstream-checks/report-larpcity-507.md`. Each item is its own lane and its own run.
+
+- **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
+  `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses
+  DXR below tier 1.1 unless `LARP_ALLOW_NO_RT=1`. A plain `645cc19` build (`a1f4dca1…`) started
+  on this box: host device made, the title's D3D12.X device made, `ray-tracing tier tier=1.1`,
+  no refusal, menu at 62-63 fps. Evidence `run-dirs/upstream-tip-645cc19/play7.log`. The gate is
+  not a blocker; U1 onward is open. Launching needs `DISPLAY=:0 XAUTHORITY=/run/user/1000/
+  xauth_RrhzuD WAYLAND_DISPLAY=wayland-1`, or Wine's win32u deadlocks before the app starts.
+- **U1 — Entry-frame cost: the pipeline cluster.** `0ef11a7` (drawn-PSO residency, default on),
+  `ecbd66e` + `111bb0d` + `2d63411` + `19aaf0c`/`1ca23ee`/`832d188` (warm manifest), `d241fd1` +
+  `8a945e6` (quad variants no longer hold the frame), opt-ins `e18ef2a` and `19d6bdb`;
+  `5850c54`/`0032e3d`/`c060b23` likely retire R0. Gate: persistent cache dir, two runs per
+  configuration, first in-world interval no longer the worst, no interval over 600 ms regressed.
+- **U2 — RDNA 2 world-entry device-removal.** `d6fd4bf` with the five `.hlsl` and
+  `trace_shadow_rays.hlsli`: a light record's heap slot is traced only when `t253` says
+  `SHIFT_STRUCTURE`. Take early; it is the range's only crash fix naming our class of GPU.
+- **U3 — Our delta on upstream's terms.** `1901609`/`6390a1a`/`6e9d09a`/`ba29a97`/`f9d5a35`
+  (three-size panel, busy share), then `perf_key` → `perf::key(f8 || f9)`, `showing()` →
+  `size() is not Off`, caption keeps `build_name()`, F7/F4/F3/F11/F12 re-applied, `capture.rs` /
+  `host.rs` / `dstorage.rs` hunks by hand, `LARP_UPSCALER_SCALE` word branch dropped (`244b8de`).
+- **U4 — Re-baseline before any number.** `3990964` makes the frame line a ~5 s aggregate; the
+  presents line is unchanged. `4e27c79` adds an INFO copy line our parser calls malformed — excuse
+  it first. `LARP_RT` does not exist; never export it.
+- **U5 — VRAM and streaming.** `524087c` (makes `LARP_KEPT_MIPS_MB` work when no card budget is
+  reported — our Wine case), then `65f63e3`, `e159429`, `950729d` (refusals at INFO), `6308c71`.
+- **U6 — Present and pacing.** `5807999`, `1eba13b` (Wine borderless), `95df338`, `c33539a`, and
+  the per-frame CPU batch (`d964563`, `3bf768c`, `a7b8618`, `0402057`, `ea831c5`, `1045aa3`,
+  `cab474d`, `0bc14e6`, `4775a57`).
+- **U7 — Translator, on evidence.** Rebuild and diff the refusal set first; then `0a53b79`,
+  `4e4e005`, `1903165`/`ca51378`/`b7a19c6`/`eae4837`, `8f45a5c`, `0d2f75b`, `214411c`,
+  `11db1ac`, `5598584` and the speed batch (`dc8fb7b`, `2d63cd7`, `17f7c2f`, `efc9db1`,
+  `5da0942`). Not the 32-lane-host rules (`3782be1`, `a813d79`, `00779b8`).
+- **U8 — Stability sweep.** `371c2af`, `2b22ff2`, `6410ff7`, `709f863`/`32bd49c`, `7583859`,
+  `c023d6e`, `0e5d599`, `f91f97b`, `0cf2a35`/`f9fca02`, `4c16968`; dstorage `a9a94f5`,
+  `f9ca48b`, `21c1c03`, `b2e4135`; settings `d1c9460`; input `2cf1ff7`, `bcbd0f1`, `0aa3fc8`,
+  `c4bdf63`; audio `fd0e1aa` only on the symptom. Gate: F3's long run.
+- **U9 — Frame generation, last.** `ee741fe` (MVFG to 5) and `6308c71` can turn our artifacts
+  into an eviction storm at the VRAM budget; FG off, then 2x, then 4x-6x. Do not take `2502e45`
+  (`LARP_HOST_FLOAT`): reverted at the tip by `b81a203`.
+
+## Larp-amd patches (a patch source, never a base)
+
+Its own line forked at `f209756`, before v1.1.8, and is 702 larpcity commits behind: taking it as
+a base would drop everything after the fork. Detail and porting hazards:
+`2026-12-08-upstream-take.md` §A and `upstream-checks/report-larp-amd.md`.
+
+- **A1 — Device-removal safer forms.** `5d8a17b` (killed lanes leave at the kill), `1b44bb3` +
+  `a36fdaf` (five named pixel programs), `4157f79` (learn-from-DRED). Upstream has nothing of
+  this class; port the mechanism and the list, not the fork's defaults.
+- **A2 — Wave32 on a 64-lane host.** `5f4426e`: `lane_uniform` sees implicit VGPR reads, DPP
+  `row_mask` by console lane. A correctness bug for our exact host class, not in larpcity main.
+- **A3 — Byte-view 4 GiB guard.** `05e4140` + `f5642cc`: saturate the element range and make a
+  null view past `0xFFFF_FFC0`; larpcity creates the view and only logs the limit.
+- **A4 — Per-lane-skip descriptor on AMD.** `9c7e942`: keep each lane's handle after a per-lane
+  skip on an AMD host; refines `0d2f75b`/`214411c`. Take with A2 as one translator change.
+- **A5 — Streamed-memory small categories.** `730235c`: 32 MiB-and-under categories keep the
+  title's budget; a paused title may pass a lowered one.
+- **A6 — HDR display selection.** `877c2b3`: read every display's luminance; larpcity reads
+  adapter 0 / output 0 only.
+- **A7 — dstorage read cap.** `40a2ad9`: `LARP_DSTORAGE_FILE_READS`, opt-in.
+- Not ported: `76d0bb8`, `2d92bfd`, `a8ec6b5`, `45cc4f6`, `663cd53`, `493d193`/`719755d`,
+  `3891806` (reverted by `ac1bae2`); ultrawide `f3db608` only as the decal constant.
+
 ## Then — the stutters
 
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
