@@ -24,11 +24,12 @@ SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", "
                    ".bat", ".sh", ".yml", ".yaml", ".csproj", ".rs")
 # Flags of other programs the docs quote: gh and git (AGENTS.md; docs/backlog-maintenance.md's
 # `gh issue close --duplicate-of`, `git tag --contains`, `gh api --jq`), pip (docs/shader_validation.md),
-# argparse itself, and cargo's own `--test-threads` (tools/audio-tests/README.md) and `--lib`
-# (docs/dstorage-submit-benchmark.md).
+# argparse itself, and cargo's own `--test-threads` (tools/audio-tests/README.md), `--lib`
+# (docs/dstorage-submit-benchmark.md) and `--workspace` (CONTRIBUTING.md and docs/larp-README.md, both
+# upstream's own pages quoting `cargo test --workspace`).
 FOREIGN = {
     "--search", "--state", "--index-url", "--help", "--test-threads",
-    "--duplicate-of", "--contains", "--jq", "--lib",
+    "--duplicate-of", "--contains", "--jq", "--lib", "--workspace",
 }
 # Pages that quote another project's tree (SCARAB, americas-recomp) — and the frozen forks, which keep
 # their own tools' documentation and are not this repository's.

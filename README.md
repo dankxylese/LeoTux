@@ -15,7 +15,8 @@ first person, `F12` vehicle camera auto-center, `F4`/`F3` capture and recorder i
 (`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the `half_sum` translator
 fix from `44b6a8dd` with its tests (`crates/larp-shader/src/emit/halves_tests.rs`), the `0aa793…`
 replacement shader with the `.interface` files for `6871d6e4b3ac9a10` and `926c46bab3b86bd6`, the
-window caption's `leotux` tag after larp's own build name, the frame-window meter that stands in for
+window caption's `leotux` tag after larp's own build name (the window class stays larp's `larp`;
+only the caption is ours), the frame-window meter that stands in for
 the R0 instrumentation we did not port, and this repository's launcher, run harness and docs. The
 rest of `crates/` — the fed heap, the in-place reads in `safecopy.rs`, the streamed-memory arena, the
 first-use pipeline wait budget (`LARP_PIPELINE_WAIT_MS`), the warm pipeline manifest and the tip's
@@ -29,9 +30,10 @@ RADV, GE-Proton 11-14 through umu-launcher; Wine 11.23 is installed separately.
 
 Measured on the prologue, in-world, `series-x` output (3840×2160), the title's own upscaler, ray
 tracing on (the layer's default), frame generation off, 60 fps cap not binding. **These figures are
-the v1.1.8-based tree's.** The `645cc19` base is checked, not yet run: its own frame line is a mean
-over about five seconds where this one was a single second, so nothing here can be compared with a
-run on it until a run re-baselines the same spot.
+the v1.1.8-based tree's.** A plain `645cc19` build was started on this box (`upstream-tip-u0`: host
+and title devices made, the menu at 62-63 fps at 13 draws a frame), but **this delta tree has not
+been run**: the tip's frame line is a mean over about five seconds where this one was a single
+second, so nothing here can be compared with a run on it until a run re-baselines the same spot.
 
 | | |
 |---|---|

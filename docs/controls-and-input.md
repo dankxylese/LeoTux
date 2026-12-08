@@ -36,8 +36,18 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
-| **Larp Performance Overlay** | **`F9`** | — |
+| **Larp Performance Overlay** | **`F8`** *(F9 also)* | — |
+| **Frame Generation On/Off** | **`F7`** | — |
+| **First-Person View** | **`F11`** | — |
+| **Vehicle Camera Auto-Center** | **`F12`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+
+> The four keys above are this tree's layout: stock larp puts diagnostics on `F7`/`F8` and
+> first-person on `F7`, which is why the runtime's own docs name them differently. `F11`/`F12`
+> are the settings-menu keys moved off `F7`/`F8`.
+
+`F7`'s change is a settings change like the menu's: it is written to `settings.ini`, so it survives
+a restart.
 
 ### Controls profiles
 `F10` → Controls starts with a **Controls profile** row. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Picking a preset replaces the bindings and keeps the mouse options. Editing a binding saves the layout as **Custom**.

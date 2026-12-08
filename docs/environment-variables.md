@@ -21,6 +21,23 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
 
+### Launcher (`./play.sh`)
+
+`./play.sh` writes only the variables below, and only when the setting is not the one it leaves alone; `./play.sh --self-test` checks the composed command. Its settings live in `~/.config/leotux/play.conf` (`./play.sh --show` prints them), and where its list is narrower than the layer's own row above/below, the narrower list wins — the launcher refuses anything else by name.
+
+| Variable | Values `play.sh` accepts | Default | Notes |
+|---|---|---|---|
+| `LARP_UPSCALER` | `auto`, `off`, `fsr`, `dlss`, `dittosr` | `auto` — not exported | `auto` leaves the choice to `linux/run.sh` (DLSS when `nvngx_dlss.dll` is present, FSR when `LARP_FSR_PATH` is set) and to the title. |
+| `LARP_UPSCALER_SCALE` | `native` → `1.0`, `ultra-quality` → `0.77`, `quality` → `0.6667`, `balanced` → `0.58`, `performance` → `0.5` | `quality` → `0.6667` | `play.sh` sends the number each word names, which a build older than the layer's word form also takes; the layer itself reads the words too (`balanced`, `ultra quality`, any case) as `0.33..=1.0` (`crates/larp-hle/src/settings.rs`). `linux/run.sh` sets the word `balanced` itself when it picks the upscaler. Emitted only with `upscaler=fsr\|dlss\|dittosr`. |
+| `LARP_FRAME_GENERATION` | `off`, `2x`, `3x`, `4x` | `off` | The launcher tops out at `4x`; `settings.ini` and the `F10` row go on to `6x`, and `F7` cycles whatever the run's generator offers. `2x` is one generated frame to each of the title's. |
+| `LARP_FRAME_GENERATOR` | `fsr`, `dlss`, `mvfg`, `ditto` | `fsr` | FSR and DLSS need their loader (`LARP_FSR_PATH` / `nvngx_dlss.dll`); the launcher warns when the one it needs is missing. |
+| `LARP_FRAME_RATE` | `30`, `40`, `60` | `60` | The settings table's only frame-rate choices (the variable itself takes `1..1000`). |
+| `LARP_PERF_OVERLAY` | `0`, `1` | `0` | `1` starts the panel as the medium one; the layer's own row above also takes `mini`/`small`. `F8` (or `F9`) toggles it in game. |
+| `LARP_PRELOAD_THREADS` | `auto` (or empty), `1..32` | unset (`auto`) | **Numbers only**: the named levels the runtime row below takes (`low`/`medium`/`high`/`max`) are not accepted by the launcher. Unset keeps larp's RAM- and UMA-aware cap, which is what a small-RAM machine needs. |
+| `LARP_RESOLUTION` | `3840x2160`, `5120x1440`, `2560x1440`, `1920x1080`, `3440x1440`, `title` | `3840x2160` — not exported | `title` leaves the title's own output alone, and is not exported either. Smaller sizes the settings table takes (`1664x936`, `1280x720`) are refused by name. |
+| `LARP_LINUX_GPU` | `amd`, `nvidia` | `auto` — not exported | With `gpu=amd\|nvidia` the launcher also passes `run.sh --gpu <vendor>`. |
+| `WINEDLLOVERRIDES` | — | appended | `dxgi=n,b;d3dcompiler_47=n,b` is appended to whatever is already set, so `d3d12,d3d12core=n,b` overrides survive. |
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
@@ -90,7 +107,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_STICK_DRAG_RANGE` | `50`-`5000` | `400` | Mouse counts from center to a full stick for the puzzle drag keys (`stick_drag_range`; keys `left_stick_drag` / `right_stick_drag`). |
 | `LARP_FLIGHT_MOUSE` | `1` to enable | off | In an aircraft's pilot seat, with flight keys bound (`flight_*`), the mouse flies pitch / roll instead of turning the camera (`flight_mouse`). Needs build 1.0.2.1. |
 | `LARP_MAP_MOUSE` | `0` to disable, `wheel` for the wheel only | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. `wheel`: the mouse stays captured on the map (no cursor; moving it does nothing there), the map is moved with the keys, each wheel notch zooms as a trigger press does, and the buttons keep their usual pad buttons (LMB / RMB are the triggers, which zoom too). |
-| `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+| `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F11` in game). Game build 1.0.2.1 only. |
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
