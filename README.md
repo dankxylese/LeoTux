@@ -4,16 +4,23 @@ Running the Xbox Series build of GTA VI on Linux and AMD with **larp**, the Xbox
 compatibility layer, through Proton/vkd3d-proton. No game files are in this repository; you need
 your own copy of the game.
 
-The runtime is larp **v1.1.8** (`gamingwithhomie/larp`, tag `v1.1.8` = `33974a0b`, GPL-3.0 — a fork
-of VIctory by Marvisak), imported whole from that tag. Our work on top is small and named: the
-F7/F8 keys and the `F11`/`F12` moves (`crates/larp-hle/src/modules/gameinput{,/mouse}.rs`),
-`asked_frames` (`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the
-`half_sum` translator fix from `44b6a8dd` with its `0aa793…` replacement shader, diagnostics-only
-run instrumentation, and this repository's launcher, run harness and docs. The rest of `crates/` —
-the fed heap, the in-place reads in `safecopy.rs`, the streamed-memory arena, the first-use
-pipeline wait budget (`LARP_PIPELINE_WAIT_MS`) — is larp's own v1.1.8, not ours. The previous LeoTux runtime is kept
+The runtime is larp **`645cc19`** (`larpcity/larp` `origin/main`, *docs: rules for maintaining the
+backlog issues*, 2026-12-08; GPL-3.0 — a fork of VIctory by Marvisak), imported whole from that
+commit on 2026-12-08. This repository's history began at larp `v1.1.8` (`33974a0b`) on the same
+repository; the tree was moved to `645cc19` and our work re-applied on that base. Our work on top is
+small and named: the keys — `F7` frame generation, `F8` the performance overlay (`F9` also), `F11`
+first person, `F12` vehicle camera auto-center, `F4`/`F3` capture and recorder in diagnostics builds
+— with their texts (`crates/larp-hle/src/modules/gameinput{,/mouse}.rs`, `settings{,/menu}.rs`,
+`vehicle.rs`, `crates/larp-game/src/settings.rs`, `locales/`), `asked_frames`
+(`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the `half_sum` translator
+fix from `44b6a8dd` with its tests (`crates/larp-shader/src/emit/halves_tests.rs`), the `0aa793…`
+replacement shader with the `.interface` files for `6871d6e4b3ac9a10` and `926c46bab3b86bd6`, the
+window caption's `leotux` tag after larp's own build name, the frame-window meter that stands in for
+the R0 instrumentation we did not port, and this repository's launcher, run harness and docs. The
+rest of `crates/` — the fed heap, the in-place reads in `safecopy.rs`, the streamed-memory arena, the
+first-use pipeline wait budget (`LARP_PIPELINE_WAIT_MS`), the warm pipeline manifest and the tip's
+own pipeline diagnostics — is larp's own `645cc19`, not ours. The previous LeoTux runtime is kept
 locally as the reference tree (87.2 ms median, 3,383 draws, 26.1 ms of copies); it is not published.
-This repository's history starts at the v1.1.8 import.
 
 ## Where it stands (2026-12-06)
 
@@ -21,7 +28,10 @@ One machine: Ryzen 7 5800X3D, 31 GB RAM, Radeon RX 7800 XT 16 GB (Navi 32, RADV)
 RADV, GE-Proton 11-14 through umu-launcher; Wine 11.23 is installed separately.
 
 Measured on the prologue, in-world, `series-x` output (3840×2160), the title's own upscaler, ray
-tracing on (the layer's default), frame generation off, 60 fps cap not binding:
+tracing on (the layer's default), frame generation off, 60 fps cap not binding. **These figures are
+the v1.1.8-based tree's.** The `645cc19` base is checked, not yet run: its own frame line is a mean
+over about five seconds where this one was a single second, so nothing here can be compared with a
+run on it until a run re-baselines the same spot.
 
 | | |
 |---|---|
@@ -86,11 +96,13 @@ removes that cost; the shader path (RDNA2 → DXIL) is shared by both trees.
 - `scripts/` — `larp_run.py` (run records), `check_no_game_data.py`, the `clang-cl-xwin` wrapper,
   and their tests.
 - `tests/` — the documentation, link and no-game-data checks.
-- `tools/audio-tests/` — larp's native audio test harness.
+- `tools/audio-tests/` — larp's native audio test harness; `tools/descriptor_locks.rs` — larp's
+  descriptor-lock contention benchmark (standalone `rustc`, no game files).
 
 The old LeoTux runtime, its frozen forks and its tooling were removed on 2026-12-06 and are not part
-of this tree. This repository's history starts at the v1.1.8 import; the earlier development history
-is kept locally and is not published.
+of this tree. This repository's history starts at the v1.1.8 import; the runtime under it was moved
+to `645cc19` on 2026-12-08 with our delta re-applied, and the earlier development history is kept
+locally and is not published.
 
 ## Build and run
 

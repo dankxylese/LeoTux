@@ -36,11 +36,15 @@ D3D12 through vkd3d-proton under Proton. The shader compiler is `dxc`; the runti
 - `linux/` — build/setup/run harness for Proton; `docs/linux.md` is the long form.
 - `scripts/` — `larp_run.py` (run records), `check_no_game_data.py`, the `clang-cl-xwin` wrapper,
   their tests; `tests/` — the documentation, link and no-game-data checks; `tools/audio-tests/` —
-  larp's native audio harness.
-- This tree is larp plus our work only. The old LeoTux runtime, its forks and tooling were removed
-  on 2026-12-06 and survive only in the history. **The repository is published** at
-  `github.com/dankxylese/LeoTux`, with a flattened history: one commit holding the v1.1.8 import and
-  the work on top. The earlier development history is kept locally and is not published.
+  larp's native audio harness; `tools/descriptor_locks.rs` — larp's descriptor-lock contention
+  benchmark (standalone `rustc`, no game files).
+- This tree is larp plus our work only. The runtime is larpcity/larp `645cc19` (`origin/main`,
+  2026-12-08); this tree was moved to it on that day, with our delta re-applied on top. Before that
+  it was larp `v1.1.8` (`33974a0b`), where this repository's history begins. The old LeoTux runtime,
+  its forks and tooling were removed on 2026-12-06 and survive only in the history. **The repository
+  is published** at `github.com/dankxylese/LeoTux`, with a flattened history: one commit holding the
+  v1.1.8 import and the work on top; the move to `645cc19` lands as its own import and delta. The
+  earlier development history is kept locally and is not published.
 
 ## Build and check
 
