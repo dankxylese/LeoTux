@@ -1269,6 +1269,23 @@ fn need(block: usize) {
     });
 }
 
+/// Whether `name` adds into its destination: the destination register is an operand the
+/// instruction reads, which its fields do not name (`v_fmac_f32 v0, v1, v2` reads `v0` too,
+/// as `Inst::reads` has it). `v_swap_b32` writes the operand it reads and reads
+/// the destination. `made::operands` is the same rule for the values made of scalars
+/// (larp-amd `5f4426e`; not in larpcity main).
+fn adds_into_destination(name: &str) -> bool {
+    matches!(
+        name,
+        "v_fmac_f32"
+            | "v_mac_f32"
+            | "v_mac_legacy_f32"
+            | "v_fmac_f16"
+            | "v_mac_f16"
+            | "v_swap_b32"
+    ) || name.starts_with("v_dot") && name.contains("c_")
+}
+
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
 /// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
 /// constants and such values; or loaded from an address made of them. The compiler keeps
@@ -1296,7 +1313,14 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && !name.starts_with("v_cmpx")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let mut ops = v.src.clone();
+                    // The destination an instruction adds into is an operand too, and what
+                    // the lanes hold there need not be alike: adding into it does not make
+                    // the result the wave's.
+                    if adds_into_destination(name) && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -10297,11 +10321,15 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across a 64-lane console wave) and bank (4 lanes of a row)
+            // write masks. The console lane: lanes 32..63 of a console wave sit in the other
+            // host wave, where the host lane would test rows 0..1 instead of 2..3
+            // (larp-amd `5f4426e`).
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
