@@ -14460,6 +14460,33 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The worst frame-rate window (about a second) since the last logged
+    /// line. The counters reset each window but the line is printed every
+    /// few — and, since `Headline`, it is a mean over all of them — so
+    /// without this a dip inside one window can vanish between lines.
+    worst: Option<Window>,
+    /// The longest wait between presents since the last window closed, in
+    /// microseconds: a single frame can be seconds while its window's mean
+    /// stays under any threshold, so the worst window is chosen by it too.
+    gap_worst_us: u32,
+}
+
+/// One frame-rate window, as the frame line's figures for about a second:
+/// kept to name the worst of the windows a logged line covers.
+#[derive(Clone, Copy)]
+struct Window {
+    ms: f64,
+    preparing_ms: f64,
+    copies_ms: f64,
+    copies_mb: f64,
+    gpu_ms: f64,
+    copy_back_ms: f64,
+    copy_back_mb: f64,
+    draws: f64,
+    frames: u32,
+    seconds: f64,
+    /// The longest single frame in the window, in ms.
+    worst_frame_ms: f64,
 }
 
 impl Meter {
@@ -14476,6 +14503,8 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            worst: None,
+            gap_worst_us: 0,
         }
     }
 
@@ -14521,7 +14550,9 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let gap = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(gap);
+            self.gap_worst_us = self.gap_worst_us.max(gap);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -14553,6 +14584,26 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        let window = Window {
+            ms,
+            preparing_ms: cpu,
+            copies_ms: copy_ms,
+            copies_mb: copy_mb,
+            gpu_ms: gpu,
+            copy_back_ms: back_ms,
+            copy_back_mb: back_mb,
+            draws,
+            frames: frames as u32,
+            seconds: elapsed.as_secs_f64(),
+            worst_frame_ms: f64::from(self.gap_worst_us) / 1000.0,
+        };
+        self.gap_worst_us = 0;
+        if self
+            .worst
+            .is_none_or(|w| (window.worst_frame_ms, window.ms) > (w.worst_frame_ms, w.ms))
+        {
+            self.worst = Some(window);
+        }
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -14829,6 +14880,31 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            // The worst second inside the line's stretch, when it is worth saying: a frame of most
+            // of a second, or a window half again as slow as the line's mean. `ms` is now the mean
+            // over every second since the last line (`Headline`), so a dip of one second in five
+            // would otherwise be averaged away.
+            if let Some(w) = self.worst.take()
+                && (w.worst_frame_ms > 600.0 || (w.ms > 60.0 && w.ms > ms * 1.5))
+            {
+                tracing::info!(
+                    target: "larp_gpu::window",
+                    "frame window: {:.1} ms, longest frame {:.1} ms, {:.1} ms preparing (copies {:.1} ms {:.1} MB; \
+                     {:.1} ms on the GPU; {:.1} ms copying back {:.1} MB), {:.0} draws, {} frames in {:.2} s — the \
+                     worst of the windows this line covers (the counters reset every one)",
+                    w.ms,
+                    w.worst_frame_ms,
+                    w.preparing_ms,
+                    w.copies_ms,
+                    w.copies_mb,
+                    w.gpu_ms,
+                    w.copy_back_ms,
+                    w.copy_back_mb,
+                    w.draws,
+                    w.frames,
+                    w.seconds
+                );
+            }
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
@@ -14863,7 +14939,12 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        // larp's own name and build (their support flow asks for it), and our tag after it: a fork's
+        // caption must not pass for theirs or for another build.
+        let text = format!(
+            " | LarpCity {} leotux {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
+            build_name()
+        );
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

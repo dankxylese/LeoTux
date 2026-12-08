@@ -24,7 +24,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// Not the menu's: F11 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
@@ -1074,7 +1074,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F12 cycles live when hooked).",
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
@@ -1231,7 +1231,7 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+pub(super) fn show(s: &State) {
     if !classic(s) && super::look::show(s) {
         return;
     }

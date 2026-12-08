@@ -4,13 +4,13 @@
 //! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
 //! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
 //! textures / budget), what of the card's memory each of the layer's pools holds
-//! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
-//! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
-//! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it.
+//! (`crate::hostmem`), and the host pipelines made and being made. F8 (or F9, the panel's former
+//! key; `larp_hle`'s gameinput) goes through its sizes: small (one line painted by
+//! [`super::painted`]: the rate, the frame time and the 1 % low), medium (this panel, as text) and
+//! off. Shown from the start with `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings
+//! menu, in the middle, shows beside it.
 //!
-//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
+//! Hidden, a present reads one atomic here (and, at most every 50 ms, F8 and F9: [`poll_key`]). Shown, each of the title's frames at the host's present
 //! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
 //! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
@@ -35,8 +35,8 @@ impl Size {
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
-/// size; [`UNREAD`] until the environment was read.
+/// Presses of F8 or F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's
+/// start size; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
@@ -60,19 +60,27 @@ pub fn size() -> Size {
     Size::of(toggles())
 }
 
-/// Whether F9 is held, as last seen.
+/// Whether the panel is shown now: either size, and not off. Hidden is what
+/// [`super::hide_corner`] and the off size leave, whichever size it showed at.
+pub fn showing() -> bool {
+    size() != Size::Off
+}
+
+/// Whether F8 or F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+/// F8 or F9 seen held or not (by the title's input or by [`poll_key`]): a press of either shows
+/// the next size.
 pub fn key(held: bool) {
     if HELD.swap(held, Ordering::AcqRel) != held && held {
         toggle();
     }
 }
 
-/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
-/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
-/// press is held for longer than that, and the queries are system calls: not made at each present.)
+/// F8 and F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the
+/// title does not poll its input at every moment (at the start, while it loads), and a press then
+/// was lost. (A press is held for longer than that, and the queries are system calls: not made at
+/// each present.)
 fn poll_key() {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -92,11 +100,12 @@ fn poll_key() {
     };
     if ours {
         // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
+        key(down(0x77) || down(0x78));
     }
 }
 
-/// The time between two readings of F9 by [`poll_key`].
+/// The time between two readings of F8 and F9 by [`poll_key`].
 const POLL_EVERY_MS: u64 = 50;
 
 /// The next size: small, medium, off, and small again.
@@ -112,7 +121,8 @@ pub fn toggle() {
     super::painted::sized(now);
 }
 
-/// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
+/// Shows the panel at `size` from now on (the settings menu): as F8 or F9 would after enough
+/// presses.
 pub fn set_size(size: Size) {
     let t = toggles();
     let _sampler = sampler::lock();

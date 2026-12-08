@@ -470,6 +470,25 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
     value
 }
 
+/// A test's own: the turn the tests that write the process's own state take
+/// one at a time — the settings state, the frame generator's ask, the
+/// first-person flag. The harness runs a crate's tests in threads, and each
+/// of those writes globals the others read.
+#[cfg(test)]
+pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A test's own: takes the settings out again, as a process that never
+/// loaded one has them, so the test that presses F7 against a row and the
+/// one that presses it with no row (`crate::modules::gameinput`) do not
+/// depend on the order the harness runs them in.
+#[cfg(test)]
+pub(crate) fn unload() {
+    *state() = None;
+}
+
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
@@ -532,6 +551,221 @@ mod layer_tests {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
+    }
+}
+
+/// The environment's value for the upscaler's mode: its variable takes the
+/// option's own words as well as its numbers, which `linux/run.sh` relies on
+/// (it sets `LARP_UPSCALER_SCALE=balanced`). The reading is larp's own
+/// (`Target::UpscalerScale` in `env`); these tests hold it to the words the
+/// launcher and a settings file use.
+#[cfg(test)]
+mod env_tests {
+    use super::env;
+    use larp_game::settings::{SETTINGS, Setting};
+
+    /// The option the environment's scale words go to.
+    fn upscaler_mode() -> &'static Setting {
+        SETTINGS
+            .iter()
+            .find(|s| s.key == "upscaler_mode")
+            .expect("the upscaler's mode among the options")
+    }
+
+    /// The number the environment gives `upscaler_mode` for `text`, with the
+    /// variable set for the call and taken back after it. The variable is the
+    /// process's, so the module's tests take one turn each.
+    fn scale_from(text: &str) -> Option<f64> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `LARP_UPSCALER_SCALE` is this module's alone and the lock
+        // keeps one of its tests at a time; no other reader of it runs here.
+        unsafe { std::env::set_var("LARP_UPSCALER_SCALE", text) };
+        let value = env(upscaler_mode()).map(|(_, v)| v);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("LARP_UPSCALER_SCALE") };
+        value
+    }
+
+    #[test]
+    fn the_scale_word_native_is_one() {
+        assert_eq!(scale_from("native"), Some(1.0));
+    }
+
+    #[test]
+    fn the_scale_word_ultra_quality_is_0_77() {
+        assert_eq!(scale_from("ultra quality"), Some(0.77));
+    }
+
+    #[test]
+    fn the_scale_word_quality_is_two_thirds() {
+        assert_eq!(scale_from("quality"), Some(2.0 / 3.0));
+    }
+
+    /// The word `linux/run.sh` sets by default: the one that must work.
+    #[test]
+    fn the_scale_word_balanced_is_0_58() {
+        assert_eq!(scale_from("balanced"), Some(0.58));
+    }
+
+    #[test]
+    fn the_scale_word_performance_is_0_5() {
+        assert_eq!(scale_from("performance"), Some(0.5));
+    }
+
+    #[test]
+    fn the_scale_word_ultra_performance_is_one_third() {
+        assert_eq!(scale_from("ultra performance"), Some(1.0 / 3.0));
+    }
+
+    #[test]
+    fn the_scale_words_are_read_in_any_case_and_trimmed() {
+        assert_eq!(scale_from(" Balanced "), Some(0.58));
+        assert_eq!(scale_from("  ULTRA PERFORMANCE\r\n"), Some(1.0 / 3.0));
+    }
+
+    #[test]
+    fn a_scale_word_that_is_no_mode_is_rejected() {
+        assert_eq!(scale_from("balance"), None, "not a word of the option");
+        assert_eq!(scale_from(""), None);
+    }
+
+    #[test]
+    fn the_scale_number_is_its_own_value() {
+        assert_eq!(scale_from("0.75"), Some(0.75));
+        assert_eq!(scale_from("1"), Some(1.0));
+        assert_eq!(scale_from("0.2"), None, "below the option's range");
+        assert_eq!(scale_from("1.5"), None, "above the option's range");
+    }
+}
+
+/// The F7 key's step through the counts (`next_frame_generation`): off is
+/// 2x, and each count is the one above it up to the most the run's generator
+/// generates to one of the title's, then off. The most is the generator's own
+/// (FSR and DittoSR make one, so the key is off <-> 2x; DLSS and MVFG more,
+/// up to 6x at `mvfg.rs`'s `MOST`); no generator leaves the key off, and a
+/// count above what the generator offers goes to off rather than to a count
+/// it cannot make.
+#[cfg(test)]
+mod cycle_tests {
+    use super::next_frame_generation;
+
+    #[test]
+    fn the_cycle_steps_to_the_most_the_generator_offers() {
+        assert_eq!(next_frame_generation(0, 3), 1, "off -> 2x");
+        assert_eq!(next_frame_generation(1, 3), 2, "2x -> 3x");
+        assert_eq!(next_frame_generation(2, 3), 3, "3x -> 4x");
+        assert_eq!(next_frame_generation(3, 3), 0, "4x -> off: the top of the cycle");
+    }
+
+    #[test]
+    fn one_generated_frame_is_off_and_2x() {
+        assert_eq!(next_frame_generation(0, 1), 1, "off -> 2x");
+        assert_eq!(next_frame_generation(1, 1), 0, "2x -> off");
+    }
+
+    #[test]
+    fn no_generator_leaves_the_key_off() {
+        assert_eq!(next_frame_generation(0, 0), 0);
+        assert_eq!(next_frame_generation(3, 0), 0, "a count asked before cannot turn generation on");
+    }
+
+    #[test]
+    fn a_count_above_what_is_offered_goes_off() {
+        // The generator changed under a count asked for it (3 asked, FSR
+        // now offering one): off, then the cycle starts again.
+        assert_eq!(next_frame_generation(3, 1), 0);
+        assert_eq!(next_frame_generation(2, 1), 0);
+    }
+}
+
+/// The F7 key's route through the settings row (`frame_generation_key`):
+/// what the row, the file and the frame generator's ask say after a press,
+/// and the ask that a row already at the chosen count would otherwise leave
+/// unmade. With no row the key asks directly; that is
+/// `crate::modules::gameinput`'s key test, which takes the same turn
+/// (`one_at_a_time`) because both write the process's own state.
+///
+/// The top of the cycle is what the run's generator offers
+/// ([`larp_gpu::dlssfg::offered`]), and nothing prepares a generator in this
+/// process: it offers none, so the key stays off and asks for none. The step
+/// itself is `cycle_tests`'.
+#[cfg(test)]
+mod routing_tests {
+    use super::{Target, frame_generation_key, load, one_at_a_time, state, unload};
+
+    /// The row the key changes: what the file asks for (`wanted`) and what
+    /// this run gives the title (`running`).
+    fn row() -> (Option<usize>, Option<usize>) {
+        let guard = state();
+        let s = guard.as_ref().expect("the settings are loaded");
+        let o = s
+            .opts
+            .iter()
+            .find(|o| o.def.target == Target::FrameGeneration)
+            .expect("the frame_generation row");
+        (o.wanted, o.running)
+    }
+
+    fn asked() -> u32 {
+        larp_gpu::dlssfg::asked_frames()
+    }
+
+    fn status() -> String {
+        larp_gpu::dlssfg::status()
+    }
+
+    fn text(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).expect("the settings file")
+    }
+
+    #[test]
+    fn the_key_sets_the_row_the_file_and_the_ask() {
+        let _one = one_at_a_time();
+        let dir = std::env::temp_dir().join(format!("larp-f7-routing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder for the test's settings");
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "frame_generation = 3x\n").expect("the test's settings");
+        load(path.clone());
+        // The file's word is the row's choice and what dlssfg was asked.
+        assert_eq!(row(), (Some(2), Some(2)), "3x is the row's from the file");
+        assert_eq!(asked(), 2, "3x is two generated frames");
+        // Nothing prepared a generator here, and the status line has
+        // something to say while the row asks for a count.
+        assert!(!status().is_empty(), "the status line says how the run stands");
+
+        // 3x -> off: no generator is offered, so the cycle's only count is
+        // off. Row, file and ask move together.
+        frame_generation_key();
+        assert_eq!(row(), (Some(0), Some(0)), "the row follows the key");
+        assert_eq!(asked(), 0, "and so does the frame generator");
+        assert!(
+            text(&path).contains("frame_generation = off"),
+            "the file says off: {}",
+            text(&path)
+        );
+        assert_eq!(status(), "", "off has nothing for the status line to say");
+
+        // Off again: the row is already there, so the change gives nothing
+        // and the file is not written a second time; row, file and ask still
+        // agree.
+        let before = text(&path);
+        frame_generation_key();
+        assert_eq!(row(), (Some(0), Some(0)), "the row was already off");
+        assert_eq!(text(&path), before, "a row that gave nothing writes nothing");
+        assert_eq!(asked(), 0);
+
+        // An ask made behind the row's back (`ASKED` is a store, and this is
+        // the guard's witness) is put back to the count the row shows: with
+        // nothing offered, the key's answer is still off.
+        larp_gpu::dlssfg::ask(3);
+        assert_eq!(asked(), 3);
+        frame_generation_key();
+        assert_eq!(asked(), 0, "the guard asked for the count the row shows");
+        assert_eq!(row(), (Some(0), Some(0)));
+
+        unload();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -750,6 +984,88 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
     }
+}
+
+/// The count one press of F7 asks for, from the count asked now and the most
+/// frames the run's generator generates to one of the title's: off, then one
+/// at a time up to that most, then off again. With no generator (`most` 0)
+/// the answer is always off, which is where the title already is.
+pub(crate) fn next_frame_generation(now: u32, most: u32) -> u32 {
+    if most == 0 || now >= most { 0 } else { now + 1 }
+}
+
+/// The F7 frame-generation key: the `frame_generation` row stepped to the
+/// next count the run's generator offers — off, then one generated frame
+/// more each press, up to its most, and off again — through the menu's own
+/// change ([`menu::change`]), so the row, the status line and the next start
+/// say what [`larp_gpu::dlssfg`] was asked, and choosing the count the row
+/// shows is the no-op it looks like rather than a request behind the row's
+/// back. The top of the cycle is what the generator offers this run
+/// ([`larp_gpu::dlssfg::offered`]): one generated frame for FSR and DittoSR
+/// (off and 2x), up to five for DLSS and MVFG (6x, `mvfg.rs`'s `MOST`).
+/// Where the run offers none, the key stays off and says why.
+/// The file is written, as a menu change is, so the choice survives a
+/// restart; with the menu open the panel is shown again at once, as the
+/// first-person key's path does. Before the settings are loaded there is no
+/// row: the count is asked for directly, as the key always did.
+pub fn frame_generation_key() {
+    // What the run's generator offers: the top of the cycle, and the reason
+    // the key stays off where nothing generates.
+    let offer = larp_gpu::dlssfg::offered();
+    let to = next_frame_generation(
+        larp_gpu::dlssfg::asked_frames(),
+        offer.as_ref().map_or(0, |(_, most)| *most),
+    );
+
+    // The row's choice for that many generated frames, if the row is there.
+    let routed = {
+        let mut guard = state();
+        guard
+            .as_mut()
+            .and_then(|s| {
+                let o = s
+                    .opts
+                    .iter()
+                    .position(|o| o.def.target == Target::FrameGeneration)?;
+                let i = s.opts[o]
+                    .def
+                    .choices
+                    .iter()
+                    .position(|c| (c.value - f64::from(to)).abs() < 1e-4)?;
+                menu::change(s, o, Some(i));
+                // The menu's panel is a snapshot (F11's path repaints the
+                // same way): with the menu up, the row and its status line
+                // say the new count at once, not at the next keypress.
+                if menu_open() {
+                    menu::show(s);
+                }
+                Some(())
+            })
+            .is_some()
+    };
+    // The row's change asks for the count (`ours`); a row already at the
+    // choice gives nothing, so the ask is made here.
+    if larp_gpu::dlssfg::asked_frames() != to {
+        larp_gpu::dlssfg::ask(to);
+    }
+    let what = match (to, &offer) {
+        (0, Ok((generator, most))) => format!("off ({} offers up to {}x)", generator.name(), most + 1),
+        (0, Err(why)) => format!("off: no frame generation in this run ({why})"),
+        (n, Ok((generator, _))) => {
+            format!("{n} generated to each of the title's ({}x) from {}", n + 1, generator.name())
+        }
+        // No generator leaves `to` at 0, so only the arms above are reached;
+        // this one keeps the count's own shape without an unwrap.
+        (n, Err(_)) => format!("{n} generated to each of the title's ({}x)", n + 1),
+    };
+    println!(
+        "frame gen      F7: {what}, {}",
+        if routed {
+            "as the frame_generation row"
+        } else {
+            "no settings row to change"
+        }
+    );
 }
 
 /// Diagnostics: what the hooks of the manager's update and of its condition

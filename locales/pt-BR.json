@@ -271,7 +271,7 @@
         "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
         "setting.exposure.about": "Deslocamento de brilho em tempo real em EV para a imagem final (-2,0 a +2,0 EV). Funciona imediatamente sem reiniciar.",
         "setting.exposure.label": "Exposição (EV)",
-        "setting.first_person.about": "A visão dos olhos do personagem, a pé e dirigindo (o jogo tem essa vista, mas nenhum controle a alcança). F7 também alterna. Somente na build 1.0.2.1.",
+        "setting.first_person.about": "A visão dos olhos do personagem, a pé e dirigindo (o jogo tem essa vista, mas nenhum controle a alcança). F11 também alterna. Somente na build 1.0.2.1.",
         "setting.first_person.label": "Visão em primeira pessoa",
         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: um, dois ou três para cada quadro (2x a 4x; o FSR cria um). Requer upscaling DLSS ou FSR.",
         "setting.frame_generation.label": "Geração de quadros",

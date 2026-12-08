@@ -11,7 +11,7 @@
 //!   until a trigger fires (a flash in the presented picture,
 //!   `LARP_RECORD_FLASH=1`). Then the ring is read back and saved as
 //!   `record-<frame>-<n>/`.
-//! - The toggle (F8): every
+//! - The toggle (F3): every
 //!   frame's copies go straight into read-back buffers of a pool, and a
 //!   writer thread saves each once the card has run its list, into
 //!   `record-toggle-<first frame>/`.
@@ -156,7 +156,7 @@ fn read_config() -> Option<Config> {
         "pass recorder (LARP_RECORD): watching {}; the first {} executions of each a frame in full; {} frames kept, \
          ring {} MiB, at most {} texture copies and {} constant ranges ({} bytes each) a frame; flash detector {}; \
          {} saves at most, {} frames apart; toggle pool {} MiB in chunks of {} MiB, backlog {} MiB, {} GiB a session; \
-         crop {}, depth textures {}; F8 starts and stops continuous recording",
+         crop {}, depth textures {}; F3 starts and stops continuous recording",
         watched.join(", "),
         c.first,
         RING_FRAMES,
@@ -1131,12 +1131,12 @@ pub(crate) fn present_begins() {
 // ----------------------------------------------------------------------------
 // Keys and triggers
 
-/// F8 (the toggle) pressed, for the next present.
+/// F3 (the toggle) pressed, for the next present.
 static TOGGLE_ASKED: AtomicBool = AtomicBool::new(false);
 /// Continuous recording is on.
 static TOGGLE: AtomicBool = AtomicBool::new(false);
 
-/// The recorder's key was pressed (`larp_hle`'s input, F8): start or
+/// The recorder's key was pressed (`larp_hle`'s input, F3): start or
 /// stop continuous recording.
 pub fn key() {
     TOGGLE_ASKED.store(true, Relaxed);
@@ -1181,7 +1181,7 @@ pub(crate) fn presented(frame: u64) {
     }
     if TOGGLE_ASKED.swap(false, Relaxed) {
         if TOGGLE.load(Relaxed) {
-            toggle_off(frame, "F8");
+            toggle_off(frame, "F3");
         } else {
             toggle_on(c, frame);
         }

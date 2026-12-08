@@ -429,24 +429,42 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows the next size or hides the panel.
-/// The title is not given the key.
+/// The performance panel's keys, F8 (and F9, its former key):
+/// `larp_gpu::overlay::perf` shows the next size or hides the panel on each
+/// press of either. The title is not given the keys.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F8: u8 = 0x77;
     const F9: u8 = 0x78;
-    // (The panel also reads the key itself now and then, for when the title does not poll.)
-    larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    // (The panel also reads the keys itself now and then, for when the title does not poll.)
+    larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F8 || k.virtual_key == F9));
+    keys.retain(|k| k.virtual_key != F8 && k.virtual_key != F9);
     keys
 }
 
-/// Diagnostics: F7 captures the next frame with its targets
-/// (`larp_gpu::capture::key`); F8, while the pass recorder is on
+/// Frame generation's key, F7: each press turns it off, or back to the
+/// number of generated frames it last ran at (one, the 2x rate, before it has
+/// ever run). The change goes through the settings row
+/// ([`crate::settings::frame_generation_key`]), so the F10 menu's row and its
+/// status line follow the key instead of holding the saved choice. The title
+/// is not given the key.
+fn generation_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F7: u8 = 0x76;
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F7);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        crate::settings::frame_generation_key();
+    }
+    keys.retain(|k| k.virtual_key != F7);
+    keys
+}
+
+/// Diagnostics: F4 captures the next frame with its targets
+/// (`larp_gpu::capture::key`); F3, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
 /// title is not given a key taken here.
 #[cfg(feature = "diagnostics")]
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    const KEYS: [u8; 2] = [0x76, 0x77];
+    const KEYS: [u8; 2] = [0x73, 0x72];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
     let taken = [true, larp_gpu::passrec::on()];
     for (i, key) in KEYS.into_iter().enumerate() {
@@ -471,12 +489,13 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
+    // Virtual keys: F10, F11 (first person), the arrows, Enter, Escape, Tab,
+    // Page Up, Page Down, Q and E (the tabs of the new look), Space and F
+    // (back to the default: the row, the tab). F7 and F8 belong to frame
+    // generation and the performance panel (`generation_key`, `perf_key`).
     const KEYS: [(u8, u32); 15] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
+        (0x7A, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -949,6 +968,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = generation_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1988,5 +2008,107 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    fn key(virtual_key: u8) -> KeyState {
+        KeyState { scan_code: 0, code_point: 0, virtual_key, dead_key: false }
+    }
+
+    /// The panel's size: F8 and F9 step it (off, small, medium, off), which
+    /// is what [`larp_gpu::overlay::perf::showing`] reads as "shown".
+    fn size() -> larp_gpu::overlay::perf::Size {
+        larp_gpu::overlay::perf::size()
+    }
+
+    /// The count asked of the frame generator: generated frames to each of
+    /// the title's, so 1 is the 2x rate, not 2.
+    fn asked() -> u32 {
+        larp_gpu::dlssfg::asked_frames()
+    }
+
+    /// One test on purpose: the handlers keep process-wide press state and
+    /// the frame-generation request is global, so parallel tests would race
+    /// (`crate::settings::one_at_a_time`, which the settings' F7 routing test
+    /// takes too).
+    ///
+    /// F7's counts are not stepped here: no generator can be prepared in a
+    /// test process, so this run offers none and the key stays off
+    /// (`crate::settings::cycle_tests` steps the cycle through what a
+    /// generator offers, `crate::settings::routing_tests` takes it through
+    /// the row).
+    #[test]
+    fn f7_is_taken_and_f8_and_f9_step_the_panel() {
+        use larp_gpu::overlay::perf::Size;
+        let _one = crate::settings::one_at_a_time();
+        // The panel: F8 and F9 each step it a size, on the press and not the
+        // hold; shown is every size but off.
+        let before = size();
+        assert_eq!(
+            larp_gpu::overlay::perf::showing(),
+            before != Size::Off,
+            "shown is a size and not off"
+        );
+        assert!(perf_key(vec![key(0x77)]).is_empty());
+        assert_ne!(size(), before, "F8 steps the panel");
+        assert!(perf_key(vec![]).is_empty());
+        let after_f8 = size();
+        assert_eq!(size(), after_f8, "a release is no press");
+        assert!(perf_key(vec![key(0x78)]).is_empty());
+        assert_ne!(size(), after_f8, "F9 steps it too");
+        assert!(perf_key(vec![]).is_empty());
+        assert_eq!(size(), Size::of(before as u32 + 2), "two presses, two sizes");
+        assert_eq!(
+            larp_gpu::overlay::perf::showing(),
+            size() != Size::Off,
+            "shown is a size and not off"
+        );
+
+        // Frame generation: F7 is taken, not passed to the title. With no
+        // generator there is no count to step to, so a count the menu set is
+        // taken back to off rather than cycled.
+        larp_gpu::dlssfg::ask(0);
+        let left = generation_key(vec![key(0x41), key(0x76)]);
+        assert_eq!(left.len(), 1, "a key that is not ours is kept");
+        assert_eq!(asked(), 0, "nothing is offered: the press asks for off");
+        // The key still held is no second press.
+        assert!(generation_key(vec![key(0x76)]).is_empty());
+        assert_eq!(asked(), 0, "a key still held does not press again");
+        assert!(generation_key(vec![]).is_empty());
+        assert!(generation_key(vec![key(0x76)]).is_empty());
+        assert_eq!(asked(), 0);
+        assert!(generation_key(vec![]).is_empty());
+
+        // A count the menu set is what a press corrects: the key asks for the
+        // only count this run has.
+        larp_gpu::dlssfg::ask(3);
+        assert!(generation_key(vec![key(0x76)]).is_empty());
+        assert_eq!(asked(), 0, "the key asked for off, the count the run offers");
+        assert!(generation_key(vec![]).is_empty());
+        assert!(generation_key(vec![key(0x76)]).is_empty());
+        assert_eq!(asked(), 0);
+        assert!(generation_key(vec![]).is_empty());
+
+        // F7 pressed while F8 is held: each key is its own, the panel's press
+        // does not eat F7, and neither steps twice for one hold.
+        larp_gpu::dlssfg::ask(3);
+        let held = size();
+        assert!(perf_key(vec![key(0x77)]).is_empty());
+        assert_ne!(size(), held, "F8 steps the panel");
+        let stepped = size();
+        assert!(generation_key(vec![key(0x76)]).is_empty());
+        assert_eq!(asked(), 0, "F7 is taken and pressed while F8 is held");
+        let left = perf_key(vec![key(0x77), key(0x76)]);
+        assert_eq!(left.len(), 1, "the panel takes F8 and leaves F7");
+        assert_eq!(left[0].virtual_key, 0x76);
+        assert_eq!(size(), stepped, "F8 still held: no second panel step");
+        assert!(generation_key(left).is_empty());
+        assert_eq!(asked(), 0, "F7 still held: no second press");
+        let _ = generation_key(vec![]);
+        let _ = perf_key(vec![]);
     }
 }

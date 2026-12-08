@@ -330,6 +330,12 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// The count asked for, before it is clamped to what the generator offers.
+/// The F7 toggle remembers a request made before the generator was ready.
+pub fn asked_frames() -> u32 {
+    asked()
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();

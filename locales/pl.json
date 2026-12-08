@@ -271,7 +271,7 @@
         "setting.directional_shadow_quality.label": "Cienie słońca",
         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
         "setting.exposure.label": "Ekspozycja (EV)",
-        "setting.first_person.about": "Widok oczami postaci, pieszo i w pojeździe (gra go zawiera, ale żadne jej sterowanie go nie włącza). F7 również go przełącza. Tylko wersja gry 1.0.2.1.",
+        "setting.first_person.about": "Widok oczami postaci, pieszo i w pojeździe (gra go zawiera, ale żadne jej sterowanie go nie włącza). F11 również go przełącza. Tylko wersja gry 1.0.2.1.",
         "setting.first_person.label": "Widok z pierwszej osoby",
         "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do pięciu na każdą (2x do 6x; FSR i DittoSR generują jedną). Wymaga skalowania DLSS, FSR lub DittoSR.",
         "setting.frame_generation.label": "Generowanie klatek",

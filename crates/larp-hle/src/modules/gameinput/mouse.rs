@@ -2786,8 +2786,9 @@ pub fn handle_window_message(
         }
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
-            // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // F6 toggles cursor capture, F12 cycles vehicle camera auto-center when hooked,
+            // and '[' / ']' adjust look sensitivity live. F7 and F8 are frame
+            // generation and the performance panel (`gameinput`).
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
@@ -2813,7 +2814,7 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
-                } else if wparam == 0x77 /* VK_F8 */
+                } else if wparam == 0x7B /* VK_F12 */
                     && crate::vehicle::auto_center_hook_active()
                 {
                     let next = crate::vehicle::cycle_auto_center();
