@@ -110,6 +110,10 @@ mod wave32_tests;
 /// The form a pixel program's killed lanes take past a kill (`LARP_NO_LIVE_QUADS`).
 #[cfg(test)]
 mod no_live_quads_tests;
+/// Whether a scalar descriptor joined after a per-lane skip is widened or kept per lane
+/// (`LARP_AMD_SPLIT_JOINS`).
+#[cfg(test)]
+mod split_joins_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -538,6 +542,85 @@ pub fn no_live_quads_programs() -> Option<String> {
         NoLiveQuads::ByHost | NoLiveQuads::None => None,
         NoLiveQuads::All => Some("all".to_owned()),
         NoLiveQuads::Named(named) => Some(names(named.as_slice())),
+    }
+}
+
+/// What `LARP_AMD_SPLIT_JOINS` says of a scalar descriptor joined after a per-lane skip
+/// ([`lower::Lower::split_join`]): whether the join's handle is each lane's own
+/// (`NonUniformResourceIndex`) instead of the skip being taken wave-wide.
+///
+/// On an AMD card under Windows the widened form crashes `amdxc64` while it makes the pipeline
+/// (an access violation, RX 9070 XT, larp-amd issue 348; `9c7e942`), where the per-lane form
+/// compiles. That is the compiler's defect, not a rule about uniform indices: the widened
+/// handle is the wave's by construction, and under Wine/Proton the DXIL goes to
+/// `vkd3d-proton`'s own compiler and never to `amdxc64`, so the widened form stays there — it
+/// is the console's own form, one scalar descriptor for the wave.
+///
+/// Not to be read as `4f38159` reverted: every other widening stays — the retry's blocks, the
+/// per-host-wave forms — and only this join's descriptor is kept per lane. Issue 348's shape
+/// is the widened form of *this* join crashing the compiler while the pipeline is made; issue
+/// 461's is the other extreme, the widening removed altogether (a third tester reverting
+/// `4f38159` alone), which removed the device on entering the world. Neither is reachable
+/// under Wine/Proton: this switch never removes the widening, and nothing loads `amdxc64`.
+///
+/// `larp translate` makes no host device and never sets the Windows AMD bit
+/// ([`set_host_windows_amd`]), so a CLI run answers as a Wine run does — the widened form —
+/// unless `LARP_AMD_SPLIT_JOINS` says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AmdSplitJoins {
+    /// Unset: the per-lane form on a Windows AMD host ([`lower::host_windows_amd`]), the
+    /// widened form on every other host.
+    ByHost,
+    /// `0`, `off`, `none`: the widened form on any host.
+    None,
+    /// `1`, `on`, `all`: the per-lane form on any host, so a Wine/Proton run can take it.
+    All,
+}
+
+impl AmdSplitJoins {
+    /// Whether a joined descriptor is per-lane on this host: `windows_amd` is
+    /// [`lower::host_windows_amd`]'s answer.
+    fn takes(self, windows_amd: bool) -> bool {
+        match self {
+            AmdSplitJoins::ByHost => windows_amd,
+            AmdSplitJoins::None => false,
+            AmdSplitJoins::All => true,
+        }
+    }
+}
+
+/// `LARP_AMD_SPLIT_JOINS`: `0`/`off`/`none` for the widened form on any host, `1`/`on`/`all`
+/// for the per-lane form on any host; unset, or a value that is neither, is
+/// [`AmdSplitJoins::ByHost`].
+fn parse_amd_split_joins(value: Option<&str>) -> AmdSplitJoins {
+    let v = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    match v.as_str() {
+        "0" | "off" | "none" => AmdSplitJoins::None,
+        "1" | "on" | "all" => AmdSplitJoins::All,
+        _ => AmdSplitJoins::ByHost,
+    }
+}
+
+fn amd_split_joins() -> AmdSplitJoins {
+    static ASKED: std::sync::OnceLock<AmdSplitJoins> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_amd_split_joins(std::env::var("LARP_AMD_SPLIT_JOINS").ok().as_deref()))
+}
+
+/// Whether a scalar descriptor joined after a per-lane skip keeps each lane's own handle on
+/// this host ([`AmdSplitJoins`], [`lower::Lower::split_join`]): the switch's answer, else the
+/// Windows AMD host bit. Part of the shader cache's identity (`larp-gpu` `shader_cache`): the
+/// two forms are different code.
+pub fn split_joins_per_lane() -> bool {
+    amd_split_joins().takes(lower::host_windows_amd())
+}
+
+/// For the start line: what makes [`split_joins_per_lane`] true here, or nothing when the
+/// widened form is taken.
+pub fn split_joins_per_lane_note() -> Option<&'static str> {
+    match amd_split_joins() {
+        AmdSplitJoins::ByHost if lower::host_windows_amd() => Some("a Windows AMD host"),
+        AmdSplitJoins::All => Some("asked for by the switch"),
+        AmdSplitJoins::ByHost | AmdSplitJoins::None => None,
     }
 }
 
