@@ -544,9 +544,26 @@ pub fn no_live_quads_programs() -> Option<String> {
 /// Whether the program in `c` is translated with its killed lanes leaving at the kill: the
 /// switch takes it ([`NoLiveQuads`]) and it has a kill whose killed lanes would go on with
 /// their quad ([`structure::live_quad_sources`]).
-fn takes_the_leaving_form(c: &Container, p: &ir::Program) -> bool {
-    let live_quad_kills = !structure::live_quad_sources(p).is_empty();
-    no_live_quads().takes(host_windows_amd(), by_hash::hash(c), live_quad_kills)
+///
+/// [`translate`] asks this itself. A caller that emits a program itself — `apps/larp`'s
+/// `translate`, which lists programs — must ask it too and wrap its emission in
+/// [`structure::without_live_quads`], as `translate_built` does: the form is the
+/// structurisation's, not the lowering's, so nothing below this can take it.
+pub fn takes_the_leaving_form(c: &Container, native: &NativeProgram, p: &ir::Program) -> bool {
+    if native.stage != HwStage::Ps {
+        // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return false;
+    }
+    let asked = no_live_quads();
+    let windows_amd = host_windows_amd();
+    let hash = by_hash::hash(c);
+    // (the switch's answer for any program first: on the inert path — unset, off a Windows AMD
+    // host — nothing can be taken, and a pixel program's translation pays no walk of its
+    // instructions for it)
+    if !asked.takes(windows_amd, hash, true) {
+        return false;
+    }
+    asked.takes(windows_amd, hash, !structure::live_quad_sources(p).is_empty())
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -555,11 +572,13 @@ fn takes_the_leaving_form(c: &Container, p: &ir::Program) -> bool {
 /// `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
+    LEFT_AT_KILL.with(|t| t.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if takes_the_leaving_form(c, p) {
+    if takes_the_leaving_form(c, native, p) {
+        LEFT_AT_KILL.with(|t| t.set(Some(by_hash::hash(c))));
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -575,12 +594,24 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    /// The program the last [`translate_built`] on this thread left its killed lanes leaving at
+    /// the kill for because the switch took it, its hash ([`left_at_the_kill`]).
+    static LEFT_AT_KILL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
 /// with the error of the attempt that had them go on; taken once.
 pub fn live_quads_fell_back() -> Option<ShaderError> {
     FELL_BACK.take()
+}
+
+/// The hash of the program the last translation on this thread left its killed lanes at the
+/// kill for because `LARP_NO_LIVE_QUADS` took it ([`takes_the_leaving_form`]); taken once. A
+/// program that fell back to the same form is not one ([`live_quads_fell_back`]): the switch
+/// did not choose it. `larp-gpu` says this at INFO, the one line a run has that the switch did
+/// anything at all.
+pub fn left_at_the_kill() -> Option<u64> {
+    LEFT_AT_KILL.take()
 }
 
 /// The kills of the last emission on this thread ([`emit`]) whose branch a lane takes by its

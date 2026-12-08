@@ -23,7 +23,7 @@
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`STRIPPED_GONE`], [`LEAVES_AT_KILLS`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`lowering`], [`stripped_gone`], [`leaves_at_kills`]: the lists' analyses are general, the
+//!   [`lowering`], [`stripped_gone`], [`leaves_at_kills_of`]: the lists' analyses are general, the
 //!   lists say for which programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
@@ -432,11 +432,6 @@ fn stripped_gone_of(h: u64) -> bool {
 /// each entry: with the entries and [`super::NoLiveQuads`].
 pub(super) const LEAVES_AT_KILLS: &[u64] = include!("by_hash/leaves_at_kills.rs");
 
-/// Whether the program in `c` is one of [`LEAVES_AT_KILLS`].
-pub(super) fn leaves_at_kills(c: &Container) -> bool {
-    leaves_at_kills_of(hash(c))
-}
-
 /// Whether `hash` is one of [`LEAVES_AT_KILLS`].
 pub(super) fn leaves_at_kills_of(h: u64) -> bool {
     LEAVES_AT_KILLS.contains(&h)
@@ -551,7 +546,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
-    if leaves_at_kills(&c) {
+    // The list's membership only: whether the form is taken is the host's answer too
+    // (`super::NoLiveQuads`: a Windows AMD host, or the switch asking). A Windows AMD run and
+    // a Wine run must therefore not share a shader-cache directory — the one takes these
+    // programs in the other form, and this key holds no bit of the host's answer.
+    if leaves_at_kills_of(h) {
         f.u64(8);
         any = true;
     }

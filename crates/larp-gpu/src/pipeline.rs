@@ -230,6 +230,16 @@ impl Shader {
                          with their quad"
                     );
                 }
+                if let Some(program) = larp_shader::emit::left_at_the_kill() {
+                    // (INFO, and the only line a run has that `LARP_NO_LIVE_QUADS` did
+                    // anything: a program the switch took, named. Silent when the switch takes
+                    // nothing — every run here unless the switch asks.)
+                    tracing::info!(
+                        hash = %self.hash,
+                        program = format_args!("{program:016x}"),
+                        "shader translation: killed lanes leave at the kill in this pixel program (LARP_NO_LIVE_QUADS)"
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
                     let kills = larp_shader::emit::live_quad_kills(&self.container);

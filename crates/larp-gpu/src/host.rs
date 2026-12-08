@@ -3157,7 +3157,9 @@ fn create() -> windows::core::Result<Host> {
         // The translator's other form for a pixel program's killed lanes past a kill
         // (`LARP_NO_LIVE_QUADS`): the reports behind it are AMD's Windows driver's, and under
         // Wine/Proton the form gave RDNA 4 cards rainbow glass and glow (larpcity 1087), so
-        // unset it is taken nowhere else.
+        // unset it is taken nowhere else. `adapter` is None only where the enumeration by the
+        // device's LUID failed: a native Windows AMD card whose adapter cannot be named then
+        // leaves the bit clear, and the only symptom is the missing start line below.
         let windows_amd = !on_wine()
             && adapter
                 .as_ref()

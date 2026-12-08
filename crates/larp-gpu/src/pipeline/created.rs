@@ -1473,6 +1473,90 @@ mod tests {
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
     }
+
+    /// A1, the switch's half: a pixel program whose hash `LARP_NO_LIVE_QUADS` names is
+    /// translated with its killed lanes leaving at the kill (`emit::takes_the_leaving_form`,
+    /// `structure::without_live_quads`), where the same container with the switch inert is the
+    /// control: it lowers its kills by quad (`live_quads_lowered`). The five the list names are
+    /// the title's, and a populated cache holds the ones this run drew.
+    ///
+    /// The host's bit is set here as `larp-gpu`'s host sets it on a Windows AMD card
+    /// (`emit::set_host_windows_amd`); under Wine the layer leaves it clear, which the control
+    /// reproduces. The switch is parsed once per process, so the environment must not carry one.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn a_program_the_switch_names_leaves_at_the_kill() {
+        use larp_shader::emit::{
+            left_at_the_kill, live_quad_kills, live_quads_fell_back, live_quads_lowered,
+            set_host_windows_amd, translate,
+        };
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        assert!(
+            std::env::var_os("LARP_NO_LIVE_QUADS").is_none(),
+            "unset LARP_NO_LIVE_QUADS: this test asks through set_host_windows_amd, and the switch is read once"
+        );
+        // The five the `by_hash/leaves_at_kills.rs` list names (larp-amd 1b44bb3, a36fdaf).
+        const NAMED: [&str; 5] = [
+            "35dff73759428365",
+            "43fc2af1f70920f1",
+            "59b1ba494f18c894",
+            "b37565055f2f7d3b",
+            "c10e7d95d8266d2a",
+        ];
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+        let (mut candidates, mut checked) = (0, 0);
+        for (short, (_, container, _)) in &stored.0 {
+            let name = format!("{short:016x}");
+            if !NAMED.contains(&name.as_str()) || live_quad_kills(container) == 0 {
+                continue;
+            }
+            candidates += 1;
+            // The control: as under Wine, the switch takes nothing.
+            set_host_windows_amd(false);
+            let Ok(live) = translate(container) else { continue };
+            let [by_quad, on] = live_quads_lowered();
+            let fell_back = live_quads_fell_back();
+            if by_quad + on == 0 {
+                // (it left at the kill by itself: the live form did not translate, so the
+                // switch has nothing to change for it)
+                println!("{name}: does not translate with its quad going on ({fell_back:?})");
+                continue;
+            }
+            // And with the bit a Windows AMD host sets: the list takes it.
+            set_host_windows_amd(true);
+            let left = translate(container).unwrap_or_else(|e| {
+                panic!("{name}: does not translate with its killed lanes leaving at the kill: {e}")
+            });
+            assert_eq!(
+                live_quads_fell_back(),
+                None,
+                "{name}: it fell back, so the switch took no program"
+            );
+            assert_eq!(live_quads_lowered(), [0, 0], "{name}: a kill still asks its quad");
+            assert_eq!(
+                left_at_the_kill(),
+                Some(*short),
+                "{name}: the translator recorded no program"
+            );
+            assert_ne!(left.dxil, live.dxil, "{name}: the two forms made the same DXIL");
+            println!(
+                "{name}: {by_quad} kills ask their quad, {} -> {} bytes",
+                live.dxil.len(),
+                left.dxil.len()
+            );
+            set_host_windows_amd(false);
+            checked += 1;
+        }
+        assert!(
+            candidates > 0,
+            "the cache holds none of the five programs the list names (LARP_LIST_BENCH_DIR)"
+        );
+        assert!(
+            checked > 0,
+            "none of the five translates with its quad going on: nothing observed"
+        );
+    }
 }
 
 #[cfg(test)]
