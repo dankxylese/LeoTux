@@ -8,14 +8,17 @@ Run from the repository root:
 The fixtures are synthetic: every value is invented in the shape of the two
 lines the layer writes (the `times between presents` line and the frame line
 that follows it). No value is copied from a game log, and nothing outside a
-temporary directory is written.
+temporary directory is written. `TIP_LOG` is the same thing for larpcity
+645cc19's line shapes (see below).
 
 Two populations, and the names say which is which:
 
-- a **sample** is one printed frame line. The layer resets its frame counters
-  about once a second (`host.rs:12806-12814`) and prints about every five
-  seconds (`host.rs:12972`), so a printed line is a ~1 s mean, not a five
-  second one.
+- a **sample** is one printed frame line. How much one line covers is the
+  layer's age: on v1.1.8 the counters reset about once a second
+  (`host.rs:12806-12814`) and the line reports that second, a ~1 s mean;
+  larpcity `3990964` makes it a mean of every second since the last print — a
+  ~5 s aggregate at the ~5 s print (`host.rs:12972`). `--frame-line-mean-seconds`
+  says which, and the record carries the answer.
 - an **interval** is the ~5 s between prints. Its frame count and longest
   frame come from the companion `times between presents over N frames` line;
   `interval_ms = interval_seconds * 1000 / presents`.
@@ -23,6 +26,17 @@ Two populations, and the names say which is which:
 One fixture interval deliberately has a companion count that contradicts its
 printed ms (150 frames at 30.1 ms is 4.5 s, not the 5.0 s interval), because
 that is what the real log does.
+
+**The tip's shapes** (larpcity 645cc19, `crates/larp-gpu/src/host.rs`): the
+frame line is an aggregate and `f9d5a35` appends the card's busy share after
+the counted fields (`TIP_BUSY`, or the no-clock wording `TIP_BUSY_UNKNOWN`);
+`d5b8b74` logs the card-memory line at INFO after each frame line; `4e27c79`
+logs the copy queue per frame at INFO once a second when `LARP_CARD_TIMES` is
+set, which is between the frame lines; and the run opens with the build banner
+at INFO in the same target. None of those is corruption and none is a sample.
+`TIP_LOG` holds all of them, so a tip log parses end to end — measured against
+the orchestrator's own `645cc19` log, where the banner was the one line left
+counted as malformed.
 """
 
 import contextlib
@@ -67,6 +81,7 @@ def window(
     back_ms=0.0,
     back_mb=0.0,
     ansi=False,
+    suffix="",
 ):
     """The two lines one print interval writes (values are invented)."""
     intervals = (
@@ -79,7 +94,7 @@ def window(
         f"{fps} fps, {ms} ms/frame "
         f"({preparing} ms preparing: copies {copy_ms} ms {copy_mb} MB; "
         f"{gpu_ms} ms on the GPU; {back_ms} ms copying back {back_mb} MB), "
-        f"{draws} draws/frame" + TAIL
+        f"{draws} draws/frame" + TAIL + suffix
     )
     if ansi:
         head = (f"\x1b[2m{stamp}\x1b[0m \x1b[32m INFO\x1b[0m "
@@ -89,9 +104,9 @@ def window(
             f"{stamp}  INFO {HOST}: {reported}"]
 
 
-def menu(stamp, draws=19, ansi=False):
+def menu(stamp, draws=19, ansi=False, suffix=""):
     return window(stamp, 57.8, 17.3, draws, longest=31.0, presents=85,
-                  ansi=ansi)
+                  ansi=ansi, suffix=suffix)
 
 
 def frame_only(stamp, fps, ms, draws, preparing=5.0, copy_ms=0.1, copy_mb=0.2,
@@ -158,6 +173,64 @@ FIRST_UNPAIRED = (
     + window(t(20), 40.0, 25.0, 4000, longest=20.0, presents=250)
     + menu(t(25)) + menu(t(30)) + menu(t(35)) + menu(t(40))
     + window(t(45), 5.0, 200.0, 3800, longest=1500.0, presents=25)
+)
+
+
+# --- the tip's line shapes (larpcity 645cc19) ------------------------------
+# The frame line is f9d5a35's: its busy share after the counted fields. Both
+# wordings the layer writes, invented values.
+TIP_BUSY = "; the card about 97% busy"
+TIP_BUSY_UNKNOWN = "; the card's busy share unknown (no card clock)"
+
+
+def copy_queue(stamp):
+    """4e27c79: the copy queue per frame, at INFO once a second on LARP_CARD_TIMES."""
+    return (
+        f"{stamp}  INFO {HOST}: the copy queue per frame: copies sent (MB) of "
+        "the fed graphics heap 12.5 (0.06), of buffer objects 0.4 (0.01), of "
+        "taken buffers 0.0 (0.00), of pieces 3.1 (0.02); 2.0 lists, 2.0 fence "
+        "signals; host submissions put behind it 0.0, of them 0.0 it had not "
+        "reached"
+    )
+
+
+def build_banner(stamp):
+    """The tip's once-a-run banner: an INFO line in the same target, a build name, not a report."""
+    return (f'{stamp}  INFO {HOST}: LarpCity (github.com/larpcity/larp): larp '
+            'build dev build="dev"')
+
+
+def card_memory(stamp):
+    """d5b8b74: the card-memory line after a frame line, indented as its continuation."""
+    return (
+        f"{stamp}  INFO {HOST}:   card memory, the system's count: the card's "
+        "own in use 12043 MB of a budget of 16368 MB, the PC's shared with the "
+        "card in use 812 MB of 8177 MB"
+    )
+
+
+def tip_interval(stamp, fps, ms, draws, longest, presents=100,
+                 suffix=TIP_BUSY, seconds=5):
+    """One print interval at the tip: a copy line a second, the pair, the card memory."""
+    return (
+        [copy_queue(stamp) for _ in range(seconds)]
+        + window(stamp, fps, ms, draws, longest, presents=presents,
+                 suffix=suffix)
+        + [card_memory(stamp)]
+    )
+
+
+# A tip log: the same five in-world intervals as WORLD_LOG, with the tip's
+# extra lines between the frame lines, and the no-clock wording on the last.
+TIP_LOG = (
+    [build_banner(t(0))]
+    + tip_interval(t(0), 57.8, 17.3, 19, longest=31.0, presents=85)
+    + tip_interval(t(5), 33.0, 30.3, 3000, longest=45.0, presents=150)
+    + tip_interval(t(10), 20.1, 49.7, 3200, longest=250.0, presents=100)
+    + tip_interval(t(15), 10.0, 100.0, 3400, longest=900.0, presents=50)
+    + tip_interval(t(20), 40.0, 25.0, 4000, longest=20.0, presents=250)
+    + tip_interval(t(45), 5.0, 200.0, 3800, longest=1500.0, presents=25,
+                   suffix=TIP_BUSY_UNKNOWN)
 )
 
 
@@ -423,6 +496,52 @@ class ParseRobustness(Harness):
         log = self.write("run.log", WORLD_LOG[2:4] + lifecycle)
         self.assertEqual(self.parse(log)["source"]["malformed_lines"], 0)
 
+    def test_parse_names_every_excused_line(self):
+        """The excuse list is a decision with a name, not a pattern that happens to match."""
+        self.assertEqual(larp_run.excused_by(build_banner(t(4))), "build")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO {HOST}: host device: mesh shaders supported=true"),
+            "lifecycle")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO {HOST}: swap chain: presenting to a window"),
+            "lifecycle")
+        self.assertEqual(larp_run.excused_by(card_memory(t(4))), "card memory")
+        self.assertEqual(larp_run.excused_by(copy_queue(t(4))), "copy queue")
+        # A frame line is not an excuse, and neither is a frame line cut short.
+        self.assertIsNone(larp_run.excused_by(window(
+            t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)[1]))
+        self.assertIsNone(larp_run.excused_by(
+            f"{t(3)}  INFO {HOST}: 33.2 fps, 30.1 ms/fram"))
+
+    def test_parse_excuses_the_copy_queue_line(self):
+        log = self.write("run.log", window(
+            t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)
+            + [copy_queue(t(5))])
+        summary = self.parse(log)
+        self.assertEqual(summary["source"]["malformed_lines"], 0)
+        self.assertEqual(summary["scope"]["samples"], 1)
+
+    def test_parse_excuses_the_card_memory_line(self):
+        log = self.write("run.log", window(
+            t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)
+            + [card_memory(t(5))])
+        summary = self.parse(log)
+        self.assertEqual(summary["source"]["malformed_lines"], 0)
+        self.assertEqual(summary["scope"]["samples"], 1)
+
+    def test_parse_counts_mangled_tip_frame_line(self):
+        """The busy suffix does not rescue a frame line mangled in its counted fields."""
+        mangled = (
+            f"{t(50)}  INFO {HOST}: 33.0 fps, 30.3 ms/frame (5.0 ms preparing: "
+            "copies 0.1 ms 0.2 MB; 1.0 ms on the GPU; 0.0 ms copying back 0.0 "
+            "MB, 3000 draws/frame" + TIP_BUSY   # the closing parenthesis is gone
+        )
+        self.assertIsNone(larp_run.FRAME_RE.match(mangled))
+        log = self.write("tip.log", TIP_LOG + [mangled])
+        self.assertEqual(self.parse(log)["source"]["malformed_lines"], 1)
+
     def test_parse_ignores_other_targets_ms_per_frame(self):
         other = (
             f"{t(5)}  INFO larp_gpu::copystat: copied from 0x1000+0x40 "
@@ -430,6 +549,56 @@ class ParseRobustness(Harness):
         )
         log = self.write("run.log", WORLD_LOG[2:4] + [other])
         self.assertEqual(self.parse(log)["source"]["malformed_lines"], 0)
+
+
+class ParseEras(Harness):
+    """What one printed line covers: v1.1.8's second, or the tip's ~5 s aggregate."""
+
+    def test_parse_v118_log_is_unchanged(self):
+        """The default is v1.1.8's one-second line, and its numbers do not move."""
+        log = self.write("run.log", WORLD_LOG)
+        summary = self.parse(log)
+        self.assertEqual(summary["scope"]["frame_line_mean_seconds"], 1.0)
+        self.assertEqual(summary["scope"]["sample_seconds"]["nominal"], 1.0)
+        self.assertIn("~1 s", summary["basis"]["sample"])
+        self.assertEqual(summary["scope"]["samples"], 5)
+        self.assertEqual(summary["frames_counted"], 575)
+        self.assertAlmostEqual(summary["sample_ms"]["mean"], 81.02, places=3)
+        self.assertEqual(summary["source"]["malformed_lines"], 0)
+
+    def test_parse_tip_log_end_to_end(self):
+        """A tip log parses whole: aggregate line, busy suffix, every extra INFO line."""
+        log = self.write("tip.log", TIP_LOG)
+        summary = self.parse(log, "--frame-line-mean-seconds", "5")
+        self.assertEqual(summary["source"]["malformed_lines"], 0)
+        self.assertEqual(summary["scope"]["samples"], 5)
+        self.assertEqual(summary["scope"]["intervals"], 5)
+        self.assertEqual(summary["source"]["frame_lines"], 6)
+        self.assertEqual(summary["scope"]["filtered_out"], 1)
+        self.assertEqual(summary["frames_counted"], 575)
+        self.assertAlmostEqual(summary["worst_frame_ms"], 1500.0, places=3)
+        self.assertEqual(summary["first_timestamp"], t(5))
+        self.assertEqual(summary["last_timestamp"], t(45))
+
+    def test_parse_tip_log_states_its_population(self):
+        log = self.write("tip.log", TIP_LOG)
+        summary = self.parse(log, "--frame-line-mean-seconds", "5")
+        self.assertEqual(summary["scope"]["frame_line_mean_seconds"], 5.0)
+        self.assertEqual(summary["scope"]["sample_seconds"]["nominal"], 5.0)
+        self.assertAlmostEqual(summary["scope"]["sample_seconds"]["estimated"],
+                               25.0, places=3)
+        sample = summary["basis"]["sample"]
+        self.assertIn("~5 s", sample)
+        self.assertIn("every second since the last print", sample)
+        self.assertNotIn("~1 s", summary["basis"]["sample_ms"])
+
+    def test_parse_refuses_a_non_positive_frame_line_mean(self):
+        log = self.write("run.log", WORLD_LOG)
+        code, out, err = self.cli("parse", log, "--frame-line-mean-seconds", "0")
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("frame-line-mean-seconds", err)
+        self.assertNotIn("Traceback", err)
 
 
 class Record(Harness):
@@ -549,6 +718,38 @@ class Record(Harness):
         self.assertEqual(record["last_timestamp"], t(45))
         self.assertEqual(record["gate"],
                          {"required_samples": 32, "samples": 5, "met": False})
+
+    def test_record_carries_the_frame_line_mean_seconds(self):
+        """A later reader of the record knows what one printed line covered."""
+        store = os.path.join(self.tmp, "performance.jsonl")
+        summary = self.summary_file(self.write("tip.log", TIP_LOG),
+                                    parse_args=("--frame-line-mean-seconds", "5"))
+        code, _, err = self.record(summary, store)
+        self.assertEqual(code, 0, err)
+        record = self.store_record(store)
+        self.assertEqual(record["frame_line_mean_seconds"], 5.0)
+        self.assertEqual(record["sample_seconds"]["nominal"], 5.0)
+        self.assertIn("~5 s", record["basis"]["sample"])
+
+    def test_record_of_a_v118_summary_carries_one_second(self):
+        store = os.path.join(self.tmp, "performance.jsonl")
+        self.assertEqual(self.record(self.summary_file(), store)[0], 0)
+        record = self.store_record(store)
+        self.assertEqual(record["frame_line_mean_seconds"], 1.0)
+        self.assertEqual(record["sample_seconds"]["nominal"], 1.0)
+
+    def test_record_reads_a_summary_from_before_the_field(self):
+        """A schema-3 summary written without the population was a v1.1.8 log; it is read."""
+        path = self.summary_file()
+        with open(path, encoding="utf-8") as handle:
+            summary = json.load(handle)
+        summary["scope"].pop("frame_line_mean_seconds", None)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle)
+        store = os.path.join(self.tmp, "performance.jsonl")
+        code, _, err = self.record(path, store)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.store_record(store)["frame_line_mean_seconds"], 1.0)
 
     def test_record_hashes_binary_file(self):
         store = os.path.join(self.tmp, "performance.jsonl")
@@ -742,6 +943,17 @@ class Conditions(Harness):
         self.assertIn("~160 s", text)
         self.assertIn("~1 s", text)
         self.assertNotIn("five-second window", text)
+
+    def test_conditions_states_a_tip_frame_lines_population(self):
+        out = os.path.join(self.tmp, "conditions.md")
+        code, _, err = self.conditions(out, "--frame-line-mean-seconds", "5")
+        self.assertEqual(code, 0, err)
+        section = self.read(out).split("## Measurement")[1].split(
+            "## Acceptance gates")[0]
+        self.assertIn("~5 s", section)
+        self.assertIn("every second since the last print", section)
+        self.assertIn("--frame-line-mean-seconds 5", section)
+        self.assertNotIn("~1 s", section)
 
     def test_conditions_gate_flag_adds_to_defaults(self):
         out = os.path.join(self.tmp, "conditions.md")
