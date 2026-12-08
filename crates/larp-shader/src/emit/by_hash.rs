@@ -21,10 +21,10 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`STRIPPED_GONE`], [`LEAVES_AT_KILLS`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
-//!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
+//!   [`lowering`], [`stripped_gone`], [`leaves_at_kills`]: the lists' analyses are general, the
+//!   lists say for which programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
 //! Containers that differ only around the code share either of the first two keys, so such a
@@ -425,6 +425,23 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// Pixel programs device-removal reports name, translated with their killed lanes leaving at
+/// the kill ([`super::structure::without_live_quads`]) instead of going on with their quad:
+/// the programs [`super::NoLiveQuads`] takes, and the only ones it takes unless
+/// `LARP_NO_LIVE_QUADS` asks for more. What the two forms do at a kill, and the reports behind
+/// each entry: with the entries and [`super::NoLiveQuads`].
+pub(super) const LEAVES_AT_KILLS: &[u64] = include!("by_hash/leaves_at_kills.rs");
+
+/// Whether the program in `c` is one of [`LEAVES_AT_KILLS`].
+pub(super) fn leaves_at_kills(c: &Container) -> bool {
+    leaves_at_kills_of(hash(c))
+}
+
+/// Whether `hash` is one of [`LEAVES_AT_KILLS`].
+pub(super) fn leaves_at_kills_of(h: u64) -> bool {
+    LEAVES_AT_KILLS.contains(&h)
+}
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
@@ -534,6 +551,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 7)
+    if leaves_at_kills(&c) {
+        f.u64(8);
+        any = true;
+    }
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -596,7 +617,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -609,6 +630,7 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("LEAVES_AT_KILLS", LEAVES_AT_KILLS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();

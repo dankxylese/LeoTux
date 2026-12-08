@@ -432,13 +432,134 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// What `LARP_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their
+/// quad ([`structure::live_quad_sources`]): which of them are translated with those lanes
+/// leaving at the kill instead ([`structure::without_live_quads`]), the way larp-amd
+/// translates the programs device-removal reports name (`5d8a17b`, `1b44bb3`, `a36fdaf`).
+///
+/// On AMD cards under Windows a pixel program in the first form removed the device seconds
+/// into the world (`0x887A0006`, a page fault at an address inside no allocation, exit
+/// `-2005270523`, larp issues 353 and 430): its kill reads the live bit of the four lanes of
+/// the quad (`isHelperLane`, four `quadReadLaneAt`; [`lower::Lower::quad_live`]), and the
+/// lanes of a quad without a live lane leave there. In the other form the world ran on (88
+/// minutes on an RX 6950 XT). Why the driver faults on the first is not known. The other form
+/// is the one a program falls back to when the first does not translate; a killed lane is no
+/// quad partner past the kill, so derivatives at the edge of an alpha-tested surface can
+/// differ.
+///
+/// Under Wine/Proton the other form is no fix: it is what gave RDNA 4 cards rainbow glass and
+/// glow there (larpcity issue 1087, its gate 1039). So unset takes it on no host of ours but a
+/// Windows AMD one, where those reports are from ([`set_host_windows_amd`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoLiveQuads {
+    /// Unset, or no list of hashes: the programs of [`by_hash::LEAVES_AT_KILLS`] on a Windows
+    /// AMD host, none on another.
+    ByHost,
+    /// `0`, `off`, `none`.
+    None,
+    /// `1`, `on`, `all`: every pixel program whose killed lanes go on with their quad.
+    All,
+    /// A list of program hashes (16 hex digits each, by commas), in order.
+    Named(Vec<u64>),
+}
+
+/// `LARP_NO_LIVE_QUADS`: `0`/`off`/`none` for no program, `1`/`on`/`all` for every one, or a
+/// comma-separated list of the 16 hex digits a program is known by ([`by_hash::hash`]); unset,
+/// and a value that is no list of hashes, is [`NoLiveQuads::ByHost`].
+fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
+    let v = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    match v.as_str() {
+        "" => NoLiveQuads::ByHost,
+        "0" | "off" | "none" => NoLiveQuads::None,
+        "1" | "on" | "all" => NoLiveQuads::All,
+        list => {
+            let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
+            let named: Option<Vec<u64>> =
+                list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(hash).collect();
+            match named {
+                Some(mut named) if !named.is_empty() => {
+                    named.sort_unstable();
+                    named.dedup();
+                    NoLiveQuads::Named(named)
+                }
+                // One name that is no hash: as unset, so a Windows AMD host keeps the list the
+                // reports give it rather than protecting no program at all.
+                _ => NoLiveQuads::ByHost,
+            }
+        }
+    }
+}
+
+impl NoLiveQuads {
+    /// Whether the pixel program `hash` is translated with its killed lanes leaving at the
+    /// kill: taken by the switch on this host, and only where it has such a kill to leave at
+    /// (`live_quad_kills`, [`structure::live_quad_sources`] not empty).
+    fn takes(&self, windows_amd: bool, hash: u64, live_quad_kills: bool) -> bool {
+        let taken = match self {
+            NoLiveQuads::ByHost => windows_amd && by_hash::leaves_at_kills_of(hash),
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+        };
+        taken && live_quad_kills
+    }
+}
+
+fn no_live_quads() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| parse_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// Whether the host device is an AMD card under Windows, where the reports behind
+/// [`NoLiveQuads::ByHost`] are from: set by `larp-gpu` when the host device is made
+/// ([`set_host_windows_amd`]), read at each translation.
+static HOST_WINDOWS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the host as an AMD card under Windows ([`HOST_WINDOWS_AMD`]): `larp-gpu` calls it
+/// once, when the host device is made, with the adapter's vendor and not Wine. On no other
+/// host does an unset `LARP_NO_LIVE_QUADS` take a program, so the other form is off by default
+/// where it is not known to help (larpcity issues 1087 and 1039).
+pub fn set_host_windows_amd(on: bool) {
+    HOST_WINDOWS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn host_windows_amd() -> bool {
+    HOST_WINDOWS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What `LARP_NO_LIVE_QUADS` takes on this host ([`NoLiveQuads`]), for the start line: `all`,
+/// a list of the programs' hashes, or nothing when no program is taken.
+pub fn no_live_quads_programs() -> Option<String> {
+    let names = |programs: &[u64]| {
+        programs.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+    };
+    match no_live_quads() {
+        NoLiveQuads::ByHost if host_windows_amd() => Some(names(by_hash::LEAVES_AT_KILLS)),
+        NoLiveQuads::ByHost | NoLiveQuads::None => None,
+        NoLiveQuads::All => Some("all".to_owned()),
+        NoLiveQuads::Named(named) => Some(names(named.as_slice())),
+    }
+}
+
+/// Whether the program in `c` is translated with its killed lanes leaving at the kill: the
+/// switch takes it ([`NoLiveQuads`]) and it has a kill whose killed lanes would go on with
+/// their quad ([`structure::live_quad_sources`]).
+fn takes_the_leaving_form(c: &Container, p: &ir::Program) -> bool {
+    let live_quad_kills = !structure::live_quad_sources(p).is_empty();
+    no_live_quads().takes(host_windows_amd(), by_hash::hash(c), live_quad_kills)
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is one
+/// `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if takes_the_leaving_form(c, p) {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {

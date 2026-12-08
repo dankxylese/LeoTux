@@ -24,11 +24,11 @@
 //! gate 1039), so a run of ours takes it only where a run asks for it.
 //!
 //! What is asserted here is the choice — the list, the switch's parse, and which program takes
-//! the form — which is all this tree lacks: the translation of either form exists and is not
-//! re-asserted, and no container is built here. The cache carries the switch for every
-//! translation (`crate::SWITCHES`) and the list per program (`by_hash::rules_for`), so a
-//! switch turned on translates again, and an entry added later re-translates the program it
-//! names and no other.
+//! the form — never the translation of either form, which exists and is not re-asserted here.
+//! The cache carries the switch for every translation (`crate::SWITCHES`) and the list per
+//! program (`by_hash::rules_for`), so a switch turned on translates again, and an entry added
+//! later re-translates the program it names and no other. Each test is pinned by one line of
+//! the production code; which one is the commit's mutation table.
 
 use super::by_hash;
 use super::{NoLiveQuads, parse_no_live_quads};
@@ -57,9 +57,6 @@ fn the_list_is_the_five_programs_device_removals_named() {
     let mut want: Vec<u64> = NAMED.iter().map(|e| e.0).collect();
     want.sort_unstable();
     assert_eq!(listed, want, "`by_hash/leaves_at_kills.rs`");
-    for (h, what) in NAMED {
-        assert!(by_hash::leaves_at_kills_of(h), "{what} ({h:016x}) is not in the list");
-    }
     for h in NOT_NAMED {
         assert!(!by_hash::leaves_at_kills_of(h), "{h:016x} is no program a device removal named");
     }
@@ -70,15 +67,15 @@ fn the_list_is_the_five_programs_device_removals_named() {
 /// 1087/1039); and nothing for a program the reports do not name, on any host.
 #[test]
 fn unset_takes_the_list_on_a_windows_amd_host_and_nothing_under_wine() {
+    let named = NAMED[4];
     for unset in [None, Some(""), Some("  ")] {
         let asked = parse_no_live_quads(unset);
         assert_eq!(asked, NoLiveQuads::ByHost, "{unset:?}");
-        for (h, what) in NAMED {
-            assert!(asked.takes(true, h, true), "{what} on a Windows AMD host");
-            assert!(!asked.takes(false, h, true), "{what} under Wine/Proton (larpcity 1087/1039)");
+        assert!(asked.takes(true, named.0, true), "{} on a Windows AMD host", named.1);
+        assert!(!asked.takes(false, named.0, true), "{} under Wine/Proton (1087)", named.1);
+        for not_named in NOT_NAMED {
+            assert!(!asked.takes(true, not_named, true), "{not_named:016x} is no program it names");
         }
-        assert!(!asked.takes(true, NOT_NAMED[0], true), "a program no report named");
-        assert!(!asked.takes(false, NOT_NAMED[0], true), "a program no report named");
     }
 }
 
@@ -121,7 +118,8 @@ fn a_list_takes_the_programs_it_names_on_any_host() {
 }
 
 /// A value that is no list of 16-digit hashes is taken as unset, so a typo turns nothing on
-/// and an AMD host keeps its default rather than protecting no program at all.
+/// and a Windows AMD host keeps the list the reports give it rather than protecting no
+/// program at all.
 #[test]
 fn a_value_that_is_no_list_of_hashes_is_as_unset() {
     let values = [
@@ -142,7 +140,7 @@ fn a_value_that_is_no_list_of_hashes_is_as_unset() {
 /// says of it by name or `all`.
 #[test]
 fn only_a_program_with_a_kill_that_goes_on_with_its_quad_takes_the_form() {
-    for value in [None, Some("all"), Some("c10e7d95d8266d2a")] {
+    for value in [Some("all"), Some("c10e7d95d8266d2a")] {
         let asked = parse_no_live_quads(value);
         for windows_amd in [false, true] {
             assert!(!asked.takes(windows_amd, 0xc10e_7d95_d826_6d2a, false), "{value:?}");
