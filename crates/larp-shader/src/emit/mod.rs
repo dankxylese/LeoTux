@@ -555,6 +555,17 @@ pub fn no_live_quads_programs() -> Option<String> {
 /// handle is the wave's by construction, and under Wine/Proton the DXIL goes to
 /// `vkd3d-proton`'s own compiler and never to `amdxc64`, so the widened form stays there — it
 /// is the console's own form, one scalar descriptor for the wave.
+///
+/// Not to be read as `4f38159` reverted: every other widening stays — the retry's blocks, the
+/// per-host-wave forms — and only this join's descriptor is kept per lane. Issue 348's shape
+/// is the widened form of *this* join crashing the compiler while the pipeline is made; issue
+/// 461's is the other extreme, the widening removed altogether (a third tester reverting
+/// `4f38159` alone), which removed the device on entering the world. Neither is reachable
+/// under Wine/Proton: this switch never removes the widening, and nothing loads `amdxc64`.
+///
+/// `larp translate` makes no host device and never sets the Windows AMD bit
+/// ([`set_host_windows_amd`]), so a CLI run answers as a Wine run does — the widened form —
+/// unless `LARP_AMD_SPLIT_JOINS` says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AmdSplitJoins {
     /// Unset: the per-lane form on a Windows AMD host ([`lower::host_windows_amd`]), the

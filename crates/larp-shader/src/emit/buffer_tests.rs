@@ -929,7 +929,7 @@ mod gpu {
     fn a_join_on_a_windows_amd_host_falls_back_to_non_uniform() {
         assert!(
             std::env::var_os("LARP_AMD_SPLIT_JOINS").is_none(),
-            "unset LARP_AMD_SPLIT_JOINS: read once, it takes the per-lane form on any host"
+            "unset LARP_AMD_SPLIT_JOINS: any value set is read once and decides the form"
         );
         let cases = [(per_lane_skip(), 32, false), (per_lane_skip64(), 64, true)];
         for (body, threads, wave64) in cases {

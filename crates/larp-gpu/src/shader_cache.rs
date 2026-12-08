@@ -133,9 +133,9 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// The cache entry's converter: the build, the host's wave mode and join form, the
+/// diagnostics mark, the rules and the container in ([`KEYED`] bytes before the
+/// container), the encoded translation out. `ran` tells a miss from a hit.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
