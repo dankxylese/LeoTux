@@ -167,9 +167,13 @@ Its own line forked at `f209756`, before v1.1.8, and is 702 larpcity commits beh
 a base would drop everything after the fork. Detail and porting hazards:
 `2026-12-08-upstream-take.md` §A and `upstream-checks/report-larp-amd.md`.
 
-- **A1 — Device-removal safer forms.** `5d8a17b` (killed lanes leave at the kill), `1b44bb3` +
-  `a36fdaf` (five named pixel programs), `4157f79` (learn-from-DRED). Upstream has nothing of
-  this class; port the mechanism and the list, not the fork's defaults.
+- **A1 — Device-removal safer forms (merged 2026-12-08, `0a9e8b4e`).** `5d8a17b` (killed lanes
+  leave at the kill), `1b44bb3` + `a36fdaf` (five named pixel programs), `4157f79` (learn-from-DRED).
+  Upstream has nothing of this class. Ported as the selection only — both forms already existed —
+  with a per-program `by_hash` table (tag 8), `LARP_NO_LIVE_QUADS` (off/all/list), the Windows-AMD
+  host bit, an INFO witness per taken program, and an ignored test observed under Wine. Inert on
+  Wine/Proton by default (the fork's own Linux/RDNA 4 artifacts); the switch is the lever, and the
+  DRED learning loop (`4157f79`) is still a follow-up.
 - **A2 — Wave32 on a 64-lane host (merged 2026-12-08, `3bfe0072`).** `5f4426e`: `lane_uniform`
   sees implicit VGPR reads, DPP `row_mask` by console lane. A correctness bug for our exact host
   class, not in larpcity main. Both ported halves are gated on `host_uses_wave32()`
