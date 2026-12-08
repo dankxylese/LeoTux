@@ -189,8 +189,11 @@ a base would drop everything after the fork. Detail and porting hazards:
   lane's handle after a per-lane skip on an AMD host; refines `0d2f75b`/`214411c`. Gated on A1's
   Windows-AMD bit (the widening is correct under RADV; the fork's evidence is an amdxc64 crash),
   with a `LARP_AMD_SPLIT_JOINS` lever and the join form in the cache identity.
-- **A5 — Streamed-memory small categories.** `730235c`: 32 MiB-and-under categories keep the
-  title's budget; a paused title may pass a lowered one.
+- **A5 — Streamed-memory small categories (merged 2026-12-08, `f8b60d36`).** `730235c`: 32 MiB-and-under
+  categories keep the title's budget, and a paused title may pass a lowered one by up to 384 MiB
+  (never past its own), with the pause probe wired from larp-hle's menu flags. Reachable here only
+  with a lowered budget (`--stream-budget` or the F10 menu's saved `stream_budget`); the automatic
+  path needs card-memory figures vkd3d-proton does not report.
 - **A6 — HDR display selection.** `877c2b3`: read every display's luminance; larpcity reads
   adapter 0 / output 0 only.
 - **A7 — dstorage read cap.** `40a2ad9`: `LARP_DSTORAGE_FILE_READS`, opt-in.
