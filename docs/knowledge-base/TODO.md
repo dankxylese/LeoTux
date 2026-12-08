@@ -204,7 +204,15 @@ a base would drop everything after the fork. Detail and porting hazards:
   luminance. Revisit only with a second adapter or an HDR display **and** `LARP_HDR=1` + `DXVK_HDR=1`
   + the title asking for R10G10B10A2; the better port then is the presenting adapter's own output
   (`Host.adapter` / `EnumAdapterByLuid`, matched by the swap chain's monitor), not a scan of all.
-- **A7 — dstorage read cap.** `40a2ad9`: `LARP_DSTORAGE_FILE_READS`, opt-in.
+- **A7 — dstorage read cap (do-not-port, 2026-12-08).** `40a2ad9` adds `LARP_DSTORAGE_FILE_READS`
+  (a global semaphore on simultaneous archive reads, 1..=64, off by default). This tree already
+  bounds the same thing at the same scope: one worker runs read → decode → write end to end, so
+  concurrent archive reads cannot exceed `LARP_DSTORAGE_WORKERS` (1..=64, 12 here). The port would
+  duplicate `WORKERS` and, because the permit would sit below the warm-store hit path, it would
+  throttle only the minority of cold reads and miss the store's own reads. `streaming-limit.md`
+  already assigns that arm to `LARP_DSTORAGE_WORKERS`, and the diagnostics print per-phase ms finer
+  than a read-count cap. Revisit only if a slow-disk I/O-depth symptom appears that `WORKERS`
+  cannot separate.
 - Not ported: `76d0bb8`, `2d92bfd`, `a8ec6b5`, `45cc4f6`, `663cd53`, `493d193`/`719755d`,
   `3891806` (reverted by `ac1bae2`); ultrawide `f3db608` only as the decal constant.
 
