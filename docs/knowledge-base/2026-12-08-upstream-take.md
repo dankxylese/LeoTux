@@ -6,6 +6,13 @@ measured run at the reference spot when it claims a frame cost or fixes a crash.
 without the owner's green light for that exact candidate, and every run recorded through
 `scripts/larp_run.py`.
 
+**Status 2026-12-08.** U0 passed (a plain 645cc19 build starts; transcript in
+`run-dirs/upstream-tip-645cc19/`). U3 is merged at master `f2fbe4d1`: the tree is 645cc19 plus
+our delta, verified across four independent verifier rounds, so the upstream commits named under
+U1, U2 and U5-U9 are already in the tree — those items are measurements now, not ports. U4's
+harness half is merged (`scripts/larp_run.py` reads both eras and states the population); its
+re-baseline run is pending. The §A larp-amd patches are still to be written.
+
 The evidence behind this page:
 
 - `upstream-checks/report-larpcity-507.md` — the 507 commits from our base tag v1.1.8

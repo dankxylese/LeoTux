@@ -107,6 +107,11 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 The plan, the conflicts and the contract changes are `2026-12-08-upstream-take.md`; the evidence
 is `upstream-checks/report-larpcity-507.md`. Each item is its own lane and its own run.
 
+**Status 2026-12-08: U0 passed and U3 is merged (master `f2fbe4d1`).** The tree is larpcity/larp
+645cc19 plus our delta, so every upstream commit named below is already in it: U1, U2 and U5-U9
+are measurement items now, not ports. U4's harness half is merged; what remains is the
+re-baseline run. The A items are still patches to write.
+
 - **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
   `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses
   DXR below tier 1.1 unless `LARP_ALLOW_NO_RT=1`. A plain `645cc19` build (`a1f4dca1…`) started
@@ -114,15 +119,17 @@ is `upstream-checks/report-larpcity-507.md`. Each item is its own lane and its o
   no refusal, menu at 62-63 fps. Evidence `run-dirs/upstream-tip-645cc19/play7.log`. The gate is
   not a blocker; U1 onward is open. Launching needs `DISPLAY=:0 XAUTHORITY=/run/user/1000/
   xauth_RrhzuD WAYLAND_DISPLAY=wayland-1`, or Wine's win32u deadlocks before the app starts.
-- **U1 — Entry-frame cost: the pipeline cluster.** `0ef11a7` (drawn-PSO residency, default on),
+- **U1 — Entry-frame cost: the pipeline cluster (in the base).** Measure it.
+  `0ef11a7` (drawn-PSO residency, default on),
   `ecbd66e` + `111bb0d` + `2d63411` + `19aaf0c`/`1ca23ee`/`832d188` (warm manifest), `d241fd1` +
   `8a945e6` (quad variants no longer hold the frame), opt-ins `e18ef2a` and `19d6bdb`;
   `5850c54`/`0032e3d`/`c060b23` likely retire R0. Gate: persistent cache dir, two runs per
   configuration, first in-world interval no longer the worst, no interval over 600 ms regressed.
-- **U2 — RDNA 2 world-entry device-removal.** `d6fd4bf` with the five `.hlsl` and
+- **U2 — RDNA 2 world-entry device-removal (in the base).** `d6fd4bf` with the five `.hlsl` and
   `trace_shadow_rays.hlsli`: a light record's heap slot is traced only when `t253` says
   `SHIFT_STRUCTURE`. Take early; it is the range's only crash fix naming our class of GPU.
-- **U3 — Our delta on upstream's terms.** `1901609`/`6390a1a`/`6e9d09a`/`ba29a97`/`f9d5a35`
+- **U3 — Our delta on upstream's terms (merged 2026-12-08, `f2fbe4d1`).**
+  `1901609`/`6390a1a`/`6e9d09a`/`ba29a97`/`f9d5a35`
   (three-size panel, busy share), then `perf_key` → `perf::key(f8 || f9)`, `showing()` →
   `size() is not Off`, caption keeps `build_name()`, F7/F4/F3/F11/F12 re-applied, `capture.rs` /
   `host.rs` / `dstorage.rs` hunks by hand, `LARP_UPSCALER_SCALE` word branch dropped (`244b8de`).
@@ -132,20 +139,25 @@ is `upstream-checks/report-larpcity-507.md`. Each item is its own lane and its o
   INFO lines by name, and records the population in the record. What remains before quoting a
   number: re-baseline at the tip, keep the presents line for interval statistics, and never
   export `LARP_RT` (it does not exist in either revision).
-- **U5 — VRAM and streaming.** `524087c` (makes `LARP_KEPT_MIPS_MB` work when no card budget is
+- **U5 — VRAM and streaming (in the base).** Measure it: `524087c` (makes
+  `LARP_KEPT_MIPS_MB` work when no card budget is
   reported — our Wine case), then `65f63e3`, `e159429`, `950729d` (refusals at INFO), `6308c71`.
-- **U6 — Present and pacing.** `5807999`, `1eba13b` (Wine borderless), `95df338`, `c33539a`, and
+- **U6 — Present and pacing (in the base).** Measure it: `5807999`, `1eba13b`
+  (Wine borderless), `95df338`, `c33539a`, and
   the per-frame CPU batch (`d964563`, `3bf768c`, `a7b8618`, `0402057`, `ea831c5`, `1045aa3`,
   `cab474d`, `0bc14e6`, `4775a57`).
-- **U7 — Translator, on evidence.** Rebuild and diff the refusal set first; then `0a53b79`,
+- **U7 — Translator, on evidence (in the base; the refusal set to be
+  diffed by a run).** Rebuild and diff the refusal set first; then `0a53b79`,
   `4e4e005`, `1903165`/`ca51378`/`b7a19c6`/`eae4837`, `8f45a5c`, `0d2f75b`, `214411c`,
   `11db1ac`, `5598584` and the speed batch (`dc8fb7b`, `2d63cd7`, `17f7c2f`, `efc9db1`,
   `5da0942`). Not the 32-lane-host rules (`3782be1`, `a813d79`, `00779b8`).
-- **U8 — Stability sweep.** `371c2af`, `2b22ff2`, `6410ff7`, `709f863`/`32bd49c`, `7583859`,
+- **U8 — Stability sweep (in the base).** F3's long run is the gate:
+  `371c2af`, `2b22ff2`, `6410ff7`, `709f863`/`32bd49c`, `7583859`,
   `c023d6e`, `0e5d599`, `f91f97b`, `0cf2a35`/`f9fca02`, `4c16968`; dstorage `a9a94f5`,
   `f9ca48b`, `21c1c03`, `b2e4135`; settings `d1c9460`; input `2cf1ff7`, `bcbd0f1`, `0aa3fc8`,
   `c4bdf63`; audio `fd0e1aa` only on the symptom. Gate: F3's long run.
-- **U9 — Frame generation, last.** `ee741fe` (MVFG to 5) and `6308c71` can turn our artifacts
+- **U9 — Frame generation, last (in the base).** Run FG off first:
+  `ee741fe` (MVFG to 5) and `6308c71` can turn our artifacts
   into an eviction storm at the VRAM budget; FG off, then 2x, then 4x-6x. Do not take `2502e45`
   (`LARP_HOST_FLOAT`): reverted at the tip by `b81a203`.
 
