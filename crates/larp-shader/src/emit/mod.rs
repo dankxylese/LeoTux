@@ -104,6 +104,9 @@ mod buffer_tests;
 /// The masked 16-bit wave sum (`half_sum`) on hosts of 64-lane waves.
 #[cfg(test)]
 mod halves_tests;
+/// `lane_uniform` and a VALU instruction's implicit read of its destination.
+#[cfg(test)]
+mod wave32_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
