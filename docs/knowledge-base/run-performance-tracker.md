@@ -54,6 +54,27 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
 
 ## Runs on this base (larp)
 
+### run base-645cc19-validation — 2026-12-08 — the rebased tree's first start
+
+| | |
+|---|---|
+| Base | master `669b86ef`: larpcity/larp `645cc19` plus our delta |
+| Binary | `c2e5ee05…` (18,171,904 B, `-C target-cpu=x86-64-v3`) |
+| Configuration | series-x, 3840×2160, the title's own upscaler, FG off, cap 60, `budget=8`, preload 8, overlay off |
+| Samples | **24** in-world (gate 32 not met), span 121.7 s, 4,245 frames, 0 malformed |
+| Frame | sample median **29.4 ms / 34.0 fps**; interval median 29.4 ms; frame-weighted mean **28.7 ms** |
+| Stutter | 0 samples over 60 ms; 0 intervals over 600 ms; worst frame **319.5 ms** |
+| Shaders | replacements `usable=87 refused=0`; zero `does not translate` lines |
+| Verdict | **exploratory** — cold pipeline cache, so its first in-world frames are first-use, and the frame line is a ~5 s aggregate; not comparable with the v1.1.8 ~1 s baseline |
+| Evidence | `run-dirs/leotux-645cc19/{play.log,conditions.md}` |
+
+It starts, reaches the world (draws up to 6,435) and stops cleanly (window closed). F7 reacts but
+prints `off: no frame generation in this run` because the title's own upscaler leaves the layer
+with no generator to offer — that is the designed answer, not a dead key; F8 and F9 both drive
+the panel. A re-baseline with a warm cache and 32+ samples is the next run on this base.
+
+*The records below it are the v1.1.8 tree's.*
+
 ### diagnostic pair run10-dip / run11-pipeline-budget — 2026-12-06 — a checkpoint freeze and its bound (not a record)
 
 | | run10 (probe) | run11 (budget 8 ms) |
