@@ -185,8 +185,10 @@ a base would drop everything after the fork. Detail and porting hazards:
   and only logs the limit. Also the fork's checked multiplications on the byte-offset path — the
   half this box actually runs, since it reports `D3D12_OPTIONS22` byte-offset views and the
   element branch cannot fire (the guard's gate is `LARP_BYTE_VIEWS=0` or a Windows/RDNA 2 device).
-- **A4 — Per-lane-skip descriptor on AMD.** `9c7e942`: keep each lane's handle after a per-lane
-  skip on an AMD host; refines `0d2f75b`/`214411c`. Take with A2 as one translator change.
+- **A4 — Per-lane-skip descriptor on AMD (merged 2026-12-08, `6d6cd3f6`).** `9c7e942`: keep each
+  lane's handle after a per-lane skip on an AMD host; refines `0d2f75b`/`214411c`. Gated on A1's
+  Windows-AMD bit (the widening is correct under RADV; the fork's evidence is an amdxc64 crash),
+  with a `LARP_AMD_SPLIT_JOINS` lever and the join form in the cache identity.
 - **A5 — Streamed-memory small categories.** `730235c`: 32 MiB-and-under categories keep the
   title's budget; a paused title may pass a lowered one.
 - **A6 — HDR display selection.** `877c2b3`: read every display's luminance; larpcity reads
