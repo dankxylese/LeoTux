@@ -144,3 +144,20 @@ fn a_value_div_fmas_writes_is_not_lane_uniform() {
         "v_div_fmas_f32 selects on VCC, which its fields do not name: the result is each lane's"
     );
 }
+
+/// SCC is the host wave's condition, not a lane's value: where the host cuts a console wave in
+/// two, the halves need not agree on it, so a value copied from SCC - a constant operand, 253 -
+/// is not the console wave's. VCCZ, EXECZ and LDS_DIRECT (251, 252, 254) are read the same way;
+/// an interpolation attribute cannot arrive here at all, since only `Vintrp` fields carry one
+/// and a field that is not `Valu` is skipped.
+#[test]
+fn a_value_copied_from_scc_is_not_lane_uniform() {
+    let (p, alike) = uniform_values(&[
+        vop1(0x001, 0, 253), // v_mov_b32 v0, scc
+    ]);
+    let copy = writes(&p, "v_mov_b32", 0);
+    assert!(
+        !alike.contains(&copy),
+        "SCC is the host wave's: two host waves of one console wave need not share it"
+    );
+}
