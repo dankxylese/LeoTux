@@ -75,7 +75,7 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   The launcher keeps `rt=auto`; a layer-side RT-off switch would only drop the layer's RT work
   under a title that still asks for it, which is a diagnostic, not a user option.
 
-## Next — instruments ported from the old tree
+## Next — instruments (the old tree's, re-derived against this base)
 
 - **I1 — safecopy (in the tree; what is left is its test and its split).**
   `crates/larp-gpu/src/safecopy.rs` is the mechanism itself: one `rep movsb` in place, the source's
