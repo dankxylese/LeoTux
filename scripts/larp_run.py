@@ -31,8 +31,9 @@
   600 ms / 1000 ms come from the same line, because a mean hides a stall.
 
 Lines from the same target that are not reports are excused **by name** in
-`EXCUSED`: the build banner, the once-a-run device and swap-chain lifecycle
-lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
+`EXCUSED`: the build banner (which also dates a tip log: read one as a ~1 s
+line and `parse` says so on stderr), the once-a-run device and swap-chain
+lifecycle lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
 copy-queue-per-frame line. Anything else naming `larp_gpu::host:` is
 corruption and is counted in `source.malformed_lines`, so a mangled frame line
 still fails the gate.
@@ -355,10 +356,12 @@ def excused_by(line: str):
 
 
 def read_windows(path: str):
-    """Every printed sample, its print interval, and its companion line."""
+    """Every printed sample, its print interval, its companion line, and whether
+    the log names a LarpCity build (a line only a tip-era host writes)."""
     windows = []
     malformed = 0
     lines = 0
+    tip_banner = False
     pending = None
     previous = None
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -401,12 +404,14 @@ def read_windows(path: str):
                     "longest_ms": float(intervals.group("longest_ms")),
                 }
                 continue
-            if excused_by(plain):
+            excuse = excused_by(plain)
+            if excuse:
+                tip_banner = tip_banner or excuse == "build"
                 continue
             # Any other line naming the target is corruption, including one cut
             # before its "fps," token and one mangled inside the counted fields.
             malformed += 1
-    return windows, malformed, lines
+    return windows, malformed, lines, tip_banner
 
 
 def statistics_of(values):
@@ -436,9 +441,20 @@ def parse_log(path: str, min_draws: int, slow_ms: float,
             "--frame-line-mean-seconds must be positive: it is what one printed "
             "line covers, and a line covers at least some time")
     try:
-        windows, malformed, lines = read_windows(path)
+        windows, malformed, lines, tip_banner = read_windows(path)
     except OSError as error:
         raise HarnessError("cannot read %s: %s" % (path, error)) from error
+    if tip_banner and frame_line_mean_seconds == DEFAULT_FRAME_LINE_MEAN_SECONDS:
+        # The banner is the one line in the target that only a tip-era host
+        # writes, so it dates the log if not the numbers. Said, not acted on:
+        # the population stays what the operator passed, and the record keeps it.
+        print(
+            "larp_run: %s names a LarpCity build, and a 3990964-or-later build "
+            "prints a mean of every second since the last line (a ~5 s "
+            "aggregate at the ~5 s print). This summary is labelled a ~1 s "
+            "line; pass --frame-line-mean-seconds 5 if this log is from such a "
+            "build, or the record will understate what each sample covers."
+            % path, file=sys.stderr)
     world = [window for window in windows if window["draws"] > min_draws]
     if not world:
         raise HarnessError(
