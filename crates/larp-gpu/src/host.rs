@@ -3163,7 +3163,7 @@ fn create() -> windows::core::Result<Host> {
         let windows_amd = !on_wine()
             && adapter
                 .as_ref()
-                .and_then(|a| unsafe { a.GetDesc1() }.ok())
+                .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_windows_amd(windows_amd);
         if let Some(programs) = larp_shader::emit::no_live_quads_programs() {
