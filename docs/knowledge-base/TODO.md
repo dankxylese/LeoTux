@@ -131,7 +131,8 @@ re-baseline run. The A items are still patches to write.
 - **U3 — Our delta on upstream's terms (merged 2026-12-08, `f2fbe4d1`).**
   `1901609`/`6390a1a`/`6e9d09a`/`ba29a97`/`f9d5a35`
   (three-size panel, busy share), then `perf_key` → `perf::key(f8 || f9)`, `showing()` →
-  `size() is not Off`, caption keeps `build_name()`, F7/F4/F3/F11/F12 re-applied, `capture.rs` /
+  `size() is not Off`, caption reads **LeoTux only** (no `build_name()` — owner's call, see the
+  take doc), F7/F4/F3/F11/F12 re-applied, `capture.rs` /
   `host.rs` / `dstorage.rs` hunks by hand, `LARP_UPSCALER_SCALE` word branch dropped (`244b8de`).
 - **U4 — Re-baseline before any number (harness part done 2026-12-08).** `scripts/larp_run.py`
   reads a tip log with `--frame-line-mean-seconds 5`, warns when a tip log is read at the

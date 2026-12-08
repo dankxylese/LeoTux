@@ -15003,9 +15003,9 @@ impl Meter {
     }
 }
 
-/// The release this executable was built as, for the window's caption and the log: what
+/// The release this executable was built as, for the start line and the log: what
 /// `LARP_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
-/// "dev" for any other build.
+/// "dev" for any other build. (Not the window caption: that is ours and reads LeoTux.)
 pub fn build_name() -> &'static str {
     match option_env!("LARP_BUILD") {
         Some(name) if !name.trim().is_empty() => name.trim(),
