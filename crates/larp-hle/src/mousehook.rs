@@ -340,7 +340,9 @@ pub fn is_radial_wheel_active() -> bool {
 ///
 /// The flags are the ones [`is_radial_wheel_active`] reads, without the HUD table walk: a menu, the
 /// map or a front-end screen is up while the title evicts nothing, and before there is a local
-/// player (a load) nothing is lent - the pose the fork calls `no_local_player`.
+/// player (a load) nothing is lent - the pose the fork calls `no_local_player`. A shop menu or a
+/// modal screen entered with the pool full gets no loan: the flags name none of them, so what such a
+/// screen streams can still be refused while the title is paused on it.
 fn paused_for_streaming() -> bool {
     let base = PAUSED_BASE.load(Ordering::Acquire);
     if base == 0 {

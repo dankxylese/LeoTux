@@ -146,8 +146,9 @@ static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
 const SMALL_CATEGORY: u64 = 32 << 20;
 /// What a hand-out may pass a lowered pool budget by while the title is paused ([`refused_by_budget`]).
 const PAUSE_LOAN: u64 = 384 << 20;
-/// How often, in milliseconds, the paused question is asked; between, the answer stands (the probe
-/// walks the title's HUD table).
+/// How often, in milliseconds, the paused question is asked; between, the answer stands. One answer
+/// is four flag reads and the player pointer in the title's `.data`, and the question is asked at
+/// every hand-out under the title's pager lock, so the fork's 200 ms is kept.
 const PAUSE_ASK_EVERY_MS: u64 = 200;
 /// The title's pool budget before [`lower_budget`] lowered it; 0 when it did not, and then nothing is
 /// ever lent past it (the budget is the title's own).
@@ -208,7 +209,10 @@ fn paused_ask(last_ms: u64, ms: u64, cached: bool, probe: impl FnOnce() -> bool)
 /// with no probe registered (another build, or the question never wired).
 fn paused_now() -> bool {
     let Some(probe) = PAUSED.get() else { return false };
-    let ms = PROBE_FROM.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    // The function itself, so the first call is what starts the clock (a call here would take the
+    // time on every ask and be kept by nothing).
+    let clock = std::time::Instant::now;
+    let ms = PROBE_FROM.get_or_init(clock).elapsed().as_millis() as u64 + 1;
     let last = PAUSED_ASKED.load(Relaxed);
     let (answer, asked) = paused_ask(last, ms, PAUSED_ANSWER.load(Relaxed), probe);
     if asked != last {
@@ -444,26 +448,26 @@ impl Locked {
     fn refuses(&self, extra: u64) -> bool {
         let (used, budget) = (self.used(), self.budget());
         let own = OWN_BUDGET.load(Relaxed);
-        // Nothing is lent when the budget is the title's own, so the pause is not asked at all
-        // (it walks the title's HUD table).
-        let refused = refused_by_budget(used, extra, budget, own, own != 0 && paused_now());
-        let lending = !refused && used.wrapping_add(extra) > budget;
-        if LENDING.swap(lending, Relaxed) != lending {
-            if lending {
-                tracing::info!(
-                    in_use_mb = used >> 20,
-                    budget_mb = budget >> 20,
-                    loan_mb = PAUSE_LOAN >> 20,
-                    "streamed memory: the title is paused with the pool full; lending past the budget"
-                );
-            } else {
-                tracing::info!(
-                    in_use_mb = used >> 20,
-                    budget_mb = budget >> 20,
-                    "streamed memory: nothing more is lent past the budget (the pause ended, or the \
-                     use is back under it)"
-                );
-            }
+        // Nothing is lent when the budget is the title's own, so the pause is not asked at all: an
+        // answer costs four flag reads and the player pointer in the title's `.data`, and this runs
+        // at every hand-out under the title's lock.
+        let paused = own != 0 && paused_now();
+        let refused = refused_by_budget(used, extra, budget, own, paused);
+        if paused && !refused && used.wrapping_add(extra) > budget && !LENDING.swap(true, Relaxed) {
+            tracing::info!(
+                in_use_mb = used >> 20,
+                budget_mb = budget >> 20,
+                loan_mb = PAUSE_LOAN >> 20,
+                "streamed memory: the title is paused with the pool full; lending past the budget"
+            );
+        } else if !paused && LENDING.swap(false, Relaxed) {
+            // The pause's end is the one way a lending ends: while it lasts, reaching the loan's
+            // ceiling or falling back under the budget is not a second event to report.
+            tracing::info!(
+                in_use_mb = used >> 20,
+                budget_mb = budget >> 20,
+                "streamed memory: the pause ended; no more is lent past the budget"
+            );
         }
         refused
     }
@@ -826,7 +830,7 @@ impl State {
 
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
-    /// unless it would pass the budget.
+    /// unless a page would pass the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
@@ -841,6 +845,12 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
+        // A page is what the check is asked about, where the title asked whether the count stood
+        // exactly at the budget. While the use is under the budget the two agree: the use and a
+        // lowered budget are multiples of 64 KiB, so a page taken below the budget cannot pass it,
+        // and no hand-out puts the use above it either (a map's estimate is checked whole). They
+        // differ only with the use already past the budget - reachable through the paused loan -
+        // where "the count stands exactly at the budget" is false and would accept every page.
         if t.refuses(PAGE as u64) {
             refuse(REFUSED_BUDGET, asked);
             return None;
@@ -1600,7 +1610,8 @@ mod tests {
         assert_eq!(PAUSE_ASK_EVERY_MS, 200);
         assert_eq!(paused_ask(0, 1, false, || true), (true, 1));
         // Inside the window the kept answer stands, whichever way it went, and the probe is not
-        // walked again (it reads the title's HUD table).
+        // asked again (in this tree it reads four pause flags and the player pointer in the title's
+        // `.data`, at every hand-out under the pager's lock).
         let inside = || -> bool { panic!("asked inside the window") };
         assert_eq!(paused_ask(1, PAUSE_ASK_EVERY_MS, true, inside), (true, 1));
         assert_eq!(paused_ask(1, PAUSE_ASK_EVERY_MS, false, inside), (false, 1));
