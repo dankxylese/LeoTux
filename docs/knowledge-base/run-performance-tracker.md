@@ -21,8 +21,11 @@ appended by `scripts/larp_run.py record`); this page is its readable view. The o
   `frame_line_mean_seconds` says which — the operator states it with `--frame-line-mean-seconds`
   when parsing, and the harness never infers it from the counted fields, which both eras word
   identically. It does read the two marks only a tip writes — the build banner, and the busy share
-  `f9d5a35` appends to the frame line (`; the card about N% busy`, or the no-card-clock wording) —
-  and warns on stderr when a log carrying either is read as a ~1 s line. Records written before the
+  `f9d5a35` appends to the frame line, in both wordings the layer has (`; the card about N% busy`,
+  and `; the card's busy share unknown (no card clock)` where no card clock answers) — and warns on
+  stderr when a log carrying either is read as a ~1 s line. The busy share is the older mark: it
+  came before `3990964`'s aggregate, so a log carrying it is dated at `f9d5a35` or later and the
+  warning asks the operator to check the build rather than deciding it. Records written before the
   field existed carry none, and every one of them was taken on v1.1.8's ~1 s line. The companion
   line ("times between presents over N frames ... longest") covers the whole print interval and
   carries the frame count; interval statistics are computed from it, and a record states which

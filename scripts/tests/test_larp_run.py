@@ -40,6 +40,8 @@ the orchestrator's own `645cc19` log, where the banner was the one line left
 counted as malformed. The banner and the busy share are also the two marks that
 date a log as a tip's when it is read as a ~1 s line: `TIP_LOG[1:]` is the same
 log with the banner scrolled out of it, and the tail alone still warns.
+`TIP_LOG_NO_CLOCK` is the other wording with no "about N% busy" anywhere in it,
+so the no-clock tail is dated on its own, with the banner and past it.
 """
 
 import contextlib
@@ -241,6 +243,24 @@ TIP_LOG = (
     + tip_interval(t(15), 10.0, 100.0, 3400, longest=900.0, presents=50)
     + tip_interval(t(20), 40.0, 25.0, 4000, longest=20.0, presents=250)
     + tip_interval(t(45), 5.0, 200.0, 3800, longest=1500.0, presents=25,
+                   suffix=TIP_BUSY_UNKNOWN)
+)
+
+# A tip log from a host whose card clock never answered (`busy_text()`'s None
+# wording, which `card_clock_line` reaches while `CARD_CLOCK_WATCHED` is unset):
+# every frame line carries the no-clock tail and no "about N% busy" appears
+# anywhere in the file, so the tail alone has to date it.
+TIP_LOG_NO_CLOCK = (
+    [build_banner(t(0))]
+    + tip_interval(t(0), 57.8, 17.3, 19, longest=31.0, presents=85,
+                   suffix=TIP_BUSY_UNKNOWN)
+    + tip_interval(t(5), 33.0, 30.3, 3000, longest=45.0, presents=150,
+                   suffix=TIP_BUSY_UNKNOWN)
+    + tip_interval(t(10), 20.1, 49.7, 3200, longest=250.0, presents=100,
+                   suffix=TIP_BUSY_UNKNOWN)
+    + tip_interval(t(15), 10.0, 100.0, 3400, longest=900.0, presents=50,
+                   suffix=TIP_BUSY_UNKNOWN)
+    + tip_interval(t(20), 40.0, 25.0, 4000, longest=20.0, presents=250,
                    suffix=TIP_BUSY_UNKNOWN)
 )
 
@@ -631,12 +651,32 @@ class ParseEras(Harness):
         self.assertNotIn("LarpCity", err)
         self.assertEqual(json.loads(out)["scope"]["frame_line_mean_seconds"], 1.0)
 
+    def test_parse_warns_on_the_no_card_clock_tail_alone(self):
+        """A host whose clock never answered writes the other tail; it dates a log too."""
+        banner = self.write("noclk.log", TIP_LOG_NO_CLOCK)
+        tail = self.write("noclk-tail.log", TIP_LOG_NO_CLOCK[1:])
+        for path in (banner, tail):
+            with open(path, encoding="utf-8") as handle:
+                # Nothing else in the file could date it: this is the tail alone.
+                self.assertNotIn("the card about", handle.read())
+            code, out, err = self.cli("parse", path)
+            self.assertEqual(code, 0, err)
+            self.assertIn("--frame-line-mean-seconds 5", err)
+            self.assertIn("busy share", err)
+            self.assertEqual(json.loads(out)["scope"]["frame_line_mean_seconds"], 1.0)
+        # The second file kept no banner, so the no-clock tail is its only mark.
+        self.assertNotIn("LarpCity", self.cli("parse", tail)[2])
+
     def test_parse_is_quiet_for_a_v118_log_and_for_a_stated_tip(self):
         v118 = self.write("run.log", WORLD_LOG)
         tip = self.write("tip.log", TIP_LOG)
         tail = self.write("tail.log", TIP_LOG[1:])
+        no_clock = self.write("noclk.log", TIP_LOG_NO_CLOCK)
+        no_clock_tail = self.write("noclk-tail.log", TIP_LOG_NO_CLOCK[1:])
         for argv in ((v118,), (tip, "--frame-line-mean-seconds", "5"),
-                     (tail, "--frame-line-mean-seconds", "5")):
+                     (tail, "--frame-line-mean-seconds", "5"),
+                     (no_clock, "--frame-line-mean-seconds", "5"),
+                     (no_clock_tail, "--frame-line-mean-seconds", "5")):
             code, _, err = self.cli("parse", *argv)
             self.assertEqual(code, 0, err)
             self.assertEqual(err, "", argv)

@@ -34,13 +34,14 @@
   600 ms / 1000 ms come from the same line, because a mean hides a stall.
 
 Lines from the same target that are not reports are excused **by name** in
-`EXCUSED`: the build banner and the frame line's busy-share tail (both only a
-tip-era host writes, and either one dates a log: read it as a ~1 s line and
-`parse` says so on stderr), the once-a-run device, swap-chain and display-mode
+`EXCUSED`: the build banner, the once-a-run device, swap-chain and display-mode
 lines, the card-memory line, and — with `LARP_CARD_TIMES` set — the
-copy-queue-per-frame line. Anything else naming `larp_gpu::host:` is
-corruption and is counted in `source.malformed_lines`, so a mangled frame line
-still fails the gate.
+copy-queue-per-frame line. The banner is also one of the two marks that date a
+log as a tip's; the other is the busy share `f9d5a35` appends to the frame line
+itself, which is no separate line and no excuse — the line it rides on is a
+sample. Read either mark as a ~1 s line and `parse` says so on stderr. Anything
+else naming `larp_gpu::host:` is corruption and is counted in
+`source.malformed_lines`, so a mangled frame line still fails the gate.
 
 The headline `frame_ms.mean` is the true frame mean
 `span_seconds * 1000 / frames_counted`, frame-weighted over the intervals; the
@@ -145,10 +146,13 @@ EXCUSED = (
 )
 # f9d5a35's tail on the frame line, after the counted fields and the dropped
 # ones: the card's busy share, or the wording it uses when no card clock answers
-# (`host.rs`, `busy_text()`). v1.1.8's line ends at "indirect executions", so a
-# frame line ending here dates the log without needing the banner.
+# (`host.rs`, `busy_text()`). Both attach to "the card" without a space — the
+# share's branch has one before "about", the no-clock branch's "'s" none, and a
+# space between them matches neither line the layer writes. v1.1.8's line ends
+# at "indirect executions", so a frame line ending here dates the log without
+# needing the banner.
 BUSY_TAIL_RE = re.compile(
-    r"; the card (?:about [0-9]+% busy|'s busy share unknown \(no card clock\))$")
+    r"; the card(?: about [0-9]+% busy|'s busy share unknown \(no card clock\))$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 BLAKE3_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -449,8 +453,8 @@ def tip_dating(tip_banner: bool, tip_busy: bool) -> str:
     if tip_banner:
         return "names a LarpCity build"
     if tip_busy:
-        return ("carries a frame line's busy share, which only a 3990964-or-later "
-                "line has")
+        return ("carries a frame line's busy share (f9d5a35's tail, which predates "
+                "the aggregate line, so check the build)")
     return ""
 
 
