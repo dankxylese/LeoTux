@@ -104,7 +104,9 @@ with zero unhandled faults and no device-removed is the evidence.
 - `showing()` becomes `size() is not Size::Off` in `overlay/perf.rs`;
 - F7 (frame generation), F4/F3 (capture/record), F11 (first person) and F12 (auto-center) are
   re-applied unchanged — upstream still binds F7/F8 to capture/record in diagnostics builds;
-- the window caption keeps LarpCity's `build_name()` and appends our `leotux` tag;
+- the window caption reads **LeoTux** — the owner's call (2026-12-08): the caption is this
+  project's identity and carries no upstream name or build, whatever a future rebase's support
+  notes ask for. (The window class stays upstream's `larp`.)
 - the `mouse.rs` F12 change is re-applied inside `0aa3fc8`'s capture rewrite;
 - the `capture.rs`, `host.rs` and `dstorage.rs` hunks need a hand pass (the frame-window block
   and the caption collide; the dequeue path was rewritten by `a9a94f5`).

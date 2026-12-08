@@ -14970,11 +14970,11 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        // larp's own name and build (their support flow asks for it), and our tag after it: a fork's
-        // caption must not pass for theirs or for another build.
+        // Ours, and only ours: the owner wants the window to read LeoTux, not upstream's name or
+        // build. (Their support flow asks users for the build name, but the caption is this
+        // project's, not a place to carry another project's identity.)
         let text = format!(
-            " | LarpCity {} leotux {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame",
-            build_name()
+            " | LeoTux {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"
         );
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);

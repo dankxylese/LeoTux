@@ -250,8 +250,15 @@ a base would drop everything after the fork. Detail and porting hazards:
 
 ## Later
 
-- **F1 — Frame generation.** Verify the FSR FG path on this box: game frames vs presented frames,
-  pacing, latency, HUDless separation, and the F7 toggle from N2.
+- **F1 — Frame generation (verified 2026-12-08; leave off until upstream fixes the artifacts).**
+  FSR FG works: `LARP_UPSCALER=fsr` + `LARP_FSR_PATH`, F7 gives `2x` from FSR
+  (`FSR frame generation: on, 1 generated to each frame`, line fps 25-27 → 50.4), and F7 again
+  returns to off. But with the camera moved quickly the owner saw a lot of artifacts — the same
+  class MVFG showed (smudged subtitles, broken small textures), with performance otherwise fine.
+  Decision: **frame generation stays off by default, FSR implementation included**, and is
+  revisited when upstream (or larp-amd, whose FSR FG proxy `72e34e0` is not ported) fixes the
+  artifacts. The run is `run-dirs/leotux-645cc19/play-fsr-fg.log`; not recorded (a substituted
+  upscaler is not comparable).
 - **F2 — RT parity.** RT on/off A/B at the same spot; the old reference ran RT off, this base runs
   it on, so correctness and cost must be measured at both.
 - **F3 — Long-run stability.** A multi-hour run with crash accounting and memory growth; the

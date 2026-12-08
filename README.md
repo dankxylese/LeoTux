@@ -15,8 +15,8 @@ first person, `F12` vehicle camera auto-center, `F4`/`F3` capture and recorder i
 (`larp-gpu/src/dlssfg.rs`), `showing()` (`larp-gpu/src/overlay/perf.rs`), the `half_sum` translator
 fix from `44b6a8dd` with its tests (`crates/larp-shader/src/emit/halves_tests.rs`), the `0aa793…`
 replacement shader with the `.interface` files for `6871d6e4b3ac9a10` and `926c46bab3b86bd6`, the
-window caption's `leotux` tag after larp's own build name (the window class stays larp's `larp`;
-only the caption is ours), the frame-window meter that stands in for
+window caption reads **LeoTux** — ours alone, no upstream name or build (the window class stays
+larp's `larp`), the frame-window meter that stands in for
 the R0 instrumentation we did not port, and this repository's launcher, run harness and docs. The
 rest of `crates/` — the fed heap, the in-place reads in `safecopy.rs`, the streamed-memory arena, the
 first-use pipeline wait budget (`LARP_PIPELINE_WAIT_MS`), the warm pipeline manifest and the tip's
