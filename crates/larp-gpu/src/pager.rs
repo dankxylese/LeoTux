@@ -1422,4 +1422,66 @@ mod tests {
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
     }
+
+    // A5 (larp-amd `730235c`): the two halves of the streamed-memory policy, as pure functions of
+    // the figures `lower_budget` and the two hand-out checks hold. Nothing here needs a device.
+
+    #[test]
+    fn small_categories_keep_the_title_budget_when_the_pool_is_lowered() {
+        const MIB: u64 = 1 << 20;
+        // The title's pool budget of 6144 MB lowered to 2000: a category of 32 MiB or less keeps
+        // its own (the fork names four: 16, 8, 16 and 1 MB), and every larger one is scaled in the
+        // pool's ratio, rounded down to 64 KiB.
+        let (own, asked) = (6144 * MIB, 2000 * MIB);
+        for kept in [0, MIB, 8 * MIB, 16 * MIB, SMALL_CATEGORY] {
+            assert_eq!(category_budget(kept, own, asked), kept, "{} bytes kept", kept);
+        }
+        assert_eq!(SMALL_CATEGORY, 32 * MIB, "the threshold is 32 MiB");
+        assert_eq!(category_budget(33 * MIB, own, asked), 11_206_656);
+        assert_eq!(category_budget(512 * MIB, own, asked), 174_718_976);
+        // A quarter is exact, so a scaled category is the ratio's arithmetic alone: 1024 MB in a
+        // 4096 MB pool lowered to 1024 is 256, and 100 is 25.
+        assert_eq!(category_budget(1024 * MIB, 4096 * MIB, 1024 * MIB), 256 * MIB);
+        assert_eq!(category_budget(100 * MIB, 4096 * MIB, 1024 * MIB), 25 * MIB);
+    }
+
+    #[test]
+    fn a_paused_title_may_pass_a_lowered_budget_up_to_the_loan_and_never_the_titles_own() {
+        const MIB: u64 = 1 << 20;
+        let (budget, own) = (2000 * MIB, 6144 * MIB);
+        let page = PAGE as u64;
+        // Under the budget nothing is refused, paused or not.
+        assert!(!refused_by_budget(budget - page, page, budget, own, false));
+        assert!(!refused_by_budget(budget - page, page, budget, own, true));
+        // At it, refused while the title is not paused, and lent while it is.
+        assert!(refused_by_budget(budget, page, budget, own, false));
+        assert!(!refused_by_budget(budget, page, budget, own, true));
+        // The loan stops PAUSE_LOAN past the budget, and no further.
+        assert_eq!(PAUSE_LOAN, 384 * MIB);
+        assert!(!refused_by_budget(budget + PAUSE_LOAN - page, page, budget, own, true));
+        assert!(refused_by_budget(budget + PAUSE_LOAN, page, budget, own, true));
+        // A title budget nearer than the loan is the ceiling.
+        assert!(refused_by_budget(2100 * MIB, page, budget, 2100 * MIB, true));
+        assert!(!refused_by_budget(2100 * MIB - page, page, budget, 2100 * MIB, true));
+        // A budget the layer never lowered (own 0: the title's own stands) lends nothing: the pause
+        // is a loan against the layer's lowering alone.
+        assert!(refused_by_budget(budget, page, budget, 0, true));
+    }
+
+    #[test]
+    fn the_pause_is_asked_at_most_once_each_200_ms() {
+        // Nothing cached yet, however early: asked, and the answer and its time kept.
+        assert_eq!(PAUSE_ASK_EVERY_MS, 200);
+        assert_eq!(paused_ask(0, 1, false, || true), (true, 1));
+        // Inside the window the kept answer stands, whichever way it went, and the probe is not
+        // walked again (it reads the title's HUD table).
+        let inside = || -> bool { panic!("asked inside the window") };
+        assert_eq!(paused_ask(1, PAUSE_ASK_EVERY_MS, true, inside), (true, 1));
+        assert_eq!(paused_ask(1, PAUSE_ASK_EVERY_MS, false, inside), (false, 1));
+        // At the window: asked again, and the new time stands.
+        assert_eq!(
+            paused_ask(1, PAUSE_ASK_EVERY_MS + 1, true, || false),
+            (false, PAUSE_ASK_EVERY_MS + 1)
+        );
+    }
 }
