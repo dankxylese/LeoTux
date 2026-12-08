@@ -12,8 +12,9 @@
 //! console reads the wave's first lane.
 //!
 //! Only the predicate's half of the commit is asserted here. What DPP's `row_mask` is
-//! indexed by shows in the operands of the emitted arithmetic, and this module reads no
-//! emitted DXIL.
+//! indexed by - and whether the console lane is composed for a wave the host cuts in two
+//! without exchanging - shows in the operands of the emitted arithmetic, and this module
+//! reads no emitted DXIL.
 
 use std::collections::HashSet;
 
@@ -31,6 +32,15 @@ const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
 /// VOP2 `op vdst, src0, vsrc1` (`src0` as in [`vop1`]; `vsrc1` is a VGPR, bits 9..16).
 const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
     op << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+/// VOP3 with a scalar destination (VOP3B) `op vdst, src0, src1, src2, sdst`: `sdst` in bits
+/// 8..14, where the plain VOP3 has `abs` and `opsel`.
+const fn vop3b(op: u16, vdst: u8, sdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+    [
+        0x35 << 26 | (op as u32 & 0x3FF) << 16 | (sdst as u32 & 0x7F) << 8 | vdst as u32,
+        (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+    ]
 }
 
 /// `body` as a console wave-64 compute program of 8 VGPRs (its entry, then `body`, then the
@@ -104,5 +114,33 @@ fn a_value_fmac_adds_into_over_the_wave_is_lane_uniform() {
     assert!(
         alike.contains(&acc),
         "every lane adds the wave's two values into the wave's one: the result is the wave's"
+    );
+}
+
+/// `v_div_fmas_f32` selects on VCC - a lane mask it reads and no operand names, only `sdst` -
+/// between the two forms of a value: the lanes that keep VCC's bit take the scaled one. So the
+/// result is each lane's even where the three sources are the wave's (a divide's two operands
+/// and its reciprocal, all scalars copied in here). A check that walks named operands alone
+/// cannot vouch for a value it does not see the mask of.
+#[test]
+fn a_value_div_fmas_writes_is_not_lane_uniform() {
+    let mut body = vec![
+        vop1(0x001, 1, 0), // v_mov_b32 v1, s0
+        vop1(0x001, 2, 1), // v_mov_b32 v2, s1
+        vop1(0x001, 3, 2), // v_mov_b32 v3, s2
+    ];
+    // v_div_fmas_f32 v0, v1, v2, v3, vcc (106: the lane mask it selects on)
+    body.extend_from_slice(&vop3b(0x16f, 0, 106, 256 + 1, 256 + 2, 256 + 3));
+    let (p, alike) = uniform_values(&body);
+    // The premise: the three operands the encoding names are the wave's.
+    let sources = [1, 2, 3].map(|r| writes(&p, "v_mov_b32", r));
+    assert!(
+        sources.iter().all(|v| alike.contains(v)),
+        "one scalar each, copied to a VGPR: the three sources are the wave's"
+    );
+    let scaled = writes(&p, "v_div_fmas_f32", 0);
+    assert!(
+        !alike.contains(&scaled),
+        "v_div_fmas_f32 selects on VCC, which its fields do not name: the result is each lane's"
     );
 }
