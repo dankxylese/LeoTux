@@ -204,9 +204,21 @@ base would drop v1.1.8 and everything after it. These transfer as patches:
   devices, not a proof about ours. Gate: a run with the five programs drawn, zero device
   removals, and no visual change on the programs not in the list.
 - **A2 — wave32 on a 64-lane host.** `5f4426e`: `lane_uniform` must see implicit VGPR reads, and
-  DPP `row_mask` is indexed by console lane, not host lane. A genuine correctness bug for
-  32-lane console code on a 64-lane host (our RADV/RDNA3 case), cited as larpcity PR 2096 and not
-  in larpcity main. Port with its test; gate: the conformance set plus a run with zero refusals.
+  DPP `row_mask` is indexed by console lane, not host lane. A correctness bug for console code
+  the host runs in waves of 32, cited as larpcity PR 2096 and not in larpcity main.
+  **Both ported halves are gated on a host that reports 32-lane waves** —
+  `host_uses_wave32()`, i.e. `WaveLaneCountMax == 32` from `D3D12_OPTIONS1` (`larp-gpu`
+  `host.rs` sets it) or `LARP_HOST_MAX_WAVE=32` on the `larp translate` CLI: `lane_uniform` is
+  only computed for an `exchange` lowering (`Lower::new`'s `uniform`), and an `exchange` needs a
+  console wave64 program on a host whose widest wave is 32. **This box reports lane counts
+  min=32 max=64, so neither half is reachable here and a "zero refusals" run cannot observe
+  them** — that gate is a no-observation on this box, not a proof, and the same holds for a
+  host that reports 64 (RDNA3 typically). What this box *can* see is the one part added beyond
+  the port: a wave32 console wave's DPP row/bank index masked to its own 32-lane wave (`& 31`),
+  which a pixel program needs on a 64-lane host because it cannot declare a wave size.
+  Port with its tests; the DPP half has no lib-level test (the index shows only in the operands
+  of the emitted arithmetic). Gate: the conformance set plus a run under `LARP_HOST_MAX_WAVE=32`
+  where the translator draws these programs, and a run with zero refusals.
 - **A3 — byte-view range arithmetic.** `05e4140` + `f5642cc`: with no byte-offset views
   (`D3D12_OPTIONS22`), a view ending past a buffer's first 4 GiB is a device removal; the fork
   saturates the element range and substitutes a null view past `0xFFFF_FFC0`. Verified gap:
