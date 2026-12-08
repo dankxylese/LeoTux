@@ -2527,7 +2527,11 @@ fn left_null(_why: u8, _unordered: bool, _address: u64, _len: u64, _element: u64
 /// [`make`]: a structured view made structured as its bytes do not start
 /// on 16 of its copy, which is not null but read through raw handles
 /// (`crate::nullviews::MISMATCH`); a root view not on 16 bytes whose
-/// program adds no bias to its offsets (`crate::draw`, root SRVs).
+/// program adds no bias to its offsets (`crate::draw`, root SRVs). And two
+/// made by `crate::byteviews` in place of a view the runtime would not take:
+/// one by element ending past the buffer's first 4 GiB
+/// (`PAST_LIMIT`; Microsoft's runtime removes the device for it), one by
+/// byte offset whose byte range overflows `u64` (`RANGE_OVERFLOWED`).
 pub(crate) mod buffer_null {
     pub(crate) const NO_COPY: u8 = 10;
     pub(crate) const OFF_ELEMENT: u8 = 11;
@@ -2542,6 +2546,17 @@ pub(crate) mod buffer_null {
     pub(crate) const STRUCTURED_OFF_16: u8 = 19;
     #[cfg(feature = "diagnostics")]
     pub(crate) const ROOT_OFF_16: u8 = 20;
+    /// A view by element that ends past the buffer's first 4 GiB, made
+    /// null instead: the limit on Microsoft's runtime (`crate::byteviews`,
+    /// `past_limit`). The guard fires only on a device without byte offset
+    /// views or with `LARP_BYTE_VIEWS=0` (the branch it sits in is also
+    /// taken for a view of no element size, which the guard leaves alone).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const PAST_LIMIT: u8 = 21;
+    /// A view by byte offset whose byte range overflows `u64`, made null
+    /// instead (`crate::byteviews`, `byte_offset_desc`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const RANGE_OVERFLOWED: u8 = 22;
 }
 
 /// Diagnostics: why the buffer view being made reads nothing
@@ -3053,15 +3068,22 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    let shown = crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    // A slot `srv` made a null view (past the limit, or a byte range that overflows) is counted
+    // as made null, not as made by how. The grid counts above (`BUFFER_MADE`) are taken at the
+    // placement, before the view is made, so such a view is still counted there.
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = shown;
     #[cfg(feature = "diagnostics")]
-    made_how(
-        false,
-        title_format,
-        (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
-        window.map(|w| w.2),
-        offset,
-    );
+    if shown {
+        made_how(
+            false,
+            title_format,
+            (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
+            window.map(|w| w.2),
+            offset,
+        );
+    }
     Some((on_grid, shift))
 }
 
