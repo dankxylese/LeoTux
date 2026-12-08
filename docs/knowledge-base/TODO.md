@@ -170,11 +170,12 @@ a base would drop everything after the fork. Detail and porting hazards:
 - **A1 — Device-removal safer forms.** `5d8a17b` (killed lanes leave at the kill), `1b44bb3` +
   `a36fdaf` (five named pixel programs), `4157f79` (learn-from-DRED). Upstream has nothing of
   this class; port the mechanism and the list, not the fork's defaults.
-- **A2 — Wave32 on a 64-lane host.** `5f4426e`: `lane_uniform` sees implicit VGPR reads, DPP
-  `row_mask` by console lane. A correctness bug for our exact host class, not in larpcity main.
-  Both ported halves are gated on `host_uses_wave32()` (`WaveLaneCountMax == 32`): this box
-  reports min=32/max=64, so neither runs here and a zero-refusal run proves nothing about them
-  (see the take doc's §A2 for what a run can and cannot observe).
+- **A2 — Wave32 on a 64-lane host (merged 2026-12-08, `3bfe0072`).** `5f4426e`: `lane_uniform`
+  sees implicit VGPR reads, DPP `row_mask` by console lane. A correctness bug for our exact host
+  class, not in larpcity main. Both ported halves are gated on `host_uses_wave32()`
+  (`WaveLaneCountMax == 32`): this box reports min=32/max=64, so neither runs here and a
+  zero-refusal run proves nothing about them (see the take doc's §A2 for what a run can and
+  cannot observe).
 - **A3 — Byte-view 4 GiB guard.** `05e4140` + `f5642cc`: saturate the element range and make a
   null view past `0xFFFF_FFC0`; larpcity creates the view and only logs the limit.
 - **A4 — Per-lane-skip descriptor on AMD.** `9c7e942`: keep each lane's handle after a per-lane
