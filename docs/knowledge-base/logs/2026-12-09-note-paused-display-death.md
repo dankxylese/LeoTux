@@ -25,7 +25,7 @@ by itself, and reads as "the game disappeared".
 launcher in
 
 ```sh
-systemd-inhibit --what=idle:sleep:handle-lid-switch --who=LeoTux --why="a run is in progress"
+systemd-inhibit with idle, sleep and lid-switch holds (who and why set for the log)
 ```
 
 which keeps the session awake for the run's life. If a future session still dies this way, check
