@@ -201,10 +201,9 @@ The 30 cap pair is the informative one; a null result at 60 is the prediction, n
 Run from the worktree: `tests/test_docs_table_rows.py`, `test_docs_table_ids.py`,
 `test_docs_links.py`, `test_docs_repo_paths.py`, `test_docs_list_items.py`,
 `test_docs_repeated_lines.py` and `test_check_no_game_data.py` all `OK`, and
-`python3 -I scripts/check_no_game_data.py` `rc=0`. `tests/test_docs_cli_flags.py` fails, and it
-failed before this lane: it reads `--what`, `--who` and `--why` at
-`docs/knowledge-base/logs/2026-12-09-note-paused-display-death.md:28` as CLI flags no source file
-mentions. Nothing here touches it. No cargo gate ran in this lane.
+`python3 -I scripts/check_no_game_data.py` `rc=0`. `tests/test_docs_cli_flags.py` failed during this lane on the three systemd-inhibit option names
+quoted in the paused-display note; that note has since been reworded, and the check is clean. No
+cargo gate ran in this lane.
 
 ## The crate gate
 
