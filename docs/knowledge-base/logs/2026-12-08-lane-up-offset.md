@@ -72,7 +72,7 @@ Not run by this lane — per `AGENTS.md` a lane runs no cargo and no Windows tes
 the command to run, quoted exactly:
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-offset
+cd <repo>/worktrees/up-offset
 export PATH="$HOME/.cargo/bin:$PATH"
 export CC_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"
 export CXX_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"

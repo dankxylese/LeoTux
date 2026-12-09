@@ -9,7 +9,7 @@ test read, its gap closed and the result logged. No cargo, no launch, no run in 
 - `46038962` — `fix(gpu): reserve the local placement budget atomically (pull request 727)`,
   cherry-pick of `b53f699` with `-x` (origin recorded in the body). 1 file, +31 −5.
 - `e9ca024e` — `test(gpu): fan threads at the last placement bytes and count what they take`,
-  two tests added to the port's module. 1 file, +52.
+  two tests added to the port's module. 1 file, +56.
 
 ## Change
 
@@ -34,7 +34,7 @@ Coherence — every other reader of the counter:
   (`grep -rn PLACED_SINCE crates/` → 3 sites, all in `cardmem.rs`), so no reader can observe an
   inconsistent value: the counter is monotonically reserved between looks, and its meaning
   ("bytes `may_place` allowed since the last look") is unchanged.
-- `may_place` has two callers, both in `shadow.rs` (`card_for`, `card_for_mapped`), both
+- `may_place` has two callers, both in `shadow.rs` (`card_for`, `window_mapped_for`), both
   treating `false` as "keep the copy on the host". The port changes which of them is refused,
   not what a refusal means.
 - `shadow.rs:311` still reserves its separate `CARD_BYTES[0]` with `fetch_add` + `fetch_sub` on
@@ -77,8 +77,8 @@ error, not a test failure), and the runner variable does not select a target —
 required. These three tests need no D3D12 device, so no vkd3d-proton prefix:
 
 ```sh
-mkdir -p /home/manse/A.Projects/GTA6-Emulation/run-dirs/review-gates/lane-up-cardmem && \
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-cardmem && \
+mkdir -p <project>/run-dirs/review-gates/lane-up-cardmem && \
+cd <repo>/worktrees/up-cardmem && \
 export PATH="$HOME/.cargo/bin:$PATH" && \
 export WINEPREFIX="$HOME/.hermes/cache/scratch/wine-larp-gpu" WINEDEBUG=-all && \
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \
@@ -110,7 +110,7 @@ run must read `3 passed`, not 1.
   a copy kept in host memory (slower), never a broken resource.
 - **Residual window, pre-existing and not closed here:** `look()` samples `used`, then resets
   `PLACED_SINCE` to 0. A placement that lands between the two is counted in neither, so the
-  budget can still be passed by roughly one placement per look. The port removes the
+  budget can still be passed by every placement in flight in that window (and the same window can over-count when a thread holding an older sample reserves into the fresh counter). The port removes the
   *concurrent-reader* race, not the *sample-then-reset* one; closing that needs the reset to be
   exchanged against the sampled value, which is a different change and not in this lane.
 - Rolling back is one commit (`git revert e9ca024e 46038962`) — no migration, no config, no state.

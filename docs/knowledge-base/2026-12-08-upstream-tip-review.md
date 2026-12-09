@@ -12,6 +12,14 @@ with vkd3d-proton, 4K, ray tracing on, frame generation off. larp is a CPU-side 
 implementation, so what reaches us is its own object lifecycles and arithmetic; what is keyed on
 NVIDIA, on Windows, or on a driver its authors ship does not.
 
+## 0. Status (2026-12-09)
+
+All six imports are merged at master `5cc903ae` - `6e1c82a`, `c5afd02`, `e94d3ce`, `9adc437`,
+`b53f699` and the test-only `7e48417` - each through its own lane, checked with `cargo check -p larp`
+and the `larp-gpu` lib suite under the vkd3d-proton prefix (**433 passed, 0 failed, 31 ignored**),
+and independently verified (six verifiers, all PASS WITH NOTES; the notes' corrections are folded
+into the lane logs and this page in the same commit).
+
 ## 1. Upstream larp: 4 take, 5 measure, 21 ignore
 
 TAKE — import as their own lanes; three are correctness, one is a one-line guard:
@@ -59,7 +67,7 @@ already in our base (`c7d9aa1` descriptor slot retirement, `126c170` save-blob r
 larpcity PRs 725/726). Ten patch code we do not have (the fork's own MNK layer, Anti-Lag 2, XeSS
 frame generation, the FSR-FG proxy) or are docs.
 
-- **TAKE `b53f699`** — the placement budget's read-then-`fetch_add` becomes `fetch_update`
+- **TAKE `b53f699`** — a ten-line hunk: the placement budget's read-then-`fetch_add` becomes `fetch_update`
   (`cardmem.rs:248-252` in our tree), so two concurrent placements cannot both pass the 80 %
   test. Three lines, own concurrency test, card-independent, and it is larpcity PR 727, so the
   next base bump carries it anyway.
@@ -109,7 +117,7 @@ Tested this way on master, **11 of 14 apply clean**; three need hand work:
 | larp | `43620b3` flight-claimed triggers | **clean** — 3 files |
 | larp | `7e48417` seqlock test waits for an uncontested Equal | **taken 2026-12-08** — test-only, 1 file; the gate's only failure was its flake |
 | larp | `58a733c` lod_scale hold | **conflict** — `hle/settings.rs`, the add/add at `pub fn hooked` against our F7 block; keep both, ours first |
-| fork | `b53f699` atomic placement budget | **clean** — 2 files |
+| fork | `b53f699` atomic placement budget | **clean** — 1 file |
 | fork | `be97eb5` graphics-behind-copies before tile maps | **clean** — 3 files |
 | fork | `d9a350d` button prompts see KB+M | **clean** — 2 files |
 | fork | `fdfe2bd` SEH compiler guard | **conflict** — `pipeline/make.rs` (worker-switch rename against a newer file) and the env-vars doc; its `pipeline/blobs.rs` + `build.rs` + `d3d12ma/seh_guard.c` half is where the value is and can be taken alone |

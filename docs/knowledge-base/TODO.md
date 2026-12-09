@@ -112,6 +112,17 @@ is `upstream-checks/report-larpcity-507.md`. Each item is its own lane and its o
 are measurement items now, not ports. U4's harness half is merged; what remains is the
 re-baseline run. The A items are still patches to write.
 
+**Imported 2026-12-09 (master `5cc903ae`, by cherry-pick, no base move):** `6e1c82a` (fence
+references), `c5afd02` (sampler record in a heap of views → null view), `e94d3ce` (packed
+index-buffer sizing — a guard: the decode pass selects records 0–2047, so the under-copy was not
+reachable), `9adc437` (saturating element offset), `b53f699` from the fork (atomic placement
+budget), and `7e48417` (the seqlock test's flake, which was the gate's only failure). Each its own
+lane, `cargo check` clean, `larp-gpu` lib under the vkd3d-proton prefix **433 passed / 0 failed /
+31 ignored**, six verifiers PASS WITH NOTES. Next in that list: the measurement runs for
+`447b9cb` (dstorage handles; needs `seek_penalty=Some(false)`) and `be97eb5` (tile maps behind
+copies, A/B `LARP_TILES_AFTER_COPIES=0`); `e33e369` after a descriptor-heavy baseline. The
+candidate table is `2026-12-08-upstream-tip-review.md`.
+
 - **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
   `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses
   DXR below tier 1.1 unless `LARP_ALLOW_NO_RT=1`. A plain `645cc19` build (`a1f4dca1…`) started

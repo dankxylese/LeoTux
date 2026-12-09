@@ -37,7 +37,7 @@ use-after-free").
 - **Every construction site passes a `FenceRef`.** The three are `queue.rs:964`, `queue.rs:1003`,
   `host.rs:5861` (via `push_signal`); nothing else builds `Held::Wait`, `Held::Signal` or
   `Late::Signal` — `git grep -n 'Held::\|Late::'` outside `queue.rs`/`host.rs` finds no runtime use
-  (only an unrelated `struct Held` in `larp-hle/src/mapmouse.rs`). Every pattern match over the two
+  (the name `Held` is used by unrelated types elsewhere - `larp-hle/src/mapmouse.rs`, `apps/larp/src/heap_events.rs`, `constcheck.rs`, `finals.rs`, `rt.rs`, `texevents.rs` - but nothing outside `queue.rs`/`host.rs` builds the gpu variants). Every pattern match over the two
   enums was converted (`queue.rs:403,418,507,611,620,631,641,644`; `host.rs:6961,6998,9964`).
 - **`fence.rs` and `queue.rs` are byte-identical to upstream's post-commit file** —
   `git diff 6e1c82a -- crates/larp-gpu/src/fence.rs crates/larp-gpu/src/queue.rs` is empty. So the
@@ -65,7 +65,7 @@ Nothing else was added, and here is why that is the answer rather than an omissi
 - Each module the lifetime change touches has a test, and each test's assertion is an `add_ref`
   delta the pre-change code cannot satisfy: `refs(gate) == 2` after `wait` (`Held::Wait(fence as
   usize, …)` left 1), `refs(signalled) == 2` after `signal`, `refs(f1) == 2` after `push_signal`. So
-  each is RED on the old shape by construction, not by absence.
+  the queue test is RED on the old shape by construction; the host test pins the new helpers and cannot compile against the old shape, so it guards the contract rather than demonstrating the regression (verifier, 2026-12-09).
 - Both do the case the brief asks for — the title drops its own reference while the wait/signal is
   still queued (`release_com(gate)` -> 1, then `crate::fence::value(gate)` is read, a use-after-free
   before the fix) — and both cover the drop side: a drained `Held::Signal` releases (`refs == 1`), a
@@ -83,7 +83,7 @@ Focused (the two new names, no device needed; `host.rs` is a crate-root module, 
 `tests::` in the middle):
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-fence && \
+cd <repo>/worktrees/up-fence && \
 export PATH="$HOME/.cargo/bin:$PATH" && \
 WINEPREFIX=/home/manse/.hermes/cache/scratch/up-fence-pfx WINEDEBUG=-all \
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \
@@ -101,7 +101,7 @@ under `~/.hermes/cache/scratch/` does for these two, which make no device.
 Whole library, serial (the shape to compare against `master`):
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-fence && \
+cd <repo>/worktrees/up-fence && \
 export PATH="$HOME/.cargo/bin:$PATH" && \
 WINEPREFIX=/home/manse/.hermes/cache/scratch/up-fence-pfx WINEDEBUG=-all \
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \

@@ -70,7 +70,7 @@ the paths are as written):
 ## Gate command (the orchestrator's, not run here)
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-bvhsizing && \
+cd <repo>/worktrees/up-bvhsizing && \
 WINEPREFIX="$HOME/.hermes/cache/scratch/wine-bvhsizing" WINEDEBUG=-all \
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine \
 cargo test --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc -- bvh::tests
@@ -117,7 +117,7 @@ this lane on the box.
   select was already inside the old 4096-record window, so the old length already bounded every
   read the shader makes. On this tree the commit is a bound widened past anything that can use it:
   the observable effect is the opposite direction from the message's — a **larger** `copy_of` for
-  buffers with more than 4096 records (up to ~2 MiB more copied per such geometry), which can turn
+  buffers with more than 4096 records (up to ~256 KiB more copied per such geometry (2 x 0x1FFFF bytes; the ~2 MiB figure is the host-side record array, not the copy)), which can turn
   a previously accepted geometry into a counted `Refusal::NoCopy` when the piece copy does not
   reach the furthest placement. Nothing regresses in correctness terms; the risk is a new refusal
   on the one input class the fix touches. If the intent was to protect a reader that *does* use

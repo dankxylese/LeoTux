@@ -2,7 +2,7 @@
 
 `lane/up-samplerview`, worktree `worktrees/up-samplerview`, from `master` `26065db5`.
 Upstream `c5afd02` (larpcity/larp, read here as `refs/remotes/larpcity/main`) applied
-clean, one file, one hunk offset. Nothing was built, nothing launched; the cargo gates
+clean, one file, two of its three hunks offset by our delta. Nothing was built, nothing launched; the cargo gates
 below are the orchestrator's.
 
 ## Commits
