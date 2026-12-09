@@ -6,11 +6,16 @@
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
+//! `LARP_EVEN_PACING=1` replaces that grid for the origin with a schedule
+//! kept from the last begin ([`even`]): one interval between begins, never
+//! a shorter one to catch up after a late frame. Off unless set.
+//!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,8 +40,142 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// The even schedule ([`even`]): when the last frame began, and what the
+/// layer slept since.
+#[derive(Clone, Copy)]
+struct Schedule {
+    begin: Option<Instant>,
+    /// What the layer slept since that begin (the flip wait's grid, a poll's
+    /// time-out). The frame's own time is measured without it, so a sleep
+    /// cannot become the next interval.
+    slept: Duration,
+}
+
+static SCHEDULE: Mutex<Schedule> = Mutex::new(Schedule {
+    begin: None,
+    slept: Duration::ZERO,
+});
+
+/// `LARP_EVEN_PACING=1`: a frame begins at least one interval after the last
+/// one began, never sooner to catch up (see [`even`]). Off unless set.
+fn even_pacing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "frame pacing: even (a frame begins at least one interval after the last, never \
+                 sooner to catch up)"
+            );
+        }
+        on
+    })
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn schedule() -> std::sync::MutexGuard<'static, Schedule> {
+    SCHEDULE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Even pacing, the `LARP_EVEN_PACING=1` switch, for the origin event's
+/// begin: it is scheduled from the last begin instead of from the clock's
+/// grid (Zelbrad/VIda-LARP `6426a77`, the `wait()` part of that change).
+///
+/// The grid is absolute — the clock's start plus whole intervals — so a
+/// frame that missed its tick is followed by one begun at once *and* by the
+/// next one pulled back to the grid point it left: intervals of 12 ms after
+/// 45 ms ones at a 16.7 ms cap, which frame generation shows as a judder.
+/// Here a begin is one interval after the last begin or later, and a late
+/// frame re-anchors the schedule on the begin it actually got: no debt, no
+/// catching up.
+mod even {
+    use std::time::{Duration, Instant};
+
+    /// How late a begin may be and still keep the schedule instead of
+    /// re-anchoring: a sleep's overshoot is a few hundred microseconds, a
+    /// frame that missed its interval is milliseconds.
+    pub(super) const SLACK: Duration = Duration::from_millis(2);
+
+    /// One interval, as this schedule keeps it: the interval the title asked
+    /// for, or the frame's own time when that is longer. The cap is then not
+    /// binding, and the interval that matters is the one the loop achieves —
+    /// ~28 ms at 4K on a 60 fps cap, not the cap's 16.7 ms — so pacing to
+    /// 16.7 there would be a constraint the frames already meet, i.e. doing
+    /// nothing.
+    ///
+    /// `took` is the last frame's own time: its begin to the next origin wait,
+    /// less everything the layer slept in between ([`super::wait`]). A sleep
+    /// fed back here would raise the next target, whose sleep would raise it
+    /// again: one 45 ms hitch would pin the loop at 45 ms for the rest of the
+    /// run.
+    pub(super) fn interval(asked: Duration, took: Option<Duration>) -> Duration {
+        match took {
+            Some(took) if took > asked => took,
+            _ => asked,
+        }
+    }
+
+    /// How long a begin still waits from `now`: until one interval after the
+    /// last begin, or nothing when that has passed — a late frame is followed
+    /// by a begin at once, never by a shortened interval to catch up, and a
+    /// stall leaves one begin to make, not a queue of them.
+    pub(super) fn wait(now: Instant, last_begin: Option<Instant>, interval: Duration) -> Duration {
+        last_begin.map_or(Duration::ZERO, |last| (last + interval).saturating_duration_since(now))
+    }
+
+    /// The begin the schedule counts from, after a frame began at `now`: the
+    /// target it was held for when the schedule made the begin and it met it
+    /// (within `SLACK`), else `now`. Keeping the target while on time stops a
+    /// sleep's overshoot from adding up; moving to `now` when late is what
+    /// leaves no debt behind.
+    pub(super) fn anchor(now: Instant, last_begin: Option<Instant>, interval: Duration) -> Instant {
+        last_begin.map_or(now, |last| {
+            let target = last + interval;
+            if now.saturating_duration_since(target) < SLACK {
+                target
+            } else {
+                now
+            }
+        })
+    }
+
+    /// The begin the schedule counts from, after a frame began at `now`: it
+    /// was held by the schedule (`held`) or made by the title early on a
+    /// time-out. A held begin is [`anchor`]; one nothing held is its own
+    /// anchor, not the target it ran ahead of — otherwise the next interval
+    /// would be counted from a point it never began at.
+    pub(super) fn began(
+        now: Instant,
+        last_begin: Option<Instant>,
+        interval: Duration,
+        held: bool,
+    ) -> Instant {
+        if held {
+            anchor(now, last_begin, interval)
+        } else {
+            now
+        }
+    }
+}
+
+/// The wait a begin gets: one interval after the last begin when the switch
+/// is on ([`even`]), else `grid` — the wait the clock's ticks gave, untouched,
+/// so the switch off is the pacing as it was.
+fn next_begin(
+    on: bool,
+    now: Instant,
+    last_begin: Option<Instant>,
+    interval: Duration,
+    grid: Duration,
+) -> Duration {
+    if on {
+        even::wait(now, last_begin, interval)
+    } else {
+        grid
+    }
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -142,11 +281,34 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    //
+    // With `LARP_EVEN_PACING=1` a blocking wait for the origin takes the
+    // even schedule instead ([`even`]): one interval after the last begin,
+    // the frame's own time as the interval when that is longer than the
+    // cap's, and none of the grid's catching up.
+    let pacing = even_pacing();
+    let even = origin && pacing && limit >= interval;
+    let mut pace = interval;
+    if even {
+        let (last_begin, last_slept) = {
+            let scheduled = schedule();
+            (scheduled.begin, scheduled.slept)
+        };
+        let now = Instant::now();
+        // The last frame's own time: from its begin to now, less what the
+        // layer slept in it. A sleep left in would raise the next interval,
+        // whose sleep would raise the one after: one 45 ms hitch would pin
+        // the loop at 45 ms for the rest of the run.
+        let took = last_begin
+            .map(|last| now.saturating_duration_since(last).saturating_sub(last_slept));
+        pace = even::interval(interval, took);
+        wait = next_begin(even, now, last_begin, pace, wait);
+    } else if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let slept = wait.min(limit);
+    crate::framewaits::slept(slept.as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -155,6 +317,11 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    if pacing {
+        // Every sleep counts against the frame's own time, which is read at
+        // the next begin; that begin starts the count again below.
+        schedule().slept += slept;
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -163,6 +330,16 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        if pacing {
+            // The schedule counts from every begin — one it made and one the
+            // title made early on a time-out alike: a begin left out would
+            // have the next frame measured from the begin before it, and one
+            // frame's overrun would read as two.
+            let now = Instant::now();
+            let mut scheduled = schedule();
+            scheduled.begin = Some(even::began(now, scheduled.begin, pace, hr == S_OK));
+            scheduled.slept = Duration::ZERO;
+        }
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
@@ -203,3 +380,5 @@ pub(crate) extern "system" fn statistics(
     }
     S_OK
 }
+
+
