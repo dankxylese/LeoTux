@@ -382,3 +382,139 @@ pub(crate) extern "system" fn statistics(
 }
 
 
+#[cfg(test)]
+mod tests {
+    use super::{SIXTIETH, even, next_begin};
+    use std::time::{Duration, Instant};
+
+    /// The 60 fps cap, as the title asks for it.
+    const CAP: Duration = SIXTIETH;
+
+    #[test]
+    fn one_interval_is_kept_from_the_last_begin() {
+        let t0 = Instant::now();
+        // Asked again 10 ms after the last begin: the rest of the interval.
+        assert_eq!(
+            even::wait(t0 + Duration::from_millis(10), Some(t0), CAP),
+            CAP - Duration::from_millis(10)
+        );
+        // At one interval there is nothing left to wait.
+        assert_eq!(even::wait(t0 + CAP, Some(t0), CAP), Duration::ZERO);
+        // A microsecond after it the begin is late, and the wait never goes
+        // negative.
+        assert_eq!(
+            even::wait(t0 + CAP + Duration::from_micros(1), Some(t0), CAP),
+            Duration::ZERO
+        );
+        // Before any begin the first frame is not held.
+        assert_eq!(even::wait(t0, None, CAP), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_late_frame_is_not_caught_up() {
+        let t0 = Instant::now();
+        // A 45 ms frame at a 16.7 ms cap: its own overrun is the whole of its
+        // interval, so the next begin waits nothing.
+        let late = t0 + Duration::from_millis(45);
+        assert_eq!(even::wait(late, Some(t0), CAP), Duration::ZERO);
+        // The schedule counts from the begin it got, not from the grid point
+        // it missed: no 28.3 ms catch-up interval follows.
+        assert_eq!(even::anchor(late, Some(t0), CAP), late);
+    }
+
+    #[test]
+    fn an_overrun_delays_the_next_by_its_own_time_not_the_cap() {
+        // The interval paced to after a 45 ms frame is 45 ms, its own time —
+        // not the cap's 16.7 ms, and not 16.7 ms on top of the frame.
+        let pace = even::interval(CAP, Some(Duration::from_millis(45)));
+        assert_eq!(pace, Duration::from_millis(45));
+
+        let t0 = Instant::now();
+        let began = t0 + Duration::from_millis(45);
+        assert_eq!(even::wait(began, Some(t0), pace), Duration::ZERO);
+        assert_eq!(even::anchor(began, Some(t0), pace), began);
+
+        // Frames of 28 ms after it: each waits out its own time and no more.
+        let pace = even::interval(CAP, Some(Duration::from_millis(28)));
+        assert_eq!(pace, Duration::from_millis(28));
+        let next = began + Duration::from_millis(28);
+        assert_eq!(even::wait(next, Some(began), pace), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_stall_leaves_one_begin_to_make() {
+        let t0 = Instant::now();
+        let after = t0 + Duration::from_secs(5);
+        // One begin at once when the stall ends…
+        assert_eq!(even::wait(after, Some(t0), CAP), Duration::ZERO);
+        let began = even::anchor(after, Some(t0), CAP);
+        assert_eq!(began, after);
+        // …and the one after it waits exactly one interval: five seconds do
+        // not leave 300 begins owed.
+        assert_eq!(even::wait(after, Some(began), CAP), CAP);
+        assert_eq!(even::anchor(after + CAP, Some(began), CAP), after + CAP);
+    }
+
+    #[test]
+    fn one_interval_is_the_present_interval_when_the_cap_is_not_binding() {
+        // 4K at a 60 fps cap: a frame takes ~28 ms, so the interval paced to
+        // is 28 ms and not the cap's 16.7.
+        assert_eq!(
+            even::interval(CAP, Some(Duration::from_millis(28))),
+            Duration::from_millis(28)
+        );
+        // Under the cap the asked interval is kept.
+        assert_eq!(even::interval(CAP, Some(Duration::from_millis(10))), CAP);
+        assert_eq!(even::interval(CAP, None), CAP);
+    }
+
+    #[test]
+    fn a_hitch_does_not_become_the_interval() {
+        // What `wait` measures: the gap from the last begin less what the
+        // layer slept in it. A 45 ms gap in which the layer slept 17 ms is a
+        // frame of 28 ms, so the interval comes back down after a hitch.
+        let gap = Duration::from_millis(45);
+        let slept = Duration::from_millis(17);
+        let took = gap - slept;
+        assert_eq!(even::interval(CAP, Some(took)), Duration::from_millis(28));
+        // Measured without the subtraction the same gap would raise the
+        // interval and keep it there: the ratchet this leaves out.
+        assert_eq!(even::interval(CAP, Some(gap)), gap);
+    }
+
+    #[test]
+    fn a_begin_the_title_made_early_is_its_own_anchor() {
+        let t0 = Instant::now();
+        let early = t0 + Duration::from_millis(4);
+        // A begin the schedule held keeps the target, so a sleep's overshoot
+        // does not add up…
+        assert_eq!(even::began(early, Some(t0), CAP, true), t0 + CAP);
+        // …but one the title made on a time-out is its own anchor, or the
+        // next interval would be counted from a point it never began at.
+        assert_eq!(even::began(early, Some(t0), CAP, false), early);
+        // Late either way, the begin it got is the anchor.
+        let late = t0 + Duration::from_millis(45);
+        assert_eq!(even::began(late, Some(t0), CAP, true), late);
+        assert_eq!(even::began(late, Some(t0), CAP, false), late);
+    }
+
+    #[test]
+    fn off_leaves_the_grid_pacing_untouched() {
+        let t0 = Instant::now();
+        let grids = [
+            Duration::ZERO,
+            Duration::from_millis(3),
+            CAP,
+            Duration::from_millis(40),
+        ];
+        let begins = [None, Some(t0), Some(t0 + Duration::from_millis(50))];
+        for grid in grids {
+            for last in begins {
+                assert_eq!(next_begin(false, t0, last, CAP, grid), grid);
+            }
+        }
+        // On, the grid's wait is not what is slept: the pair is a
+        // specification, not a duplicate.
+        assert_eq!(next_begin(true, t0, Some(t0), CAP, Duration::ZERO), CAP);
+    }
+}
