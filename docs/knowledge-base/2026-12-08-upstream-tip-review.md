@@ -39,9 +39,12 @@ IGNORE, in groups: **NVIDIA / 32-lane shaped** `d052297` (lane pairs fire only u
 multi-process** `1cfbb4d` (rename over an open destination; Wine's succeeds), `95974ea` (`.asi`
 mod loader), `4a9ded8` (UNC media paths), `2a9b9f0` (cache dirs with `..`; ours are canonical).
 **Opt-in, diagnostics, docs, tests** `355755b` (reverb bypass), `4d6b1c2` (`LARP_STACKS`), `a832093`
-(placed-view fill lines), `fdb35be`/`3e6c00c` (CPU scratch), `3443405` (folder log), `7e48417`/
-`d4ebcd8` (test flakes), `06c7b85`/`2d910ba`/`37fa8a2`/`782b23e` (docs), and `c99392f` (a
+(placed-view fill lines), `fdb35be`/`3e6c00c` (CPU scratch), `3443405` (folder log), `d4ebcd8` (a dstorage mip-test flake), `06c7b85`/`2d910ba`/`37fa8a2`/`782b23e` (docs), and `c99392f` (a
 frame-generation size warning whose call site never runs with FG off).
+
+`7e48417` was reclassified from IGNORE to TAKE on 2026-12-08: its flake fired in our first full
+gate (432 passed, 1 failed - exactly `seqlock_concurrent_land_and_upload_never_produce_false_different`),
+and with it the merged suite read 433 passed, 0 failed, 31 ignored. It is test-only.
 
 **Delta exposure:** 25 of the 30 never touch a file we own. Five do — `mouse.rs` (×2),
 `vehicle.rs`, `emit/lower.rs`, `hle/settings.rs`, `dlssfg.rs` — and four of those are hunk-disjoint
@@ -104,6 +107,7 @@ Tested this way on master, **11 of 14 apply clean**; three need hand work:
 | larp | `e33e369` stage sweep outside the lock | **clean** — 3 files |
 | larp | `9b3d8db` v_rcp rounded | **clean** — 2 files |
 | larp | `43620b3` flight-claimed triggers | **clean** — 3 files |
+| larp | `7e48417` seqlock test waits for an uncontested Equal | **taken 2026-12-08** — test-only, 1 file; the gate's only failure was its flake |
 | larp | `58a733c` lod_scale hold | **conflict** — `hle/settings.rs`, the add/add at `pub fn hooked` against our F7 block; keep both, ours first |
 | fork | `b53f699` atomic placement budget | **clean** — 2 files |
 | fork | `be97eb5` graphics-behind-copies before tile maps | **clean** — 3 files |
