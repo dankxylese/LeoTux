@@ -37,6 +37,29 @@ environment, not the lane). The first game run after this merge re-translates ev
 translated code, only recompile where the DXIL changed; the tell is `shader_cache_misses` up with
 `loaded_with_blob` and `created_without_blob` at their usual figures.
 
+Three more imports landed the same night, each through its own lane and gate. **Even pacing**
+(`b2d5415`, ported by hand - the fork's version paces to the *asked* interval and would be inert
+at our ~28 ms frames): `LARP_EVEN_PACING=1`, off by default; `larp-gpu` read **443 passed / 0
+failed / 31 ignored**. Its one open question is whether the title ever issues a *blocking* origin
+wait - the switch is gated on one, and the module doc says the origin is polled; one run with
+`LARP_CARD_TIMES=1` answers it. **gfx10 decode** (`4385d73`: operandless VOP1 lengths, the VOP3
+CMPX destination) and **descriptor slots** (`88c323f`+`5c926aa`: a slot showing a texture the title
+released at a frame reset becomes the null view instead of pinning it) - gates: `larp-shader` 52
+lib + 2 decode (host), `larp-gpu` **446 passed / 0 failed / 31 ignored** on the merged tree. The
+slot lane needed three adaptations, two of which are stronger than the fork (`Stripes::at`; retire
+instead of an own-thread drop) and one cost the note now records: the walk scans every view heap
+every 2 s under the heap-list read lock, so a hitch at that cadence is this walk, not the layer's
+frame path.
+
+**The scans that informed this round** are beside the older reports as
+`upstream-checks/report-scan-fork-remainder.md`, `report-scan-upstream-issues.md` and
+`report-scan-switches.md`. Their leads, in order of value: `LARP_ALIAS_SHARE=1` (a Wine alias-pool
+threshold of 10 GiB means a 16 GiB card never shares; issue #4053 reports a 16 GB RADV box fixed by
+it - a one-env-var A/B against our 16.96 GB plateau); issue #3003 (our stutter's published twin:
+5 s-window p99 over 50 ms goes 16.7% to 41.9%, no fix); the streaming structural causes (#3692
+serial CPU detiles, #3691 zlib re-inflate, both with open PRs); and the switch sweep's finding that
+the releases page's AMD switch list has no source in either tree except the ones we now carry.
+
 **`3db0348` is closed as not our bug.** A read-only review settled it: our `copy_into_block` never
 resolves a host layout at all (it brackets the copy with one `uses(.., COPY_SOURCE)` and leaves the
 subresource to the title's own ranged barrier), the fork's `layout_of_now`/`resolve_subresource_layout`
@@ -145,6 +168,8 @@ Tested this way on master, **11 of 14 apply clean**; three need hand work:
 | larp | `7e48417` seqlock test waits for an uncontested Equal | **taken 2026-12-08** — test-only, 1 file; the gate's only failure was its flake |
 | larp | `9b3d8db` reciprocal rounding for a quantiser | **taken 2026-12-09** — 1 file; host 52/0/4 |
 | larp | `43620b3` flight-claimed input isolation | **taken 2026-12-09** — 2 files; hle 315/0/8 |
+| fork | `4385d73` gfx10 decode: operandless VOP1, VOP3 CMPX | **taken 2026-12-09** — 3 files; shader 52 lib + 2 decode (host) |
+| fork | `88c323f`+`5c926aa` released-texture slots | **taken 2026-12-09** — 3 adaptations; gpu 446/0/31 |
 | larp | `58a733c` lod_scale hold | **conflict** — `hle/settings.rs`, the add/add at `pub fn hooked` against our F7 block; keep both, ours first |
 | fork | `b53f699` atomic placement budget | **clean** — 1 file |
 | fork | `be97eb5` graphics-behind-copies before tile maps | **clean** — 3 files |

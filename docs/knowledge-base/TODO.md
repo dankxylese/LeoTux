@@ -140,6 +140,15 @@ resolves a host layout (the title's ranged barrier carries the subresource) and 
 shape does not exist upstream. `4cca8375` (upstream's Classic PC W/S throttle rebind) sits on top
 of `43620b3` and would turn the IJKL half on by default - a controls decision, not taken.
 
+**Lanes H-J, 2026-12-09.** Even pacing (`LARP_EVEN_PACING=1`, ported from the fork's `b2d5415`;
+`larp-gpu` 443/0/31) is merged but its gate is open: the switch only acts on a *blocking* origin
+wait, so one run with `LARP_CARD_TIMES=1` must show a blocking wait before the 30-fps A/B means
+anything. gfx10 decode (`4385d73`) and the released-texture slot walk (`88c323f`+`5c926aa`) are
+merged (shader 52 lib + 2 decode; `larp-gpu` 446/0/31); the slot walk scans every view heap every
+2 s, so a hitch at that cadence is the walk. The three scans are in `upstream-checks/report-scan-*`:
+next by value is **`LARP_ALIAS_SHARE=1`** (a one-env-var A/B against the 16.96 GB VRAM plateau),
+then issue #3003's stutter shape (no fix upstream) and the streaming PRs #3635/#3629.
+
 - **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
   `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses
   DXR below tier 1.1 unless `LARP_ALLOW_NO_RT=1`. A plain `645cc19` build (`a1f4dca1…`) started

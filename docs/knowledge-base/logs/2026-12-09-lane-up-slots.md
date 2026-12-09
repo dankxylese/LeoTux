@@ -187,3 +187,34 @@ so read the "in use" and "shown by a view slot" figures, not fps.
 
 `crates/larp-gpu/src/descriptor.rs` (+60), `crates/larp-gpu/src/descriptor/host.rs` (+176),
 `crates/larp-gpu/src/resource.rs` (+6) against `master` — no lines removed — and this note.
+
+## The verifier's round (2026-12-09)
+
+Verdict PASS WITH NOTES. It confirmed the three adaptations are right, and two are stronger than
+the fork: `Stripes::at` is not cosmetic (the fork's `index & (MADE_STRIPES-1)` would compile to a
+lane no making thread takes, i.e. no locking), and `host::retire` repairs a hazard the fork's
+`drop(gone)` carries (the idle gate is global, so a foreign thread's retire defers while a
+submission is in flight). ABA is closed by the COM reference taken in `released`; the lock order is
+`SHADER_HEAPS.read -> stripe -> kept` with the new `read -> SUBMIT_WINDOW` edge checked at every
+site that drops retired objects outside the window, so no cycle exists.
+
+Three things it added that the note had not said:
+
+- **The tick's cost.** It walks `0..min(count, kept.len())` of *every* registered view heap while
+  holding the heap-list read lock, and the batch is not reset-only - ordinary streaming releases
+  keep it non-empty, so this is effectively every 2 s in steady play. On a large heap (mode 2's
+  2^20 slots) that is up to ~1M mutex round-trips per tick during which heap creation and drop
+  wait. That would present as a hitch, not a fault: read a hitch at 2 s cadence as this walk
+  before suspecting anything else.
+- **A dead walk thread is a leak, not a no-op.** `let _ = ...spawn` discards a spawn failure and
+  nothing contains a panic in the loop; either leaves the batch drained never again, so every
+  released host copy is retained for the run - the exact retention this lane exists to stop. The
+  witness is the INFO line going quiet.
+- **`not_counted_made` should read 0.** The only paths that keep a resource with a make key of 0
+  store buffers (never a member of the released set) or decline to clear a previous copy, so 0 is
+  the expected answer, not an open question.
+
+Also inherited, not ours: the fallback nulls the view and clears `kept` but does not store
+`null_kind`, where `unmake`'s own None branch does - the fork has the same shape. And the tests
+drive the helper with modelled closures, so reverting the wiring is review-only, as the note
+already says.
