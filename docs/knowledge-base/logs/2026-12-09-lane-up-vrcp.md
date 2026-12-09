@@ -54,7 +54,8 @@ is unconditional (no `LARP_*` lever), so an A/B is two binaries, not an env var.
 | 10365 | image sample row/bank masks by console lane |
 
 None of the ten intersects the imported code, so the imported block is byte-identical to upstream's
-(`lower.rs` 16218 lines upstream, 16338 here: 111 lines of the two helpers, 16 of the `v_rcp_f32`
+(`lower.rs` 16218 lines at the upstream pre-image, 16338 here; the 120-line gap is the fork's own
+delta - the ten hunks listed above - not this import, whose 288 lines exist on both sides and cancel
 gate (less the one shortcut comment it replaces), 111 of the constants, CPU twin and its tests, 37
 of the binop counter and the emitter test, and 13 blank).
 
@@ -92,7 +93,9 @@ to come from a listing, not from this note.
 `crates/larp-shader/src/emit/lower.rs` is in `larp_shader::sources()`, and
 `crates/larp-gpu/src/shader_cache.rs:62` hashes every entry of that list into the translator's
 identity; the pipeline manifest's identity carries the executable's hash besides. So this edit
-re-keys every cached translation and every pipeline blob **once**, whatever the DXIL diff is — the
+re-keys every cached translation **once** (the shader-cache identity hashes `lower.rs`); pipeline
+blobs are keyed by their translated code, so only a pipeline whose DXIL actually changes recompiles,
+and the warm manifest is discarded wholesale — the
 `AGENTS.md` trap ("the first launch after a translator change recompiles the pipeline cache"), not a
 property of this commit. A second warm run is the one that proves the new translations cache.
 
@@ -130,7 +133,10 @@ from the run, not predicted here.
 **Mutation checks the orchestrator can measure** (one line each, beside the baseline):
 `RCP_QUANT_DEPTH` 1 → 2 fails the third test's `far <= plain + 2`; `RCP_EXP_MAX` 251 → 252 fails the
 second; `RCP_QUANTIZERS` without `"v_ceil_f32"` fails the third's `ceiled - plain`; dropping the
-final `select(normal, …)` from `rcp_rounded` fails the second's specials.
+final `select(normal, …)` from `rcp_rounded` fails nothing that runs here — that select is covered
+by no test (the second test exercises the CPU twin, whose gate is the Rust early return). The
+emitter's arithmetic is the untested half; the orchestrator's host suite plus the water/glass look
+is what covers it.
 
 ## Gate command (the orchestrator's; the shader crate's unit tests run on the host)
 

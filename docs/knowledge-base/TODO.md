@@ -131,6 +131,15 @@ is **inert here and not merged**: a probe under Wine fails the seek-penalty ioct
 pair read 29.9 vs 29.3 ms median, p90 34.9 vs 31.5, no faults, no corruption with the wait off -
 a guard for the sparse configuration, not a proven fix, and the default stack never reaches it.
 
+**Two more at master `5bd26f95` (2026-12-09).** `9b3d8db` (reciprocal rounding for the quantiser;
+`larp-shader` host 52 passed / 0 failed / 4 ignored) and `43620b3` (flight-claimed triggers and
+IJKL no longer fall back to the mouse/stick; `larp-hle` under Wine 315 passed / 0 failed / 8
+ignored, with `DISPLAY` set - without it the window test fails). The first run after this merge
+re-translates every shader once. `3db0348` is closed as not our bug: our `copy_into_block` never
+resolves a host layout (the title's ranged barrier carries the subresource) and the fork's bracket
+shape does not exist upstream. `4cca8375` (upstream's Classic PC W/S throttle rebind) sits on top
+of `43620b3` and would turn the IJKL half on by default - a controls decision, not taken.
+
 - **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
   `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses
   DXR below tier 1.1 unless `LARP_ALLOW_NO_RT=1`. A plain `645cc19` build (`a1f4dca1…`) started

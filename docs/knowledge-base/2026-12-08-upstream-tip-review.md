@@ -26,6 +26,23 @@ worker) is inert here and was not merged**: a probe under Wine fails the seek-pe
 taken** (master `190df544`) after a sparse pair that read 29.9 vs 29.3 ms median with no faults
 and no corruption; sparse-on itself works on RADV, which the default stack never exercises.
 
+Two more imports landed at master `5bd26f95`, both verified: **`9b3d8db`** (the reciprocal that
+feeds a quantiser is shifted to the rounded value, so SSR stops resolving in 4x4 squares) and
+**`43620b3`** (a flight-claimed trigger or IJKL key no longer fires the mouse/stick fallback; it is
+inert on our default preset, which claims neither). Gates: `cargo check --tests` clean,
+`larp-shader` host **52 passed / 0 failed / 4 ignored**, `larp-hle` under Wine **315 passed /
+0 failed / 8 ignored** (with `DISPLAY` set; without it the window test fails, which is the
+environment, not the lane). The first game run after this merge re-translates every shader once -
+`lower.rs` is hashed into the shader-cache identity - while pipeline blobs, keyed by their
+translated code, only recompile where the DXIL changed; the tell is `shader_cache_misses` up with
+`loaded_with_blob` and `created_without_blob` at their usual figures.
+
+**`3db0348` is closed as not our bug.** A read-only review settled it: our `copy_into_block` never
+resolves a host layout at all (it brackets the copy with one `uses(.., COPY_SOURCE)` and leaves the
+subresource to the title's own ranged barrier), the fork's `layout_of_now`/`resolve_subresource_layout`
+shape does not exist upstream, and `Wait::CopyAfter` is only needed by the fork's bracket design -
+our GPU-side `CopyAfter` sits in `copy_owned`. The conflicting hunk patches code we never had.
+
 ## 1. Upstream larp: 4 take, 5 measure, 21 ignore
 
 TAKE — import as their own lanes; three are correctness, one is a one-line guard:
@@ -126,6 +143,8 @@ Tested this way on master, **11 of 14 apply clean**; three need hand work:
 | larp | `9b3d8db` v_rcp rounded | **clean** — 2 files |
 | larp | `43620b3` flight-claimed triggers | **clean** — 3 files |
 | larp | `7e48417` seqlock test waits for an uncontested Equal | **taken 2026-12-08** — test-only, 1 file; the gate's only failure was its flake |
+| larp | `9b3d8db` reciprocal rounding for a quantiser | **taken 2026-12-09** — 1 file; host 52/0/4 |
+| larp | `43620b3` flight-claimed input isolation | **taken 2026-12-09** — 2 files; hle 315/0/8 |
 | larp | `58a733c` lod_scale hold | **conflict** — `hle/settings.rs`, the add/add at `pub fn hooked` against our F7 block; keep both, ours first |
 | fork | `b53f699` atomic placement budget | **clean** — 1 file |
 | fork | `be97eb5` graphics-behind-copies before tile maps | **clean** — 3 files |

@@ -36,7 +36,7 @@ No cargo, no launch, no run in this lane.
 Our delta in the same files is untouched. `git diff 43620b3 -- crates/larp-hle/src/modules/gameinput/mouse.rs
 docs/controls-and-input.md` shows only our own hunks and nothing of the port's:
 
-- `mouse.rs:2786-2791` the `F12` comment and `mouse.rs:2814` the `0x7B /* VK_F12 */` auto-center
+- `mouse.rs:2786-2791` the `F12` comment and `mouse.rs:2817` the `0x7B /* VK_F12 */` auto-center
   arm (moved off `F8`), byte-identical to master;
 - `docs/controls-and-input.md:36-52`, our `F7` / `F8`(+`F9`) / `F11` / `F12` rows and their note.
 
@@ -81,7 +81,7 @@ The port adds one test — no other test in the commit, and none needed to be ad
     `(0.0, 0.0)` while claimed by a flight bind.
 
   It pins the isolation in both directions (claimed → silent, unclaimed → unchanged) and would fail
-  on the pre-commit code at the three flying trigger assertions and the four `ijkl_right_stick`
+  on the pre-commit code at two flying trigger assertions (`LMB`→`RT`, `X`→`RT`) and the four `ijkl_right_stick`
   ones. It exercises the helpers directly, so it needs no hook, no window, no capture and no game
   state — no `cfg(feature)`, no host, no device.
 
