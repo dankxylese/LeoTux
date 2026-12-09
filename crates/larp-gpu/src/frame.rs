@@ -76,7 +76,7 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn schedule() -> std::sync::MutexGuard<'static, Schedule> {
+fn schedule_guard() -> std::sync::MutexGuard<'static, Schedule> {
     SCHEDULE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -291,7 +291,7 @@ pub(crate) extern "system" fn wait(
     let mut pace = interval;
     if even {
         let (last_begin, last_slept) = {
-            let scheduled = schedule();
+            let scheduled = schedule_guard();
             (scheduled.begin, scheduled.slept)
         };
         let now = Instant::now();
@@ -320,7 +320,7 @@ pub(crate) extern "system" fn wait(
     if pacing {
         // Every sleep counts against the frame's own time, which is read at
         // the next begin; that begin starts the count again below.
-        schedule().slept += slept;
+        schedule_guard().slept += slept;
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -336,7 +336,7 @@ pub(crate) extern "system" fn wait(
             // have the next frame measured from the begin before it, and one
             // frame's overrun would read as two.
             let now = Instant::now();
-            let mut scheduled = schedule();
+            let mut scheduled = schedule_guard();
             scheduled.begin = Some(even::began(now, scheduled.begin, pace, hr == S_OK));
             scheduled.slept = Duration::ZERO;
         }
