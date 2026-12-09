@@ -1221,6 +1221,45 @@ impl HostHeap {
         true
     }
 
+    /// Makes null every title slot that shows one of the resources at `gone` (host copies of textures the
+    /// title released, `super::released`): under the lock every making holds, as [`HostHeap::unmake_shown`]
+    /// does; how many, and how many of them were not counted made ([`released_slots`]).
+    pub(crate) fn unmake_released(&self, gone: &std::collections::HashSet<usize>) -> [u32; 2] {
+        if self.sampler {
+            return [0, 0];
+        }
+        let slots = (self.count as usize).min(self.kept.len());
+        released_slots(slots, |index| self.shows_released(index, gone), |index| {
+            let _stripe =
+                self.made_locks[self.stripes.at(index as u32)].0.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.shows_released(index, gone) {
+                return Unmade::Gone;
+            }
+            self.unmake(index as u32);
+            // A slot not counted made keeps what it shows past `unmake`: a null texture view, as the slot
+            // showed a texture (counted apart, the line's `not_counted_made`).
+            if !self.shows_released(index, gone) {
+                return Unmade::Made;
+            }
+            null_view(self.cpu(index as u32));
+            self.keep(index as u32, None);
+            Unmade::NotCountedMade
+        })
+    }
+
+    /// Whether title slot `index` shows one of `gone` (host copies of textures the title released,
+    /// `super::released`).
+    fn shows_released(&self, index: usize, gone: &std::collections::HashSet<usize>) -> bool {
+        use windows::core::Interface;
+        self.kept
+            .get(index)
+            .and_then(|k| {
+                let kept = k.lock().unwrap_or_else(|e| e.into_inner());
+                kept.as_ref().map(|r| r.as_raw() as usize)
+            })
+            .is_some_and(|shown| gone.contains(&shown))
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
@@ -4239,6 +4278,46 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// What [`released_slots`] did with a title slot that shows one of the released textures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unmade {
+    /// `unmake` made it null again (its record counted it made).
+    Made,
+    /// `unmake` left what it shows, the slot not counted made: the null view was written after it, as the
+    /// slot showed a texture.
+    NotCountedMade,
+    /// It no longer shows one (a making came first, under the lock).
+    Gone,
+}
+
+/// Makes null the title slots among the first `slots` that show one of the released textures, as
+/// [`HostHeap::unmake_released`] does: `shows` answers whether a slot shows one; `unmake` does one slot's
+/// unmaking under the lock every making holds ([`Unmade`]). How many slots were made null, and how many of
+/// those `unmake` did not make (a slot not counted made, whose null view the walk's caller writes). The
+/// walk, apart from the heap so a test can hold it on plain addresses.
+fn released_slots(
+    slots: usize,
+    mut shows: impl FnMut(usize) -> bool,
+    mut unmake: impl FnMut(usize) -> Unmade,
+) -> [u32; 2] {
+    let mut n = [0, 0];
+    for index in 0..slots {
+        if !shows(index) {
+            continue;
+        }
+        match unmake(index) {
+            Unmade::Gone => {}
+            unmade => {
+                n[0] += 1;
+                if unmade == Unmade::NotCountedMade {
+                    n[1] += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
 /// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
 /// and returns what they kept, for the caller to retire; `given` is told,
 /// under `next`'s lock, how many of them were taken.
@@ -5312,5 +5391,102 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    /// A frame reset: the title releases the render targets it made the frame before and never writes the
+    /// slots that showed them again. Every such slot is made null and pins the released texture no more —
+    /// those its record counted made, and those it did not, which keep what they show past `unmake` and
+    /// take the null view written after it (asked on plain addresses: the heap's `kept` holds resources).
+    #[test]
+    fn a_slot_that_showed_a_released_texture_at_a_reset_is_made_null_and_stops_pinning() {
+        // Title slots: 0 and 2 show the released texture (7), 1 another texture, 3 nothing; 4 and 5 lie
+        // past the title's slots (a list's single slots) and show the released one too.
+        let kept: Vec<Mutex<Option<usize>>> =
+            [Some(7), Some(9), Some(7), None, Some(7), Some(7)].into_iter().map(Mutex::new).collect();
+        // The make key each slot holds: 0 and 4 were counted made, 2 and 5 were not (a raw view at a bind,
+        // `keep_shown`, records none).
+        let made = [1u64, 1, 0, 1, 1, 0];
+        let gone = std::collections::HashSet::from([7usize]);
+        let shown = |index: usize| {
+            let shown = *kept[index].lock().unwrap();
+            shown.is_some_and(|r| gone.contains(&r))
+        };
+        let mut nulled = Vec::new();
+        let counts = released_slots(4, shown, |index| {
+            // `HostHeap::unmake` as the making threads see it: a slot not counted made keeps what it shows.
+            if made[index] != 0 {
+                *kept[index].lock().unwrap() = None;
+            }
+            let still = kept[index].lock().unwrap().is_some();
+            if still {
+                // The null view written after `unmake`, and the slot let go of it.
+                nulled.push(index);
+                *kept[index].lock().unwrap() = None;
+                Unmade::NotCountedMade
+            } else {
+                Unmade::Made
+            }
+        });
+        assert_eq!(counts, [2, 1], "two slots made null, one of them by the null view written after `unmake`");
+        assert_eq!(nulled, [2], "the slot counted made was left to `unmake`");
+        let held: Vec<Option<usize>> = kept.iter().map(|k| *k.lock().unwrap()).collect();
+        assert_eq!(
+            held,
+            [None, Some(9), None, None, Some(7), Some(7)],
+            "a slot that showed the released texture pins it no more; another texture's slot is untouched, \
+             and one past the title's slots is no title slot of this walk"
+        );
+    }
+
+    /// After a reset's slots are made null, the walk that follows finds none of them: nothing is made null
+    /// twice, so the line stays quiet however long a slot goes unwritten.
+    #[test]
+    fn a_second_walk_over_the_same_released_textures_makes_nothing_null() {
+        let kept: Vec<Mutex<Option<usize>>> = [None, None, None].into_iter().map(Mutex::new).collect();
+        let mut asked = 0;
+        let counts = released_slots(
+            3,
+            |index| *kept[index].lock().unwrap() == Some(7),
+            |_| {
+                asked += 1;
+                Unmade::Made
+            },
+        );
+        assert_eq!((counts, asked), ([0, 0], 0));
+    }
+
+    /// The shape the fork measured at a reset: about 7,500 title slots of 1,200 released textures, every
+    /// slot that showed one made null, and no slot that showed another texture touched. (A slot that
+    /// showed one of `gone` is what the walk finds: the addresses of released host copies are held until
+    /// they are made null, so a later resource does not take one.)
+    #[test]
+    fn a_reset_s_slots_are_all_made_null_and_no_other_slot_is() {
+        const SLOTS: usize = 7_500;
+        const TEXTURES: usize = 1_200;
+        // Every fifth slot shows one of the released textures (7,500 / 5 = 1,500 slots of 1,200
+        // textures); the rest show a texture of their own.
+        let kept: Vec<Mutex<Option<usize>>> = (0..SLOTS)
+            .map(|i| Mutex::new(Some(if i % 5 == 4 { 1_000 + (i / 5) % TEXTURES } else { 10_000 + i })))
+            .collect();
+        let gone: std::collections::HashSet<usize> = (0..TEXTURES).map(|i| 1_000 + i).collect();
+        let mut nulled = 0;
+        let counts = released_slots(
+            SLOTS,
+            |index| {
+                let shown = *kept[index].lock().unwrap();
+                shown.is_some_and(|r| gone.contains(&r))
+            },
+            |index| {
+                *kept[index].lock().unwrap() = None;
+                nulled += 1;
+                Unmade::Made
+            },
+        );
+        assert_eq!((counts, nulled), ([1_500, 0], 1_500), "every slot that showed one of them, once");
+        assert!(
+            (0..SLOTS).all(|i| i % 5 == 4 || kept[i].lock().unwrap().is_some()),
+            "a slot of another texture was made null"
+        );
+        assert!(gone.iter().all(|t| kept.iter().all(|k| *k.lock().unwrap() != Some(*t))));
     }
 }
