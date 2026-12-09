@@ -29,7 +29,7 @@ and no corruption; sparse-on itself works on RADV, which the default stack never
 Two more imports landed at master `5bd26f95`, both verified: **`9b3d8db`** (the reciprocal that
 feeds a quantiser is shifted to the rounded value, so SSR stops resolving in 4x4 squares) and
 **`43620b3`** (a flight-claimed trigger or IJKL key no longer fires the mouse/stick fallback; it is
-inert on our default preset, which claims neither). Gates: `cargo check --tests` clean,
+inert on our default preset, which claims neither). Gates: a `cargo check` that includes the test targets, clean,
 `larp-shader` host **52 passed / 0 failed / 4 ignored**, `larp-hle` under Wine **315 passed /
 0 failed / 8 ignored** (with `DISPLAY` set; without it the window test fails, which is the
 environment, not the lane). The first game run after this merge re-translates every shader once -

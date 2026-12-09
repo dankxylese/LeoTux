@@ -103,6 +103,8 @@ Not in the table, for the record: `u4-rebaseline-attempt0` (windowed, stopped on
 | sparse-on-tiles-default | 2026-12-09 01:16 | `5785794b` | series-x 3840×2160 · RT auto · FG off · upscaler off · cap 60 · preload 8 · borderless · **`LARP_WINE_NO_SPARSE=0`** | 43 · 219 s · 5 s | 29.9 | 33.5 | 34.9 | 253 | 0/0 | 6,644 | 6.5 · 0.1 · 1.3 (0.3 MB) | valid-world-run — payload arm A: sparse on, reserved buffers mapped; the mission moved the scene (draws 1,493 → 11,391) |
 | sparse-on-tiles-off | 2026-12-09 01:24 | `5785794b` | as above + **`LARP_TILES_AFTER_COPIES=0`** | 51 · 259 s · 5 s | 29.3 | 34.1 | 31.5 | 324 | 0/0 | 5,138 | 5.8 · 0.1 · 0.6 (0.3 MB) | valid-world-run — arm B; pair within 2 % median and 10 % p90; no corruption, no faults |
 
+| play-2026-12-09 | 2026-12-09 01:42 | `190df544` | series-x 3840×2160 · RT auto · FG off · upscaler off · cap 60 · preload 8 · borderless · default stack | 917 · 4,669 s · 5 s | 31.7 | 31.5 | 42.6 | 1,451 | 0/0 | 4976 | 8.3 · 0.1 · 0.4 (0.3 MB) | valid-world-run — 78 min unscripted play; VRAM plateaued at 16.96 GB of a 16.37 GB budget; ended when the display slept (X BadWindow, see the note), not by a layer fault |
+
 The pair decides `be97eb5` only: both are sparse-on, so their difference is the tile-map wait, not
 sparse itself. The anchor above (`u4-rebaseline`, sparse off) is a different scene and is not
 subtracted from them.
