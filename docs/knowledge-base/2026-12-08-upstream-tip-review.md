@@ -20,6 +20,12 @@ and the `larp-gpu` lib suite under the vkd3d-proton prefix (**433 passed, 0 fail
 and independently verified (six verifiers, all PASS WITH NOTES; the notes' corrections are folded
 into the lane logs and this page in the same commit).
 
+The two measurement candidates were settled the same day. **`447b9cb` (dstorage, a handle per
+worker) is inert here and was not merged**: a probe under Wine fails the seek-penalty ioctl with
+`GetLastError=50` (ERROR_NOT_SUPPORTED), so the layer keeps its single handle. **`be97eb5` was
+taken** (master `190df544`) after a sparse pair that read 29.9 vs 29.3 ms median with no faults
+and no corruption; sparse-on itself works on RADV, which the default stack never exercises.
+
 ## 1. Upstream larp: 4 take, 5 measure, 21 ignore
 
 TAKE — import as their own lanes; three are correctness, one is a one-line guard:
@@ -35,7 +41,7 @@ MEASURE — plausible, but each needs its own arm before it earns a lane:
 
 | commit | what it changes | the arm that decides it |
 |---|---|---|
-| `447b9cb` | dstorage reads borrow a `ReOpenFile`d handle per worker instead of serialising on one | our launcher defaults to 10 workers, so the win is real *if* Wine answers the seek-penalty query; one run must show `seek_penalty=Some(false)` in the debug line, else it is inert |
+| `447b9cb` | dstorage reads borrow a `ReOpenFile`d handle per worker instead of serialising on one | **Measured 2026-12-09: inert here, no merge.** A probe under Wine (`CreateFile` + `IOCTL_STORAGE_QUERY_PROPERTY`, the same handle the layer queries) fails with `GetLastError=50` (ERROR_NOT_SUPPORTED) on a file, a directory and `C:\windows\win.ini`; `seek_penalty()` is `None`, `no_readers` stays true, and the single-handle path is what runs. Upstream's own test fakes the answer, so it cannot see this |
 | `e33e369` | descriptor stage-table sweep walks a quarter of the table per call and moved before the submit lock, retirements batched | descriptor-heavy frame: p99 before/after, descriptor-fault watch, long-session memory (slots retire up to 4 sweeps later) |
 | `9b3d8db` | `v_rcp_f32` corrected to the nearest reciprocal when a quantiser reads it | emitted DXIL changes for ~1/90 reciprocals: count the changed pipelines, diff SSR/water reflections; expected a no-op on RADV |
 | `58a733c` | holds the world LOD scale at the value `lod_scale` asks for, keyed on the image's blake3 | set `lod_scale` and look for the "object detail distance put back" line; a build whose blake3 is not in the table gets one warn and no hold. Also the only real rebase collision (below) |
@@ -71,11 +77,15 @@ frame generation, the FSR-FG proxy) or are docs.
   (`cardmem.rs:248-252` in our tree), so two concurrent placements cannot both pass the 80 %
   test. Three lines, own concurrency test, card-independent, and it is larpcity PR 727, so the
   next base bump carries it anyway.
-- **MEASURE `be97eb5`** — the graphics queue now goes behind the copies already sent before it
-  maps or unmaps tiles of a geometry piece (`tiles_behind_copies`, opt-out
-  `LARP_TILES_AFTER_COPIES=0`). Our tree has only the other direction (`host.rs:10389-10392`);
-  `sparse.rs:542/545` maps/unmaps with nothing behind the copies. Whether vkd3d-proton exposes
-  the hazard is unverified: one streaming A/B, frame rate at the reference spot unchanged.
+- **TAKEN `be97eb5` (measured 2026-12-09, merged)** — the graphics queue now goes behind the
+  copies already sent before it maps or unmaps tiles of a geometry piece
+  (`tiles_behind_copies`, opt-out `LARP_TILES_AFTER_COPIES=0`). With
+  `LARP_WINE_NO_SPARSE=0` the layer does take the sparse path on RADV (the startup line says the
+  RT structure memory and positions' pool are reserved buffers, mapped), and the pair - same
+  build, same guided-mission scene - read 29.9 vs 29.3 ms median (p90 34.9 vs 31.5), no faults,
+  no corruption with the wait off. The wait costs nothing measurable; the hazard it prevents is
+  not observable from a log, so it is a guard for the sparse configuration, not a proven fix.
+  The default stack still runs `LARP_WINE_NO_SPARSE` and never reaches it.
 - **MEASURE, conditional, `fdfe2bd`** — an SEH `__try` around host `Create*PipelineState`
   (`LARP_COMPILER_GUARD`, on by default on AMD). It guards *amdxc64*, which nothing loads under
   Wine, and a guard that silently skips pipelines on RADV is a missing draw, not a recovery. Take

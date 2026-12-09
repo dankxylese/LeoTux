@@ -96,6 +96,17 @@ unless the note says otherwise.
 
 Not in the table, for the record: `u4-rebaseline-attempt0` (windowed, stopped on the switch to borderless after 37 in-world samples, killed, unrecorded — `u4-rebaseline-attempt0-windowed.log`) and `a5-paused-loan` attempt 1 (the budget lever did not take; its content is the `n2-keys` row, and the arm itself is answered by `a5-paused-loan-2`).
 
+### Master after the seven imports (2026-12-09, master `190df544`, binary `8fdd3860…` from `5785794b`)
+
+| Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| sparse-on-tiles-default | 2026-12-09 01:16 | `5785794b` | series-x 3840×2160 · RT auto · FG off · upscaler off · cap 60 · preload 8 · borderless · **`LARP_WINE_NO_SPARSE=0`** | 43 · 219 s · 5 s | 29.9 | 33.5 | 34.9 | 253 | 0/0 | 6,644 | 6.5 · 0.1 · 1.3 (0.3 MB) | valid-world-run — payload arm A: sparse on, reserved buffers mapped; the mission moved the scene (draws 1,493 → 11,391) |
+| sparse-on-tiles-off | 2026-12-09 01:24 | `5785794b` | as above + **`LARP_TILES_AFTER_COPIES=0`** | 51 · 259 s · 5 s | 29.3 | 34.1 | 31.5 | 324 | 0/0 | 5,138 | 5.8 · 0.1 · 0.6 (0.3 MB) | valid-world-run — arm B; pair within 2 % median and 10 % p90; no corruption, no faults |
+
+The pair decides `be97eb5` only: both are sparse-on, so their difference is the tile-map wait, not
+sparse itself. The anchor above (`u4-rebaseline`, sparse off) is a different scene and is not
+subtracted from them.
+
 ### Base larp v1.1.8 (2026-12-06/07), the tree's history before the rebase
 
 | Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |

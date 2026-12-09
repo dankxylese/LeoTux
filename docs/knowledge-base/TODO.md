@@ -123,6 +123,14 @@ lane, `cargo check` clean, `larp-gpu` lib under the vkd3d-proton prefix **433 pa
 copies, A/B `LARP_TILES_AFTER_COPIES=0`); `e33e369` after a descriptor-heavy baseline. The
 candidate table is `2026-12-08-upstream-tip-review.md`.
 
+**The two measurement candidates, settled 2026-12-09.** `447b9cb` (dstorage, a handle per worker)
+is **inert here and not merged**: a probe under Wine fails the seek-penalty ioctl with
+`GetLastError=50` (ERROR_NOT_SUPPORTED), so `seek_penalty()` is `None` and the single handle stays.
+`be97eb5` (tile maps behind the copies already sent) is **merged at master `190df544`**: with
+`LARP_WINE_NO_SPARSE=0` the layer takes the sparse path on RADV (reserved buffers, mapped) and the
+pair read 29.9 vs 29.3 ms median, p90 34.9 vs 31.5, no faults, no corruption with the wait off -
+a guard for the sparse configuration, not a proven fix, and the default stack never reaches it.
+
 - **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
   `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses
   DXR below tier 1.1 unless `LARP_ALLOW_NO_RT=1`. A plain `645cc19` build (`a1f4dca1…`) started
