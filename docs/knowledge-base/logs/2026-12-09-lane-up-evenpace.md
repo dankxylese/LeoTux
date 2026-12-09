@@ -12,11 +12,11 @@ in. The variable name is kept.
 
 ## Commits
 
-- `31077bac` — `feat(larp-gpu): LARP_EVEN_PACING=1, a frame begins one interval after the last`:
+- `ff075a83` — `feat(larp-gpu): LARP_EVEN_PACING=1, a frame begins one interval after the last`:
   `crates/larp-gpu/src/frame.rs` (the `even` module, `next_begin`, the schedule, the switch in
   `wait`), `docs/environment-variables.md` (one row, after `LARP_FRAME_RATE`).
-- `3b257d0c` — `test(larp-gpu): even pacing's one interval, its late begin, and the switch off`:
-  seven tests in `frame.rs`'s `#[cfg(test)] mod tests`.
+- `6fda9f01` — `test(larp-gpu): even pacing's one interval, its late begin, and the switch off`:
+  eight tests in `frame.rs`'s `#[cfg(test)] mod tests` (ten after the verifier's two additions).
 
 ## Change
 
@@ -47,7 +47,7 @@ in. The variable name is kept.
 longer.** With a 60 fps cap at 4K the cap is not binding — frames take about 28 ms — so the port
 paces to 28 ms, not to 16.7: the constraint is "no begin sooner than one interval after the last
 begin", and at 28 ms the frames already meet it, so at that operating point the switch changes
-nothing (it pads nothing and catches nothing up). Where the cap does bind (a 30 or 40 cap at 4K, 60
+nothing (it pads nothing and catches nothing up). Where the cap does bind (a 30 cap at 4K is the one - 40 gives 25 ms, shorter than the ~28 ms frames - 60
 in menus and at lower output sizes) it is the cap's interval, and the switch removes exactly what
 the grid does after a missed tick.
 
@@ -205,3 +205,42 @@ Run from the worktree: `tests/test_docs_table_rows.py`, `test_docs_table_ids.py`
 failed before this lane: it reads `--what`, `--who` and `--why` at
 `docs/knowledge-base/logs/2026-12-09-note-paused-display-death.md:28` as CLI flags no source file
 mentions. Nothing here touches it. No cargo gate ran in this lane.
+
+## The crate gate
+
+The lane verified the pacing logic by compiling the pure module standalone, which is not the crate.
+Inside `larp-gpu` the helper `fn schedule()` collided with the D3D12 `schedule` export the vtable
+test takes by name (`E0428` at frame.rs:79 against :211, and `E0603` from the test's
+`frame::schedule as *const ()`); the crate did not build. Fixed by renaming the guard to
+`schedule_guard` (commit `99ab1497`) and no logic changed.
+
+Measured after the fix, under the vkd3d-proton prefix:
+
+    cargo test -p larp-gpu --lib --target x86_64-pc-windows-msvc
+    test result: ok. 441 passed; 0 failed; 31 ignored          (master's 433 + these 8)
+
+    cargo test ... -- frame::tests::
+    running 8 tests ... 8 passed
+
+## The verifier's round (2026-12-09) and what changed
+
+Verdict PASS WITH NOTES, one of them a potential showstopper worth stating before any A/B:
+
+- **The switch only acts on a blocking origin wait.** `even = origin && pacing && limit >= interval`,
+  and the module doc says the title *polls* the origin with token-on-timeout. If every origin call
+  is a poll, the feature is dead code and a null A/B at 30 fps would be misread as "no effect".
+  That is settled before the A/B, without a build: `LARP_CARD_TIMES=1` prints "polls of a frame
+  event" and "blocking waits for a frame event" beside each frame line
+  (`framewaits.rs:63-64`), so one short run says whether the origin ever blocks. The fork has the
+  same gate (`b2d5415`), so this is not a porting slip - it is a property of the mechanism.
+- **The `max(asked, took)` and the slept subtraction never lengthen a wait**: a pace the frame
+  already outran yields `last + pace <= now`, i.e. zero; the no-catch-up property comes from
+  `wait`'s saturating difference. The comments now say that, and the row no longer claims a 12 ms
+  interval or "28 not 16.7" - it gives the mechanism that reproduces (after a missed tick the grid
+  stops holding the origin and the following frames run unpaced until the lattice re-locks).
+- **Fixed: a poll that lands on a tick could anchor a begin ahead.** `held = hr == S_OK` treated a
+  poll's S_OK as a schedule-held begin; `began(.., held = true)` could then anchor on a *future*
+  target and push the next begin out by up to one interval. Now `held = even && hr == S_OK`, with two tests: `a_begin_the_schedule_did_not_hold_cannot_anchor_ahead`
+  and `an_overrun_leaves_zero_wait_and_the_next_interval_from_it`.
+- Gate after the fixes: `cargo test -p larp-gpu --lib` under the vkd3d-proton prefix read
+  **443 passed / 0 failed / 31 ignored** (master's 433 + these ten), measured after the fix.

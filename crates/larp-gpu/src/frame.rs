@@ -100,17 +100,16 @@ mod even {
     pub(super) const SLACK: Duration = Duration::from_millis(2);
 
     /// One interval, as this schedule keeps it: the interval the title asked
-    /// for, or the frame's own time when that is longer. The cap is then not
-    /// binding, and the interval that matters is the one the loop achieves —
-    /// ~28 ms at 4K on a 60 fps cap, not the cap's 16.7 ms — so pacing to
-    /// 16.7 there would be a constraint the frames already meet, i.e. doing
-    /// nothing.
+    /// for, or the frame's own time when that is longer. When frames already
+    /// outrun the asked interval (4K on a 60 cap: ~28 ms against 16.7) the
+    /// switch is inert, by construction - the wait is zero either way.
     ///
-    /// `took` is the last frame's own time: its begin to the next origin wait,
-    /// less everything the layer slept in between ([`super::wait`]). A sleep
-    /// fed back here would raise the next target, whose sleep would raise it
-    /// again: one 45 ms hitch would pin the loop at 45 ms for the rest of the
-    /// run.
+    /// `took` keeps the anchor honest: without subtracting what the layer
+    /// slept since the last begin, a held begin's target would be back-dated
+    /// by the sleep. It does not lengthen a wait - a pace the frame already
+    /// ran past yields `last + pace <= now`, i.e. zero - and the property that
+    /// one slow frame costs one slow frame comes from [`wait`]'s saturating
+    /// difference, not from this subtraction. Do not delete that difference.
     pub(super) fn interval(asked: Duration, took: Option<Duration>) -> Duration {
         match took {
             Some(took) if took > asked => took,
@@ -337,7 +336,9 @@ pub(crate) extern "system" fn wait(
             // frame's overrun would read as two.
             let now = Instant::now();
             let mut scheduled = schedule_guard();
-            scheduled.begin = Some(even::began(now, scheduled.begin, pace, hr == S_OK));
+            // A poll that lands on a tick answers S_OK without the schedule holding
+            // it; only an even-schedule begin may anchor on the target.
+            scheduled.begin = Some(even::began(now, scheduled.begin, pace, even && hr == S_OK));
             scheduled.slept = Duration::ZERO;
         }
         // Tokens count frames (consecutive), not ticks.
@@ -516,5 +517,30 @@ mod tests {
         // On, the grid's wait is not what is slept: the pair is a
         // specification, not a duplicate.
         assert_eq!(next_begin(true, t0, Some(t0), CAP, Duration::ZERO), CAP);
+    }
+
+    #[test]
+    fn a_begin_the_schedule_did_not_hold_cannot_anchor_ahead() {
+        // A poll that lands on a tick answers S_OK without the even schedule
+        // holding it; anchoring on the target would push the next begin out by
+        // up to one interval. Only a held begin may anchor on it.
+        let t0 = Instant::now();
+        let early = t0 + Duration::from_millis(10);
+        assert_eq!(even::began(early, Some(t0), CAP, false), early);
+        assert_eq!(even::began(early, Some(t0), CAP, true), t0 + CAP);
+    }
+
+    #[test]
+    fn an_overrun_leaves_zero_wait_and_the_next_interval_from_it() {
+        // The property the saturating difference carries: one slow frame costs
+        // one slow frame, and the interval after it is counted from the begin
+        // it actually got - not from a grid point it missed.
+        let t0 = Instant::now();
+        let slow = t0 + Duration::from_millis(45);
+        let pace = even::interval(CAP, Some(Duration::from_millis(45)));
+        assert_eq!(even::wait(slow, Some(t0), pace), Duration::ZERO);
+        let anchored = even::began(slow, Some(t0), pace, true);
+        assert_eq!(anchored, slow);
+        assert_eq!(even::wait(slow, Some(anchored), pace), pace);
     }
 }
