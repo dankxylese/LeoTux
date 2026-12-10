@@ -1166,22 +1166,25 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if (first..last).all(|b| known(&b)) { 2 } else { 3 }
 }
 
-/// Test-only: makes `[at, at + len)`'s blocks read-only by our hand and notes
-/// them guarded, as guarding a view does ([`protect`]) — without asking
-/// Windows whether the range is a view ([`is_view`]), which a test's own
-/// memory is not. True if [`read_only_why`] now answers 0 for the range, so a
-/// test can drive `crate::safecopy::read`'s guards case without a title.
+/// Test-only: guards `[at, at + len)` as the write watch guards a view — the
+/// production question ([`guard`]: [`is_view`]), the production protection
+/// ([`protect`], which under Wine is [`protect_views`]), and its own notes —
+/// and answers whether the guards now hold every block of the range read-only
+/// ([`read_only_why`] 0). A test driving `crate::safecopy::read`'s guards case
+/// must therefore give it a real mapped view (`MEM_MAPPED`): the memory a
+/// run's guards case is about, and nothing else.
 ///
-/// A block is [`PAGE`], 64 KiB, and is made read-only whole: a range whose
-/// block is only partly committed cannot be. Windows refuses a protection
-/// change over a page that is not there, [`protect`] then notes the block
-/// absent instead of guarded, and [`read_only_why`] answers 2 — so a test
-/// that wants a block held read-only must own a whole one.
+/// Not "make the range read-only and note it": under Wine [`protect`] leaves
+/// committed memory that is *no* view writable on purpose (a read-only stack
+/// ends the process at its next push, #5414), so a private page — a
+/// `VirtualAlloc` reservation of the test's own — is refused and is in no set
+/// of the guards'. A fixture of private pages would test a state a run cannot
+/// reach.
+///
+/// A block is [`PAGE`], 64 KiB, and is guarded whole.
 #[cfg(test)]
-pub(crate) fn read_only_by_our_hand(at: usize, len: usize) -> bool {
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    protect(&mut guards(), first, last);
-    read_only_why(at, len) == 0
+pub(crate) fn guarded_as_a_view(at: usize, len: usize) -> bool {
+    guard(at, at.saturating_add(len)).is_some() && read_only_why(at, len) == 0
 }
 
 /// Sets one block's protection; true if it was set.

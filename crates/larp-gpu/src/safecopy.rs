@@ -1038,25 +1038,67 @@ mod tests {
     // copies of `each_way_a_copy_in_place_…` pin the argument, not the
     // decision that supplies it.
 
-    /// `pattern` at the start of `len` bytes of the test's own, committed
-    /// read-write: `src`-like memory a row's copy can be read from. `len` is
-    /// whole blocks of the guards' (`crate::watch::PAGE`, 64 KiB), because a
-    /// block is what they make read-only and `VirtualProtect` refuses a block
-    /// whose tail is not committed (`crate::watch`'s `protect`: such a block
-    /// is noted absent, not guarded, and `read_only_why` then answers 2).
-    /// The caller frees it with `VirtualFree` once nothing reads it.
+    /// A view the runtime could have mapped: a pagefile-backed section of one
+    /// whole block of the guards' (`crate::watch::PAGE`, 64 KiB), mapped
+    /// read-write, holding `pattern` at its start, and unmapped and closed
+    /// when it drops.
+    ///
+    /// `MEM_MAPPED` is what the guards call a view (`crate::watch`'s
+    /// `piece_of`, and `is_view`), and a view is the only memory their Wine
+    /// `protect` makes read-only: committed memory that is no view keeps its
+    /// protection on purpose, so a `VirtualAlloc` page of the test's own could
+    /// never be in the state `read`'s guards case is about
+    /// (`crate::watch::guarded_as_a_view` says so by refusing it).
     #[cfg(target_arch = "x86_64")]
-    fn own_pages(len: usize, pattern: &[u8]) -> *mut u8 {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        assert!(len % crate::watch::PAGE == 0, "a reservation of the guards' blocks: {len} is not a whole one");
-        assert!(pattern.len() <= len, "the pattern fits the reservation");
-        // SAFETY: a reservation of the test's own, of `len` bytes.
-        let src = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
-        assert!(!src.is_null(), "the host refused a reservation of {len} bytes");
-        assert_eq!(src as usize % crate::watch::PAGE, 0, "a reservation begins at the start of a block");
-        // SAFETY: the memory just committed, and the pattern's bytes.
-        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), src, pattern.len()) };
-        src
+    struct View {
+        base: *mut u8,
+        mapping: windows_sys::Win32::Foundation::HANDLE,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    impl View {
+        /// One whole block of the test's own, holding `pattern` at its start.
+        fn new(pattern: &[u8]) -> View {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFileEx, PAGE_READWRITE};
+            let len = crate::watch::PAGE;
+            assert!(pattern.len() <= len, "the pattern fits a block");
+            // SAFETY: a section of the test's own — pagefile-backed, so no
+            // file — mapped read-write, and both given back by `drop`.
+            unsafe {
+                let mapping =
+                    CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+                assert!(!mapping.is_null(), "the host refused a section of {len} bytes");
+                let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, len, std::ptr::null());
+                assert!(!view.Value.is_null(), "the host refused a view of {len} bytes");
+                let base = view.Value.cast::<u8>();
+                assert_eq!(base as usize % len, 0, "a view of one block begins at a block's start");
+                std::ptr::copy_nonoverlapping(pattern.as_ptr(), base, pattern.len());
+                View { base, mapping }
+            }
+        }
+
+        /// The view's first byte, which is a block's first.
+        fn at(&self) -> usize {
+            self.base as usize
+        }
+
+        fn src(&self) -> *const u8 {
+            self.base
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    impl Drop for View {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            // SAFETY: the view and the section this test made, given back.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.base.cast() });
+                CloseHandle(self.mapping);
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1127,26 +1169,26 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn read_books_a_copy_the_guards_hold_read_only_in_the_guards_row() {
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_READWRITE, VirtualFree, VirtualProtect};
-        // One block of the guards', the unit `crate::watch::protect` makes
-        // read-only: a page of a partly committed block cannot be (the block
-        // is then noted absent instead, and `read_only_why` answers 2).
+        // A view: the guards make a *view's* blocks read-only, and under Wine
+        // committed memory that is no view keeps its protection on purpose, so
+        // the fixture is a mapped section rather than a page of ours.
         let len = crate::watch::PAGE;
         let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        let src = own_pages(len, &expected);
-        let at = src as usize;
-        // The guards made the block read-only, as they do with a view's blocks
-        // (`crate::watch::read_only_by_our_hand` is their own `protect`).
+        let view = View::new(&expected);
+        let at = view.at();
+        // The guards took it as a view and hold its block read-only
+        // (`crate::watch::guarded_as_a_view` is their own `guard` and
+        // `protect`, the path a run's read-walk takes).
         assert!(
-            crate::watch::read_only_by_our_hand(at, len),
-            "the guards do not hold the block read-only, so `read` would not take it in place"
+            crate::watch::guarded_as_a_view(at, len),
+            "the guards did not take the view's block and hold it read-only, so `read` would not take it in place"
         );
         let mut dst = vec![0u8; len];
         let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
         let _switch = Switch::new(true);
         let _ = take_split();
         assert!(
-            read(src, dst.as_mut_ptr(), len),
+            read(view.src(), dst.as_mut_ptr(), len),
             "a range the guards hold read-only is read in place, views not showing it"
         );
         assert_eq!(dst, expected, "the bytes of the guarded block, copied in place");
@@ -1155,35 +1197,30 @@ mod tests {
         assert_eq!(split.guards[1], len as u64, "with its bytes");
         assert_eq!(split.in_place[0], 1, "in place: the one copy");
         assert_eq!(split.in_place[2], split.guards[2], "and its time is the row's");
-        assert_eq!(split.views, [0; 3], "not the views' row: no view shows the block");
+        assert_eq!(split.views, [0; 3], "not the views' row: no view of the runtime's shows the block");
         assert_eq!(split.heaps, [0; 3], "not the heap's row");
         assert_eq!(split.known, [0; 3], "not the reader's word's row");
         assert_eq!(split.faulted, [0; 3], "and nothing faulted");
         assert_eq!(split.kernel, [0; 3], "and no read through the kernel");
-        // The block as it was, its guards' note gone, and the memory freed: a
-        // block left read-only in a set the whole process shares would follow
-        // whatever is mapped there next.
-        let mut old = 0u32;
-        assert!(unsafe { VirtualProtect(src as *const _, len, PAGE_READWRITE, &mut old) } != 0);
+        // The guards give the block up before the view is unmapped: a block
+        // left read-only in a set the whole process shares would follow
+        // whatever is mapped there next. `view`'s drop unmaps and closes it.
         crate::watch::title_memory_view_again(at, len);
-        // SAFETY: the reservation, freed whole.
-        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
     }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_copy_that_faults_in_place_is_read_again_through_the_kernel_and_counted_once_in_each() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_RELEASE, PAGE_NOACCESS, PAGE_READWRITE, VirtualFree, VirtualProtect,
-        };
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
         const KERNEL: usize = 4096;
         let (len, block) = (2 * KERNEL, crate::watch::PAGE);
         let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        // A whole block of the guards' (they make a block read-only, not a
-        // page of one: see `own_pages`), of which the copy is asked for the
+        // A view of one whole block of the guards' (`View`: a mapped section,
+        // what their `protect` guards), of which the copy is asked for the
         // block's first two kernel pages.
-        let src = own_pages(block, &expected);
-        let at = src as usize;
+        let view = View::new(&expected);
+        let src = view.src();
+        let at = view.at();
         let mut dst = vec![0u8; len];
         // The composed case: the guards say the range is readable (so `read`
         // takes the in-place path), and the second page is then taken away
@@ -1192,8 +1229,8 @@ mod tests {
         // handler's failure return is for. The kernel then reads the range,
         // and cannot read that page either.
         assert!(
-            crate::watch::read_only_by_our_hand(at, len),
-            "the guards do not hold the range read-only, so `read` would not attempt it in place"
+            crate::watch::guarded_as_a_view(at, block),
+            "the guards did not take the view's block and hold it read-only, so `read` would not attempt it in place"
         );
         let mut old = 0u32;
         assert!(
@@ -1221,14 +1258,9 @@ mod tests {
             "and the kernel's read of the same range, counted once, where the call is made"
         );
         assert_eq!(split.kernel[1], len as u64, "with the bytes it was asked for");
-        // SAFETY: the page back as it was, the block read-write, the guards'
-        // note of it gone, and the reservation freed whole.
-        let mut old2 = 0u32;
-        assert!(unsafe { VirtualProtect(src.add(KERNEL) as *const _, KERNEL, PAGE_READWRITE, &mut old2) } != 0);
-        let mut old3 = 0u32;
-        assert!(unsafe { VirtualProtect(src as *const _, block, PAGE_READWRITE, &mut old3) } != 0);
+        // The guards give the block up before the view is unmapped; `view`'s
+        // drop unmaps and closes it.
         crate::watch::title_memory_view_again(at, block);
-        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
     }
 
     #[cfg(target_arch = "x86_64")]
