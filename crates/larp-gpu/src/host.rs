@@ -8628,11 +8628,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_unique_upload_buffers(
+            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+        );
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -8784,17 +8782,18 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_unique_upload_buffers(buffers);
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        // Every handle the drain showed, in the order it showed them: their
+        // slots are made again in one pass, and the registry is asked once
+        // for all of them (`crate::texevents::slots_showing_batch`), which
+        // `crate::mips::remade` counts makes for.
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -19543,5 +19542,115 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Deduplicates upload buffers by key and sums each unique buffer's width once.
+fn dedup_buffers_by_key<T>(
+    buffers: impl IntoIterator<Item = T>,
+    mut key_of: impl FnMut(&T) -> usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut unique = Vec::new();
+    let mut total_bytes = 0usize;
+    for buffer in buffers {
+        if seen.insert(key_of(&buffer)) {
+            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
+            unique.push(buffer);
+        }
+    }
+    (unique, total_bytes)
+}
+
+/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
+/// them in one `retire_release` batch weighted by unique buffer bytes.
+fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = dedup_buffers_by_key(
+        buffers,
+        |b| b.as_raw() as usize,
+        |b| {
+            // SAFETY: live D3D12 buffer resource.
+            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+        },
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod mips_retire_batch_tests {
+    use super::dedup_buffers_by_key;
+
+    #[test]
+    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+        }
+
+        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
+        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
+        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+
+        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
+        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
+        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
+
+        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        assert!(empty.is_empty());
+        assert_eq!(empty_bytes, 0);
+    }
+
+    /// A buffer the drain showed twice — one arena cut twice, so two clones
+    /// of one COM object — retires once, and the references the repeats held
+    /// are let go at the dedupe, not carried into the retirement: one
+    /// reference is what keeps the object alive until the submission it was
+    /// sent ahead of has finished (`retire_unique_upload_buffers` is called
+    /// after `card_sent`), and its bytes are counted once.
+    #[test]
+    fn a_buffer_two_shows_use_is_retired_once_and_the_repeats_let_go_at_the_dedupe() {
+        use std::sync::Arc;
+
+        /// A clone of an upload buffer: one reference to the object the
+        /// host holds (what `ID3D12Resource::clone` makes).
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+            object: Arc<()>,
+        }
+
+        let arena_a = Arc::new(());
+        let own_b = Arc::new(());
+        let input = vec![
+            Buf { ptr: 0x1000, bytes: 32 << 20, object: Arc::clone(&arena_a) },
+            Buf { ptr: 0x1000, bytes: 32 << 20, object: Arc::clone(&arena_a) },
+            Buf { ptr: 0x2000, bytes: 12 << 20, object: Arc::clone(&own_b) },
+            Buf { ptr: 0x1000, bytes: 32 << 20, object: Arc::clone(&arena_a) },
+        ];
+        assert_eq!(Arc::strong_count(&arena_a), 4);
+
+        let (unique, bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        // One per pointer, in the order the drain saw them, the first kept.
+        assert_eq!(unique.iter().map(|b| b.ptr).collect::<Vec<_>>(), vec![0x1000, 0x2000]);
+        assert_eq!(bytes, (32 + 12) << 20);
+        // The repeats are already gone: the test's own reference and the one
+        // the retired set will hold are all that is left.
+        assert_eq!(Arc::strong_count(&arena_a), 2);
+        assert_eq!(Arc::strong_count(&own_b), 2);
+
+        // What the retirement holds is those two, and the one kept per buffer
+        // is the clone the drain saw first (its reference is what outlives
+        // the submission); letting it go is what lets each object go.
+        assert!(Arc::ptr_eq(&unique[0].object, &arena_a));
+        assert!(Arc::ptr_eq(&unique[1].object, &own_b));
+        drop(unique);
+        assert_eq!(Arc::strong_count(&arena_a), 1);
+        assert_eq!(Arc::strong_count(&own_b), 1);
     }
 }
