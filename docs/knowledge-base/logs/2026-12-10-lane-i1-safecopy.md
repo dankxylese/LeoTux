@@ -340,6 +340,43 @@ guards and composition tests give their page back — protection, then the guard
 (`title_memory_view_again`), then `VirtualFree` — because a block left read-only in a set the whole
 process shares would follow whatever is mapped there next.
 
+### What the Wine gate caught first, and what the harness had hidden
+
+The orchestrator's gate on `2a8eac57` read **473 passed / 2 failed / 33 ignored**, both reds at the
+new seam's own precondition:
+
+```
+read_books_a_copy_the_guards_hold_read_only_in_the_guards_row
+  the guards do not hold the page read-only, so `read` would not take it in place
+a_copy_that_faults_in_place_is_read_again_through_the_kernel_and_counted_once_in_each
+  the guards do not hold the range read-only, so `read` would not attempt it in place
+```
+
+The seam was right and the tests asked for the wrong unit. `crate::watch::PAGE` is **64 KiB** — the
+console's page, the unit `Guards::protected` is keyed by and the unit `protect` makes read-only in
+one `VirtualProtect` over `from * BLOCK .. to * BLOCK`. Both tests reserved 4 KiB, so the change
+named a 64 KiB range with 60 KiB of it uncommitted: Windows refuses it (`ERROR_INVALID_ADDRESS`),
+the per-block retry refuses too, `protect` notes the block **absent** instead of guarded (its own
+answer for memory that is not there), and `read_only_why` answers 2 — a block the guards know but
+do not hold read-only — not 0. This is not a Wine quirk: a 4 KiB reservation fails the same way on
+Windows. `172bd5ca` makes both tests take a whole block (`own_pages` refuses a length that is not
+one and a reservation that does not begin at a block's start; the composition test asks for two
+kernel pages inside one whole block, and its `PAGE` const is `KERNEL`, which is what it always
+was). No assertion was weakened, none was skipped, and the seam is unchanged.
+
+The harness is the part that was wrong, and saying so matters more than the fix: the first
+generator shimmed `read_only_by_our_hand` as "note the range's blocks and answer yes", so it passed
+a seam it never ran. The second (`build_harness2.py`) models the guards' own machinery — 64 KiB
+blocks, the `protected` and `absent` sets, `protect`'s run-then-block-then-absent order, and a
+`VirtualProtect` that refuses a range outside its reservation, as Windows does. Against the
+unfixed file it fails those two tests with the orchestrator's exact messages (`21 passed; 2
+failed`); against this tree, `23 passed; 0 failed`. What a harness cannot do is catch a shim that
+is kinder than the API: the crate's own run is what found this, and should have been predicted —
+`crate::watch::PAGE` says 64 KiB in the file the tests sit beside.
+
+Net for the gate: **475 passed / 0 failed / 33 ignored** on this branch (452 + 23), the two reds
+above gone, nothing else moved.
+
 ### The gate this branch expects
 
 Two totals, because the branch's tree is not master's: this worktree stands on `87733976`, whose
