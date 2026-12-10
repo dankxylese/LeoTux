@@ -109,6 +109,20 @@ The pair decides `be97eb5` only: both are sparse-on, so their difference is the 
 sparse itself. The anchor above (`u4-rebaseline`, sparse off) is a different scene and is not
 subtracted from them.
 
+### Master after the night lanes (2026-12-09/10, binary `07a9f693…`)
+
+| Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| cardtimes-polls | 2026-12-09 15:07 | `78d6f2e9` | default stack · **`LARP_CARD_TIMES=1`** | 128 · 651 s · 5 s | 35.0 | 28.6 | 42.4 | 440 | 0/0 | 8,109 | 10.7 · 0.1 · 0.0 (0.3 MB) | valid-world-run — answered the pacing question: the origin is *polled* (1 poll/frame), so `LARP_EVEN_PACING` cannot act; the 30-fps A/B is cancelled. Its median includes the per-call timing overhead |
+| alias-share-on | 2026-12-09 15:24 | `78d6f2e9` | default stack + **`LARP_ALIAS_SHARE=1`** | 5,815 · 29,369 s · 5 s | 16.7 | 60.0 | 35.0 | 1,808 | 0/0 | 227 | 0.9 · 0.1 · 0.0 (0.2 MB) | valid-world-run — 9h18m of play; **VRAM peak 14,632 MB of ~15,000 (97.5%)**; the median is the locked cutscene/TV band: windows at 3k+ draws read 31.0 ms, 5k+ 33.6, 7k+ 35.9 |
+| alias-share-off | 2026-12-10 00:47 | `78d6f2e9` | default stack (control) | 1,223 · 6,222 s · 5 s | 32.9 | 30.4 | 39.8 | 1,557 | 0/0 | 5,598 | 8.3 · 0.1 · 0.3 (0.3 MB) | valid-world-run — the control: VRAM climbs **932 → 11.9 → 15.0 → 15.5 → 16.1 → 16,800 MB**, over its 16,368 budget (102.6%) |
+| slots-respawn | 2026-12-10 12:03 | `78d6f2e9` | default stack | 77 · 392 s · 5 s | 31.3 | 32.0 | 39.0 | 338 | 0/0 | 5,580 | 6.0 · 0.1 · 0.3 (0.3 MB) | valid-world-run — the slot walk fired twice: `slots=20 … textures=2`, `slots=30 … textures=3`, `not_counted_made=0`; no faults |
+
+The alias pair is the arm that matters: two default-stack sessions (this control and the earlier
+78-minute play) both ended **above** their budgets, and the one sharing session stayed **under** it
+for nine hours. The caveats are the differing durations and the moving reported budget; the
+direction matches issue #4053.
+
 ### Base larp v1.1.8 (2026-12-06/07), the tree's history before the rebase
 
 | Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |

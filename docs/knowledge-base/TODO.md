@@ -146,8 +146,12 @@ wait, so one run with `LARP_CARD_TIMES=1` must show a blocking wait before the 3
 anything. gfx10 decode (`4385d73`) and the released-texture slot walk (`88c323f`+`5c926aa`) are
 merged (shader 52 lib + 2 decode; `larp-gpu` 446/0/31); the slot walk scans every view heap every
 2 s, so a hitch at that cadence is the walk. The three scans are in `upstream-checks/report-scan-*`:
-next by value is **`LARP_ALIAS_SHARE=1`** (a one-env-var A/B against the 16.96 GB VRAM plateau),
-then issue #3003's stutter shape (no fix upstream) and the streaming PRs #3635/#3629.
+next was **`LARP_ALIAS_SHARE=1`**, and that A/B is now run: with it, nine hours of play peaked at
+14,632 MB of a ~15,000 budget (97.5%); without it the 1h44m control reached 16,800 MB of 16,368
+(102.6%), and the earlier 78-minute play did the same. Set it in the local
+`~/.config/larp/linux.env` and treat it as a launcher-default candidate. Issue #3003's stutter shape
+has no upstream fix; the streaming PRs #3635/#3629 are open. The pacing gate is also closed:
+`LARP_CARD_TIMES=1` shows the origin is polled, so `LARP_EVEN_PACING` cannot act here.
 
 - **U0 — Startup gate (PASSED 2026-12-08).** `de9b7f4` refuses at exit 78 when
   `SV_Barycentrics` or SM 6.6 mesh shaders are unsupported, with no override; `6f89c27` refuses

@@ -243,3 +243,14 @@ Verdict PASS WITH NOTES, one of them a potential showstopper worth stating befor
   and `an_overrun_leaves_zero_wait_and_the_next_interval_from_it`.
 - Gate after the fixes: `cargo test -p larp-gpu --lib` under the vkd3d-proton prefix read
   **443 passed / 0 failed / 31 ignored** (master's 433 + these ten), measured after the fix.
+
+## The open question, answered (2026-12-10)
+
+`LARP_CARD_TIMES=1` on the merged master, in world: the counters read **1 poll of a frame event a
+frame** (~0 ms, longest 0.02 ms) and **1 blocking wait for a frame event a frame** - and "of the
+waits for a frame event 0.0 a frame slept". That is the module doc's shape exactly: the origin is
+polled for its token, the flip is the blocking wait. The switch's gate is `limit >= interval` on
+the *origin* wait, so `LARP_EVEN_PACING` cannot act on this title at any cap; the 30-fps A/B would
+be null. The port stays (off by default, tests green) as the record of the mechanism, and the
+A/B is cancelled. Making it act would mean pacing polls too - a different change, with its own
+semantics (a poll would stop answering at once).

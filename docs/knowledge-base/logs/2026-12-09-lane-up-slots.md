@@ -218,3 +218,18 @@ Also inherited, not ours: the fallback nulls the view and clears `kept` but does
 `null_kind`, where `unmake`'s own None branch does - the fork has the same shape. And the tests
 drive the helper with modelled closures, so reverting the wiring is review-only, as the note
 already says.
+
+## The live arm (2026-12-10)
+
+Short run on the merged master: the walk fired twice on real events and the line reads as predicted.
+
+```
+12:09:48 descriptors: host slots that showed textures the title released made null slots=20 not_counted_made=0 textures=2
+12:10:58 descriptors: ... slots=30 not_counted_made=0 textures=3
+```
+
+50 slots nulled across two release events of 2 and 3 textures, `not_counted_made=0` as the
+verifier predicted, no faults, 77 in-world samples (median 31.3 ms / 32 fps). Note on the menu: the
+F10 layer menu has no quality/native row - the quality-affecting entry there is `graphics_preset`
+(`performance` and `restore`), and "native/quality" is the launcher's `scale`, which does nothing
+with `upscaler=off`. The note said "F10 Quality->Native" before; that was wrong.

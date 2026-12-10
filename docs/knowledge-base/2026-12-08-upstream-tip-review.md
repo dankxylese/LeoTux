@@ -60,6 +60,17 @@ it - a one-env-var A/B against our 16.96 GB plateau); issue #3003 (our stutter's
 serial CPU detiles, #3691 zlib re-inflate, both with open PRs); and the switch sweep's finding that
 the releases page's AMD switch list has no source in either tree except the ones we now carry.
 
+**The four queued runs, done (2026-12-09/10).** The pacing question is answered: `LARP_CARD_TIMES=1`
+shows the origin is **polled** (1 poll a frame, ~0 ms) and the blocking wait is the flip's, so
+`LARP_EVEN_PACING` cannot act on this title and its A/B is cancelled - the port stays as the record,
+off by default. The alias-share A/B is a **real result**: with `LARP_ALIAS_SHARE=1`, nine hours of
+play peaked at **14,632 MB of a ~15,000 budget (97.5%)**; without it, the 1h44m control climbed to
+**16,800 MB of 16,368 (102.6%)**, and the earlier 78-minute play run did the same (16,960 of
+16,368). Two default-stack sessions over budget, one sharing session under it for nine hours - the
+recommendation is to set `LARP_ALIAS_SHARE=1` in the local `~/.config/larp/linux.env` and record it
+as a launcher-default candidate. The slot walk's live arm fired twice on real releases
+(`slots=20 textures=2`, `slots=30 textures=3`, `not_counted_made=0`).
+
 **`3db0348` is closed as not our bug.** A read-only review settled it: our `copy_into_block` never
 resolves a host layout at all (it brackets the copy with one `uses(.., COPY_SOURCE)` and leaves the
 subresource to the title's own ranged barrier), the fork's `layout_of_now`/`resolve_subresource_layout`
