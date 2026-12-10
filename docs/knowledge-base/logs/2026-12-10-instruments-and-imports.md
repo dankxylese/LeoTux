@@ -54,7 +54,10 @@ PSO wait class; #3635/#3629 merged and not ported.
 `report-delta-2026-12-10-larp-amd.md`: the fork is frozen at `6b5c936`, has not rebased onto larpcity,
 and nothing became newly applicable; its one live catch is the `a3c5441` premise (the "2 s at target"
 window release the fork reverted after a placed-buffer use-after-free) — our tree still runs it, but
-the right fix is upstream's ordering set, which landed here.
+the right fix is upstream's ordering set, which landed here. **Correction to an earlier reading:** the
+box is a Radeon RX 7800 XT (Navi 32, `1002:747e`, 16 GB), so the scout's "our exact card" for the
+RADV compute-ring-timeout row was right, and that row (and `b0d219e6`'s >=14 GiB threshold) applies
+here; an earlier note calling the card a 7900 XTX was wrong.
 
 ## Runs
 
