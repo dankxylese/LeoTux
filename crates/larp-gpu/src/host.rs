@@ -1800,29 +1800,74 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
 
 /// What the submitting thread is doing (0 nothing: between submissions,
 /// 1 preparing one, 2 waiting for the card to run it, 3 copying back what
-/// it wrote), the lists of that submission, and since when ([`now_us`]).
-static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// it wrote), the lists of that submission, since when ([`now_us`]), and the
+/// thread that holds the submission lock (0: none — `crate::submitzones`
+/// publishes a stage only while this names it).
+static SUBMITTING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
+    // A prepare is the submission lock held: the stages of the thread that has
+    // it are published and summed from here, and a second submitter waiting
+    // for the lock publishes nothing (`crate::submitzones`).
+    SUBMITTING[3].store(if phase == 1 { u64::from(thread_id()) } else { 0 }, Ordering::Relaxed);
+    if phase == 1 {
+        crate::submitzones::preparing();
+    } else {
+        crate::submitzones::prepared();
+    }
     SUBMITTING[0].store(phase, Ordering::Relaxed);
+}
+
+/// The thread that holds the submission lock, as [`submitting`] notes it (0:
+/// none).
+pub(crate) fn submitting_tid() -> u32 {
+    SUBMITTING[3].load(Ordering::Relaxed) as u32
+}
+
+/// Tests drive the stage publisher without a submission: it answers on the
+/// thread named here.
+#[cfg(test)]
+pub(crate) fn set_submitting_tid(tid: u32) {
+    SUBMITTING[3].store(u64::from(tid), Ordering::Relaxed);
 }
 
 /// What the submitting thread is doing now and for how long (the stall
 /// observer's report, `crate::stall::say`).
 pub(crate) fn submitting_now() -> String {
-    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
+    submitting_line(
+        SUBMITTING[0].load(Ordering::Relaxed),
+        SUBMITTING[1].load(Ordering::Relaxed),
+        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
+        crate::submitzones::stage_now().map(|(place, since)| {
+            (
+                place.name(),
+                now_us().saturating_sub(since) as f64 / 1000.0,
+            )
+        }),
+    )
+}
+
+/// [`submitting_now`]'s line: what the submitting thread is doing and for how
+/// long, and — while it prepares a submission — the stage it is in (`at`: the
+/// stage's name and the milliseconds it has been there). Pure, so the line can
+/// be read without a stall.
+fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str, f64)>) -> String {
+    let preparing = phase == 1;
+    let phase = match phase {
         0 => "between submissions",
         1 => "preparing a submission",
         2 => "waiting for the card to run a submission",
         _ => "copying back what a submission wrote",
     };
-    format!(
-        "the submitting thread is {phase} (of {} lists) for {:.1} ms",
-        SUBMITTING[1].load(Ordering::Relaxed),
-        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0
-    )
+    // A stage is a prepare's: between submissions the stage the last one ended
+    // in is not where the thread is.
+    let stage = at
+        .filter(|_| preparing)
+        .map(|(name, ms)| format!(", in '{name}' for {ms:.1} ms"))
+        .unwrap_or_default();
+    format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}")
 }
 
 /// What was going on when the host device went: whether a submission was
@@ -15050,6 +15095,12 @@ impl Meter {
         copy_line(frames);
         // With `LARP_SAFECOPY_SPLIT`: the reads in place and through the kernel.
         crate::safecopy::split_line(frames);
+        // With `LARP_CARD_TIMES`: the submitting thread's time in each stage of
+        // preparing a submission (the sends, the allocation behind them).
+        crate::submitzones::line(frames);
+        // Calls into the system's memory functions of 10 ms or more, in every
+        // build: Wine's one lock over the process's memory map, or not.
+        crate::vmcalls::slow_line(frames, crate::frame::current());
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -19889,5 +19940,43 @@ mod mips_retire_batch_tests {
         drop(unique);
         assert_eq!(Arc::strong_count(&arena_a), 1);
         assert_eq!(Arc::strong_count(&own_b), 1);
+    }
+}
+
+#[cfg(test)]
+mod submitting_line_tests {
+    use super::submitting_line;
+
+    /// The stall head's word for the submitting thread, while it prepares a
+    /// submission: which stage of the prepare it is in and how long it has been
+    /// there (`crate::submitzones::stage_now`). The 3.1 s prepare the
+    /// stutter-hunt dig found sat between `started` and `prepared` and nothing
+    /// release-visible could say which stage: 25 frames of "preparing", no name.
+    #[test]
+    fn submitting_line_names_the_stage_a_prepare_is_in_and_its_ms() {
+        assert_eq!(
+            submitting_line(1, 1, 3_097.9, Some(("submit: pieces_send", 12.3))),
+            "the submitting thread is preparing a submission (of 1 lists) for 3097.9 ms, \
+             in 'submit: pieces_send' for 12.3 ms"
+        );
+    }
+
+    /// A stage is a prepare's: between submissions (and while the card runs one)
+    /// the last stage a submission ended in would be a lie, so it is left out.
+    #[test]
+    fn submitting_line_leaves_the_stage_out_between_submissions() {
+        assert_eq!(
+            submitting_line(0, 0, 4.0, Some(("submit: pieces_send", 12.3))),
+            "the submitting thread is between submissions (of 0 lists) for 4.0 ms"
+        );
+        assert_eq!(
+            submitting_line(2, 4, 12.0, Some(("submit: execute and signal", 1.0))),
+            "the submitting thread is waiting for the card to run a submission (of 4 lists) for 12.0 ms"
+        );
+        // Preparing with nothing published (a submission before its first stage).
+        assert_eq!(
+            submitting_line(1, 2, 0.5, None),
+            "the submitting thread is preparing a submission (of 2 lists) for 0.5 ms"
+        );
     }
 }

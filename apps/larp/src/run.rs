@@ -223,6 +223,9 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // Every thread's stack at the times `LARP_STACKS` names: in every build
+    // (nothing without the variable; a value naming no time warns).
+    larp_loader::dump_stacks_on_schedule();
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -499,10 +502,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     Ok(())
 }
 
-/// The debugging aids (README): scheduled stack dumps.
+/// The debugging aids (README): the audio timing probe. The scheduled stack
+/// dumps (`LARP_STACKS`) are in every build: `run` calls them itself.
 #[cfg(feature = "diagnostics")]
 fn diagnostics() {
-    larp_loader::dump_stacks_on_schedule();
     larp_hle::modules::audio::timing_probe();
 }
 

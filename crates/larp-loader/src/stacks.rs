@@ -31,24 +31,41 @@ thread_local! {
 }
 
 /// Reads `LARP_STACKS` and, if set, starts a thread that prints every
-/// thread's stack at each listed time (seconds from now).
+/// thread's stack at each listed time (seconds from now). Every build: without
+/// the variable it does nothing, and a value that names no time warns instead of
+/// being dropped in silence.
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("LARP_STACKS") else {
         return;
     };
-    let mut times: Vec<f64> = list
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect();
-    times.sort_by(f64::total_cmp);
+    let times = times_of(&list);
+    if times.is_empty() {
+        tracing::warn!(
+            value = %list,
+            "stacks: LARP_STACKS names no time (seconds, comma-separated, e.g. 2,4,240); no stack will be dumped"
+        );
+        return;
+    }
     let start = std::time::Instant::now();
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().name("larp-stacks".into()).spawn(move || {
         for t in times {
             let at = std::time::Duration::from_secs_f64(t.max(0.0));
             std::thread::sleep(at.saturating_sub(start.elapsed()));
             dump_stacks();
         }
     });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "stacks: no thread to dump every thread's stack at the times LARP_STACKS names");
+    }
+}
+
+/// The times `LARP_STACKS` lists, in seconds, in order: an entry that is not a
+/// number is dropped (and a list of none is what `dump_stacks_on_schedule`
+/// warns about). Pure, so a value's meaning can be read without a run.
+fn times_of(list: &str) -> Vec<f64> {
+    let mut times: Vec<f64> = list.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+    times.sort_by(f64::total_cmp);
+    times
 }
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
@@ -222,5 +239,24 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::times_of;
+
+    /// `LARP_STACKS` is read in every build now (`dump_stacks_on_schedule`), so
+    /// a value that names no time has to be told apart from an unset one: the
+    /// first is a switch that was set and cannot be honoured and warns.
+    #[test]
+    fn stacks_times_reads_the_seconds_list_and_refuses_an_empty_one() {
+        assert_eq!(times_of("2,4,240"), vec![2.0, 4.0, 240.0]);
+        assert_eq!(times_of(" 4 , 2 "), vec![2.0, 4.0], "trimmed, in order");
+        // An entry it cannot read is dropped; the rest is honoured.
+        assert_eq!(times_of("3, x"), vec![3.0]);
+        assert!(times_of("").is_empty());
+        assert!(times_of("soon").is_empty());
+        assert!(times_of(" , ").is_empty());
     }
 }

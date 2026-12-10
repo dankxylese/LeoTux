@@ -652,12 +652,12 @@ fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
 }
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
+fn guards() -> Held<std::sync::MutexGuard<'static, Guards>> {
     locked(&GUARDS, 0)
 }
 
 /// The write-watch journal, shared read lock taken.
-fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
+fn journal_read() -> Held<std::sync::RwLockReadGuard<'static, Journal>> {
     let g = match JOURNAL.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -673,12 +673,12 @@ fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
             g
         }
     };
-    crate::stall::took(1);
-    g
+    let thread = crate::stall::took(1);
+    Held::new(g, 1, thread)
 }
 
 /// The write-watch journal, exclusive write lock taken.
-fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
+fn journal_write() -> Held<std::sync::RwLockWriteGuard<'static, Journal>> {
     let g = match JOURNAL.try_write() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -694,8 +694,8 @@ fn journal_write() -> std::sync::RwLockWriteGuard<'static, Journal> {
             g
         }
     };
-    crate::stall::took(1);
-    g
+    let thread = crate::stall::took(1);
+    Held::new(g, 1, thread)
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
@@ -705,7 +705,7 @@ pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::
 
 /// `lock`'s guard, the wait counted in [`LOCK_WAITS`] (`which`: 0 the
 /// guards, 1 the journal) when it is not free at once.
-fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
+fn locked<T>(lock: &'static Mutex<T>, which: usize) -> Held<std::sync::MutexGuard<'static, T>> {
     let g = match lock.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -722,8 +722,48 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
             g
         }
     };
-    crate::stall::took(which);
-    g
+    let thread = crate::stall::took(which);
+    Held::new(g, which, thread)
+}
+
+/// A lock of ours held, [`crate::stall`] told who holds it while it is: the
+/// stall line names the thread inside a lock that is not free, not only the
+/// last taker ([`crate::stall::holder`]).
+struct Held<G> {
+    guard: Option<G>,
+    which: usize,
+}
+
+impl<G> Held<G> {
+    /// `guard` held, `which` of ours (0 the guards', 1 the journal's) noted as
+    /// held by `thread` ([`crate::stall::took`]'s answer) until it goes.
+    fn new(guard: G, which: usize, thread: u32) -> Held<G> {
+        crate::stall::holding(which, thread);
+        Held { guard: Some(guard), which }
+    }
+}
+
+impl<G: std::ops::Deref> std::ops::Deref for Held<G> {
+    type Target = G::Target;
+
+    fn deref(&self) -> &G::Target {
+        self.guard.as_ref().expect("a held lock's guard")
+    }
+}
+
+impl<G: std::ops::DerefMut> std::ops::DerefMut for Held<G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        self.guard.as_mut().expect("a held lock's guard")
+    }
+}
+
+impl<G> Drop for Held<G> {
+    fn drop(&mut self) {
+        // The lock is let go before the note, so the note never outlives the
+        // hold: a reader that finds the lock held finds its holder.
+        drop(self.guard.take());
+        crate::stall::released(self.which);
+    }
 }
 
 /// For [`crate::stall`]: whether the guards' lock and the journal's are
@@ -1153,8 +1193,8 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let g = match GUARDS.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Ok(g) => Held::new(g, 0, crate::stall::took(0)),
+        Err(std::sync::TryLockError::Poisoned(e)) => Held::new(e.into_inner(), 0, crate::stall::took(0)),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
     if first_missing(&g.protected, first, last) == last {

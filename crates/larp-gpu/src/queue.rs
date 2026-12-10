@@ -43,6 +43,14 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
+    /// Who holds `held` now, as one word: the thread in the low 32 bits (0:
+    /// free) and when it took it (milliseconds since the process clock began,
+    /// [`crate::stall::held_ms`]) in the high 32 — one store, so a report never
+    /// pairs a thread with another's moment. A pass over a queue runs a whole
+    /// prepare with `held` in hand ([`drain_held_with`]), so the stall report's
+    /// *what it holds is locked* names this and how long it has held it
+    /// ([`held_report`]).
+    holder: AtomicU64,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -256,6 +264,61 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `queue`'s line of held work, taken: the queue notes the holder until the
+/// guard goes, so [`held_report`] names the thread inside it and how long it has
+/// been there. A pass holds it across a whole prepare ([`drain_held_with`]),
+/// which is what a stall report at that moment is looking at.
+fn holding(queue: &Queue) -> Holding<'_> {
+    let guard = lock(&queue.held);
+    let word = holder_word(crate::stall::thread_id(), crate::stall::held_ms());
+    queue.holder.store(word, Ordering::Relaxed);
+    Holding { guard: Some(guard), queue, word }
+}
+
+/// A holder note's word: the thread, and the moment it took the lock.
+fn holder_word(thread: u32, at: u64) -> u64 {
+    (at.min(u64::from(u32::MAX)) << 32) | u64::from(thread)
+}
+
+/// A queue's `held`, the queue told who holds it ([`holding`]).
+struct Holding<'a> {
+    /// Taken out on drop, so the note is cleared after the lock is let go and
+    /// never outlives the hold.
+    guard: Option<std::sync::MutexGuard<'a, Vec<Held>>>,
+    queue: &'a Queue,
+    /// The note this hold wrote: the only one it may clear.
+    word: u64,
+}
+
+impl std::ops::Deref for Holding<'_> {
+    type Target = Vec<Held>;
+
+    fn deref(&self) -> &Vec<Held> {
+        self.guard.as_ref().expect("a held queue")
+    }
+}
+
+impl std::ops::DerefMut for Holding<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<Held> {
+        self.guard.as_mut().expect("a held queue")
+    }
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        // The lock is let go before the note (as `crate::watch`'s `Held` does):
+        // a reader that finds the lock held finds its holder.
+        drop(self.guard.take());
+        // Only the note this hold wrote is cleared: a thread that took the lock
+        // and stamped its own word in this window keeps it, so a live hold is
+        // never reported as "the thread holding it is not noted".
+        let _ = self
+            .queue
+            .holder
+            .compare_exchange(self.word, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 // Queues wait for fences, and a list is cut into host lists at its waits
 // for memory values (`crate::list::cut`): a queue runs a submission part by
 // part ([`submit_cut`]), standing at each wait until the value is in
@@ -289,7 +352,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let first = if lock(&queue(this).held).is_empty() {
+    let first = if holding(queue(this)).is_empty() {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -349,7 +412,7 @@ fn submit_cut(this: This, lists: &[This]) {
             );
         }
         {
-            let mut held = lock(&queue(this).held);
+            let mut held = holding(queue(this));
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push(Held::Run(taken, order, [0; 2]));
@@ -371,7 +434,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if this.is_null() {
         return false;
     }
-    let mut held = lock(&queue(this).held);
+    let mut held = holding(queue(this));
     if held.is_empty() {
         return false;
     }
@@ -395,8 +458,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let queue_ref = unsafe { &*(q as *const Queue) };
+            let mut held = holding(queue_ref);
             loop {
                 let met = match held.first() {
                     None => break,
@@ -602,7 +665,14 @@ pub(crate) fn held_report() -> Vec<String> {
         // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
         let queue = unsafe { &*(q as *const Queue) };
         let Ok(held) = queue.held.try_lock() else {
-            lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
+            // Who is inside it: a thread that took it with [`holding`] noted
+            // itself and when, so the line carries a thread and a hold time
+            // instead of "someone".
+            let word = queue.holder.load(Ordering::Relaxed);
+            let thread = (word & 0xffff_ffff) as u32;
+            let holder = (thread != 0).then(|| (thread, crate::stall::name_of(thread), word >> 32));
+            let holder = holder.as_ref().map(|(t, name, since)| (*t, name.as_str(), *since));
+            lines.push(held_locked_line(q, queue.kind, holder, crate::stall::held_ms()));
             continue;
         };
         let stands = match held.first() {
@@ -646,6 +716,21 @@ pub(crate) fn held_report() -> Vec<String> {
     lines
 }
 
+/// The report's line for a queue whose `held` could not be taken: the thread
+/// inside it and how long it has held it, or that none noted itself
+/// ([`held_report`]). Pure, so the shape can be read without a stall.
+fn held_locked_line(q: usize, kind: u32, holder: Option<(u32, &str, u64)>, now: u64) -> String {
+    match holder {
+        Some((thread, name, since)) => format!(
+            "queue {q:#x} kind {kind}: what it holds is locked; held by thread {thread} \"{name}\" for {} ms",
+            now.saturating_sub(since)
+        ),
+        None => format!(
+            "queue {q:#x} kind {kind}: what it holds is locked; the thread holding it is not noted"
+        ),
+    }
+}
+
 /// Whether a queue may pass `wait`: memory holds the value, or, with
 /// submissions sent to the card without a wait (`crate::host::late`), it
 /// will once those in the air have run. If it may, per host queue the
@@ -684,6 +769,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        holder: AtomicU64::new(0),
         pix_owner: next_pix_owner(),
         pix_active: AtomicBool::new(false),
     });
@@ -767,6 +853,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
+        // The thread a stall line names as the submitter: the profiler's name
+        // above is compiled out without it, so the description is set here, in
+        // every build (`crate::stall::name_of` reads it).
+        crate::stall::name_this_thread("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -892,7 +982,7 @@ fn apply_pix_marker_with(
     }
     let q = queue(this);
     let op = pix_op_from(marker);
-    let mut held = lock(&q.held);
+    let mut held = holding(q);
     if !held.is_empty() {
         held.push(Held::Pix(op));
         return;
@@ -996,7 +1086,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
         let behind = {
-            let mut held = lock(&queue(this).held);
+            let mut held = holding(queue(this));
             let behind = !held.is_empty() || now < value;
             if behind {
                 held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
@@ -1175,6 +1265,9 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    // A thread that only presents is named too; one that submits as well keeps
+    // the name it got there.
+    crate::stall::name_this_thread("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
@@ -1514,6 +1607,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1522,6 +1616,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1599,6 +1694,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1607,6 +1703,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1725,6 +1822,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
         };
@@ -1942,5 +2040,69 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A queue whose `held` cannot be taken: the stall line names the thread
+    /// that holds it and how long it has held it (`held_report`). Before this
+    /// the line said only that *someone* was inside the queue's lock, which is
+    /// how a 3.1 s prepare read as an unnamed holder (the stutter-hunt dig).
+    #[test]
+    fn held_locked_line_names_the_holder_its_thread_and_how_long_it_has_held_the_queue() {
+        assert_eq!(
+            held_locked_line(0xb940000, 0, Some((740, "title: submits", 1_000)), 4_109),
+            "queue 0xb940000 kind 0: what it holds is locked; held by thread 740 \"title: submits\" for 3109 ms"
+        );
+    }
+
+    /// The note is cleared only by the hold that wrote it: a thread that took
+    /// the lock while the first was letting go keeps its own word, so a live hold
+    /// is never reported as "the thread holding it is not noted".
+    #[test]
+    fn a_holder_note_is_cleared_only_by_the_hold_that_wrote_it() {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let queue = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            holder: AtomicU64::new(0),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        let mut first = holding(&queue);
+        let first_word = queue.holder.load(Ordering::Relaxed);
+        assert_ne!(first_word, 0, "the first hold stamps its word");
+        // The lock is let go without the note, as the drop does — and a second
+        // hold stamps its own word in that window (a millisecond later, so the
+        // words differ: the note carries the moment to the millisecond).
+        drop(first.guard.take());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = holding(&queue);
+        let second_word = queue.holder.load(Ordering::Relaxed);
+        assert_ne!(second_word, first_word, "the second hold stamps its own word");
+        // The first hold's drop now clears nothing: the note is the second's.
+        drop(first);
+        assert_eq!(
+            queue.holder.load(Ordering::Relaxed),
+            second_word,
+            "the hold still in the lock keeps its note"
+        );
+        drop(second);
+        assert_eq!(queue.holder.load(Ordering::Relaxed), 0, "the last one out clears it");
+    }
+
+    /// The lock found held with no thread stamped on it: said as it is, never
+    /// with a thread that was not noted.
+    #[test]
+    fn held_locked_line_says_when_no_thread_stamped_the_lock() {
+        assert_eq!(
+            held_locked_line(0xb940000, 1, None, 4_109),
+            "queue 0xb940000 kind 1: what it holds is locked; the thread holding it is not noted"
+        );
+        // A thread with no description keeps its number and an empty name.
+        assert_eq!(
+            held_locked_line(0xb940000, 0, Some((740, "", 1_000)), 4_109),
+            "queue 0xb940000 kind 0: what it holds is locked; held by thread 740 \"\" for 3109 ms"
+        );
     }
 }

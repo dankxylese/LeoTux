@@ -49,8 +49,7 @@ pub(crate) enum Vm {
 }
 #[cfg(feature = "diagnostics")]
 const KINDS: usize = 11;
-#[cfg(feature = "diagnostics")]
-const KIND_NAMES: [&str; KINDS] = [
+const KIND_NAMES: [&str; 11] = [
     "write watch",
     "write watch failing",
     "protect",
@@ -63,6 +62,33 @@ const KIND_NAMES: [&str; KINDS] = [
     "placeholder split failing (runtime)",
     "read in place (no call)",
 ];
+
+/// A call this long is not the call: it is the wait for the one lock Wine keeps
+/// over the process's memory map, which every one of these takes and the title's
+/// changes of mapping hold across their wineserver requests.
+const SLOW_US: u64 = 10_000;
+
+/// Every call since the last frame line, in every build: calls, microseconds,
+/// calls of [`SLOW_US`] or more, their microseconds, the longest call, and its
+/// [`Vm`] kind. The total is the figure that rules Wine's lock in or out (thousands
+/// of calls of a millisecond or two add up to the seconds a stall shows); the
+/// count of the huge ones says whether one call was the cost on its own.
+static CALLS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// One call, `us` long of kind `k`, counted in [`CALLS`].
+#[inline]
+fn counted(us: u64, k: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CALLS[0].fetch_add(1, Relaxed);
+    CALLS[1].fetch_add(us, Relaxed);
+    if us >= SLOW_US {
+        CALLS[2].fetch_add(1, Relaxed);
+        CALLS[3].fetch_add(us, Relaxed);
+        if CALLS[4].fetch_max(us, Relaxed) < us {
+            CALLS[5].store(k, Relaxed);
+        }
+    }
+}
 
 /// Where a call is made: the phase of a submission on the submitting
 /// thread, or anything else.
@@ -207,6 +233,9 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
             c[2].fetch_add(1, Relaxed);
             c[3].fetch_add(us, Relaxed);
         }
+        // The frame line's own count of the calls (`slow_line`), from the same
+        // clock read: a bookkeeping build says it too.
+        counted(us, k as u64);
         if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
             stats::LONGEST[1].store(k as u64, Relaxed);
         }
@@ -222,20 +251,20 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        // Without the `diagnostics` feature nothing else is timed: with
-        // `LARP_SAFECOPY_SPLIT`, the kernel's read of title memory is, for
-        // the split line (`crate::safecopy::split_line`).
-        if crate::safecopy::split_on() {
-            let started = std::time::Instant::now();
-            let r = f();
-            if matches!(kind(&r), Vm::Read) {
-                crate::safecopy::split_kernel(started.elapsed());
-            }
-            r
-        } else {
-            let _ = kind;
-            f()
+        // Without the `diagnostics` feature nothing is timed per phase: every
+        // call is timed for the frame line's line (`slow_line`) — the total of
+        // their microseconds is what says whether Wine's lock over the memory map
+        // was the cost — and with `LARP_SAFECOPY_SPLIT`, the kernel's read of
+        // title memory is timed for the split line (`crate::safecopy::split_line`).
+        let started = std::time::Instant::now();
+        let r = f();
+        let us = started.elapsed().as_micros() as u64;
+        let k = kind(&r) as u64;
+        counted(us, k);
+        if k == Vm::Read as u64 && crate::safecopy::split_on() {
+            crate::safecopy::split_kernel(std::time::Duration::from_micros(us));
         }
+        r
     }
 }
 
@@ -477,4 +506,101 @@ pub(crate) fn report(frames: f64) {
         per(all[3]) / 1e3,
         longest as f64 / 1e3
     );
+}
+
+/// The frame line's word for [`CALLS`]: our calls into the system's memory
+/// functions — all of them, so their total says whether the one lock Wine keeps
+/// over the process's memory map could be the seconds a stall shows — and, apart
+/// from that, how many of them took [`SLOW_US`] or more (one call that hogged
+/// the thread on its own). Printed in every build; nothing is printed when no
+/// call was made in the window.
+pub(crate) fn slow_line(frames: f64, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let calls = CALLS.each_ref().map(|c| c.swap(0, Relaxed));
+    if let Some(text) = slow_text(frames, frame, calls) {
+        tracing::info!("{text}");
+    }
+}
+
+/// [`slow_line`]'s text, or `None` when no call was made. Pure, so the figures
+/// can be read without a run.
+pub(crate) fn slow_text(frames: f64, frame: u64, calls: [u64; 6]) -> Option<String> {
+    let [n, us, slow, slow_us, longest, kind] = calls;
+    if n == 0 {
+        return None;
+    }
+    let kind = KIND_NAMES.get(kind as usize).copied().unwrap_or("?");
+    let per_frame = |us: u64| us as f64 / 1e3 / frames;
+    Some(format!(
+        "memory-map calls, in every build, per frame over {frames:.0} frames, to frame {frame}: \
+         {:.0} calls, {:.2} ms a frame; {slow} took {} ms or more ({:.2} a frame, {:.2} ms), \
+         the longest {:.1} ms ({kind})",
+        n as f64 / frames,
+        per_frame(us),
+        SLOW_US / 1000,
+        slow as f64 / frames,
+        per_frame(slow_us),
+        longest as f64 / 1e3
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{counted, slow_text, CALLS, SLOW_US, Vm};
+
+    /// The line carries every call's total — thousands of 1-2 ms calls add up to
+    /// the seconds a stall shows, where a 10 ms bar would see none — and, apart
+    /// from it, the calls that took the bar or more. The bar is the constant, not
+    /// a number typed into the text.
+    #[test]
+    fn slow_text_gives_the_calls_total_and_the_ones_over_the_bar() {
+        let text = slow_text(60.0, 4242, [144_000, 192_000, 3, 34_000, 21_000, Vm::Watch as u64])
+            .expect("a line");
+        assert!(text.contains("memory-map calls, in every build"), "{text}");
+        assert!(text.contains("per frame over 60 frames, to frame 4242"), "{text}");
+        assert!(text.contains("2400 calls, 3.20 ms a frame"), "{text}");
+        assert!(
+            text.contains(&format!("3 took {} ms or more (0.05 a frame, 0.57 ms)", SLOW_US / 1000)),
+            "{text}"
+        );
+        assert!(text.contains("the longest 21.0 ms (write watch)"), "{text}");
+    }
+
+    /// A window in which nothing was over the bar still says what the calls
+    /// cost: the total is the figure that rules Wine's lock in or out, so the
+    /// line is not the slow calls' alone.
+    #[test]
+    fn slow_text_still_reports_calls_under_the_bar() {
+        let text = slow_text(60.0, 4242, [144_000, 192_000, 0, 0, 0, 0]).expect("a line");
+        assert!(text.contains("2400 calls, 3.20 ms a frame"), "{text}");
+        assert!(text.contains(&format!("0 took {} ms or more (0.00 a frame, 0.00 ms)", SLOW_US / 1000)), "{text}");
+    }
+
+    /// No call at all in the window: no line.
+    #[test]
+    fn slow_text_is_none_when_no_call_was_made() {
+        assert_eq!(slow_text(60.0, 4242, [0, 0, 0, 0, 0, 0]), None);
+        // A stale microsecond count with no call behind it is not a window.
+        assert_eq!(slow_text(60.0, 4242, [0, 5_000, 0, 0, 0, 0]), None);
+    }
+
+    /// The counter itself: every call adds its microseconds, and only a call at
+    /// or over the bar raises the slow count (the bar is `>=`, not `>`).
+    #[test]
+    fn every_call_is_counted_and_only_the_slow_ones_are_marked() {
+        let before = CALLS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let _ = before;
+        counted(1_000, Vm::Query as u64);
+        counted(SLOW_US - 1, Vm::Query as u64);
+        counted(SLOW_US, Vm::Watch as u64);
+        counted(20_000, Vm::Read as u64);
+        let [n, us, slow, slow_us, longest, kind] =
+            CALLS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(n, 4, "every call is counted");
+        assert_eq!(us, 1_000 + SLOW_US - 1 + SLOW_US + 20_000);
+        assert_eq!(slow, 2, "the call exactly at the bar counts, the one under it does not");
+        assert_eq!(slow_us, SLOW_US + 20_000);
+        assert_eq!(longest, 20_000);
+        assert_eq!(kind, Vm::Read as u64);
+    }
 }
