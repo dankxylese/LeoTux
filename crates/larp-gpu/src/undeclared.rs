@@ -349,9 +349,14 @@ fn nothing_hashed(stretch: &Stretch) -> bool {
 /// every cause that took a piece out of the hashed.
 fn line_words(stretch: &Stretch, frame: u64, frames: u64) -> String {
     let sum = &stretch.sum;
+    let sweep_word = if stretch.sweeps == 1 {
+        "sweep"
+    } else {
+        "sweeps"
+    };
     let mut words = format!(
         "card copies: pieces changed where no declared range lay per frame (frame {frame}, {frames} frames, {} \
-         sweeps): {} of {} pieces changed ({} bytes), {} MB hashed, expected 0\n  since the last line: {} pieces set \
+         {sweep_word}): {} of {} pieces changed ({} bytes), {} MB hashed, expected 0\n  since the last line: {} pieces set \
          out for = {} hashed + {} left by the cap of {} MB + {} left for want of room in the results + {} of copies \
          with no bytes from before; of those hashed, {} in declared ranges and {} outside every one, {} of them \
          changed",
@@ -667,7 +672,7 @@ mod tests {
         };
         assert_eq!(
             line_words(&stretch, 1234, 300),
-            "card copies: pieces changed where no declared range lay per frame (frame 1234, 300 frames, 1 sweeps): 0 \
+            "card copies: pieces changed where no declared range lay per frame (frame 1234, 300 frames, 1 sweep): 0 \
              of 16384 pieces changed (0 bytes), 1024 MB hashed, expected 0\n  since the last line: 16384 pieces set \
              out for = 16384 hashed + 0 left by the cap of 1024 MB + 0 left for want of room in the results + 0 of \
              copies with no bytes from before; of those hashed, 16000 in declared ranges and 384 outside every one, 0 \
