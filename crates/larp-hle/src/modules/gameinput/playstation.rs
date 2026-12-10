@@ -4,8 +4,11 @@
 //! Input, DS4Windows) XInput never lists them. Reports can be USB or
 //! Bluetooth. A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away, and
-//! sends the pad the motor speeds the title last asked for. By default XInput
-//! has priority over HID, since a remapper can present the same pad twice.
+//! sends the pad the motor speeds the title last asked for. A read that fails
+//! is retried on the same handle before the pad is given up on: one failed
+//! read is not the pad going away, and only a removed device or a run of
+//! failures leaves it to the scan thread. By default XInput has priority over
+//! HID, since a remapper can present the same pad twice.
 //!
 //! Unset, `LARP_DS_TRIGGERS` defaults to on when a PlayStation controller is
 //! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
@@ -1203,8 +1206,7 @@ enum ReadFault {
 /// A pad with nothing to say has not failed a read: the quiet-pad probe answers
 /// that case, and reading these as failures would drop an idle pad.
 fn read_timed_out(error: u32) -> bool {
-    let _ = error;
-    unimplemented!("read_timed_out")
+    matches!(error, 258 | 1460 | 996)
 }
 
 /// The [`ReadFault`] a failed read's error code is — `ERROR_INVALID_HANDLE`,
@@ -1213,8 +1215,17 @@ fn read_timed_out(error: u32) -> bool {
 /// evidence the pad left, and the run of [`READ_ATTEMPTS`] ends the retries
 /// anyway.
 fn read_fault(error: u32) -> ReadFault {
-    let _ = error;
-    unimplemented!("read_fault")
+    /// `ERROR_INVALID_HANDLE`: the handle no longer names the pad.
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    /// `ERROR_DEVICE_NOT_CONNECTED`: the device behind the handle is gone.
+    const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+    /// `ERROR_DEVICE_REMOVED`: the device was removed while the read was out.
+    const ERROR_DEVICE_REMOVED: u32 = 1617;
+
+    match error {
+        ERROR_INVALID_HANDLE | ERROR_DEVICE_NOT_CONNECTED | ERROR_DEVICE_REMOVED => ReadFault::Gone,
+        _ => ReadFault::Transient,
+    }
 }
 
 /// What a reader does after one failed read.
@@ -1233,20 +1244,23 @@ struct Failures(u32);
 impl Failures {
     /// A report arrived: nothing is failing.
     fn answered(&mut self) {
-        let _ = self;
-        unimplemented!("Failures::answered")
+        self.0 = 0;
     }
 
     /// One read failed with `fault`: whether to read again.
-    fn failed(&mut self, _fault: ReadFault) -> AfterRead {
-        let _ = self;
-        unimplemented!("Failures::failed")
+    fn failed(&mut self, fault: ReadFault) -> AfterRead {
+        self.0 = self.0.saturating_add(1);
+        if fault == ReadFault::Gone || self.0 >= READ_ATTEMPTS {
+            return AfterRead::GiveUp { attempts: self.0 };
+        }
+        // 50, 100, 200 ms, then 400 for every failure after that.
+        let wait = (READ_BACKOFF * (1 << (self.0 - 1).min(3))).min(READ_BACKOFF_CAP);
+        AfterRead::Retry(wait)
     }
 
     /// The reads that failed in a row.
     fn count(&self) -> u32 {
-        let _ = self;
-        unimplemented!("Failures::count")
+        self.0
     }
 }
 
@@ -1268,7 +1282,7 @@ mod host {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -1280,10 +1294,11 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers,
+        AfterRead, CONNECTED_NOW, DONGLE, Failures, PadState, READ_ATTEMPTS, RELEASING, SONY,
+        Sony, Triggers, apply_split_click, clear_effects, dongle_empty, effect_off, enabled,
+        lightbar, mac, parse, raw_clicks, read_fault, read_timed_out, release_report,
+        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
+        triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1298,6 +1313,21 @@ mod host {
     /// The longest a reader waits for a rumble report to go out before it
     /// gives up on it and reads on.
     const WRITE_MS: u32 = 100;
+
+    /// How long [`pause`] sleeps between checks for a shutdown, so a reader
+    /// held up by a retry still sends its release report promptly.
+    const RETRY_SLICE: Duration = Duration::from_millis(25);
+
+    /// Waits out a retry, or stops waiting as soon as the process is exiting.
+    fn pause(wait: Duration) {
+        let end = Instant::now() + wait;
+        while !RELEASING.load(Ordering::Acquire) {
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            std::thread::sleep(left.min(RETRY_SLICE));
+        }
+    }
 
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
@@ -1809,6 +1839,44 @@ mod host {
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        // The reads that failed in a row: a run of them leaves the pad, one of
+        // them does not.
+        let mut failures = Failures::default();
+        // One read that did not complete: `None` to read again (the retry was
+        // logged and waited out), `Some(reason)` to leave the pad with it. The
+        // counter is passed in rather than captured, so a report can clear it
+        // between two calls.
+        let failed = |failures: &mut Failures, error: u32, why: &'static str| {
+            match failures.failed(read_fault(error)) {
+                AfterRead::Retry(wait) => {
+                    tracing::debug!(
+                        attempt = failures.count(),
+                        of = READ_ATTEMPTS,
+                        error,
+                        pad = kind.name(),
+                        bluetooth,
+                        "a PlayStation pad read did not go through; reading again"
+                    );
+                    pause(wait);
+                    None
+                }
+                AfterRead::GiveUp { attempts } => {
+                    // One `ERROR_INVALID_HANDLE` is a pad that was unplugged,
+                    // which the line below already says; a run of failures is
+                    // the fault worth a warning.
+                    if attempts > 1 {
+                        tracing::warn!(
+                            attempts,
+                            error,
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad read kept failing; leaving it to the scan loop"
+                        );
+                    }
+                    Some(why)
+                }
+            }
+        };
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1867,13 +1935,20 @@ mod host {
                     &mut overlapped,
                 )
             };
-            // SAFETY: plain query.
-            if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-                break 'pad if RELEASING.load(Ordering::Acquire) {
-                    "exiting"
-                } else {
-                    "read failed"
-                };
+            if started == 0 {
+                // SAFETY: plain query.
+                let error = unsafe { GetLastError() };
+                if error != ERROR_IO_PENDING {
+                    if RELEASING.load(Ordering::Acquire) {
+                        break 'pad "exiting";
+                    }
+                    // The read never started, so nothing is pending in the
+                    // buffer and another one can be issued as it stands.
+                    if let Some(why) = failed(&mut failures, error, "read failed") {
+                        break 'pad why;
+                    }
+                    continue;
+                }
             }
             loop {
                 // SAFETY: the read started above.
@@ -1881,17 +1956,30 @@ mod host {
                     unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
                 if done != 0 {
                     if got == 0 {
-                        break 'pad "read nothing";
+                        // A completed read with nothing in it: the pad had
+                        // nothing to say, or the driver gave back an empty
+                        // report. Counted with the failed reads, with no error
+                        // code to name, so a pad that keeps doing it still
+                        // leaves.
+                        if let Some(why) = failed(&mut failures, 0, "read nothing") {
+                            break 'pad why;
+                        }
+                        continue 'pad;
                     }
                     break;
                 }
                 // SAFETY: plain query.
-                if unsafe { GetLastError() } != WAIT_TIMEOUT {
-                    break 'pad if RELEASING.load(Ordering::Acquire) {
-                        "exiting"
-                    } else {
-                        "read failed"
-                    };
+                let error = unsafe { GetLastError() };
+                if !read_timed_out(error) {
+                    if RELEASING.load(Ordering::Acquire) {
+                        break 'pad "exiting";
+                    }
+                    // Anything but a timeout means the wait ended with this
+                    // read finished, so the buffer is free for another.
+                    if let Some(why) = failed(&mut failures, error, "read failed") {
+                        break 'pad why;
+                    }
+                    continue 'pad;
                 }
                 if RELEASING.load(Ordering::Acquire) {
                     // SAFETY: cancel the read and wait for it to end before leaving.
@@ -1916,6 +2004,7 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            failures.answered();
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
