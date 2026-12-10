@@ -120,6 +120,40 @@ replace a name it gave itself (a thread that presented first is still `title: su
 watcher keeps reporting every `3 x LARP_STALL_S` while a stall lasts — so
 `LARP_STALL_STACKS=<seconds>` above the second report is now reachable.
 
+## The Wine gate's rounds on the lane's own tests
+
+The gate's first run was 569 passed / 2 failed, both in `submitzones`'s wiring
+(`8e49257d`):
+
+- `the_stage_sums_count_the_lock_holder_only` slept *after* entering `PiecesSend`
+  and asserted the time was in `PiecesSend`. `leave_for` charges the stage it is
+  leaving — exclusive time, which is what a stage's cost is — so the 3 ms landed
+  in `Plan` and the test was wrong, not the code. The sleep sits between
+  `to(PiecesSend)` and `to(CardBefore)` now, and the array is exact: index 10 at
+  3 ms, every other slot 0.
+- `with_the_sums_off_the_stage_is_still_published` read `take_spent()` with no
+  slate of its own, so it saw the preceding test's leftovers — the 51 µs in
+  `PiecesSend` that the gate reported was the panicking test's own unwind
+  (`Opened`'s drop charges its last stage after the array was consumed). The
+  three wiring tests now take a `Clean` guard that resets `SPENT_US`,
+  `PUBLISHED`, the switch's test override, `SUBMITTING[3]` and the thread's stage
+  on entry and on the way out, panics included.
+
+Proved order-independent off-target: the module's state machinery and the three
+bodies, lifted verbatim, run in six orders — including `sums` twice, and after a
+panicker that also leaves 51 µs in `PiecesSend` with the switch forced on. All
+pass; the arrays measured are `[0;26]` while only waiting for the lock,
+`[0,…,0,≥2000 at 10,…,0]` for the holder, and `[0;26]` with the switch off at
+every transition.
+
+The delta verifier's second round (`e96a9e14`, `273c2ac1`): both holder notes
+cleared unconditionally, which could erase a note stamped in the window between
+letting the lock go and clearing it — a *live* hold then reading "the thread
+holding it is not noted". The queue's guard now clears only the word it wrote
+(`compare_exchange` of its own word to 0), and `stall::released` reads the word
+before lowering the count and clears through `clear_note`, the same
+compare-exchange — so a reader counted in between keeps its word.
+
 ## For the next run
 
 `LARP_STALL_S=1 LARP_CARD_TIMES=1 LARP_STALL_STACKS=each` (`LARP_STACKS` may stay unset, and now
