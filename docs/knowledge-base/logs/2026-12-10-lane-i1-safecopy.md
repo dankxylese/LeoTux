@@ -195,10 +195,10 @@ Measured by the orchestrator:
 - on `ea819287`: **463 passed; 0 failed; 33 ignored**, `a_fault_part_way_through_the_copy_…` among
   the passes. A `0 filtered out` beside a pass is a filter failure, not green.
 
-Expected on this branch's tip (its base `87733976`, whose tree is `032f0e15`'s 452 plus this lane's
-23): **475 passed; 0 failed; 33 ignored**. Merged into master `dc2787de` (485, the same arithmetic
-carried onto the two merges since): **508 passed; 0 failed; 34 ignored**. Both arithmetic, not
-measurements — no serial log of `dc2787de` exists here (the round-two section below has the sums).
+Expected on this branch's tip: **508 passed; 0 failed; 34 ignored** on `84afae7b` (485 + this lane's
+23) — measured as 475 / 0 / 33 on the old base `87733976` before the rebase, and the round-two
+section below has the sums. The crate's checks and the harness are in this log; the Wine gate is
+the orchestrator's.
 
 Focused: `… -- safecopy::tests::` should be `23 passed` on the tip and `7 failed; 4 passed` on
 `4aefd0ca`.
@@ -377,25 +377,65 @@ is kinder than the API: the crate's own run is what found this, and should have 
 Net for the gate: **475 passed / 0 failed / 33 ignored** on this branch (452 + 23), the two reds
 above gone, nothing else moved.
 
+### What the merge gate caught: the fixtures were not views
+
+With the lane merged, the gate read **506 passed / 2 failed / 34 ignored** — the same two tests, the
+same two panics, on a tree where nothing of this lane's code had changed. That is the wineprotect
+fix's own boundary, and it invalidates the fixture rather than the assertion: upstream `14f5212c`
+("under Wine, leave memory that is no view writable when a run is guarded", #5414) makes `protect`
+ask the system what a run is, block by block, and guard only its **views** and holes
+(`protect_views`). Committed memory that is *no* view — `MEM_PRIVATE`, which `VirtualAlloc` gives —
+deliberately keeps its protection and is in no set of the guards', because a guard run that once
+crossed a thread's stack made it read-only and ended the process at the next push. So a fixture of
+private pages could no longer reach the state `read`'s guards case is about: the premise "the guards
+hold this page read-only" became unreachable, not unlucky.
+
+Both fixtures are now real views (`6ac75979`, rebased): `View`, a pagefile-backed section
+(`CreateFileMappingW(INVALID_HANDLE_VALUE, …)` + `MapViewOfFileEx`) of one whole 64 KiB block,
+unmapped and its section closed when it drops — `MEM_MAPPED`, which is exactly what
+`crate::watch`'s `piece_of`/`is_view` call a view and the only memory its Wine `protect` makes
+read-only. Nothing was taken out of the tests: the pattern is still filled in and the copy's bytes
+still asserted; the composition test still takes the view's second 4 KiB kernel page to
+`PAGE_NOACCESS`, so the copy in place still faults, the vectored handler still returns it, and the
+kernel's read of the range still fails. The heap test's deliberate leak is unchanged.
+
+The seam also moved up a step, from `protect` to production's whole entry: `watch::guarded_as_a_view`
+calls `guard(at, at + len)` — so `is_view` is asked, the handler is installed and `guard_view_locked`
+runs — and answers whether the guards hold every block of the range read-only afterwards. A private
+page is refused there, as it is in a run, which is the property the old fixture lacked: the fixture
+is now a thing production would guard, and the test cannot pass on memory it would not.
+
+Reproduced off-target against the merged semantics before trusting it (`build_harness3.py`: the shim
+now remembers `MEM_PRIVATE` vs `MEM_MAPPED` per reservation, answers `is_view`, and models
+`protect_views` leaving no-view memory alone and `VirtualProtect` refusing a range outside its
+reservation). With the fixture made private — the code this lane had before `6ac75979` — the two
+tests fail with the merged gate's two panics (`21 passed; 2 failed`); with the section, `23 passed;
+0 failed`; the isolation matrix is again 30 of 30 green over `LARP_SAFECOPY_SPLIT` unset, `1` and
+`garbage` at one and four threads; and every mutation of the row, the gates and the kernel counts is
+still killed by name. The harness has now been wrong in a kindness twice (a seam that answered for
+itself, then a fixture the API refuses) and the crate's own run found it both times — which is the
+argument for the Wine gate being the gate.
+
+Expectation after the rebase onto `84afae7b`: **508 passed / 0 failed / 34 ignored** (master's 485
+plus this lane's 23), the two reds above green.
+
 ### The gate this branch expects
 
-Two totals, because the branch's tree is not master's: this worktree stands on `87733976`, whose
-tree is `032f0e15`'s measured **452 passed / 33 ignored** and nothing else (that commit is docs),
-so the branch's own serial run should read **475 passed; 0 failed; 33 ignored** — 452 plus this
-lane's 23, and the same figure the earlier section predicted as 470 for the eighteen.
+One total now, because the branch stands on the current master. `84afae7b` reads **485 passed / 34
+ignored**: the gates skill's measured 452 on `032f0e15` plus the ten tests of the merges that tree
+then carried (462) plus the twenty-four the later merges added (`git diff 76382e5a..84afae7b --
+crates/larp-gpu` holds 24 `#[test]`, one `#[ignore = "microbenchmark"]`). The orchestrator's merge
+gate pins it from the other end: 506 passed + 2 failed + 34 ignored = 508 = 485 + this lane's 23,
+with the same two reds this section's predecessor describes.
 
-Merged, master `dc2787de` has no serial log on this box, so its total is arithmetic: the gates
-skill's measured **462** (452 plus the ten tests of the merges it then carried) plus what the two
-later merges added — `git diff 76382e5a..master -- crates/larp-gpu` holds 24 `#[test]`, one of them
-`#[ignore = "microbenchmark"]` — giving **485 passed / 34 ignored**, and **508 passed; 0 failed; 34
-ignored** with this lane's 23. The raw attribute counts agree from either end: 489 `#[test]` in
-`crates/larp-gpu` on `032f0e15` and 523 on master, +34 — the ten below the 462 and the twenty-four
-above it. A prediction either way; the orchestrator's serial run is what settles it. Same command
-as above, from this worktree.
+So the rebased tip should read **508 passed; 0 failed; 34 ignored** — the branch's own run and the
+merged run are now the same number, and the two reds are the two tests above, green. The Wine gate
+is the orchestrator's; what was run here is the harness.
 
-The crate's own checks were run here: `cargo check --locked -p larp-gpu --tests --target
-x86_64-pc-windows-msvc` clean, no warning (52.4 s, cold), and the same with `--features diagnostics`
-clean (14.4 s) — the new tests compile in the crate they live in, which a harness cannot prove.
+The crate's own checks were run here on the rebased tree: `cargo check --locked -p larp-gpu --tests
+--target x86_64-pc-windows-msvc` clean, no warning (7.9 s incremental), and the same with
+`--features diagnostics` clean (10.6 s) — the new tests compile in the crate they live in, which a
+harness cannot prove.
 
 ## Open questions
 
