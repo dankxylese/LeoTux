@@ -360,9 +360,31 @@ fn parse_stall_stacks(value: Option<&str>) -> StackDumps {
     }
 }
 
+/// A tick of the watcher: the report this tick makes (`None`: none; otherwise
+/// its number, counted from 1) and whether that report dumps every thread's
+/// stack. Reports come at `after_s` seconds without a frame, then every
+/// `3 x after_s` while the stall lasts — a title that has stopped for minutes
+/// says so as it goes on, and a `LARP_STALL_STACKS` threshold above
+/// `3 x LARP_STALL_S` is still met. Pure, so the schedule can be read without a
+/// stall.
+fn tick(said: u32, s: u64, after_s: u64, dumps: StackDumps, dumped: u32) -> Option<(u32, bool)> {
+    if after_s == 0 {
+        return None;
+    }
+    let next = if said == 0 { after_s } else { 3 * after_s * u64::from(said) };
+    if s < next {
+        return None;
+    }
+    let said = said + 1;
+    Some((said, dumps.wants(said, s, dumped)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{holder, holding, lock_word, parse_stall_s, parse_stall_stacks, released, stacks_line, StackDumps};
+    use super::{
+        holder, holding, lock_word, name_of, name_this_thread, parse_stall_s, parse_stall_stacks, released,
+        stacks_line, thread_id, tick, StackDumps,
+    };
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -500,6 +522,74 @@ mod tests {
         assert_eq!(holder(1), None, "the last one out clears it");
     }
 
+    /// Item 10: a name the layer gave its own thread may be replaced by a better
+    /// one (a thread whose first queue call is the present, then submits), and a
+    /// name the title gave is never touched.
+    #[test]
+    fn the_layer_replaces_its_own_name_and_leaves_the_title_s_alone() {
+        /// Writes this thread's description, as the title's own code would.
+        fn describe(text: &str) {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: this thread, and the system copies the string.
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+                SetThreadDescription(GetCurrentThread(), wide.as_ptr());
+            }
+        }
+        // Its own thread: the first name is the layer's, and a later call replaces
+        // it — a thread that presented before it submitted is still the submitter.
+        let ours = std::thread::spawn(|| {
+            name_this_thread("title: presents");
+            let first = name_of(thread_id());
+            name_this_thread("title: submits");
+            let second = name_of(thread_id());
+            name_this_thread("title: submits");
+            (first, second, name_of(thread_id()))
+        })
+        .join()
+        .expect("a thread");
+        assert_eq!(ours, ("title: presents".to_string(), "title: submits".to_string(), "title: submits".to_string()));
+        // The title's own name on its own thread: kept, not replaced.
+        let titled = std::thread::spawn(|| {
+            describe("title: the title's name");
+            name_this_thread("title: submits");
+            name_of(thread_id())
+        })
+        .join()
+        .expect("a thread");
+        assert_eq!(titled, "title: the title's name");
+        // And a thread the layer named, renamed by the title, keeps the title's.
+        let renamed = std::thread::spawn(|| {
+            name_this_thread("title: presents");
+            describe("title: renamed");
+            name_this_thread("title: submits");
+            name_of(thread_id())
+        })
+        .join()
+        .expect("a thread");
+        assert_eq!(renamed, "title: renamed");
+    }
+
+    /// Item 11: the watcher does not stop at two reports, so a threshold above
+    /// `3 x LARP_STALL_S` is met and a long stall goes on saying what moved.
+    #[test]
+    fn the_watcher_keeps_reporting_while_the_stall_lasts() {
+        // after_s = 1: reports at 1 s, then every 3 s (3, 6, 9, ...).
+        assert_eq!(tick(0, 0, 1, StackDumps::Each, 0), None);
+        assert_eq!(tick(0, 1, 1, StackDumps::Each, 0), Some((1, true)));
+        assert_eq!(tick(1, 1, 1, StackDumps::Each, 1), None, "not again before 3 s");
+        assert_eq!(tick(1, 3, 1, StackDumps::Each, 1), Some((2, true)));
+        assert_eq!(tick(2, 4, 1, StackDumps::Each, 2), None);
+        assert_eq!(tick(2, 6, 1, StackDumps::Each, 2), Some((3, true)));
+        assert_eq!(tick(3, 9, 1, StackDumps::Each, 3), Some((4, true)));
+        // A threshold past the second report fires at the third (6 s), which only
+        // exists because the watcher keeps reporting.
+        assert!(!StackDumps::After(5.0).wants(2, 3, 0), "3 s is short of 5");
+        assert_eq!(tick(1, 3, 1, StackDumps::After(5.0), 1), Some((2, false)));
+        assert_eq!(tick(2, 6, 1, StackDumps::After(5.0), 1), Some((3, true)));
+        // The switch off: the watcher does nothing at all.
+        assert_eq!(tick(0, 100, 0, StackDumps::Each, 0), None);
+    }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -529,10 +619,10 @@ pub(crate) fn start() {
                     continue;
                 }
                 let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
-                    said += 1;
+                if let Some((said_next, dump)) = tick(said, s, after_s(), dumps, dumped) {
+                    said = said_next;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if dumps.wants(said, s, dumped) {
+                    if dump {
                         dumped += 1;
                         stacks("still no frame", !matches!(dumps, StackDumps::Once));
                     }
@@ -579,22 +669,37 @@ fn stacks_line(why: &str, repeat: bool) -> String {
 }
 
 /// Names this thread as the layer runs on it — `title_thread_name`'s word —
-/// unless it has a description already: a name the title gave its own thread
-/// stays. Every build: [`name_of`] and the stall line's `thread N "..."` read
-/// the description, and `larp_tracy::title_thread_name` is compiled out without
-/// the profiler, which is why the submit thread had no name in a release run
-/// (the stutter-hunt dig's thread 740).
+/// unless the title gave it a name of its own, which stays. Every build:
+/// [`name_of`] and the stall line's `thread N "..."` read the description, and
+/// `larp_tracy::title_thread_name` is compiled out without the profiler, which
+/// is why the submit thread had no name in a release run (the stutter-hunt dig's
+/// thread 740).
+///
+/// A name the layer gave may be replaced by another: a thread whose first queue
+/// call is the present is named `title: presents` there, and named again when it
+/// submits — its first name is the layer's, not the title's.
 pub(crate) fn name_this_thread(name: &str) {
     thread_local! {
-        /// Whether this thread has looked at its description (once is enough:
-        /// the first name it is given stays).
-        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The name the layer gave this thread, if it did.
+        static GIVEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// Whether this thread's description has been looked at.
+        static LOOKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    if ASKED.with(|a| a.replace(true)) {
+    let given = GIVEN.with(|g| g.borrow().clone());
+    if given.as_deref() == Some(name) {
         return;
     }
-    if !name_of(thread_id()).is_empty() {
+    // Looked at before with no name of the layer's to show for it: the title's
+    // own description, which is not ours to change.
+    if LOOKED.with(|l| l.replace(true)) && given.is_none() {
         return;
+    }
+    let current = name_of(thread_id());
+    match given {
+        None if !current.is_empty() => return,
+        // Something renamed it since the layer did: that name stays.
+        Some(ours) if current != ours => return,
+        _ => {}
     }
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: this thread, and the system copies the string.
@@ -602,6 +707,7 @@ pub(crate) fn name_this_thread(name: &str) {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
         SetThreadDescription(GetCurrentThread(), wide.as_ptr());
     }
+    GIVEN.with(|g| *g.borrow_mut() = Some(name.to_owned()));
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
