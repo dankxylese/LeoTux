@@ -260,6 +260,34 @@ pub(crate) fn steps_line(frames: f64) {
     }
 }
 
+/// What [`read`] decides before it copies: in place, or through the kernel
+/// ([`fit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// In place: the range lies whole in a heap of the title's committed at
+    /// its reservation ([`crate::regions::in_committed_heap`]).
+    Heap,
+    /// In place: views the runtime mapped show every byte
+    /// ([`crate::titleviews::shown`]).
+    Views,
+    /// In place by the guards' rule ([`crate::watch::read_only_why`]).
+    Guards,
+    /// Through the kernel, `why` a row of [`NOT_IN_PLACE`] (2 the runtime
+    /// was changing the mapping, else 2 more than the guards' own answer).
+    Kernel(u8),
+}
+
+/// [`read`]'s decision, from what the notes answer, asked in the order it
+/// asks them and only as far as it gets: `heap`; then, if it is not a heap,
+/// `held` (whether the read over the range's mapping was taken); then, while
+/// it is held, `shown`, and `why` only where `shown` says no. Pure: the
+/// answers arrive as arguments, so what is asked, and in what order, can be
+/// tested without title memory.
+pub(crate) fn fit(heap: bool, held: bool, shown: impl FnOnce() -> bool, why: impl FnOnce() -> u8) -> Fit {
+    let _ = (heap, held, shown, why);
+    unimplemented!("lane i1-safecopy: the decision's seam (its tests are committed before it)")
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
 /// one instruction and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
@@ -364,5 +392,262 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+/// How title memory was read since the last line, for [`split_line`]: each
+/// as (copies, bytes, nanoseconds). A copy that faulted in place is counted
+/// in [`Split::in_place`] and in [`Split::faulted`] (its bytes are in both:
+/// they were attempted in place, and the kernel then read them again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Split {
+    /// Every copy attempted in place, by every way one is made.
+    pub in_place: [u64; 3],
+    /// Of those, the ones made by views the runtime mapped showing every
+    /// byte.
+    pub views: [u64; 3],
+    /// Of those, the ones made by the guards' rule.
+    pub guards: [u64; 3],
+    /// Of those, the ones made in a heap the title committed at its
+    /// reservation.
+    pub heaps: [u64; 3],
+    /// Of those, the ones with nothing asked ([`copy_known`]: the caller's
+    /// word that the source is there).
+    pub known: [u64; 3],
+    /// Of those, the ones that faulted (the backstop's count).
+    pub faulted: [u64; 3],
+    /// The reads through the kernel, and the kernel calls' time.
+    pub kernel: [u64; 3],
+}
+
+/// The line [`split_line`] prints (with `LARP_SAFECOPY_SPLIT`): how the
+/// `frames` presented since the last line read title memory, as figures per
+/// frame, carrying the frame the line is over (`frame`,
+/// `crate::frame::current`). Pure, so the figures can be read without a run.
+pub(crate) fn split_text(frames: f64, frame: u64, split: &Split) -> String {
+    let _ = (frames, frame, split);
+    unimplemented!("lane i1-safecopy: the split line's seam (its tests are committed before it)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The decision (`fit`): pure, no title memory, no target.
+
+    #[test]
+    fn fit_reads_a_heap_committed_at_its_reservation_without_asking_anything() {
+        let asked = std::cell::Cell::new(0);
+        let decided = fit(
+            true,
+            true,
+            || {
+                asked.set(asked.get() + 1);
+                true
+            },
+            || {
+                asked.set(asked.get() + 1);
+                0
+            },
+        );
+        assert_eq!(decided, Fit::Heap);
+        assert_eq!(
+            asked.get(),
+            0,
+            "a heap committed at its reservation is read in place with neither views nor guards asked"
+        );
+    }
+
+    #[test]
+    fn fit_sends_a_range_the_runtime_is_changing_to_the_kernel_without_asking_anything() {
+        let asked = std::cell::Cell::new(0);
+        let decided = fit(
+            false,
+            false,
+            || {
+                asked.set(asked.get() + 1);
+                true
+            },
+            || {
+                asked.set(asked.get() + 1);
+                0
+            },
+        );
+        // Row 2 of `NOT_IN_PLACE`: the runtime was changing the range's
+        // mapping, so the kernel reads it (and waits for it there).
+        assert_eq!(decided, Fit::Kernel(2));
+        assert_eq!(asked.get(), 0, "nothing is asked while the runtime may change the mapping");
+    }
+
+    #[test]
+    fn fit_takes_views_that_show_every_byte_before_the_guards_rule() {
+        let guards = std::cell::Cell::new(0);
+        let decided = fit(
+            false,
+            true,
+            || true,
+            || {
+                guards.set(guards.get() + 1);
+                3
+            },
+        );
+        assert_eq!(
+            decided,
+            Fit::Views,
+            "a view that shows the range whole is read in place whatever the guards say"
+        );
+        assert_eq!(guards.get(), 0, "the guards' rule is not asked where the views answer");
+    }
+
+    #[test]
+    fn fit_reads_in_place_by_the_guards_rule_where_views_do_not_show_every_byte() {
+        assert_eq!(fit(false, true, || false, || 0), Fit::Guards);
+    }
+
+    #[test]
+    fn fit_sends_memory_the_guards_do_not_keep_to_the_kernel_and_keeps_its_reason() {
+        // The guards' own answers, as rows of `NOT_IN_PLACE`: 2 more than
+        // them, 1 for the lock held, 2 for a block open for writing or
+        // absent, 3 for memory they do not keep.
+        assert_eq!(fit(false, true, || false, || 1), Fit::Kernel(3));
+        assert_eq!(fit(false, true, || false, || 2), Fit::Kernel(4));
+        assert_eq!(fit(false, true, || false, || 3), Fit::Kernel(5));
+    }
+
+    // The line's figures (`split_text`): pure, no target.
+
+    /// The counts of sixty frames: four copies in place a frame, two
+    /// through the kernel, one copy in place faulting a frame.
+    fn split_figures() -> Split {
+        Split {
+            in_place: [240, 60_000_000, 15_000_000],
+            views: [120, 30_000_000, 7_500_000],
+            guards: [60, 18_000_000, 3_600_000],
+            heaps: [60, 12_000_000, 3_900_000],
+            known: [0, 0, 0],
+            faulted: [60, 245_760, 0],
+            kernel: [120, 15_000_000, 60_000_000],
+        }
+    }
+
+    #[test]
+    fn split_text_names_the_copies_in_place_and_through_the_kernel_with_bytes_and_ms() {
+        let text = split_text(60.0, 4242, &split_figures());
+        // 240 copies of 60 MB in 15 ms over 60 frames; 120 kernel reads of
+        // 15 MB in 60 ms.
+        assert!(text.contains("in place 4 copies, 1.00 MB, 0.250 ms"), "{text}");
+        assert!(text.contains("through the kernel 2 copies, 0.25 MB, 1.000 ms"), "{text}");
+        // And the copies in place by what made them known readable.
+        assert!(text.contains("by the runtime's views 2 copies (0.125 ms)"), "{text}");
+        assert!(text.contains("by the guards' rule 1 (0.060 ms)"), "{text}");
+        assert!(text.contains("in a heap committed at its reservation 1 (0.065 ms)"), "{text}");
+        assert!(text.contains("known readable by its reader 0 (0.000 ms)"), "{text}");
+        // The backstop's count is in the line: it is the one number a run
+        // cannot read anywhere today.
+        assert!(text.contains("the copy in place faulted 1 copies (0.004 MB)"), "{text}");
+    }
+
+    #[test]
+    fn split_text_carries_the_frames_and_the_frame_the_line_is_over() {
+        let text = split_text(60.0, 4242, &split_figures());
+        assert!(text.contains("per frame over 60 frames"), "{text}");
+        assert!(text.contains("to frame 4242"), "{text}");
+    }
+
+    // The copy itself: the target's routine, on memory of the test's own
+    // (no title memory, no device, no game).
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn copy_known_copies_a_readable_source_byte_for_byte() {
+        let src: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        // A byte either side of the destination, to see that the copy writes
+        // exactly the range it is given.
+        let mut buffer = vec![0xa5u8; src.len() + 16];
+        let dst = unsafe { buffer.as_mut_ptr().add(8) };
+        assert!(copy_known(src.as_ptr(), dst, src.len()), "a readable source is copied in place");
+        assert_eq!(&buffer[..8], &[0xa5u8; 8][..], "no byte before the destination is written");
+        assert_eq!(&buffer[8..8 + src.len()], &src[..], "the bytes of the source, in order");
+        assert_eq!(&buffer[8 + src.len()..], &[0xa5u8; 8][..], "no byte past the destination is written");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn copy_known_copies_an_overlapping_destination_below_the_source_exactly() {
+        // The routine copies forward, one byte at a time, as the copy
+        // instructions do (`rep movsb`, `DF` clear). A destination that
+        // begins before the source is therefore exact, however wide the
+        // copy is done: no byte of the source is written before it is read.
+        // The other way round is not supported and is never asked for (the
+        // destination is memory of ours, the source title memory).
+        let mut buffer: Vec<u8> = (1..=24u8).collect();
+        let at = buffer.as_mut_ptr();
+        assert!(
+            copy_known(unsafe { at.add(8) }, at, 16),
+            "an overlapping destination below the source is copied"
+        );
+        assert_eq!(&buffer[..16], &(9..=24u8).collect::<Vec<u8>>()[..]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_fault_part_way_through_the_copy_leaves_the_prefix_and_a_resumed_copy_finishes_it() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        let expected: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8).collect();
+        // SAFETY: a reservation of the test's own, of two pages.
+        let src = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!src.is_null(), "the host refused a reservation of two pages");
+        // SAFETY: the two pages just committed, and the source's bytes.
+        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), src, 2 * PAGE) };
+        let mut dst = vec![0u8; 2 * PAGE];
+        let mut old = 0u32;
+        // SAFETY: the second page of that reservation.
+        assert!(
+            unsafe { VirtualProtect(src.add(PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old) } != 0,
+            "the host refused to take the second page away"
+        );
+        assert!(
+            !copy_known(src, dst.as_mut_ptr(), 2 * PAGE),
+            "a copy that meets a page that is not there reports the fault (the vectored handler's backstop), it does not crash"
+        );
+        assert_eq!(&dst[..PAGE], &expected[..PAGE], "the bytes before the page that faulted are copied");
+        // SAFETY: the same page, back as it was.
+        assert!(unsafe { VirtualProtect(src.add(PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) } != 0);
+        assert!(
+            copy_known(unsafe { src.add(PAGE) }, unsafe { dst.as_mut_ptr().add(PAGE) }, PAGE),
+            "a copy resumed where the fault stopped it completes"
+        );
+        assert_eq!(&dst[PAGE..], &expected[PAGE..], "the resumed copy's bytes are the source's");
+        // SAFETY: the reservation, freed whole.
+        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_sends_memory_the_guards_do_not_keep_to_the_kernel_and_the_kernel_copies_it_whole() {
+        use std::sync::atomic::Ordering;
+        let src: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut dst = vec![0u8; src.len()];
+        let before = [
+            NOT_IN_PLACE[5][0].load(Ordering::Relaxed),
+            NOT_IN_PLACE[5][1].load(Ordering::Relaxed),
+        ];
+        assert!(
+            !read(src.as_ptr(), dst.as_mut_ptr(), src.len()),
+            "memory nothing guards (a heap of the test's own) is not read in place"
+        );
+        let after = [
+            NOT_IN_PLACE[5][0].load(Ordering::Relaxed),
+            NOT_IN_PLACE[5][1].load(Ordering::Relaxed),
+        ];
+        assert!(
+            after[0] > before[0] && after[1] >= before[1] + src.len() as u64,
+            "the read is counted as one the kernel must do, by why 5 (memory the guards do not keep): {before:?} then {after:?}"
+        );
+        assert!(crate::host::read_title(src.as_ptr(), &mut dst), "the kernel reads what the guards do not keep");
+        assert_eq!(dst, src, "and copies it whole");
     }
 }
