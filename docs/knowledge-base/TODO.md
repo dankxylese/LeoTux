@@ -305,9 +305,13 @@ a base would drop everything after the fork. Detail and porting hazards:
   upscaler is not comparable).
 - **F2 — RT parity.** RT on/off A/B at the same spot; the old reference ran RT off, this base runs
   it on, so correctness and cost must be measured at both.
-- **F3 — Long-run stability.** A multi-hour run with crash accounting and memory growth; the
-  fork's own self-reported, unverified fleet figure is 1.47 crashes an hour (no sample or method
-  behind it — ours is the number that counts).
+- **F3 — Long-run stability (DONE 2026-12-10).** 4h17m on the stage-sweep binary with alias
+  sharing: 1,379 in-world samples, median 28.2 ms / 35.5 fps, VRAM flat at 13.15 GB of 15.15, RSS
+  plateaued at ~7.3 GB, and the last 20 minutes better than the first (median 25.6 vs 28.9, p99
+  29.4 vs 38.3). It ended on Wine's X11 RandR query (`BadRRCrtc`) after 4h17m, not on a layer
+  fault; keep the output configuration stable for long runs. The staging counters are debug-only,
+  so the release run judged this by time, memory and absence of faults. The fork's 1.47-crashes an
+  hour remains their unverified claim; ours now has a sample.
 - **F4 — Docs.** Keep the README/AGENTS numbers current; the tracker itself was N1's.
 
 ## Closed by the model change

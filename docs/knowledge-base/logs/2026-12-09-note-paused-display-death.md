@@ -37,3 +37,23 @@ regardless needs its timeout raised) and look for the same four markers above.
 The ending is not a clean-shutdown witness, and the run should not be counted against the layer's
 stability. The earlier `u4-rebaseline` ending had no `title: ending (suspended)` line either, but
 its stdout had none of these X errors, so it remains unexplained separately.
+
+## The second shape of the same exposure: `BadRRCrtc` (2026-12-10)
+
+The F3 long run died after 4h17m with a different Xlib fatal error, same family:
+
+```
+X Error of failed request:  BadRRCrtc (invalid Crtc parameter)
+  Major opcode of failed request:  140 (RANDR)
+  Minor opcode of failed request:  20 (RRGetCrtcInfo)
+  Crtc id in failed request: 0x2462
+[larp exited with code 1]
+```
+
+Wine's X11/RandR path queried a CRTC that no longer existed - a display-configuration change, not
+idle sleep: the `systemd-inhibit` idle/sleep holds do not cover a connector/CRTC change. The layer
+was healthy at the last frame line (`41-45 fps` at ~2.9k draws, VRAM 13.15 GB of 15.15, RSS
+plateaued at ~7.3 GB). Mitigation for long runs is the same in spirit as before: keep the output
+configuration stable for the session's duration (no input switching, no monitor power cycling, no
+resolution change), and read an exit of 1 with an X error in the stdout as this, not as a layer
+fault.

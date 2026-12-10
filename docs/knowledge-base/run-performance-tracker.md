@@ -105,6 +105,8 @@ Not in the table, for the record: `u4-rebaseline-attempt0` (windowed, stopped on
 
 | play-2026-12-09 | 2026-12-09 01:42 | `190df544` | series-x 3840×2160 · RT auto · FG off · upscaler off · cap 60 · preload 8 · borderless · default stack | 917 · 4,669 s · 5 s | 31.7 | 31.5 | 42.6 | 1,451 | 0/0 | 4976 | 8.3 · 0.1 · 0.4 (0.3 MB) | valid-world-run — 78 min unscripted play; VRAM plateaued at 16.96 GB of a 16.37 GB budget; ended when the display slept (X BadWindow, see the note), not by a layer fault |
 
+| f3-long-run | 2026-12-10 12:47 | `ce2e63ae` | default stack · `LARP_ALIAS_SHARE=1` · stage sweep | 1,379 · 6,994 s · 5 s | 28.2 | 35.5 | 35.2 | 436 | 0/0 | 5,375 | 5.0 · 0.1 · 0.4 (0.3 MB) | valid-world-run (aborted by X11 at 4h17m) — first 20 min: median 28.9, p99 38.3, longest med 43.2; last 20 min: median 25.6, p99 29.4, longest med 31.1; VRAM flat 13.15 of 15.15 GB; RSS plateaued ~7.3 GB; ended on `BadRRCrtc` (Wine RandR), no layer fault |
+
 The pair decides `be97eb5` only: both are sparse-on, so their difference is the tile-map wait, not
 sparse itself. The anchor above (`u4-rebaseline`, sparse off) is a different scene and is not
 subtracted from them.
