@@ -102,6 +102,25 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 - **I5 — CBV rescue/pattern.** Only if a counter shows the per-frame cross-format copies price;
   the old T047 cut its cost from 20.6 to ~2.3 ms, but this tree's fed heap may not have the term.
 
+## Queued — after the 2026-12-10 instrument batch (owner's instruction, 2026-12-10)
+
+Full briefs, gates and sequencing: `run-dirs/fleet/queue-2026-12-10-post-batch.md`. No entry here
+is launch approval; the run-gated ones name the run that prices them.
+
+- **Wave A, safe imports (no run to land):** `c9aa30a6` + `bf9ae05f` + `17ee07f4` (bounds/panic
+  classes in `resource.rs`, `tablefill.rs`, the twin copy), `1243a7b0` + `e221ce2a` (duplicate
+  pipeline compiles; unaligned stream-shader bytecode), `e40a9ebf` + `3fe1d518` (descriptor
+  lifetime: the `Shifts` entry's resource, staged descriptors cleared before the slot returns),
+  `4cca8375` (classic W/S throttle rebind — the owner queued it, so the IJKL half turns on).
+- **Wave B, run-gated:** `b0d219e6` (streamed geometry whole at >=14 GiB — a streamed-zone run,
+  peak VRAM must stay inside the alias-share result), `4f8d3968` (AMD root signatures — not inert
+  through vkd3d-proton; a run decides win or regression), `7605b88d` (sibling-recorder stall —
+  rebase plus a wait counter so a run can read it).
+- **Wave C, after a clean long run:** `b99238c7` (lock-free `card_dirty`, 575 lines; its own
+  commit after a measured master).
+- **Watch only:** #4010 closed unmerged; #4413 excludes Wine, so `LARP_PIPELINE_WAIT_MS` stays our
+  lever; #3635/#3629 merged upstream and not ported — #3629 needs the S3 read-rate number first.
+
 ## Next — the upstream take (larpcity/larp, tag v1.1.8 `33974a0` → main `645cc19`)
 
 The plan, the conflicts and the contract changes are `2026-12-08-upstream-take.md`; the evidence
