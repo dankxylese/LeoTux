@@ -1415,12 +1415,13 @@ fn checked_span(a: usize, b: usize, sampled: bool) -> (usize, usize) {
     (a, if sampled { b.min(a + PAGE) } else { b })
 }
 
-/// The check's tally since the last line: the spans it saw (an ask cut by the
-/// card's own ranges is several), each counted once as checked, unchecked (no
-/// expectation to hold its bytes against, by reason) or not checked (the
-/// sample's turn, or the budget); the differing ranges among those checked;
-/// the announcements the control dropped; and the model pages a failed take
-/// filled.
+/// The check's tally since the last line: the spans it saw, each counted once
+/// as checked, unchecked (no expectation to hold its bytes against, by
+/// reason) or not checked (the sample's turn, or the budget); the differing
+/// ranges among those checked; the announcements the control dropped; and the
+/// model pages a failed take filled. A sampled check makes one decision an
+/// ask — its first page — so its spans are asks; an exhaustive check counts
+/// every piece of an ask the card's own ranges cut (`walk_spans`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tally {
     seen: u64,
@@ -1485,10 +1486,12 @@ impl Tally {
         self.checked + self.by_turn + self.by_cap
     }
 
-    /// The rate the sample actually delivered, as `1 in n`: `sampled` spans
-    /// against the `checked` ones, so a budget that binds reads as the larger
-    /// number it is rather than the one asked for. `None` when nothing was
-    /// sampled.
+    /// The rate the sample actually delivered, as `1 in n`: the spans its
+    /// turn would have read (`sampled`) against the `checked` ones, so a
+    /// budget that binds reads as the larger number it is rather than the one
+    /// asked for. Both are counted in asks (`walk_spans`), so the figure is
+    /// the interval an ask is checked at, not the mean pieces a skipped ask
+    /// has. `None` when nothing was sampled.
     fn delivered(&self) -> Option<f64> {
         (self.checked > 0 && self.sampled() > 0).then(|| self.sampled() as f64 / self.checked as f64)
     }
@@ -1501,10 +1504,12 @@ impl Tally {
     }
 }
 
-/// The sampled check's budget for one submission: asks and bytes, so the
-/// oracle cannot become the stutter it measures. A list spends it, every
-/// list of the same submission shares it, and the next submission starts
-/// with it whole ([`budget_for`]).
+/// The sampled check's budget for one *list flush*: asks and bytes, so the
+/// oracle cannot become the stutter it measures. A list spends it, every list
+/// of the same submission shares it, and the next submission starts with it
+/// whole ([`budget_for`]). The key is the submission number taken at each
+/// list's flush, so two lists flushed in one frame each get a whole budget —
+/// the cap bounds a list, not a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Budget {
     ranges: u32,
@@ -2063,6 +2068,38 @@ impl Follow {
     }
 }
 
+/// Walks one ask's spans for the check, calling `keep` with each span whose
+/// bytes it is to read: a sampled check (`one_page`) makes one decision an
+/// ask — its first piece's first page — and never looks at the ask's other
+/// pieces, so a skipped ask is one span, not one for each of its pieces. That
+/// is what `Tally::by_turn`, `Tally::by_cap` and `Tally::delivered` measure in
+/// (asks); counting a skipped ask's pieces would inflate the delivered rate by
+/// the mean pieces an ask has. An exhaustive check reads every piece.
+fn walk_spans(
+    tally: &mut Tally,
+    budget: &mut Budget,
+    pieces: &OutsidePieces,
+    one_page: bool,
+    i: usize,
+    n: u32,
+    turn: u64,
+    mut keep: impl FnMut(&mut Tally, usize, usize),
+) {
+    for (a, b) in pieces.iter().copied() {
+        let (a, b) = checked_span(a, b, one_page);
+        if !checks(tally, budget, Leave::Check, i, n, turn, (b - a) as u64) {
+            if one_page {
+                break;
+            }
+            continue;
+        }
+        keep(tally, a, b);
+        if one_page {
+            break;
+        }
+    }
+}
+
 /// The ranges a list being submitted reads in the fed heap (the address, the
 /// bytes, who asked, and what the check makes of them), outside the card's
 /// own: title memory now against the model, under the feed's lock (every
@@ -2097,9 +2134,10 @@ fn compare(ranges: &[Read], sent: Sent) {
             (ask.address as usize).max(heap.start),
             (ask.address.saturating_add(ask.len) as usize).min(heap.end),
         );
-        // The ask's spans in the heap outside the card's own ranges: one page
-        // of the first is what a sampled check reads, every byte of all of
-        // them what an exhaustive one reads.
+        // The ask's spans in the heap outside the card's own ranges: the
+        // first piece's first page is what a sampled check reads (one
+        // decision an ask), every byte of all of them what an exhaustive one
+        // reads ([`walk_spans`]).
         let pieces = outside(from, to, cards_own.as_slice());
         let (mut spans, mut covered) = (0usize, 0usize);
         for (a, b) in pieces.iter().copied() {
@@ -2120,7 +2158,7 @@ fn compare(ranges: &[Read], sent: Sent) {
             checks(tally, budget, leave, i, n, turn, 0);
             continue;
         }
-        for (a, b) in pieces.iter().copied() {
+        walk_spans(tally, budget, &pieces, one_page, i, n, turn, |tally, a, b| {
             now.resize(b - a, 0);
             let read = crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a)
                 || crate::host::read_title(a as *const u8, &mut now);
@@ -2184,10 +2222,7 @@ fn compare(ranges: &[Read], sent: Sent) {
                     );
                 }
             }
-            if one_page {
-                break;
-            }
-        }
+        });
     }
 }
 
@@ -3519,6 +3554,40 @@ mod tests {
             let words = line_words(&tally, 300.0, 32, "", "none");
             assert!(words.contains(&format!("{ranges} differing ({bytes} bytes), expected 0")), "{words}");
         }
+    }
+
+    #[test]
+    fn a_multi_span_ask_is_one_span_an_ask_so_delivered_is_the_interval() {
+        // An ask the card's own ranges cut in three pieces. A sampled check
+        // decides once for the ask (its first piece's first page): at 1 in 2
+        // one of two asks is checked. If a skipped ask counted its three
+        // pieces, `delivered` would read 1 in 4 for a true 1 in 2.
+        const N: u32 = 2;
+        let pieces = outside(PAGE, 4 * PAGE, &[(2 * PAGE, 2 * PAGE + PAGE / 2), (3 * PAGE, 3 * PAGE + PAGE / 2)]);
+        assert_eq!(pieces.iter().count(), 3, "three pieces");
+        let same = [0u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        let mut last = u64::MAX;
+        let mut diff = Diff::default();
+        let mut keep = |tally: &mut Tally, a: usize, b: usize| {
+            assert!(b - a <= PAGE);
+            assert_eq!(judged(tally, Some(&same[..b - a]), Some(&same[..b - a]), &mut diff), Judged::Same);
+        };
+        for turn in 0..2u64 {
+            budget_for(&mut budget, &mut last, turn, false);
+            walk_spans(&mut tally, &mut budget, &pieces, true, 0, N, turn, &mut keep);
+        }
+        assert_eq!((tally.seen, tally.checked, tally.by_turn, tally.not_checked), (2, 1, 1, 1));
+        assert_eq!(tally.delivered(), Some(2.0), "1 in 2 delivered, not 1 in 4");
+        assert!(tally.reconciles());
+        // An exhaustive check reads every piece, so the same ask is three
+        // spans.
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        walk_spans(&mut tally, &mut budget, &pieces, false, 0, N, 0, &mut keep);
+        assert_eq!((tally.seen, tally.checked), (3, 3));
+        assert!(tally.reconciles());
     }
 
     #[test]
