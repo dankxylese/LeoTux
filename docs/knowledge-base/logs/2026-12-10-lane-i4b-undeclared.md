@@ -48,37 +48,57 @@ New module `crates/larp-gpu/src/undeclared.rs` (the pure logic, the tally, the s
 - **`=1` means the default cadence (300 submissions), not one submission.** A sweep hashes whole
   copies (up to the card's 1,024 MB); at one a submission that is a per-frame cost nobody asked for.
   An unreadable value leaves the instrument off with one WARN.
-- **A zero it cannot justify is not printed.** With nothing hashed (no copy had its bytes from before —
-  the twin is made only when a write is first declared for a copy) the line prints one WARN instead:
-  "0 pieces hashed is not a verdict".
-- **The tally reconciles**: `wanted = covered + undeclared + skipped + untwinned` and
-  `hashed = covered + undeclared`, asserted in `swept()` on every plan's tally, tested as a property of
-  `Swept`.
+- **A zero it cannot justify is not printed.** A stretch that set out for pieces and hashed none prints
+  a WARN, for that stretch only, with the counts and their causes: "0 pieces hashed is not a verdict".
+  (On this stack the twin is made for every copy a submission declares a range in before the sweep is
+  planned, so that WARN is the device-out-of-memory path and is not demanded of a run.)
+- **The tally reconciles, in release**: `wanted = hashed + skipped + noroom + untwinned` and
+  `hashed = covered + undeclared`; `swept()` WARNs and the line says "not a verdict" when a tally does
+  not add up, and `wanted` is counted at plan time from the copies themselves, not from the buckets.
+- **A count, never a rate.** The verdict is `{changed} of {wanted} pieces changed ({bytes} bytes)`;
+  `changed / frames` at `{:.0}` would print `0` for one piece in a 300-frame stretch — the same false
+  clean by arithmetic. The line's text is a pure function (`line_words`) and is pinned by a test at 0,
+  1, 14 and 15 pieces.
+- **A UAV barrier between the sweep and the declared compare** (`flown`, i.e. `late`, the default): the
+  sweep reads the copies' piece hashes and the declared compare stores them, and an honest ordering
+  needs the barrier, not merely the order of the list.
+- **Every cause on the line**: cap and results-room are separate buckets (the first version reported
+  the room as the cap), and both, with `untwinned`, are on the INFO line whenever they are not zero.
 
 ## Test first
 
-`49fa9e8b` — nine pure tests alone, no production item in the branch. Predicted and measured RED:
+`66f464c4` — nine pure tests alone, no production item in the branch (three more came with the
+verifier's fixes in `4927e5df`). Predicted and measured RED:
 `cargo check -p larp-gpu --tests --target x86_64-pc-windows-msvc` fails to build with **36 errors**
 over seven missing items (8 `takes`, 7 `uncovered`, 7 `cadence_of`, 6 `Swept`, 4 `first_undeclared`,
 2 `EVERY`, 2 `covered`), no test runs.
 
-The production change follows in the next commit. GREEN evidence this lane may produce without running
-a Windows test binary: the pure half of the module plus its tests compiled and run **on the host**
-(`rustc --test`), 9 passed, 0 failed. `cargo check -p larp-gpu` clean with and without
-`--features diagnostics`, and with `--tests` in both shapes.
+The production change follows in the next commit (`0bff83bc`), the fixes in `4927e5df`. GREEN evidence
+this lane may produce without running a Windows test binary: the pure half of the module plus its tests
+compiled and run **on the host** (`rustc --test`), 13 passed, 0 failed — and with the mutations put
+back, the covering without its `next += 1` kills exactly the two new disjoint-span tests while the
+other eleven pass, and a rate in the headline kills the pinned text. `cargo check -p larp-gpu` clean
+with and without `--features diagnostics`, and with `--tests` in both shapes, before and after the
+rebase onto `a6c0dab6`.
 
 ## What the run must show (pending — the orchestrator launches)
 
-Any five-minute in-world run, release build, `LARP_UNDECLARED=1`. Sixty `card copies:` lines; a verdict
-only if every one is `0` with a non-zero `of N MB hashed` and the first stretch showed the one
-`cannot run` WARN (the negative control: the instrument demonstrably was capable of speaking). One
-non-zero is a defect, named with its piece and submission.
+Any five-minute in-world run, release build, `LARP_UNDECLARED=1`. Three shapes, and the run is read by
+which of them it prints (the findings' §6 spells them out):
+
+- clean: `0 of N pieces changed (0 bytes), M MB hashed, expected 0` on every line, `M` non-zero, and
+  the second row adding up;
+- defective: any non-zero count, with the third line naming the piece, the copy and the submission;
+- capped: the second row's `left by the cap` or `left for want of room` non-zero, so that line's zero
+  covers the rest only.
+
+The proof that the instrument ran is a non-zero `of N MB hashed`, not a WARN.
 
 ## Open, for the integrator
 
 - Merge order in the dig's §5 puts I4.2 last among the `host.rs` lanes (after i1, I4.3, I4.1). This
   branch touches `host.rs` in four hunks, none of them in `card_back`/`relay_card_back`, `card_before`'s
   head, or the frame line's INFO block beyond one call — the cheapest rebase of the four, but still a
-  rebase.
+  rebase. Rebased once already, onto `a6c0dab6` (master + `lane/i4f-feedcheck`), without a conflict.
 - The sweep has not been seen to run. Everything above is static + host-side reasoning; the first
   in-world run is what turns the assumption into a number.
