@@ -426,7 +426,12 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// How title memory was read since the last line, for [`split_line`]: each
 /// as (copies, bytes, nanoseconds). A copy that faulted in place is counted
 /// in [`Split::in_place`] and in [`Split::faulted`] (its bytes are in both:
-/// they were attempted in place, and the kernel then read them again).
+/// they were attempted in place, and the kernel then read them again), and
+/// not in the row of the way it was attempted ([`Split::views`],
+/// [`Split::guards`], [`Split::heaps`] or [`Split::known`]) — the fault is
+/// what became of it. So `in_place` is those five rows summed, in copies, in
+/// bytes and in time alike: the figures a run prints are these, and any other
+/// arithmetic is one no run can make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Split {
     /// Every copy attempted in place, by every way one is made.
@@ -488,9 +493,25 @@ pub(crate) fn split_text(frames: f64, frame: u64, split: &Split) -> String {
 /// reported in a line behind the frame line (`LARP_SAFECOPY_SPLIT`). Off
 /// unless set: what a normal build reports of the split is nothing, the log
 /// capped at INFO (`larp_core::logging`), which is what this switch answers.
+///
+/// Read once per process and cached. In a test build [`SPLIT_OVERRIDE`]
+/// answers first, so the gate can be tested both ways in one process.
 pub(crate) fn split_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SPLIT_OVERRIDE.with(|o| o.get()) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_SAFECOPY_SPLIT"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's answer to [`split_on`], where one is set — the switch
+    /// itself is read from the environment once per process and
+    /// `std::env::set_var` is unsafe in edition 2024, so a test of both ways
+    /// needs its own answer.
+    static SPLIT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The rows of [`SPLIT`], in the order of [`Split`]'s figures.
@@ -580,6 +601,7 @@ pub(crate) fn split_line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     // The decision (`fit`): pure, no title memory, no target.
 
@@ -603,6 +625,27 @@ mod tests {
             asked.get(),
             0,
             "a heap committed at its reservation is read in place with neither views nor guards asked"
+        );
+    }
+
+    #[test]
+    fn fit_reads_a_heap_with_no_hold_taken_in_place_rather_than_as_the_runtime_changing_it() {
+        // The input `read` gives: it takes no hold over a heap (`held` is
+        // `None` exactly where `heap` is true), so a `fit` that asked for the
+        // hold first would send every committed-heap read through the kernel
+        // and book it as row 2 of `NOT_IN_PLACE`, "the runtime was changing
+        // the mapping" — the largest regression this module can take, and one
+        // the heap's own figures would not show, since a heap read through
+        // the kernel still reads.
+        assert_eq!(
+            fit(true, false, || unreachable!(), || unreachable!()),
+            Fit::Heap,
+            "a heap committed at its reservation, with no hold taken over it, is read in place"
+        );
+        assert_eq!(
+            fit(true, true, || unreachable!(), || unreachable!()),
+            Fit::Heap,
+            "and one with a hold taken beside it: the heap is asked first, either way"
         );
     }
 
@@ -664,32 +707,38 @@ mod tests {
 
     // The line's figures (`split_text`): pure, no target.
 
-    /// The counts of sixty frames: four copies in place a frame, two
-    /// through the kernel, one copy in place faulting a frame.
+    /// The counts of sixty frames, as the counters make them: fifteen copies
+    /// in place a frame — 2 by the runtime's views, 3 by the guards' rule, 4
+    /// in a heap committed at its reservation, 5 by the reader's word, and 1
+    /// that faulted — and six reads through the kernel. Every row's count
+    /// distinct, so a figure read into another's column shows, and `in_place`
+    /// the five ways summed, which is what `copy_in_place` makes it: a copy
+    /// that faulted is counted in `in_place` and in `faulted`, not in the way
+    /// it was attempted.
     fn split_figures() -> Split {
         Split {
-            in_place: [240, 60_000_000, 15_000_000],
+            in_place: [900, 96_245_760, 18_240_000],
             views: [120, 30_000_000, 7_500_000],
-            guards: [60, 18_000_000, 3_600_000],
-            heaps: [60, 12_000_000, 3_900_000],
-            known: [0, 0, 0],
-            faulted: [60, 245_760, 0],
-            kernel: [120, 15_000_000, 60_000_000],
+            guards: [180, 18_000_000, 3_600_000],
+            heaps: [240, 42_000_000, 3_900_000],
+            known: [300, 6_000_000, 3_000_000],
+            faulted: [60, 245_760, 240_000],
+            kernel: [360, 54_000_000, 60_000_000],
         }
     }
 
     #[test]
     fn split_text_names_the_copies_in_place_and_through_the_kernel_with_bytes_and_ms() {
         let text = split_text(60.0, 4242, &split_figures());
-        // 240 copies of 60 MB in 15 ms over 60 frames; 120 kernel reads of
-        // 15 MB in 60 ms.
-        assert!(text.contains("in place 4 copies, 1.00 MB, 0.250 ms"), "{text}");
-        assert!(text.contains("through the kernel 2 copies, 0.25 MB, 1.000 ms"), "{text}");
+        // 900 copies of 96 MB in 18 ms over 60 frames; 360 kernel reads of
+        // 54 MB in 60 ms.
+        assert!(text.contains("in place 15 copies, 1.60 MB, 0.304 ms"), "{text}");
+        assert!(text.contains("through the kernel 6 copies, 0.90 MB, 1.000 ms"), "{text}");
         // And the copies in place by what made them known readable.
         assert!(text.contains("by the runtime's views 2 copies (0.125 ms)"), "{text}");
-        assert!(text.contains("by the guards' rule 1 (0.060 ms)"), "{text}");
-        assert!(text.contains("in a heap committed at its reservation 1 (0.065 ms)"), "{text}");
-        assert!(text.contains("known readable by its reader 0 (0.000 ms)"), "{text}");
+        assert!(text.contains("by the guards' rule 3 (0.060 ms)"), "{text}");
+        assert!(text.contains("in a heap committed at its reservation 4 (0.065 ms)"), "{text}");
+        assert!(text.contains("known readable by its reader 5 (0.050 ms)"), "{text}");
         // The backstop's count is in the line: it is the one number a run
         // cannot read anywhere today.
         assert!(text.contains("the copy in place faulted 1 copies (0.004 MB)"), "{text}");
@@ -700,6 +749,266 @@ mod tests {
         let text = split_text(60.0, 4242, &split_figures());
         assert!(text.contains("per frame over 60 frames"), "{text}");
         assert!(text.contains("to frame 4242"), "{text}");
+    }
+
+    #[test]
+    fn the_figures_of_the_line_are_the_arithmetic_the_counters_make() {
+        let split = split_figures();
+        // `in_place` is what `copy_in_place` makes it: every copy attempted in
+        // place, once — the five ways one can be known readable summed, and a
+        // copy that faulted in `faulted` instead of in its way's row. Figures
+        // that are not this could not come from a run, so a line read off them
+        // would report a split no run has.
+        let ways = [split.views, split.guards, split.heaps, split.known, split.faulted];
+        for (i, name) in ["copies", "bytes", "nanoseconds"].iter().enumerate() {
+            assert_eq!(
+                split.in_place[i],
+                ways.iter().map(|w| w[i]).sum::<u64>(),
+                "in place's {name} are the five ways' summed, as the counters add them: {:?} against {ways:?}",
+                split.in_place
+            );
+        }
+        // And every row's count is its own: with two rows equal, a figure read
+        // from one into the other's place prints the same number.
+        let counts = [
+            split.in_place[0],
+            split.views[0],
+            split.guards[0],
+            split.heaps[0],
+            split.known[0],
+            split.faulted[0],
+            split.kernel[0],
+        ];
+        let mut distinct = counts.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            counts.len(),
+            "each row's count is distinct, so a count read into another's column shows: {counts:?}"
+        );
+    }
+
+    // The switch's gate (`split_on`) and the rows behind it (`SPLIT`,
+    // `counted`, `take_split`): the rows are the process's, so a test that
+    // counts holds `COUNTING` and answers the switch on its own thread.
+
+    /// One test at a time counts: the rows of [`SPLIT`] are the process's.
+    static COUNTING: Mutex<()> = Mutex::new(());
+
+    /// No counts at all: what every row holds when nothing has been counted.
+    const ZERO: Split = Split {
+        in_place: [0; 3],
+        views: [0; 3],
+        guards: [0; 3],
+        heaps: [0; 3],
+        known: [0; 3],
+        faulted: [0; 3],
+        kernel: [0; 3],
+    };
+
+    /// This thread's answer to [`split_on`], for as long as it lives. The
+    /// switch is read from the environment once per process and cached, and
+    /// `std::env::set_var` is unsafe in edition 2024: one answer per process
+    /// cannot serve a test of both ways, so the override answers instead.
+    struct Switch;
+
+    impl Switch {
+        /// Answers `LARP_SAFECOPY_SPLIT` with `on` on this thread.
+        fn new(on: bool) -> Switch {
+            SPLIT_OVERRIDE.with(|o| o.set(Some(on)));
+            Switch
+        }
+    }
+
+    impl Drop for Switch {
+        fn drop(&mut self) {
+            SPLIT_OVERRIDE.with(|o| o.set(None));
+        }
+    }
+
+    /// A line as a test reads it: its level and its text.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Logged {
+        level: tracing::Level,
+        text: String,
+    }
+
+    /// Keeps every line logged at the level or above, as it was logged
+    /// (`host.rs`'s test module keeps its lines the same way).
+    struct Lines(Arc<Mutex<Vec<Logged>>>, tracing::Level);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= self.1
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Logged { level: *event.metadata().level(), text: text.0 });
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The lines at `Level::INFO` and above that `f` logs, kept.
+    fn info_lines(f: impl FnOnce()) -> Vec<Logged> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), f);
+        let kept = lines.lock().unwrap_or_else(|e| e.into_inner());
+        kept.clone()
+    }
+
+    #[test]
+    fn the_split_is_counted_and_printed_only_with_the_switch_set() {
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let time = std::time::Duration::from_nanos(1_500);
+        // Off: what a normal build does — a copy in place costs one cached
+        // `bool` read, nothing is counted, and there is no line.
+        {
+            let _switch = Switch::new(false);
+            let _ = take_split();
+            counted(ROW_VIEWS, 4096, time);
+            let printed = info_lines(|| split_line(60.0));
+            assert_eq!(take_split(), ZERO, "with the switch off a copy in place is not counted");
+            assert!(printed.is_empty(), "with the switch off the line prints nothing: {printed:?}");
+        }
+        // On: the rows move, and the line prints them.
+        {
+            let _switch = Switch::new(true);
+            let _ = take_split();
+            counted(ROW_VIEWS, 4096, time);
+            assert_eq!(
+                take_split().views,
+                [1, 4096, 1_500],
+                "with the switch on the copy is counted, in the row it was made through"
+            );
+            counted(ROW_VIEWS, 4096, time);
+            let printed = info_lines(|| split_line(60.0));
+            assert_eq!(printed.len(), 1, "with the switch on the line prints, once: {printed:?}");
+            assert_eq!(
+                printed[0].level,
+                tracing::Level::INFO,
+                "as an INFO line, which a release build keeps: {printed:?}"
+            );
+            assert!(
+                printed[0].text.contains("reads of title memory in place and through the kernel"),
+                "and carries the split: {}",
+                printed[0].text
+            );
+            assert_eq!(take_split(), ZERO, "reading the line is what takes the counts");
+        }
+        // With no override, the gate is the environment's: `split_on` answers
+        // `LARP_SAFECOPY_SPLIT` itself and nothing of its own — a build that
+        // counted and printed the split whatever the switch said would put a
+        // line and two clock reads into every run that asked for neither.
+        assert_eq!(
+            split_on(),
+            larp_core::switch::on("LARP_SAFECOPY_SPLIT"),
+            "with no test override, the gate answers the switch, from the environment"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn each_way_a_copy_in_place_is_known_readable_is_counted_in_its_own_row_and_in_in_place() {
+        let src: Vec<u8> = (0..64u32).map(|i| (i % 251) as u8).collect();
+        let len = src.len();
+        let mut dst = vec![0u8; len];
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        // A different number of copies through each way, so a row read into
+        // another's field, or a copy counted in a row it was not made through,
+        // shows as a number that is not this one.
+        for (row, copies) in [(ROW_VIEWS, 1), (ROW_GUARDS, 2), (ROW_HEAPS, 3), (ROW_KNOWN, 4)] {
+            for _ in 0..copies {
+                assert!(
+                    copy_in_place(src.as_ptr(), dst.as_mut_ptr(), len, row),
+                    "a readable source is copied"
+                );
+            }
+        }
+        let split = take_split();
+        assert_eq!(split.views[0], 1, "the runtime's views' row: one copy");
+        assert_eq!(split.guards[0], 2, "the guards' rule's row: two");
+        assert_eq!(split.heaps[0], 3, "the heap's row: three");
+        assert_eq!(split.known[0], 4, "the reader's word's row: four");
+        assert_eq!(split.in_place[0], 10, "in place: all ten");
+        assert_eq!(split.views[1], len as u64, "and the bytes of the one");
+        assert_eq!(split.guards[1], 2 * len as u64, "of the two");
+        assert_eq!(split.heaps[1], 3 * len as u64, "of the three");
+        assert_eq!(split.known[1], 4 * len as u64, "of the four");
+        assert_eq!(split.in_place[1], 10 * len as u64, "in place's bytes: theirs summed");
+        assert_eq!(
+            split.in_place[2],
+            split.views[2] + split.guards[2] + split.heaps[2] + split.known[2],
+            "and in place's time: theirs summed"
+        );
+        assert_eq!(split.faulted, [0; 3], "nothing faulted");
+        assert_eq!(split.kernel, [0; 3], "and no copy in place is a read through the kernel");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_copy_that_faults_in_place_is_counted_in_place_and_in_faulted_and_in_no_way_row() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        install();
+        // SAFETY: a reservation of the test's own, of two pages.
+        let src = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!src.is_null(), "the host refused a reservation of two pages");
+        let mut dst = vec![0u8; 2 * PAGE];
+        let mut old = 0u32;
+        // SAFETY: the second page of that reservation.
+        assert!(
+            unsafe { VirtualProtect(src.add(PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old) } != 0,
+            "the host refused to take the second page away"
+        );
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        assert!(
+            !copy_in_place(src, dst.as_mut_ptr(), 2 * PAGE, ROW_GUARDS),
+            "a copy that meets a page that is not there reports the fault"
+        );
+        let split = take_split();
+        assert_eq!(split.in_place[0], 1, "the copy was attempted in place, once");
+        assert_eq!(split.in_place[1], 2 * PAGE as u64, "with the bytes it attempted");
+        assert_eq!(split.in_place[2], split.faulted[2], "and the time the attempt took");
+        assert_eq!(split.faulted[0], 1, "and counted as the fault it was");
+        assert_eq!(split.faulted[1], 2 * PAGE as u64, "with the bytes it attempted");
+        assert_eq!(split.guards, [0; 3], "not in the row of the way it was attempted");
+        assert_eq!(
+            split.kernel, [0; 3],
+            "and not in the kernel's row: the kernel's read is counted where the call is made"
+        );
+        // SAFETY: the reservation, freed whole.
+        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
     }
 
     // The copy itself: the target's routine, on memory of the test's own
