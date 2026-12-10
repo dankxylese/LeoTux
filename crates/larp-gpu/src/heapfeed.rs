@@ -2275,26 +2275,34 @@ fn unchecked_words(tally: &Tally) -> String {
 /// number, never as the one asked for), the control, and the readers of the
 /// differing ones. Pure, so a test can hold the line's arithmetic to the
 /// tally's.
+///
+/// The verdict is a **count**, not a rate: `{differ} differing ({bytes}
+/// bytes)` is the report's own tally, so one differing range prints `1`, not
+/// `0.0` (1/300 frames rounds to zero, and the lane's verdict is the literal
+/// `0 differing (0 bytes)`). No line runs much past 200 columns
+/// (`logging.rs`'s habit): the identity, the control and the readers each
+/// continue on their own two-space-indented line.
 fn line_words(tally: &Tally, frames: f64, n: u32, control: &str, readers: &str) -> String {
     let per = |v: u64| v as f64 / frames;
     let delivered = match tally.delivered() {
         Some(rate) => format!(
-            ", 1 in {rate:.1} delivered ({} of {} sampled spans checked)",
+            ", 1 in {rate:.1} delivered ({} of {} binds)",
             tally.checked,
             tally.sampled()
         ),
         None => String::new(),
     };
     let frame = crate::frame::current();
-    format!(
-        "fed graphics heap reads checked per frame (frame {frame}, {frames:.0} frames): {:.1} reads ({:.2} MB) at 1 in \
-         {n} asked{delivered}; {:.1} differing ({:.0} bytes), expected 0\n  since the last line: seen {} spans = \
-         checked {} + unchecked {} + not checked for the budget {} (by the sample's turn {}, by the cap {}); {} asks \
-         cut for the card's own memory; {} model pages unread{control}; by reader: {readers}",
+    let mut words = format!(
+        "fed graphics heap reads checked per frame (frame {frame}, {frames:.0} frames): {:.1} reads ({:.2} MB) of \
+         {:.0} binds, 1 in {n} asked{delivered}; {} differing ({} bytes), expected 0\n  since the last line: seen {} \
+         spans = checked {} + unchecked {} + not checked {} (by the turn {}, by the cap {}); {} asks cut for the \
+         card's own memory; {} model pages unread",
         per(tally.checked),
         per(tally.checked_bytes) / 1e6,
-        per(tally.differ),
-        per(tally.differ_bytes),
+        per(tally.seen),
+        tally.differ,
+        tally.differ_bytes,
         tally.seen,
         tally.checked,
         tally.unchecked(),
@@ -2303,7 +2311,14 @@ fn line_words(tally: &Tally, frames: f64, n: u32, control: &str, readers: &str) 
         tally.by_cap,
         tally.own,
         tally.model_unread,
-    )
+    );
+    if !control.is_empty() {
+        words.push_str("\n  ");
+        words.push_str(control);
+    }
+    words.push_str("\n  by reader: ");
+    words.push_str(readers);
+    words
 }
 
 /// The sampled check's line: per frame, the reads it checked and the
@@ -2357,7 +2372,7 @@ pub(crate) fn feed_line(frames: f64) {
     if !tally.reconciles() {
         tracing::warn!(
             "the fed graphics heap's check: this line does not reconcile: seen {} spans against checked {} + unchecked \
-             {} + not checked {} (by the sample's turn {}, by the cap {})",
+             {} + not checked {} (by the turn {}, by the cap {})",
             tally.seen,
             tally.checked,
             tally.unchecked(),
@@ -3271,13 +3286,18 @@ mod tests {
         // The identity and the rate it asked for beside the one it delivered.
         assert!(
             words.contains(&format!(
-                "seen 1800000 spans = checked {} + unchecked 0 + not checked for the budget {by_turn} (by the sample's \
-                 turn {by_turn}, by the cap 0)",
+                "seen 1800000 spans = checked {} + unchecked 0 + not checked {by_turn} (by the turn {by_turn}, by \
+                 the cap 0)",
                 expected
             )),
             "{words}"
         );
-        assert!(words.contains(&format!("1 in 32 asked, 1 in 32.0 delivered ({expected} of 1800000 sampled spans checked)")), "{words}");
+        assert!(
+            words.contains(&format!("1 in 32 asked, 1 in 32.0 delivered ({expected} of 1800000 binds)")),
+            "{words}"
+        );
+        // The dig's denominator: the binds the window's lists made, per frame.
+        assert!(words.contains("of 6000 binds"), "{words}");
         assert!(tally.reconciles());
     }
 
@@ -3350,7 +3370,7 @@ mod tests {
         assert!(words.contains("0.9 reads (0.00 MB)"), "{words}");
         assert!(words.contains("checked 256 "), "{words}");
         assert!(words.contains("by the cap 3840"), "{words}");
-        assert!(words.contains("1 in 16.0 delivered (256 of 4096 sampled spans checked)"), "{words}");
+        assert!(words.contains("1 in 16.0 delivered (256 of 4096 binds)"), "{words}");
     }
 
     #[test]
@@ -3483,5 +3503,44 @@ mod tests {
         assert_eq!((first_pages, second_pages), (1, 2), "page 256 once, 257 and 258 once each");
         assert_eq!(first_bytes + second_bytes, 5 * PAGE as u64 / 2);
         assert_eq!(first_pages + second_pages, 3, "three pages, not the four the mask holds");
+    }
+
+    #[test]
+    fn the_verdict_is_a_count_not_a_rounded_rate() {
+        // 1 to 14 differing ranges over a report's 300 frames round to 0.0,
+        // and 1 to 149 bytes to 0: a run that found differences would print
+        // the lane's `0 differing (0 bytes)` verdict. The figures are the
+        // report's counts, printed as counts.
+        let mut tally = Tally { seen: 900_000, checked: 28_128, ..Tally::EMPTY };
+        assert!(line_words(&tally, 300.0, 32, "", "none").contains("0 differing (0 bytes), expected 0"));
+        for (ranges, bytes) in [(1u64, 1u64), (14, 149), (15, 150)] {
+            tally.differ = ranges;
+            tally.differ_bytes = bytes;
+            let words = line_words(&tally, 300.0, 32, "", "none");
+            assert!(words.contains(&format!("{ranges} differing ({bytes} bytes), expected 0")), "{words}");
+        }
+    }
+
+    #[test]
+    fn the_line_stays_near_two_hundred_columns() {
+        // `logging.rs`'s habit: no line much past 200 characters. The widest
+        // a five-second report prints: 900,000 spans, 28,128 checked, the
+        // control armed, a reader.
+        let tally = Tally {
+            seen: 900_000,
+            checked: 28_128,
+            checked_bytes: 28_128 * PAGE as u64,
+            not_checked: 871_872,
+            by_turn: 871_872,
+            ..Tally::EMPTY
+        };
+        let control = "the control (LARP_FEED_DROP=material=material) kept 7 announcements out of the expectation, \
+                       expected more than 0";
+        let readers = "a table SRV of 0f3c1a2b3c4d5e6f in the material constants, graphics queue: 4 (2048 bytes)";
+        let words = line_words(&tally, 300.0, 32, control, readers);
+        for line in words.lines() {
+            assert!(line.len() <= 200, "{} columns: {line}", line.len());
+        }
+        assert_eq!(words.lines().count(), 4, "the report, the identity, the control and the readers");
     }
 }
