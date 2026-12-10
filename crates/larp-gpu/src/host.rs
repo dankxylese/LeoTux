@@ -14830,6 +14830,9 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        // The heap's copy figures, over this second's frames: `frames`. The
+        // sampled check's line is the report's (`feed_line`, below), at the
+        // five-second cadence and the report's own frame count.
         crate::heapfeed::line(frames);
         copy_line(frames);
         // With `LARP_SAFECOPY_SPLIT`: the reads in place and through the kernel.
@@ -15046,6 +15049,11 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            // The sampled check's line: its tally and its budget are the
+            // report's, so it is the report's frame count (`line_frames`)
+            // that divides them — the figures are per frame of this report,
+            // never of the last second of it.
+            crate::heapfeed::feed_line(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
