@@ -3062,9 +3062,14 @@ mod tests {
     fn a_read_error_that_is_not_a_removal_is_retried() {
         use super::{ReadFault, read_fault};
 
-        // ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_PARAMETER,
-        // ERROR_OPERATION_ABORTED, ERROR_IO_DEVICE.
-        for error in [5, 8, 87, 995, 1117] {
+        // 0 is what the reader passes when a read completes with no bytes in
+        // it: an empty completion is something a quiet — or a just-removed —
+        // HID device produces between reports, so it says nothing about the
+        // pad being gone and belongs with the retried codes.
+        //
+        // Then ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY,
+        // ERROR_INVALID_PARAMETER, ERROR_OPERATION_ABORTED, ERROR_IO_DEVICE.
+        for error in [0, 5, 8, 87, 995, 1117] {
             assert_eq!(read_fault(error), ReadFault::Transient, "error {error}");
         }
     }
@@ -3073,16 +3078,19 @@ mod tests {
     fn a_quiet_pad_is_not_a_failed_read() {
         use super::{ReadFault, read_fault, read_timed_out};
 
-        // WAIT_TIMEOUT, ERROR_TIMEOUT, ERROR_IO_INCOMPLETE: the wait ran out
-        // with the read still pending.
-        for error in [258, 1460, 996] {
-            assert!(read_timed_out(error), "error {error}");
-        }
-        for error in [0, 5, 6, 87, 995, 1117, 1167, 1617] {
+        // 258 `WAIT_TIMEOUT` is the one code this wait returns while the read
+        // is still pending. 996 `ERROR_IO_INCOMPLETE` needs a
+        // zero-millisecond wait (or bit 1 of the handle) and 1460
+        // `ERROR_TIMEOUT` is not an IRP status at all, so neither can come
+        // from this call; read as a timeout they would re-poll the same
+        // OVERLAPPED for ever instead of issuing the read again.
+        assert!(read_timed_out(258));
+        for error in [0, 5, 6, 87, 995, 996, 1117, 1167, 1460, 1617] {
             assert!(!read_timed_out(error), "error {error}");
         }
-        // And none of them is classed as the pad leaving.
-        for error in [258, 1460, 996] {
+        // And none of them is classed as the pad leaving: a read that is not
+        // still pending is over, so the reader retries it and issues it again.
+        for error in [258, 996, 1460] {
             assert_eq!(read_fault(error), ReadFault::Transient, "error {error}");
         }
     }
