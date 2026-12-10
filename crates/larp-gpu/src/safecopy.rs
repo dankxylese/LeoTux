@@ -131,17 +131,13 @@ fn install() {
 pub(crate) static NOT_IN_PLACE: [[std::sync::atomic::AtomicU64; 2]; 6] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 6];
 
-/// Counts a read the kernel does, `why` as in [`NOT_IN_PLACE`].
+/// Counts a read the kernel does, `why` as in [`NOT_IN_PLACE`]; the split
+/// line's kernel row is counted where the call is made ([`kernel_copy`]),
+/// not here: a refusal is not yet a read.
 pub(crate) fn not_in_place(why: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     NOT_IN_PLACE[why][0].fetch_add(1, Relaxed);
     NOT_IN_PLACE[why][1].fetch_add(len as u64, Relaxed);
-    if split_on() {
-        // The read through the kernel, for the split line; its time is added
-        // where the call is made ([`split_kernel`]).
-        SPLIT[ROW_KERNEL][0].fetch_add(1, Relaxed);
-        SPLIT[ROW_KERNEL][1].fetch_add(len as u64, Relaxed);
-    }
 }
 
 /// How a copy or fill step's first read of title memory went
@@ -561,9 +557,28 @@ fn copy_in_place(src: *const u8, dst: *mut u8, len: usize, row: usize) -> bool {
     done
 }
 
+/// Counts a read of `len` bytes the kernel makes, with
+/// `LARP_SAFECOPY_SPLIT` set: the copies and bytes of [`Split::kernel`], whose
+/// time joins them where the call is made ([`split_kernel`]).
+///
+/// Counted at the call (`crate::host::read_to`, the one site of the kernel's
+/// read of title memory) and not where the refusal was decided
+/// ([`not_in_place`]): a copy in place that faulted is read again by the
+/// kernel with no refusal counted, so counting at the decision would leave
+/// that read out of the kernel's figures while its time was in them — a line
+/// printing one population's copies beside another's milliseconds.
+pub(crate) fn kernel_copy(len: usize) {
+    if !split_on() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    SPLIT[ROW_KERNEL][0].fetch_add(1, Relaxed);
+    SPLIT[ROW_KERNEL][1].fetch_add(len as u64, Relaxed);
+}
+
 /// The kernel read a range in `time`: the other half of [`ROW_KERNEL`],
 /// timed where the call is made (`crate::vmcalls::timed`, whose call it is;
-/// the copy itself is counted by [`not_in_place`]).
+/// the copy itself is counted by [`kernel_copy`]).
 pub(crate) fn split_kernel(time: std::time::Duration) {
     if !split_on() {
         return;
@@ -1009,6 +1024,53 @@ mod tests {
         );
         // SAFETY: the reservation, freed whole.
         unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn the_kernel_row_is_counted_where_the_kernel_call_is_made_and_not_where_the_refusal_was() {
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        // A refusal: the decision to read through the kernel, which is what
+        // `NOT_IN_PLACE` counts. The line's kernel row is the call's, so a
+        // refusal alone is not one.
+        not_in_place(2, 4096);
+        assert_eq!(
+            take_split(),
+            ZERO,
+            "a refusal is not yet a read through the kernel, and the line's kernel row counts reads"
+        );
+        kernel_copy(4096);
+        split_kernel(std::time::Duration::from_nanos(12_000));
+        assert_eq!(
+            take_split().kernel,
+            [1, 4096, 12_000],
+            "one kernel read: its copies, its bytes and its time, one row"
+        );
+    }
+
+    #[test]
+    fn a_range_read_through_the_kernel_is_one_kernel_row_copy_with_its_bytes_and_its_time() {
+        // The whole path, on memory of the test's own: `read` refuses (a heap
+        // nothing guards), so the kernel copies — counted once, at the call,
+        // for whatever reason the refusal was made or the copy in place
+        // faulted. That is what makes the line's kernel figures one population.
+        let src: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let mut dst = vec![0u8; src.len()];
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        assert!(
+            crate::host::read_title(src.as_ptr(), &mut dst),
+            "the kernel reads what the guards do not keep"
+        );
+        assert_eq!(dst, src, "and copies it whole");
+        let split = take_split();
+        assert_eq!(split.kernel[0], 1, "one read through the kernel, counted once");
+        assert_eq!(split.kernel[1], src.len() as u64, "with the bytes it read");
+        // Its time is the call's (`vmcalls::timed`, `split_kernel`), which a
+        // clock too coarse to see is 0 here: what is asserted is the row.
+        assert_eq!(split.in_place, [0; 3], "and nothing in place, since nothing was");
     }
 
     // The copy itself: the target's routine, on memory of the test's own

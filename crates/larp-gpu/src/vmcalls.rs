@@ -211,9 +211,11 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
             stats::LONGEST[1].store(k as u64, Relaxed);
         }
         // The kernel's read of title memory, timed for the split line too
-        // (`crate::safecopy`; its copies are counted there, and its timing
-        // is here because this is the call).
-        if k == Vm::Read as usize {
+        // (`crate::safecopy`; its copies are counted at the call, and its
+        // timing is here because this is the call). The clock is read inside
+        // the gate: with the switch off, a diagnostics build takes no read it
+        // would not have taken.
+        if k == Vm::Read as usize && crate::safecopy::split_on() {
             crate::safecopy::split_kernel(started.elapsed());
         }
         r
