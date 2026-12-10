@@ -1215,16 +1215,27 @@ pub(crate) fn log(frames: f64) {
         c[C::PartsTogether as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.
+    // At INFO where the read-cost line is on: these are its `copied whole`
+    // keys' megabytes and time, per source range.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut whole: Vec<_> = whole.into_iter().flatten().collect();
     whole.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
-    tracing::debug!(
+    macro_rules! whole_say {
+        ($($t:tt)*) => {
+            if crate::readcost::on() {
+                tracing::info!($($t)*)
+            } else {
+                tracing::debug!($($t)*)
+            }
+        };
+    }
+    whole_say!(
         "  copied whole (memory not watched): {:.1} ms per frame in {} ranges; the largest follow",
         ms(c[C::WholeUs as usize]),
         whole.len()
     );
     for ((src, len), (n, us)) in whole.into_iter().take(6) {
-        tracing::debug!(
+        whole_say!(
             "  copied whole from {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,
             (len as u64 * n) as f64 / 1e6 / frames,

@@ -3109,13 +3109,21 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         crate::askwhy::whole(to - from);
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
+        // Timed where a line divides by the whole copies (a diagnostics
+        // build, or `LARP_READ_COST`): neither, and no clock is read.
+        let started = (cfg!(feature = "diagnostics") || crate::readcost::on()).then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
         crate::regions::why(from, to, crate::regions::Why::Unwatched);
         self.copy(from, to);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        if let Some(started) = started {
+            // The diagnostics build's own per-range print
+            // (`crate::copystat`), and the read-cost line's key.
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = started;
+            crate::readcost::whole(from, to - from);
+        }
         to - from
     }
 

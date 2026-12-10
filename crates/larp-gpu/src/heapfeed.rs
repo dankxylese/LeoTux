@@ -2551,6 +2551,18 @@ pub(crate) fn line(frames: f64) {
     if !made() {
         return;
     }
+    // At INFO where the read-cost line is on (`LARP_READ_COST`): the feed's
+    // takes are a frame's other copy cost, and the keyed line's figure does
+    // not include them.
+    macro_rules! say {
+        ($($t:tt)*) => {
+            if crate::readcost::on() {
+                tracing::info!($($t)*)
+            } else {
+                tracing::debug!($($t)*)
+            }
+        };
+    }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -2566,7 +2578,7 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    say!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \

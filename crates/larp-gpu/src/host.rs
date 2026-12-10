@@ -13632,6 +13632,7 @@ impl HostList {
                     drop(read);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    crate::readcost::class(crate::readcost::CLASS_TITLE_COPY, len);
                     len
                 }
                 &Step::Fill(dst, src, len, made) => {
@@ -13666,6 +13667,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     crate::safecopy::count_step(made, read.how(), len);
                     drop(read);
+                    crate::readcost::class(crate::readcost::CLASS_FILL, len);
                     len
                 }
                 Step::Refresh(shadow, address, len, ask) => {
@@ -13818,6 +13820,12 @@ struct Gathered {
     to: usize,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
+    /// The first refresh's asker, for the read-cost line (`crate::readcost`):
+    /// the kind under which a copy's bytes are charged. A copy is one unit per
+    /// submission, so a gather that merged several asks is its **first**
+    /// asker's — a key is a copy, not a bind, and it says nothing about the
+    /// others.
+    who: Option<Who>,
     /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
     #[cfg(feature = "diagnostics")]
@@ -13839,6 +13847,7 @@ impl Batch {
                     from: usize::MAX,
                     to: 0,
                     exact: Vec::new(),
+                    who: None,
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
                     #[cfg(feature = "diagnostics")]
@@ -13854,12 +13863,14 @@ impl Batch {
         let end = address + len;
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
+        // One cached test and a byte's store, when the read-cost line is on.
+        if crate::readcost::on() {
+            r.who.get_or_insert(ask.who());
+        }
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.members.push((address, len, ask));
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = ask;
     }
 
     /// A range of `shadow`'s copy to bring up to date exactly
@@ -13917,6 +13928,7 @@ impl Batch {
             crate::copystat::range(*from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::readcost::refresh((*from as u64, (*to - *from) as u64), copied, gathered.who);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -13934,6 +13946,7 @@ impl Batch {
             }
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::readcost::exact(copied);
         }
     }
 
@@ -15222,6 +15235,12 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            // What those megabytes were copied for, by key (`LARP_READ_COST`):
+            // the same bytes over the same stretch, and the same frame count —
+            // `line_frames`, the one every figure above divides by, never the
+            // last second's `frames`.
+            let copied = copy_mb * line_frames * 1e6;
+            crate::readcost::line(line_frames, copied);
             // The worst second inside the line's stretch, when it is worth saying: a frame of most
             // of a second, or a window half again as slow as the line's mean. `ms` is now the mean
             // over every second since the last line (`Headline`), so a dip of one second in five

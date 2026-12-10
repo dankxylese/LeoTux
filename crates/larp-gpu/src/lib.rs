@@ -72,6 +72,10 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+/// A frame's copy bytes charged to a key (`LARP_READ_COST`), in every
+/// build: `crate::copystat` is the diagnostics build's, and a recorded run
+/// has to be able to say where its copies went.
+mod readcost;
 pub mod descriptor;
 pub mod device;
 mod draw;
