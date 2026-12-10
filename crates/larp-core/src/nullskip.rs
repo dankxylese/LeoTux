@@ -15,9 +15,10 @@
 //! This module is pure: no Windows types, no allocation, no lock, because the caller runs it inside
 //! the vectored exception handler on a thread that may hold any lock — the title's, the heap's or
 //! ours. The caller reads the fault and the sixteen general registers out of `EXCEPTION_RECORD` and
-//! `CONTEXT`, hands over the bytes at `Rip`, applies what comes back, and prints
-//! [`Answer::line`]. That keeps the whole decision testable on the host, where the loader's own
-//! tests cannot run.
+//! `CONTEXT`, hands over the bytes at `Rip`, applies what comes back, and prints the skip line
+//! [`Answer::line`] names (the handler formats the same fields directly, so it allocates nothing of
+//! its own). That keeps the whole decision testable on the host, where the loader's own tests cannot
+//! run.
 //!
 //! Fail-closed, as a rule the module keeps for every guard: a skip that is wrong hides a real fault,
 //! which is worse than the crash it would have replaced. So a fault of any other shape, in any other
@@ -173,7 +174,8 @@ impl Answer {
         state.rip = self.rip;
     }
 
-    /// The one line a skip prints as it is taken.
+    /// The one line a skip prints as it is taken. The handler formats these fields directly (no
+    /// intermediate `String`); this is the same text for the host tests and any other caller.
     pub fn line(&self) -> String {
         format!(
             "skipped: {} at {:#x}, fault {:#x}, count {} (family total {})",

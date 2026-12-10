@@ -1,16 +1,24 @@
 # Lane I2 — the null-skip family: three shapes, the loop breaker, the counters, wired
 
-Worktree `worktrees/i2-nullskip`, branch `lane/i2-nullskip`, base `master` `032f0e15`. Item I2 of
+Worktree `worktrees/i2-nullskip`, branch `lane/i2-nullskip`, base `master` `87733976` (rebased from
+`032f0e15` after the first review; `87733976` is the docs-test allowlist for `--tests`). Item I2 of
 `docs/knowledge-base/TODO.md` (not edited here): the five fail-closed null guards and the per-site
 loop breaker with their counters, decision logic ported, not addresses. Three of the five came over;
 the other two cannot, and the reason is below rather than in a comment.
 
 | commit | what |
 |---|---|
-| `0d60bec3` | `test(larp-core)`: the failing tests alone — 20 in `nullskip::tests`, no production code. Predicted and measured RED: `error[E0432]: unresolved imports` of the nine names, one error, the lib test target not building. |
-| `78fd8962` | `feat(larp-core)`: the module, `crates/larp-core/src/nullskip.rs` — three guards as instruction shapes, the site table and loop breaker, the counters, the switches, the report line. 20 passed, 0 failed on the host. |
-| `29cb00b7` | `feat(larp-loader)`: the wiring — `crates/larp-loader/src/crash.rs` (the skip inside the existing vectored handler, `title_image`, the install line, the exit counters) and `crates/larp-loader/src/windows.rs` (one call where every title image is mapped), plus the two doc rows. |
-| `9f7c68fd` | `style(larp-core)`: rustfmt on the new module only. No behaviour moved. |
+| `c1423980` | `test(larp-core)`: the failing tests alone — 20 in `nullskip::tests`, no production code. Predicted and measured RED: `error[E0432]: unresolved imports` of the nine names, one error, the lib test target not building. |
+| `c5e2c5f2` | `feat(larp-core)`: the module, `crates/larp-core/src/nullskip.rs` — three guards as instruction shapes, the site table and loop breaker, the counters, the switches, the report line. 20 passed, 0 failed on the host. |
+| `6519a6bd` | `feat(larp-loader)`: the wiring — `crates/larp-loader/src/crash.rs` (the skip inside the existing vectored handler, `title_image`, the install line, the exit counters) and `crates/larp-loader/src/windows.rs` (one call where every title image is mapped), plus the two doc rows. |
+| `1d5b6a7c` | `style(larp-core)`: rustfmt on the new module only. No behaviour moved. |
+| `5d09f860` | `docs`: the lane log. |
+| `9fef9517` | `test(larp-core)`: twenty more — the vtable walk-back's negatives, the wild arm's two corroborations, all five store forms and a truncated immediate, the address bounds and `NULL_LIMIT`. |
+| `201ac446` | `test(larp-core)`: the image table's production unregister shape (RED as committed: `E0599 no method image_unmapped`). |
+| `84cd7bf6` | `feat(larp-core)`: base published before length, `image_unmapped`, `report_at`, one site count. |
+| `8be31596` | `test(larp-core)`: the 64 KiB boundary as a literal, so a moved `NULL_LIMIT` fails it; the round's tests as rustfmt writes them. |
+| `3efa12b1` | `feat(larp-loader)`: `LoadedImage::unload` unregisters the image; the counters print on the crash paths; decline WARNs rate-limited; skip line allocation-free. |
+| this log's commit | `docs`: the second-round record, and the two pages that name the counters and switch words. |
 
 ## Stage 1 — does this tree have a hook? (the dig, and its verdict)
 
@@ -73,41 +81,84 @@ breaker is what stands between a repeating site and an infinite skip: eight skip
 
 ## Wiring, in one paragraph
 
-`crash::report_crashes` reads the three switches once, prints `null skips armed: <families|none>`,
-and registers the exit line with the CRT. The handler calls `skip_null_fault` for an access
-violation: it copies at most 16 bytes before and 15 after `Rip`, cut at the page (`Rip`'s page is
-mapped — the CPU fetched from it), builds a `Fault`/`State`/`Code`, asks the module, and on a skip
-writes the sixteen registers and `Rip` back into the `CONTEXT`, prints `Answer::line` at INFO on the
-`larp::nullskip` target, and returns `EXCEPTION_CONTINUE_EXECUTION`. A decline is a WARN naming the
-family and the site, and the fault is reported exactly as before. The module itself holds no global:
-the loader owns one `OnceLock<NullSkip>`; the tests own theirs.
+`crash::report_crashes` reads the three switches once — actually on the first `title_image`
+registration, which happens while the title is mapped and before `report_crashes` runs — prints
+`null skips armed: <families|none>`, and registers the normal-exit counter line with the CRT. The
+handler calls `skip_null_fault` for an access violation: it copies at most 16 bytes before and 15
+after `Rip`, cut at the page (`Rip`'s page is mapped — the CPU fetched from it), builds a
+`Fault`/`State`/`Code`, asks the module, and on a skip writes the sixteen registers and `Rip` back
+into the `CONTEXT`, prints the skip line at INFO on the `larp::nullskip` target (fields through
+`format_args`, no intermediate String), and returns `EXCEPTION_CONTINUE_EXECUTION`. A decline is a
+WARN naming the family and the site, at most once a site a minute (a fixed lock-free table; a
+declining site is the breaker's case), and the fault is reported exactly as before. The counters
+print at exit, and once on the crash paths (`report_unhandled` and the FATAL first-chance report),
+because `atexit` never runs after an unhandled exception. `windows::load` registers an image;
+`LoadedImage::unload` calls `crash::title_image_unmapped`, so the failed-DLL path in `run.rs` drops
+the spans of every image it unmaps. The module itself holds no global: the loader owns one
+`OnceLock<NullSkip>`; the tests own theirs.
 
 **All three switches are off by default**, against the old tree's on: this base has taken no null
 fault in the runs recorded (the last in-world run was 4h17m and clean), and a skip that is wrong
 hides a real fault. A run arms what it wants to bisect; nothing answers a fault until it does.
 
-## Tests — 20, host, measured
+## Tests — 41, host, measured
 
-`cargo test -p larp-core nullskip` → **20 passed, 0 failed** (this lane ran it; the orchestrator
-re-measures). They are the decision, not the wiring:
+`cargo test -p larp-core --lib` → **71 passed, 0 failed** (all 41 `nullskip` tests; the lib's other
+30 pass too). The original twenty were not weakened; twenty-one were added.
 
-- vtable: the skip (`rax = 0`, `Rip` past the call), a call whose load the walk back cannot prove
-  (declined, and counted as nothing), a call outside a title image, a register that is not null.
-- chain: the word-form load with the destination zeroed, the all-ones sentinel base, a non-canonical
-  base whose fault the CPU reports as all-ones, a write through the same bytes (not this guard), a
-  read above 64 KiB.
-- small write: a header-word base skipped, address 0 refused, outside a title image refused, a base
-  that is not the fault's address refused.
-- the breaker: eight skips then a decline, the allowance back one second after the window, and a
-  65th site declined with the table full.
-- counters and lines: the four counters and the exact report string; the exact skip line; one
-  switch off leaving its family unanswered and the others as they were; an unmapped title image
-  stops being skipped in.
+The original twenty (assertions unchanged; one image-table test now calls the production unregister
+shape, below): vtable skip, unprovable-load decline, outside image, register not null; chain word
+form, sentinel base, wild base at the all-ones fault, a write through the same bytes, a read above
+64 KiB; small write 88, address 0 refused, outside image, base not the fault; eight skips then the
+breaker, the window restored, the 65th site declined; the counters and exact report string, the
+exact skip line, one switch off, the unmapped image.
 
-**Wiring test: none, and that is the gap.** `skip_null_fault`, `regs_of`, `apply_state` and the
-`title_image` call are compiled (`cargo check -p larp-loader --target x86_64-pc-windows-msvc`,
-clean) but not exercised: a test of the handler would have to raise a real access violation inside a
-registered image on a Windows target. What a run tests instead is the arm below.
+Added (21):
+
+- vtable walk-back: `a_vtable_call_whose_load_fills_a_different_register_is_declined`,
+  `a_vtable_call_with_a_store_between_the_load_and_the_call_is_declined`,
+  `a_vtable_call_with_a_memory_operand_move_between_is_declined`.
+- wild arm: `a_chain_load_through_a_canonical_base_that_faults_at_the_sentinel_is_refused`,
+  `a_chain_load_through_a_non_canonical_base_not_at_the_sentinel_is_refused`.
+- store forms: `a_register_store_is_skipped_whole` (89), `a_byte_immediate_store_is_skipped_whole`
+  (C6), `a_dword_immediate_store_is_skipped_whole` (C7), `a_word_sized_immediate_store_is_skipped_whole`
+  (66 C7), `a_vex_store_is_skipped_whole` (C5 / 0F 11), `a_store_whose_immediate_is_truncated_is_refused`.
+- bounds: `the_null_limit_is_64_kib`, `a_vtable_fault_at_the_limit_is_refused`,
+  `a_chain_fault_one_byte_below_the_limit_is_skipped`,
+  `a_chain_load_through_a_base_just_above_the_limit_is_refused`,
+  `a_chain_load_through_a_negative_base_that_wraps_to_the_fault_is_refused`,
+  `a_small_write_one_byte_below_the_limit_is_skipped`, `a_small_write_at_the_limit_is_refused`,
+  `a_vtable_fault_that_is_not_the_calls_slot_is_refused`,
+  `a_vtable_site_stops_being_skipped_after_its_allowance`.
+- image table: `unmapping_frees_the_slot_for_the_next_image` (forty failed loads, each
+  register/unmap pair, then a fresh registration still lands). The existing
+  `a_title_image_is_skipped_in_only_while_it_is_mapped` now calls `image_unmapped` — the production
+  shape — with its assertion unchanged.
+
+### Mutations measured, one at a time, each restored from git
+
+Command: `cargo test -p larp-core --lib nullskip -- --test-threads=1` with the mutation applied to
+`nullskip.rs`. Every mutation compiled; none was a build failure.
+
+| mutation | killed by |
+|---|---|
+| `load_into` returns `Some(0)` for any three bytes | all three vtable walk-back tests |
+| `vtable_load` drops `register_setup` | the store-between and memory-operand-move tests |
+| `wild = !canonical(base)` (no sentinel check) | `…non_canonical_base_not_at_the_sentinel_is_refused` |
+| `wild = fault.address == SENTINEL` (no canonicality) | `…canonical_base_that_faults_at_the_sentinel_is_refused` |
+| immediate-width table swapped (`sized` → 4, plain → 2) | dword store, word store, truncated immediate |
+| the immediate's bytes no longer required | `a_store_whose_immediate_is_truncated_is_refused` |
+| `NULL_LIMIT = 0x10_0000` | `the_null_limit_is_64_kib`, `a_small_write_at_the_limit_is_refused` |
+| vtable slot condition dropped | `a_vtable_fault_that_is_not_the_calls_slot_is_refused` |
+| chain base condition dropped (sum only) | `…negative_base_that_wraps_to_the_fault_is_refused` |
+| `image_unmapped` does nothing | `a_title_image_is_skipped_in_only_while_it_is_mapped`, `unmapping_frees_the_slot_for_the_next_image` |
+
+**Wiring test: the module's production shape only.** `skip_null_fault`, `regs_of`, `apply_state`,
+`title_image` / `title_image_unmapped` are compiled (`cargo check -p larp-loader --target
+x86_64-pc-windows-msvc`, clean) and not exercised: a handler test would have to raise a real access
+violation inside a registered image on a Windows target. The `unload` -> `title_image_unmapped`
+call and the handler's `now`/WARN path are review-only; the module's `image_unmapped` and the crash
+counter line are the seams the host suite can reach, and they are covered.
 
 ## Gate (the orchestrator's)
 
@@ -132,10 +183,10 @@ The host test suite the lane's tests actually run in:
 cargo test -p larp-core nullskip
 ```
 
-Measured here: `20 passed; 0 failed; 0 ignored` (the lib's other 30 filtered out), and both checks
-above clean. One docs check fails on this base and is not this lane's:
-`tests/test_docs_cli_flags.py::test_docs_name_existing_flags` names `--tests` at
-`docs/knowledge-base/logs/2026-12-10-imports-and-runs.md:92`, a file this branch does not touch.
+Measured here: `71 passed; 0 failed; 0 ignored` for `cargo test -p larp-core --lib` (41 of them
+`nullskip`), `cargo check --locked -p larp-loader`, `-p larp-gpu` and `-p larp` all clean for
+`x86_64-pc-windows-msvc`. The docs-test failure the first round excused is gone: master `87733976`
+put `--tests` on the allowlist, and the `tests/test_docs_*.py` loop is green on this rebase.
 
 ## The run arm — what a launch must show, and what it would prove
 
@@ -145,19 +196,23 @@ the last clean run. Arms, in order of what they would settle:
 1. **Nothing fires.** `null skips armed: null vtable call, null chain load, small write` at the start,
    no `skipped:` line, and `null skips (at exit): vtable 0, chain 0, small write 0, sites 0` at the
    end. That is the expected result on this base, and it is the claim the family's absence rests on:
-   the guards are in the fault path, armed, and the title never takes the race.
+   the guards are in the fault path, armed, and the title never takes the race. A run that dies in a
+   crash instead shows `null skips (at crash report): …`; it never reaches the exit line, because
+   `atexit` does not run after an unhandled exception.
 2. **Something fires, once or a few times, and the run continues.** Each skip is a shape the old tree
    answered; the run's own counters and the eye on the picture are the evidence that the answer was
    benign. Worth recording: the site, the family, the count, and whether the frame after it stalled.
 3. **Something fires repeatedly at one site and then stops being skipped.** `… not skipped: too many
-   at this site` and the crash as it always was — the loop breaker working, not a regression.
+   at this site` (once a minute, not once a fault) and the crash as it always was — the loop breaker
+   working, not a regression.
 4. **A `Declined` line with no skip.** The vtable guard's walk back found the call's shape but no
    load it knows; that is the one thing the old tree said it would widen next, and it is why the
    line exists.
 
-Pass shape for the arm: the exit line is present in every run (it prints zeros), the start line names
-the three families, and no run's frame line moves against the baseline by more than the run-to-run
-spread — the guards run only on a fault, so they must be invisible when nothing faults.
+Pass shape for the arm: a counter line is present in every run — `null skips (at exit): …` when the
+run ends normally, `null skips (at crash report): …` when it dies — the start line names the three
+families, and no run's frame line moves against the baseline by more than the run-to-run spread —
+the guards run only on a fault, so they must be invisible when nothing faults.
 
 ## Risk, stated
 
@@ -170,14 +225,56 @@ spread — the guards run only on a fault, so they must be invisible when nothin
   already reads at `Rip` the same way. The window is cut at the page, so nothing reads across.
 - **The site table is 64 entries and is never emptied.** A long session that faults in more than 64
   distinct places stops being answered; the counters say so (`sites 64`) and the guard refuses,
-  which is the safe direction.
-- **`scan` and `probe` are missing**, and a run that takes either shape will still crash. That is the
-  old tree's run86/run81 symptoms, neither seen here.
+  which is the safe direction. The image table's 32 slots *are* freed on unload (below), so failed
+  loads cannot spend them.
+- **`scan` and `probe` are missing, and the symptom they answered now declines by design.** The old
+  tree's `scan` guard existed because the chain guard at that site needs about 24 skips in a window
+  and this family's per-site allowance is 8; even had a shape matched, that site would decline after
+  eight. So a run that takes the old run86/run81 shape does not limp on with a ported `scan`: it
+  skips eight times, then shows `… not skipped: too many at this site` and crashes as it always did.
+  That is a design outcome of the allowance, not only of the missing recogniser.
+
+## Second-round review — the findings and what changed
+
+A fresh verifier read the five commits. Verdict: no behavioural defect in the shipped code, the
+fail-closed surfaces hold; the tests did not pin the guard's core, two wiring/doc claims were wrong.
+Dispositions:
+
+1. **Vtable fail-closed core unpinned.** `load_into` returning `Some(0)` for any load, and
+   `register_setup` deleted, both survived the twenty. Added a load into a different register, a
+   store between, and a memory-operand move between; all three decline. Mutations 1–2 above.
+2. **Wild arm unpinned.** Both half-mutations survived. Added the canonical-base-at-sentinel and
+   the non-canonical-base-elsewhere negatives (mutations 3–4), and recorded in the module doc that
+   Windows reporting `0xFF..F` for a non-canonical access is inherited, not proven; inert is safe.
+3. **Store forms.** Added one positive each for 89, C6, C7, 66-C7 and VEX `0F 11`, plus a truncated
+   immediate negative. The immediate-width swap and the removed presence check now die (5–6).
+4. **`NULL_LIMIT` and the bounds.** Pinned the constant and the 64 KiB edges (`0xffff` skips,
+   `0x1_0000` refuses), the base at the limit, a negative base that wraps to the fault, the vtable
+   slot condition and the vtable site allowance (7–9).
+5. **Nothing unregistered an image.** `LoadedImage::unload` now calls
+   `crash::title_image_unmapped` → `NullSkip::image_unmapped` → `Images::unmap`, so the failed-DLL
+   path in `run.rs` (which unmaps up to N images) drops every span; the table reuses the slot. The
+   module test drives `image_unmapped` (the production shape) and proves forty load/unload cycles
+   do not fill the 32 slots. That the `unload` call site itself is wired is review-only, as the
+   handler is.
+6. **`atexit` does not run after an unhandled exception.** Confirmed: the filter returns
+   `EXCEPTION_CONTINUE_SEARCH`, so the run ends in WER/`TerminateProcess`. The counters now print
+   once on the crash paths (`report_unhandled`, and the FATAL first-chance report) as
+   `null skips (at crash report): …`, and the docs say which line a crash shows. A run-gate caveat
+   remains: a crash shows the crash-report line, not the exit line.
+7. **Cosmetics.** The switch comment now says the first read is at `title_image`, not install;
+   the unknown switch word reading as on is documented for this family (module doc, env table,
+   troubleshooting); the skip line formats fields instead of allocating a String; declined WARNs are
+   limited to once a site a minute; `NULL_LIMIT` is pinned by a test; `register` publishes base
+   before length; `Sites::taken` and `Counts::sites` no longer count the same fact twice.
+8. **The old `scan` symptom.** Recorded under Risk: the site needs about 24 skips and the allowance
+   is 8, so that shape declines after eight by design; the run does not distinguish the two reasons
+   in the log beyond the `SiteLimit` WARN.
 
 ## Unverified
 
 - No Windows target test, no Wine, no launch: the orchestrator's.
-- The `Title image` registration is called from `windows::load` only; a title DLL mapped by any
-  other path would be outside the guards' reach and its faults would report as before (fail-closed,
-  and no such path exists in this tree today).
+- The `Title image` registration is called from `windows::load` only, and the unregister from
+  `LoadedImage::unload`; a title DLL mapped by any other path would be outside the guards' reach and
+  its faults would report as before (fail-closed, and no such path exists in this tree today).
 - Whether this title even takes a null fault on this base is unknown; the arm is what would say.
