@@ -259,11 +259,22 @@ pub(crate) fn holding(which: usize, thread: u32) {
 /// This thread has let lock `which` go. The note is cleared by the last thread
 /// out, so a read lock several threads hold keeps naming a holder while any of
 /// them is in it — and only the holder's own count is its to lower.
+///
+/// The word is read *before* the count is lowered, and cleared only if it is
+/// still that word: a reader counted in between (count 0 again, its own word
+/// stamped) keeps its note instead of being left with a count of 1 and no
+/// holder — the one case a held lock would read as "not noted".
 pub(crate) fn released(which: usize) {
     let Some(held) = HOLDER.get(which) else { return };
+    let seen = held[0].load(Relaxed);
     if held[1].fetch_sub(1, Relaxed) == 1 {
-        held[0].store(0, Relaxed);
+        clear_note(held, seen);
     }
+}
+
+/// The note `seen` cleared, if it is still the one there — and nothing else.
+fn clear_note(held: &[AtomicU64; 2], seen: u64) {
+    let _ = held[0].compare_exchange(seen, 0, Relaxed, Relaxed);
 }
 
 /// Who holds lock `which` now, and since when (`None`: free, or held with no
@@ -382,9 +393,10 @@ fn tick(said: u32, s: u64, after_s: u64, dumps: StackDumps, dumped: u32) -> Opti
 #[cfg(test)]
 mod tests {
     use super::{
-        holder, holding, lock_word, name_of, name_this_thread, parse_stall_s, parse_stall_stacks, released,
-        stacks_line, thread_id, tick, StackDumps,
+        clear_note, coarse, holder, holder_word, holding, lock_word, name_of, name_this_thread, parse_stall_s,
+        parse_stall_stacks, released, stacks_line, thread_id, tick, HOLDER, StackDumps,
     };
+    use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -506,11 +518,23 @@ mod tests {
         );
     }
 
+    /// The holder note is process-global: one test at a time on it, from a clean
+    /// slot.
+    static NOTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn note_slot() -> std::sync::MutexGuard<'static, ()> {
+        let one = NOTE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLDER[1][0].store(0, Relaxed);
+        HOLDER[1][1].store(0, Relaxed);
+        one
+    }
+
     /// The holder note is the journal's shared read lock's too: the first reader
     /// in sets it, an inner reader does not replace it, and only the last one out
     /// clears it — the first out must not, or a lock found held would name no one.
     #[test]
     fn a_holder_note_is_set_by_the_first_thread_in_and_cleared_by_the_last_out() {
+        let _one = note_slot();
         let (first, second) = (740, 741);
         holding(1, first);
         assert_eq!(holder(1).map(|(thread, _)| thread), Some(first));
@@ -572,6 +596,32 @@ mod tests {
         .join()
         .expect("a thread");
         assert_eq!(renamed, "title: renamed");
+    }
+
+    /// The clear is the word's, not the count's: a reader counted in after the
+    /// last one read the note stamps its own, and the stale clear leaves it —
+    /// `held` stays named while a thread is inside it, which is the case the line
+    /// exists for.
+    #[test]
+    fn the_clear_step_leaves_a_word_that_arrived_after_the_read() {
+        let _one = note_slot();
+        holding(1, 740);
+        // What the last one out reads before it lowers the count.
+        let seen = HOLDER[1][0].load(Relaxed);
+        assert_ne!(seen, 0);
+        // A reader that arrives in that window stamps its own word.
+        let theirs = holder_word(742, coarse());
+        HOLDER[1][0].store(theirs, Relaxed);
+        clear_note(&HOLDER[1], seen);
+        assert_eq!(
+            HOLDER[1][0].load(Relaxed),
+            theirs,
+            "a word that arrived after the read is not cleared by the stale one"
+        );
+        // The word it read is the one it may clear, and then the slot is free.
+        clear_note(&HOLDER[1], theirs);
+        assert_eq!(HOLDER[1][0].load(Relaxed), 0);
+        released(1);
     }
 
     /// Item 11: the watcher does not stop at two reports, so a threshold above
