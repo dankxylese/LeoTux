@@ -1496,13 +1496,8 @@ mod host {
     }
 
     #[cfg(test)]
-    #[test]
-    fn fill_states_reuses_capacity_and_skips_silent_pads() {
-        let state = PadState {
-            buttons: 0x4,
-            ..Default::default()
-        };
-        let pad = |id, state, touch_pulse| Pad {
+    fn test_pad(id: u64, state: Option<PadState>, touch_pulse: Option<(u32, Instant)>) -> Pad {
+        Pad {
             id,
             handle: 0,
             path: Vec::new(),
@@ -1511,11 +1506,20 @@ mod host {
             touch_pulse,
             rumble: (0, 0),
             releasing: false,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fill_states_reuses_capacity_and_skips_pads_that_have_not_reported() {
+        let state = PadState {
+            buttons: 0x4,
+            ..Default::default()
         };
         let t0 = Instant::now();
         let pads = [
-            pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
-            pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
+            test_pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
+            test_pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
         ];
         let mut out = Vec::with_capacity(2);
         out.push((99, PadState::default()));
@@ -1539,6 +1543,52 @@ mod host {
         // Once expired, the swipe pulse stops merging automatically even without new HID reports.
         fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
         assert_eq!(out, [(1, state)]);
+    }
+
+    /// A pad whose reports stop is still there. The quiet path reports a
+    /// neutral state with the same connection id, so the pad stays listed: a
+    /// list without it is what the title reads as a disconnected controller.
+    #[cfg(test)]
+    #[test]
+    fn a_quiet_pad_stays_listed_with_its_id_and_a_neutral_state() {
+        let t0 = Instant::now();
+        let silent = test_pad(7, Some(PadState::neutral()), None);
+        let mut out = Vec::new();
+        fill_states_at(&[silent], t0, &mut out);
+        assert_eq!(out, [(7, PadState::neutral())]);
+    }
+
+    /// The clearing the quiet path does is still done: a button or stick held
+    /// when the reports stop is not held afterwards. A pad that keeps its
+    /// listing must not keep its input.
+    #[cfg(test)]
+    #[test]
+    fn a_button_held_before_the_silence_is_not_held_after_it() {
+        let held = PadState {
+            buttons: super::A | super::LEFT,
+            left_trigger: 1.0,
+            left_x: 1.0,
+            ..Default::default()
+        };
+        assert!(held.pressed());
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        // A report with the button and stick held ...
+        fill_states_at(&[test_pad(3, Some(held), None)], t0, &mut out);
+        assert_eq!(out, [(3, held)]);
+        // ... then a wait the length of `QUIET_MS` with no report, which is
+        // the reader's quiet path.
+        let quiet = test_pad(3, Some(PadState::neutral()), None);
+        fill_states_at(&[quiet], t0 + Duration::from_millis(500), &mut out);
+        assert_eq!(out, [(3, PadState::neutral())]);
+        let after = out[0].1;
+        assert!(!after.pressed());
+        assert_eq!(after.buttons, 0);
+        assert_eq!((after.left_trigger, after.right_trigger), (0.0, 0.0));
+        assert_eq!(
+            (after.left_x, after.left_y, after.right_x, after.right_y),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 
     #[cfg(test)]
