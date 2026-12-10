@@ -1171,6 +1171,12 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
 /// Windows whether the range is a view ([`is_view`]), which a test's own
 /// memory is not. True if [`read_only_why`] now answers 0 for the range, so a
 /// test can drive `crate::safecopy::read`'s guards case without a title.
+///
+/// A block is [`PAGE`], 64 KiB, and is made read-only whole: a range whose
+/// block is only partly committed cannot be. Windows refuses a protection
+/// change over a page that is not there, [`protect`] then notes the block
+/// absent instead of guarded, and [`read_only_why`] answers 2 — so a test
+/// that wants a block held read-only must own a whole one.
 #[cfg(test)]
 pub(crate) fn read_only_by_our_hand(at: usize, len: usize) -> bool {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
