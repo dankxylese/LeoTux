@@ -13821,8 +13821,10 @@ struct Gathered {
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
     /// The first refresh's asker, for the read-cost line (`crate::readcost`):
-    /// who a copy's bytes were copied for. The whole refresh span is one
-    /// key, so a merged gather is its first asker's.
+    /// the kind under which a copy's bytes are charged. A copy is one unit per
+    /// submission, so a gather that merged several asks is its **first**
+    /// asker's — a key is a copy, not a bind, and it says nothing about the
+    /// others.
     who: Option<Who>,
     /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
@@ -15234,8 +15236,11 @@ impl Meter {
                 busy = busy_text(busy),
             );
             // What those megabytes were copied for, by key (`LARP_READ_COST`):
-            // the same bytes over the same stretch, so the two agree.
-            crate::readcost::line(frames, copy_mb * frames * 1e6);
+            // the same bytes over the same stretch, and the same frame count —
+            // `line_frames`, the one every figure above divides by, never the
+            // last second's `frames`.
+            let copied = copy_mb * line_frames * 1e6;
+            crate::readcost::line(line_frames, copied);
             // The worst second inside the line's stretch, when it is worth saying: a frame of most
             // of a second, or a window half again as slow as the line's mean. `ms` is now the mean
             // over every second since the last line (`Headline`), so a dip of one second in five
