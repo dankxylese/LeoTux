@@ -18,6 +18,8 @@
 //! Linux's `hid-playstation` and `hid-sony` drivers read and write. This
 //! reader opens Sony's pads only; other HID pads are [`super::generic`]'s.
 
+use std::time::Duration;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -1159,6 +1161,93 @@ pub(super) fn slots(
         assigned[slot] = Some(id);
     }
     xinput
+}
+
+// ---- A failed read is not a missing pad ------------------------------------
+//
+// The reader polls its HID handle with overlapped I/O. One read can fail on a
+// pad that is still plugged in: a driver hiccup, an abort that was not ours, a
+// device that answered badly. Leaving on that read cost the pad its state and
+// its slot until the scan loop reopened the path — the 2026-12-10 session lost
+// a USB DualShock 4 three times in a minute that way, 1.1 s to 5.3 s of no
+// input each time (run-dirs/leotux-645cc19/play-2026-12-10-restored.stdout).
+// So a failed read is retried on the same handle, and only a removed device or
+// a run of failures leaves the pad to the scan loop.
+
+/// Reads in a row a pad's reader lets fail before it leaves the pad to the
+/// scan loop.
+const READ_ATTEMPTS: u32 = 6;
+
+/// The wait before the first retry of a failed read: doubled per attempt, at
+/// most [`READ_BACKOFF_CAP`], so a run of [`READ_ATTEMPTS`] spans about 1.1 s.
+const READ_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The longest wait between retries: long enough for a driver to settle, short
+/// enough that a pad that is really gone is back within a scan or two.
+const READ_BACKOFF_CAP: Duration = Duration::from_millis(400);
+
+/// Whether one failed read says the pad is gone, or only that this read did not
+/// go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFault {
+    /// The handle or the device behind it is gone: another read on it cannot
+    /// succeed, and leaving lets the scan loop open the path when the pad is
+    /// back.
+    Gone,
+    /// A retry can clear this.
+    Transient,
+}
+
+/// Whether a wait on an overlapped read ended because it ran out with the read
+/// still pending — `WAIT_TIMEOUT`, `ERROR_TIMEOUT`, `ERROR_IO_INCOMPLETE`.
+/// A pad with nothing to say has not failed a read: the quiet-pad probe answers
+/// that case, and reading these as failures would drop an idle pad.
+fn read_timed_out(error: u32) -> bool {
+    let _ = error;
+    unimplemented!("read_timed_out")
+}
+
+/// The [`ReadFault`] a failed read's error code is — `ERROR_INVALID_HANDLE`,
+/// `ERROR_DEVICE_NOT_CONNECTED`, `ERROR_DEVICE_REMOVED` say the pad is gone.
+/// A code not named here is [`ReadFault::Transient`]: an unknown failure is not
+/// evidence the pad left, and the run of [`READ_ATTEMPTS`] ends the retries
+/// anyway.
+fn read_fault(error: u32) -> ReadFault {
+    let _ = error;
+    unimplemented!("read_fault")
+}
+
+/// What a reader does after one failed read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterRead {
+    /// Wait this long, then read again on the same handle.
+    Retry(Duration),
+    /// Leave the pad: `attempts` reads in a row failed.
+    GiveUp { attempts: u32 },
+}
+
+/// The reads that failed in a row on one pad.
+#[derive(Debug, Default)]
+struct Failures(u32);
+
+impl Failures {
+    /// A report arrived: nothing is failing.
+    fn answered(&mut self) {
+        let _ = self;
+        unimplemented!("Failures::answered")
+    }
+
+    /// One read failed with `fault`: whether to read again.
+    fn failed(&mut self, _fault: ReadFault) -> AfterRead {
+        let _ = self;
+        unimplemented!("Failures::failed")
+    }
+
+    /// The reads that failed in a row.
+    fn count(&self) -> u32 {
+        let _ = self;
+        unimplemented!("Failures::count")
+    }
 }
 
 #[cfg(windows)]
@@ -2794,6 +2883,119 @@ mod tests {
         // Late `set_levels` during shutdown must not repopulate trigger state.
         set_levels(1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    // The retry policy a pad reader applies to a failed read. What is tested
+    // here is the decision only: whether another read can be issued is the
+    // reader's (a failed or empty completion leaves no I/O in the buffer), and
+    // whether the pad is still there is the pad's.
+
+    #[test]
+    fn a_run_of_failed_reads_is_retried_with_a_growing_wait_and_then_given_up() {
+        use std::time::Duration;
+
+        use super::{AfterRead, Failures, READ_ATTEMPTS, ReadFault};
+
+        let mut failures = Failures::default();
+        let waits = [
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+        ];
+        for (attempt, wait) in waits.iter().enumerate() {
+            assert_eq!(
+                failures.failed(ReadFault::Transient),
+                AfterRead::Retry(*wait),
+                "failure {} is retried after {wait:?}",
+                attempt + 1
+            );
+            assert_eq!(failures.count(), attempt as u32 + 1);
+        }
+        assert_eq!(
+            failures.failed(ReadFault::Transient),
+            AfterRead::GiveUp {
+                attempts: READ_ATTEMPTS
+            },
+            "the {READ_ATTEMPTS}th failure in a row leaves the pad"
+        );
+    }
+
+    #[test]
+    fn a_report_clears_the_run_of_failed_reads() {
+        use std::time::Duration;
+
+        use super::{AfterRead, Failures, ReadFault};
+
+        let mut failures = Failures::default();
+        for _ in 0..4 {
+            assert!(matches!(
+                failures.failed(ReadFault::Transient),
+                AfterRead::Retry(_)
+            ));
+        }
+        assert_eq!(failures.count(), 4);
+        failures.answered();
+        assert_eq!(failures.count(), 0);
+        // The next failure starts a run of its own, at the first wait.
+        assert_eq!(
+            failures.failed(ReadFault::Transient),
+            AfterRead::Retry(Duration::from_millis(50))
+        );
+        assert_eq!(failures.count(), 1);
+    }
+
+    #[test]
+    fn a_removed_device_leaves_the_pad_on_the_read_that_saw_it_go() {
+        use super::{AfterRead, Failures, ReadFault, read_fault};
+
+        // ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED.
+        for error in [6, 1167, 1617] {
+            assert_eq!(read_fault(error), ReadFault::Gone, "error {error}");
+            let mut failures = Failures::default();
+            for _ in 0..3 {
+                assert!(matches!(
+                    failures.failed(ReadFault::Transient),
+                    AfterRead::Retry(_)
+                ));
+            }
+            assert_eq!(
+                failures.failed(read_fault(error)),
+                AfterRead::GiveUp { attempts: 4 },
+                "error {error}: the pad goes without spending the remaining retries, \
+                 and the run is still counted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_error_that_is_not_a_removal_is_retried() {
+        use super::{ReadFault, read_fault};
+
+        // ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_PARAMETER,
+        // ERROR_OPERATION_ABORTED, ERROR_IO_DEVICE.
+        for error in [5, 8, 87, 995, 1117] {
+            assert_eq!(read_fault(error), ReadFault::Transient, "error {error}");
+        }
+    }
+
+    #[test]
+    fn a_quiet_pad_is_not_a_failed_read() {
+        use super::{ReadFault, read_fault, read_timed_out};
+
+        // WAIT_TIMEOUT, ERROR_TIMEOUT, ERROR_IO_INCOMPLETE: the wait ran out
+        // with the read still pending.
+        for error in [258, 1460, 996] {
+            assert!(read_timed_out(error), "error {error}");
+        }
+        for error in [0, 5, 6, 87, 995, 1117, 1167, 1617] {
+            assert!(!read_timed_out(error), "error {error}");
+        }
+        // And none of them is classed as the pad leaving.
+        for error in [258, 1460, 996] {
+            assert_eq!(read_fault(error), ReadFault::Transient, "error {error}");
+        }
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
