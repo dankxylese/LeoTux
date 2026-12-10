@@ -153,8 +153,9 @@ mutation `lines >= 1`); (7) a failed chunk's bytes are counted once (`n - cover`
 bytes already in unread pages) and `UnreadPages` counts a page two chunks or two ranges straddle
 once (test `a_page_two_chunks_straddle_is_counted_unread_once`, mutation `pages - again` → `pages`);
 (8) a run that saw no spans at all WARNs once, after the same three lines; (9) the line is four
-lines — report, identity, control, readers — none past 200 columns (test
-`the_line_stays_near_two_hundred_columns`); (10) the dig's denominator is back: `of 6000 binds`
+lines — report, identity, control, readers — the first three under 200 columns (test
+`the_line_stays_near_two_hundred_columns` measures one reader; the readers line grows by one
+`name: value` per reader class, ~70 columns each, so 238 with three readers is expected); (10) the dig's denominator is back: `of 6000 binds`
 per frame and `(N of M binds)` for the rate; (11) the budget's key is documented as the submission
 number taken at each **list flush**, so two lists of one frame each get a whole budget.
 
@@ -254,8 +255,9 @@ was not. The verdict is the report's **count**: a run that found one differing r
 `1 differing (N bytes), expected 0`, never the `0.0` a per-frame rate rounded to.
 
 With the control armed, the third line carries
-`the control (LARP_FEED_DROP=flip) kept <n> announcements out of the expectation, expected more than 0`
-(and `the control (LARP_FEED_DROP=<word>) is not armed: no such announcement class` when the
+`the control (LARP_FEED_DROP=flip=flip) kept <n> announcements out of the expectation, expected more than 0`
+(the field prints the word and the class it resolves to, so `flip` reads `flip=flip`; and
+`the control (LARP_FEED_DROP=<word>) is not armed: no such announcement class` when the
 word names none — so "no control" and "control refused" are not the same silence), and a
 difference adds the dig's WARN, one per differing range, at most 8 per heap part between two lines
 and 1,024 a run:
