@@ -1008,7 +1008,9 @@ fn small_store(code: &Code<'_>, at: u64) -> Option<SmallStore> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, Code, Decline, Family, Fault, NullSkip, Outcome, State, Switches};
+    use super::{
+        Answer, Code, Decline, Family, Fault, NULL_LIMIT, NullSkip, Outcome, State, Switches,
+    };
 
     /// A title image the guards may skip in: a base and a length, as the loader
     /// registers one when it maps an image.
@@ -1017,6 +1019,7 @@ mod tests {
 
     // The general registers as instructions encode them.
     const RAX: usize = 0;
+    const RSI: usize = 6;
     const RDI: usize = 7;
     const R8: usize = 8;
 
@@ -1111,6 +1114,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_vtable_call_whose_load_fills_a_different_register_is_declined() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0; // the register the call goes through
+        r[RDI] = 0x1234; // a live object whose field is the null vtable pointer
+        let rip = IMAGE + 0x100;
+        let state = State::new(rip, r);
+        // mov rdx,[rdi] ; call qword [rax+8]: the only load nearby fills rdx, not rax.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x17, 0xff, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::read(0x8, rip + 3), &state, &code, 0),
+            Outcome::Declined(Decline::LoadUnproven(Family::Vtable)),
+            "a load into another register is not the load that filled this one"
+        );
+        assert_eq!(guard.counts().vtable(), 0);
+    }
+
+    #[test]
+    fn a_vtable_call_with_a_store_between_the_load_and_the_call_is_declined() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0;
+        r[RDI] = 0x1234;
+        r[RSI] = 0x5678;
+        let rip = IMAGE + 0x100;
+        let state = State::new(rip, r);
+        // mov rax,[rdi] ; mov [rsi],rcx ; call qword [rax+8]. The store is not argument setup:
+        // nothing proves rax still holds what the load read.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x89, 0x0e, 0xff, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0),
+            Outcome::Declined(Decline::LoadUnproven(Family::Vtable)),
+            "an instruction that touches memory between the load and the call ends the walk"
+        );
+        assert_eq!(guard.counts().vtable(), 0);
+    }
+
+    #[test]
+    fn a_vtable_call_with_a_memory_operand_move_between_is_declined() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0;
+        r[RDI] = 0x1234;
+        r[RSI] = 0x5678;
+        let rip = IMAGE + 0x100;
+        let state = State::new(rip, r);
+        // mov rax,[rdi] ; mov rcx,[rsi] ; call qword [rax+8]: the middle move reads memory, so it
+        // is not one of the register moves the walk back accepts.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x8b, 0x0e, 0xff, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0),
+            Outcome::Declined(Decline::LoadUnproven(Family::Vtable)),
+            "only register moves may sit between the load and the call"
+        );
+        assert_eq!(guard.counts().vtable(), 0);
+    }
+
     // --- the chain guard --------------------------------------------------
 
     #[test]
@@ -1169,6 +1236,42 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_load_through_a_canonical_base_that_faults_at_the_sentinel_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0x1_0000_0000; // canonical, and neither null nor the sentinel
+        let rip = IMAGE + 0x200;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x40, 0x18]);
+
+        assert_eq!(
+            guard.decide(Fault::read(u64::MAX, rip), &state, &code, 0),
+            Outcome::Ignored,
+            "the all-ones fault corroborates a wild base only when the base is not canonical"
+        );
+        assert_eq!(guard.counts().chain(), 0);
+    }
+
+    #[test]
+    fn a_chain_load_through_a_non_canonical_base_not_at_the_sentinel_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0x0000_8000_0000_0000; // non-canonical: no run of the race names memory with it
+        let rip = IMAGE + 0x200;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x40, 0x18]);
+
+        assert_eq!(
+            guard.decide(Fault::read(0x18, rip), &state, &code, 0),
+            Outcome::Ignored,
+            "non-canonicality alone is not corroboration; the fault must be the CPU's all-ones"
+        );
+        assert_eq!(guard.counts().chain(), 0);
+    }
+
+    #[test]
     fn a_store_through_a_null_base_is_not_the_chain_guard() {
         let guard = NullSkip::new(Switches::all());
         titled(&guard);
@@ -1203,6 +1306,108 @@ mod tests {
         assert_eq!(answer.reg, None, "a store writes no register of ours");
         assert_eq!(answer.rip, rip + 3);
         assert_eq!(guard.counts().small_write(), 1);
+    }
+
+    /// The base and fault the store-form tests use: `rax = 0xf0`, `[rax+8] = 0xf8`.
+    fn store_state(rip: u64) -> State {
+        let mut r = regs();
+        r[RAX] = 0xf0;
+        State::new(rip, r)
+    }
+
+    #[test]
+    fn a_register_store_is_skipped_whole() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let rip = IMAGE + 0x300;
+        let state = store_state(rip);
+        // mov [rax+8], edx: the 89 form, three bytes.
+        let code = Code::new(rip, &[0x89, 0x50, 0x08]);
+
+        let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::SmallWrite);
+        assert_eq!(answer.rip, rip + 3, "the whole store, not its first byte");
+    }
+
+    #[test]
+    fn a_byte_immediate_store_is_skipped_whole() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let rip = IMAGE + 0x300;
+        let state = store_state(rip);
+        // mov byte [rax+8], 0x7f: C6 /0 with its one immediate byte.
+        let code = Code::new(rip, &[0xc6, 0x40, 0x08, 0x7f]);
+
+        let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::SmallWrite);
+        assert_eq!(answer.rip, rip + 4, "the immediate is part of the store");
+    }
+
+    #[test]
+    fn a_dword_immediate_store_is_skipped_whole() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let rip = IMAGE + 0x300;
+        let state = store_state(rip);
+        // mov dword [rax+8], 0x12345678: C7 /0 with its four immediate bytes.
+        let code = Code::new(
+            rip,
+            &[0xc7, 0x40, 0x08, 0x78, 0x56, 0x34, 0x12],
+        );
+
+        let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::SmallWrite);
+        assert_eq!(answer.rip, rip + 7, "the immediate is part of the store");
+    }
+
+    #[test]
+    fn a_word_sized_immediate_store_is_skipped_whole() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let rip = IMAGE + 0x300;
+        let state = store_state(rip);
+        // mov word [rax+8], 0x1234: the 66 prefix narrows C7's immediate to two bytes.
+        let code = Code::new(rip, &[0x66, 0xc7, 0x40, 0x08, 0x34, 0x12]);
+
+        let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::SmallWrite);
+        assert_eq!(answer.rip, rip + 6, "two immediate bytes, not four");
+    }
+
+    #[test]
+    fn a_vex_store_is_skipped_whole() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let rip = IMAGE + 0x300;
+        let state = store_state(rip);
+        // vmovsd [rax+8], xmm2: VEX.0F 11 /r, no immediate.
+        let code = Code::new(rip, &[0xc5, 0xf9, 0x11, 0x50, 0x08]);
+
+        let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::SmallWrite);
+        assert_eq!(answer.rip, rip + 5, "the VEX prefix bytes are part of the store");
+    }
+
+    #[test]
+    fn a_store_whose_immediate_is_truncated_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let rip = IMAGE + 0x300;
+        let state = store_state(rip);
+        // C7 /0 says four immediate bytes; the window ends after two of them.
+        let code = Code::new(rip, &[0xc7, 0x40, 0x08, 0x12, 0x34]);
+
+        assert_eq!(
+            guard.decide(Fault::write(0xf8, rip), &state, &code, 0),
+            Outcome::Ignored,
+            "an instruction cut off before its immediate is not one to skip"
+        );
+        assert_eq!(guard.counts().small_write(), 0);
     }
 
     #[test]
@@ -1252,6 +1457,162 @@ mod tests {
             Outcome::Ignored,
             "the fault must be the store's own address"
         );
+    }
+
+    // --- the address bounds -----------------------------------------------
+
+    #[test]
+    fn the_null_limit_is_64_kib() {
+        assert_eq!(NULL_LIMIT, 0x1_0000, "the whole family's address bound");
+    }
+
+    #[test]
+    fn a_vtable_fault_at_the_limit_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0;
+        r[RDI] = 0x1234;
+        let rip = IMAGE + 0x100;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::read(NULL_LIMIT, rip + 3), &state, &code, 0),
+            Outcome::Ignored,
+            "the limit itself is already no null page"
+        );
+    }
+
+    #[test]
+    fn a_chain_fault_one_byte_below_the_limit_is_skipped() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0;
+        let rip = IMAGE + 0x200;
+        let state = State::new(rip, r);
+        // mov rax,[rax+0xffff]: the last address the bound allows.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x80, 0xff, 0xff, 0x00, 0x00]);
+
+        let answer = skip(guard.decide(Fault::read(0xffff, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::Chain);
+        assert_eq!(answer.rip, rip + 7);
+    }
+
+    #[test]
+    fn a_chain_load_through_a_base_just_above_the_limit_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = NULL_LIMIT; // one byte above the null page, not a size or a count
+        let rip = IMAGE + 0x200;
+        let state = State::new(rip, r);
+        // mov rax,[rax], with the base itself at the limit.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x00]);
+
+        assert_eq!(
+            guard.decide(Fault::read(NULL_LIMIT, rip), &state, &code, 0),
+            Outcome::Ignored,
+            "a base at the limit is not small"
+        );
+    }
+
+    #[test]
+    fn a_chain_load_through_a_negative_base_that_wraps_to_the_fault_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        // Canonical (sign-extended bit 47), neither zero nor the sentinel: `base + 0x18` wraps to
+        // address 0. Without the base condition its fault address would look like the race's.
+        r[RAX] = 0xffff_ffff_ffff_ffe8;
+        let rip = IMAGE + 0x200;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x40, 0x18]);
+
+        assert_eq!(
+            guard.decide(Fault::read(0, rip), &state, &code, 0),
+            Outcome::Ignored,
+            "a negative pointer is not a null one, whatever its low 64 bits add up to"
+        );
+        assert_eq!(guard.counts().chain(), 0);
+    }
+
+    #[test]
+    fn a_small_write_one_byte_below_the_limit_is_skipped() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0xfff7;
+        let rip = IMAGE + 0x300;
+        let state = State::new(rip, r);
+        // mov [rax+8], dl: the base and the offset end at the bound, not past it.
+        let code = Code::new(rip, &[0x88, 0x50, 0x08]);
+
+        let answer = skip(guard.decide(Fault::write(0xffff, rip), &state, &code, 0));
+
+        assert_eq!(answer.family, Family::SmallWrite);
+    }
+
+    #[test]
+    fn a_small_write_at_the_limit_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0xfff8;
+        let rip = IMAGE + 0x300;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x88, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::write(NULL_LIMIT, rip), &state, &code, 0),
+            Outcome::Ignored,
+            "one byte past 64 KiB is no header word"
+        );
+        assert_eq!(guard.counts().small_write(), 0);
+    }
+
+    #[test]
+    fn a_vtable_fault_that_is_not_the_calls_slot_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0; // the call goes through a null vtable pointer
+        r[RDI] = 0x1234;
+        let rip = IMAGE + 0x100;
+        let state = State::new(rip, r);
+        // mov rax,[rdi] ; call qword [rax+8], but the fault is one slot over.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::read(0x10, rip + 3), &state, &code, 0),
+            Outcome::Ignored,
+            "the access must be the slot the call reads, not one near it"
+        );
+    }
+
+    #[test]
+    fn a_vtable_site_stops_being_skipped_after_its_allowance() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0;
+        r[RDI] = 0x1234;
+        let rip = IMAGE + 0x500;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
+
+        for n in 1..=8 {
+            let answer = skip(guard.decide(Fault::read(0x8, rip + 3), &state, &code, 1000));
+            assert_eq!(answer.skip, n);
+        }
+        assert_eq!(
+            guard.decide(Fault::read(0x8, rip + 3), &state, &code, 1000),
+            Outcome::Declined(Decline::SiteLimit(Family::Vtable)),
+            "the vtable guard has the same window and allowance as the others"
+        );
+        assert_eq!(guard.counts().vtable(), 8);
     }
 
     #[test]
