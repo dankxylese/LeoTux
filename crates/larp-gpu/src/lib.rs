@@ -113,6 +113,9 @@ pub mod shader_replace;
 pub mod sharpen;
 mod memory;
 mod shadow;
+/// The undeclared-write sweep: pieces of copies in the card's memory that
+/// changed where no declared range lay (`LARP_UNDECLARED`).
+mod undeclared;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]
