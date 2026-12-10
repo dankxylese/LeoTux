@@ -228,37 +228,54 @@ pub(crate) fn notes() -> [u64; 2] {
 /// the journal's), and when ([`COARSE`]).
 pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
-/// Who holds a lock of ours *now* (0 the guards', 1 the journal's): the thread
-/// (0: free) and when it took it, in [`COARSE`]'s milliseconds. Stamped on every
-/// take — 26,239 of them a frame in one run — so no clock is read for it, and
-/// cleared when the guard goes ([`crate::watch::Held`]). Unlike [`TAKER`], a
-/// thread that took the lock and let it go does not stay here, so a lock found
-/// held names the thread inside it.
+/// Who holds a lock of ours *now* (0 the guards', 1 the journal's), per lock:
+/// one word with the thread in the low 32 bits and the moment it took it
+/// ([`COARSE`]'s milliseconds) in the high 32 — one store, so a reader never
+/// pairs a thread with another's moment — and how many threads are inside it.
+/// The count is the journal's: it is a read lock and several refresh threads
+/// hold it at once, so the first one out must not clear the note while the
+/// others are still in ([`released`]).
+///
+/// Stamped on every take — 26,239 of them a frame in one run — so no clock is
+/// read for it. Unlike [`TAKER`], a thread that took the lock and let it go does
+/// not stay here, so a lock found held names the thread inside it.
 static HOLDER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
-/// This thread (`thread`, [`took`]'s answer) holds lock `which` from now,
-/// until [`released`].
-pub(crate) fn holding(which: usize, thread: u32) {
-    let Some(held) = HOLDER.get(which) else { return };
-    held[0].store(u64::from(thread), Relaxed);
-    held[1].store(coarse(), Relaxed);
+/// A holder note's word: the thread and the moment it took the lock.
+fn holder_word(thread: u32, at: u64) -> u64 {
+    (at.min(u64::from(u32::MAX)) << 32) | u64::from(thread)
 }
 
-/// This thread has let lock `which` go. Only the holder clears it: a note this
-/// thread did not make is another thread's.
+/// This thread (`thread`, [`took`]'s answer) holds lock `which` from now,
+/// until [`released`]. The first thread in sets the word; the others inside it
+/// only raise the count.
+pub(crate) fn holding(which: usize, thread: u32) {
+    let Some(held) = HOLDER.get(which) else { return };
+    if held[1].fetch_add(1, Relaxed) == 0 {
+        held[0].store(holder_word(thread, coarse()), Relaxed);
+    }
+}
+
+/// This thread has let lock `which` go. The note is cleared by the last thread
+/// out, so a read lock several threads hold keeps naming a holder while any of
+/// them is in it — and only the holder's own count is its to lower.
 pub(crate) fn released(which: usize) {
     let Some(held) = HOLDER.get(which) else { return };
-    if held[0].load(Relaxed) == u64::from(thread_id()) {
+    if held[1].fetch_sub(1, Relaxed) == 1 {
         held[0].store(0, Relaxed);
     }
 }
 
-/// Who holds lock `which` now, and since when (`None`: free or not noted).
+/// Who holds lock `which` now, and since when (`None`: free, or held with no
+/// thread noted — a read lock's first reader may not have stored its word yet).
 pub(crate) fn holder(which: usize) -> Option<(u32, u64)> {
     let held = HOLDER.get(which)?;
+    if held[1].load(Relaxed) == 0 {
+        return None;
+    }
     match held[0].load(Relaxed) {
         0 => None,
-        thread => Some((thread as u32, held[1].load(Relaxed))),
+        word => Some(((word & 0xffff_ffff) as u32, word >> 32)),
     }
 }
 
@@ -345,7 +362,7 @@ fn parse_stall_stacks(value: Option<&str>) -> StackDumps {
 
 #[cfg(test)]
 mod tests {
-    use super::{lock_word, parse_stall_s, parse_stall_stacks, stacks_line, StackDumps};
+    use super::{holder, holding, lock_word, parse_stall_s, parse_stall_stacks, released, stacks_line, StackDumps};
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -423,6 +440,7 @@ mod tests {
     fn lock_word_names_the_current_holder_of_a_lock_that_is_not_free() {
         let word = lock_word(
             "guards' lock",
+            true,
             Some((740, "title: submits", 1_000)),
             (741, "dstorage-2", 4_000),
             4_109,
@@ -434,15 +452,54 @@ mod tests {
         );
         // Free: the holder clause is not there — nothing holds it to name.
         assert_eq!(
-            lock_word("guards' lock", None, (741, "dstorage-2", 4_000), 4_109),
+            lock_word("guards' lock", false, None, (741, "dstorage-2", 4_000), 4_109),
             "guards' lock free (last taken by thread 741 \"dstorage-2\" 109 ms ago)"
         );
-        // Held by a thread that has no description and never stamped: said.
+    }
+
+    /// A lock found held with no thread noted on it — the journal, whose readers
+    /// share it, and whose first reader may not have stored its word yet — says
+    /// so, in the words `crate::queue`'s line uses. It does not name thread 0
+    /// for the process's whole uptime, and a lock nobody has taken since the
+    /// process began does not either.
+    #[test]
+    fn lock_word_says_when_a_held_lock_has_no_thread_noted() {
         assert_eq!(
-            lock_word("journal's", Some((0, "", 0)), (0, "", 0), 4_109),
-            "journal's held (last taken by thread 0 \"\" 4109 ms ago; held by thread 0 \"\" for 4109 ms)"
+            lock_word("journal's", true, None, (0, "", 0), 4_109),
+            "journal's held (no take noted; the thread holding it is not noted)"
+        );
+        // A taker that was noted, and a holder that was not.
+        assert_eq!(
+            lock_word("journal's", true, None, (741, "dstorage-2", 4_000), 4_109),
+            "journal's held (last taken by thread 741 \"dstorage-2\" 109 ms ago; \
+             the thread holding it is not noted)"
+        );
+        assert_eq!(
+            lock_word("guards' lock", false, None, (0, "", 0), 4_109),
+            "guards' lock free (no take noted)"
         );
     }
+
+    /// The holder note is the journal's shared read lock's too: the first reader
+    /// in sets it, an inner reader does not replace it, and only the last one out
+    /// clears it — the first out must not, or a lock found held would name no one.
+    #[test]
+    fn a_holder_note_is_set_by_the_first_thread_in_and_cleared_by_the_last_out() {
+        let (first, second) = (740, 741);
+        holding(1, first);
+        assert_eq!(holder(1).map(|(thread, _)| thread), Some(first));
+        holding(1, second);
+        assert_eq!(
+            holder(1).map(|(thread, _)| thread),
+            Some(first),
+            "the reader already inside keeps the note while the second is in too"
+        );
+        released(1);
+        assert!(holder(1).is_some(), "one reader is still inside: the note stays");
+        released(1);
+        assert_eq!(holder(1), None, "the last one out clears it");
+    }
+
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -575,21 +632,36 @@ pub(crate) fn name_of(thread: u32) -> String {
 }
 
 /// The stall head's word for one of the locks the watcher can look at: whether
-/// it is free, who last took it (`taker`: thread, name, when it took it), and —
-/// when it is not free — who holds it now (`holder`: thread, name, since when).
-/// Pure, so the shape can be read without a stall.
-fn lock_word(what: &str, holder: Option<(u32, &str, u64)>, taker: (u32, &str, u64), now: u64) -> String {
+/// it is held, who last took it (`taker`: thread, name, when it took it), and —
+/// when it is held — who is inside it now (`holder`: thread, name, since when;
+/// `None` when no thread noted itself, as `crate::queue`'s line says it). Pure,
+/// so the shape can be read without a stall.
+fn lock_word(
+    what: &str,
+    held: bool,
+    holder: Option<(u32, &str, u64)>,
+    taker: (u32, &str, u64),
+    now: u64,
+) -> String {
     let (thread, name, at) = taker;
-    let taker = format!(
-        "last taken by thread {thread} \"{name}\" {} ms ago",
-        now.saturating_sub(at)
-    );
+    // A lock nobody has taken since the process began has no taker to name:
+    // its slot is 0, not a thread 0 that took it at the process's start.
+    let taker = match thread {
+        0 => "no take noted".to_string(),
+        thread => format!(
+            "last taken by thread {thread} \"{name}\" {} ms ago",
+            now.saturating_sub(at)
+        ),
+    };
+    if !held {
+        return format!("{what} free ({taker})");
+    }
     match holder {
         Some((thread, name, since)) => format!(
             "{what} held ({taker}; held by thread {thread} \"{name}\" for {} ms)",
             now.saturating_sub(since)
         ),
-        None => format!("{what} free ({taker})"),
+        None => format!("{what} held ({taker}; the thread holding it is not noted)"),
     }
 }
 
@@ -629,12 +701,12 @@ pub(crate) fn say(why: &str) {
     let word = |w: usize, what: &str, held: bool| {
         let (thread, at) = (TAKER[w][0].load(Relaxed) as u32, TAKER[w][1].load(Relaxed));
         let taker_name = name_of(thread);
-        let holder = held.then(|| {
-            let (holder, since) = holder(w).unwrap_or((0, 0));
-            (holder, name_of(holder), since)
-        });
-        let holder = holder.as_ref().map(|(thread, name, since)| (*thread, name.as_str(), *since));
-        lock_word(what, holder, (thread, taker_name.as_str(), at), now)
+        // A read lock several threads hold names whichever of them noted
+        // itself; one that is held with no note says so, as the queue's line
+        // does, rather than naming thread 0 at the process's start.
+        let noting = holder(w).map(|(inside, since)| (inside, name_of(inside), since));
+        let holder = noting.as_ref().map(|(thread, name, since)| (*thread, name.as_str(), *since));
+        lock_word(what, held, holder, (thread, taker_name.as_str(), at), now)
     };
     let head = format!(
         "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); {}; {}; {}",
