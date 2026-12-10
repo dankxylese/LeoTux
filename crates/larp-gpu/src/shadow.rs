@@ -1981,7 +1981,6 @@ impl Shadow {
         // The fed heap: its truth is title memory, not the GPU's. With the
         // feed's check the list notes the read, for its submission.
         if self.fed {
-            #[cfg(feature = "diagnostics")]
             if crate::heapfeed::check_on() {
                 list.fed_read(address, len, ask);
             }

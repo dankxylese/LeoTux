@@ -440,9 +440,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         }
                     }
                     Held::Run(lists, order, after) => {
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
-                        #[cfg(feature = "diagnostics")]
+                        // The fed heap's check names the lists a released
+                        // part (`crate::heapfeed::Released`).
                         let _released = crate::heapfeed::Released::part();
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {

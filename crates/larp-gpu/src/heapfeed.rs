@@ -24,14 +24,24 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
-//! Diagnostics builds, `LARP_HEAP_CHECK=1`: the feed keeps a model in
-//! the PC's memory of every byte it queued, the first fill's included, and
-//! at each flip ([`flipped`]) compares title memory with it over the heap's
-//! range but the transient pool ([`transient_pool`]), whose pages of
+//! The check of what went up (`LARP_FEED_CHECK`, both builds; `LARP_HEAP_CHECK=1`
+//! or `LARP_FEED_CHECK=all` in a diagnostics build, which is exhaustive): the
+//! feed keeps the heap's bytes as it queued them ([`Model`]) and compares title
+//! memory with them — at each flip and at each list's submission over the
+//! ranges its binds read, in a diagnostics build, reported at `debug`; at each
+//! list's submission over one ask in thirty-two, one 4 KiB page of it, in any
+//! build, reported at `info`. A sampled check's line states, per frame, the
+//! reads it checked and the ones it did not, and the identity those counts
+//! keep ([`Tally::reconciles`]). An announcement class can be dropped from the
+//! expectation (`LARP_FEED_DROP`), the check's negative control: the line must
+//! then read a difference, or the instrument is the broken thing.
+//!
+//! At each flip ([`flipped`]) title memory is compared with the model over the
+//! heap's range but the transient pool ([`transient_pool`]), whose pages of
 //! contexts still recording differ rightly. A difference is a CPU write no
 //! announcement carried; one in the card's own ranges is a CPU write where
 //! the design has the CPU write nothing. And at each list's submission
-//! ([`Reads`]) it compares title memory with the model over the ranges of
+//! ([`Reads`]) title memory is compared with the model over the ranges of
 //! the heap the list's binds read, the transient pool's included: a
 //! difference there is bytes a list is sent to read that had not gone up
 //! as they are, announced after the list or written after their
@@ -104,6 +114,50 @@ impl Event {
 
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
+
+impl Event {
+    /// Every announcement class.
+    const ALL: [Event; EVENTS] = [
+        Event::WriteBack,
+        Event::Flip,
+        Event::TransientRelease,
+        Event::TransientKick,
+        Event::TransientRetired,
+        Event::Material,
+        Event::RecordPool,
+        Event::InstanceLists,
+        Event::Layer,
+    ];
+
+    /// The class's name, as `LARP_FEED_DROP` takes it.
+    fn name(self) -> &'static str {
+        match self {
+            Event::WriteBack => "write-back",
+            Event::Flip => "flip",
+            Event::TransientRelease => "transient-release",
+            Event::TransientKick => "transient-kick",
+            Event::TransientRetired => "transient-retired",
+            Event::Material => "material",
+            Event::RecordPool => "record-pool",
+            Event::InstanceLists => "instance-lists",
+            Event::Layer => "layer",
+        }
+    }
+
+    /// The class `word` names, in any case.
+    fn named(word: &str) -> Option<Event> {
+        Event::ALL.into_iter().find(|e| e.name().eq_ignore_ascii_case(word))
+    }
+
+    /// Whether the check's expectation keeps an announcement of this class:
+    /// `drop` names the class `LARP_FEED_DROP` takes out of it, the check's
+    /// negative control (the expectation then keeps what an earlier copy put
+    /// there, so a title write the dropped announcement carried reads as a
+    /// difference).
+    fn recorded(self, drop: Option<Event>) -> bool {
+        Some(self) != drop
+    }
+}
 
 /// Whether the title-side hooks are all in ([`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -222,17 +276,26 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
-    /// The heap's named parts ([`regions`]), for the check's report.
-    #[cfg(feature = "diagnostics")]
+    /// The heap's named parts ([`regions`]), for the check's lines.
     regions: Vec<Region>,
     /// With the check ([`check_on`]): the heap's bytes as the feed queued
-    /// them, from the heap's start.
-    #[cfg(feature = "diagnostics")]
-    model: Option<Vec<u8>>,
+    /// them, from the heap's start, and the pages of them a failed read
+    /// filled with zeros ([`Model`]).
+    model: Option<Model>,
     /// With the check: the differing ranges of lists' reads being followed
     /// to the announcements that cover them.
     #[cfg(feature = "diagnostics")]
     follow: Follow,
+    /// With the check: the asks it saw since the last line, by what it made
+    /// of them ([`Tally`]).
+    tally: Tally,
+    /// With the check: what is left of this submission's budget: a list
+    /// spends it, every list of the same submission shares it, and the next
+    /// submission starts with it whole ([`budget_for`]).
+    budget: Budget,
+    /// The submission `budget` is this one's ([`Sent::number`]);
+    /// `u64::MAX` before the first.
+    budget_for: u64,
 }
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
@@ -240,12 +303,13 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
     model: None,
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
+    tally: Tally::EMPTY,
+    budget: Budget::FULL,
+    budget_for: u64::MAX,
 });
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
@@ -258,12 +322,137 @@ pub fn transient_pool(range: (usize, usize)) {
     TRANSIENT[1].store(range.1 as u64, Ordering::Relaxed);
 }
 
-/// `LARP_HEAP_CHECK=1` (diagnostics builds): the check of what went up
-/// against title memory, at each flip and at each list's submission.
-#[cfg(feature = "diagnostics")]
+/// What the fed heap's check does: nothing, a sample of the asks at lists'
+/// submissions, or every byte of every ask and of the heap at each flip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Off,
+    /// One ask in `n` (`LARP_FEED_CHECK=1`, one in [`DEFAULT_RATE`], or
+    /// `1:<n>`): one 4 KiB page of it, at the list's submission, one INFO
+    /// line a report. A release build's mode.
+    Sampled(u32),
+    /// Every byte of every ask at a submission, and the whole heap at each
+    /// flip (`LARP_HEAP_CHECK=1`, or `LARP_FEED_CHECK=all`, in a diagnostics
+    /// build): what a diagnostics run has always done, reported at `debug`,
+    /// and refused in a release build, whose recorded runs cannot pay a
+    /// whole-heap scan per flip.
+    Exhaustive,
+}
+
+/// The rate `LARP_FEED_CHECK=1` samples at: one ask in 32.
+const DEFAULT_RATE: u32 = 32;
+
+/// The check's mode, from the environment, once:
+///
+/// - `LARP_HEAP_CHECK=1`: exhaustive, in a diagnostics build (a release
+///   build does not read it).
+/// - `LARP_FEED_CHECK` (both builds): unset, empty or `0` off; `1` one ask
+///   in [`DEFAULT_RATE`]; `1:<n>` one ask in `n`; `all` exhaustive in a
+///   diagnostics build, refused with a warning in a release one; any other
+///   value off, with a warning.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(parse_mode)
+}
+
+fn parse_mode() -> Mode {
+    #[cfg(feature = "diagnostics")]
+    let heap_check = std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1");
+    #[cfg(not(feature = "diagnostics"))]
+    let heap_check = false;
+    if heap_check {
+        return Mode::Exhaustive;
+    }
+    let word = std::env::var("LARP_FEED_CHECK").unwrap_or_default();
+    let word = word.trim();
+    let mode = match word {
+        "" | "0" => Mode::Off,
+        "1" => Mode::Sampled(DEFAULT_RATE),
+        "all" if cfg!(feature = "diagnostics") => Mode::Exhaustive,
+        "all" => {
+            tracing::warn!(
+                "the fed graphics heap's check (LARP_FEED_CHECK=all): an exhaustive check is a diagnostics build's, its \
+                 whole-heap scan at each flip costs more than the frame it measures; the check is off (LARP_FEED_CHECK=1 \
+                 samples it in a release build)"
+            );
+            Mode::Off
+        }
+        word => match word.strip_prefix("1:").and_then(|n| n.trim().parse::<u32>().ok()).filter(|&n| n >= 1) {
+            Some(n) => Mode::Sampled(n),
+            None => {
+                tracing::warn!(
+                    "the fed graphics heap's check (LARP_FEED_CHECK={word}): not a rate; the check is off (`1`, `1:<n>` \
+                     and, in a diagnostics build, `all` are)"
+                );
+                Mode::Off
+            }
+        },
+    };
+    if let Mode::Sampled(n) = mode {
+        tracing::info!(
+            "the fed graphics heap's check (LARP_FEED_CHECK={word}): one ask in {n}, one 4 KiB page of it, at lists' \
+             submissions, against what went up"
+        );
+    }
+    mode
+}
+
+/// Whether the check is on at all, either mode: one cached read, no lock, no
+/// allocation.
 pub(crate) fn check_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+    mode() != Mode::Off
+}
+
+/// Whether the check is exhaustive (a diagnostics build's mode).
+pub(crate) fn exhaustive() -> bool {
+    mode() == Mode::Exhaustive
+}
+
+/// The asks the check samples at: one in this (`1` in exhaustive mode).
+fn rate() -> u32 {
+    match mode() {
+        Mode::Off => 0,
+        Mode::Sampled(n) => n,
+        Mode::Exhaustive => 1,
+    }
+}
+
+/// The announcement class `LARP_FEED_DROP` names, as it was written (empty:
+/// none asked).
+fn drop_asked() -> Option<&'static str> {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let word = std::env::var("LARP_FEED_DROP").unwrap_or_default();
+            let word = word.trim().to_owned();
+            (!word.is_empty()).then_some(word)
+        })
+        .as_deref()
+}
+
+/// The announcement class `LARP_FEED_DROP` takes out of the oracle's
+/// expectation (the check's negative control), if one is named: with it
+/// armed, a title write the dropped class carried reads as a difference,
+/// which is what shows a `0 differing` line is not a broken instrument.
+fn drop_event() -> Option<Event> {
+    static DROP: OnceLock<Option<Event>> = OnceLock::new();
+    *DROP.get_or_init(|| {
+        let word = drop_asked()?;
+        let event = Event::named(word);
+        match event {
+            Some(event) => tracing::info!(
+                "the fed graphics heap's check: the oracle's expectation drops `{}` announcements (LARP_FEED_DROP), so \
+                 the bytes they carried read as a difference",
+                event.name()
+            ),
+            None => tracing::warn!(
+                "the fed graphics heap's check (LARP_FEED_DROP={word}): no such announcement class, the control is not \
+                 armed (one of write-back, flip, transient-release, transient-kick, transient-retired, material, \
+                 record-pool, instance-lists, layer)"
+            ),
+        }
+        event
+    })
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -318,17 +507,25 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// showed whole when the card buffer was made and which stays reserved for
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
-fn take(src: usize, dst: *mut u8, len: usize) {
+///
+/// Whether the bytes are title memory's: `false` when neither read could be
+/// made and `dst` holds zeros instead. What goes up is zeros then, and a
+/// check that took the zeros as the truth of those bytes would report "the
+/// same" of a faulted page ([`Model::mark`] keeps such a page out of the
+/// check instead).
+fn take(src: usize, dst: *mut u8, len: usize) -> bool {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
-        return;
+        return true;
     }
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-    if !crate::host::read_title(src as *const u8, into) {
-        into.fill(0);
+    if crate::host::read_title(src as *const u8, into) {
+        return true;
     }
+    into.fill(0);
+    false
 }
 
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
@@ -384,25 +581,47 @@ impl Feed {
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    /// made, and nothing was taken or queued. `event`: the announcement this
+    /// range is of (`None`: the heap's first fill). `Ok(kept_out)`: the
+    /// bytes went up, and `kept_out` says the control (`LARP_FEED_DROP`)
+    /// kept this span out of the model, so no expectation holds them.
+    fn queue(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        event: Option<Event>,
+    ) -> Result<bool, Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
-        #[cfg(feature = "diagnostics")]
-        if let Some(model) = &mut self.model {
-            let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
+        // upload memory (write-combined: not read back). An announcement of
+        // the class the control drops ([`drop_event`]) goes up as it is and is
+        // not recorded: the expectation keeps what an earlier copy put there,
+        // so the bytes it carried read as a difference.
+        let kept_out = self.model.is_some() && event.is_some_and(|event| !event.recorded(drop_event()));
+        if self.model.is_some() && !kept_out {
+            let model = self.model.as_mut().expect("the model is made with the check");
+            let Model { bytes, unread } = model;
+            let beside = &mut bytes[from - start..to - start];
+            let read = take(from, beside.as_mut_ptr(), to - from);
+            mark(unread, from - start, to - from, read);
+            if !read {
+                // A release run has no `FAULTED` line (it is a diagnostics
+                // count): the sampled line says how many model pages a failed
+                // take filled since the last one, so a fault is not invisible
+                // there.
+                self.tally.model_unread += (to - from).div_ceil(PAGE) as u64;
+            }
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+        } else {
+            take(from, data, to - from);
         }
-        take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        Ok(kept_out)
     }
 }
 
@@ -432,15 +651,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             drop(made);
             return false;
         }
-        #[cfg(feature = "diagnostics")]
         if check_on() {
-            feed.model = Some(vec![0; end - start]);
+            feed.model = Some(Model::new(end - start));
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
-            #[cfg(feature = "diagnostics")]
-            {
-                feed.model = None;
-            }
+        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
+            feed.model = None;
             drop(feed);
             drop(made.take());
             match want.make() {
@@ -454,10 +669,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 }
             }
         }
-        #[cfg(feature = "diagnostics")]
-        if check_on() {
+        if exhaustive() {
             tracing::debug!(
-                "the fed graphics heap's check (LARP_HEAP_CHECK=1): title memory against what went up, at each flip and at \
+                "the fed graphics heap's check (exhaustive mode): title memory against what went up, at each flip and at \
                  each list's submission over the ranges its binds read"
             );
         }
@@ -542,7 +756,6 @@ impl OutsidePieces {
         }
     }
 
-    #[cfg(any(feature = "diagnostics", test))]
     fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
         self.inline[..self.inline_len].iter().chain(self.spilled.iter())
     }
@@ -647,6 +860,11 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // Whether a span of this announcement went up without being recorded
+    // (the control's class), counted once per announcement and not once per
+    // span: an announcement cut by the card's own ranges is several spans.
+    let mut kept_out = false;
+    let mut counted_control = false;
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -664,15 +882,16 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                match feed.queue(start, a, b, &mut made, Some(event)) {
+                    Ok(this_kept_out) => {
+                        kept_out |= this_kept_out;
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(a, b, event, &model.bytes, start);
                         }
                     }
                     Err(want) => {
@@ -680,6 +899,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                         break;
                     }
                 }
+            }
+            // The control kept this announcement out of the expectation: one
+            // announcement, however many spans it took.
+            if kept_out && !counted_control {
+                feed.tally.control += 1;
+                counted_control = true;
             }
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
@@ -740,40 +965,42 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.
 pub fn regions(named: &[Region]) {
-    #[cfg(feature = "diagnostics")]
     if check_on() {
         let mut feed = feed();
         if feed.regions.len() != named.len() || feed.regions.iter().zip(named).any(|(a, b)| (a.from, a.to) != (b.from, b.to)) {
             feed.regions = named.to_vec();
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = named;
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
-/// calls): with the check, title memory is compared with what went up, the
-/// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
-/// that are followed far enough are settled ([`Follow::flipped`]).
+/// calls): the flip is counted for the check ([`FLIPS`], which its lines
+/// measure lists and announcements by), and in exhaustive mode title memory
+/// is compared with what went up, and the differing ranges of lists' reads
+/// that are followed far enough are settled ([`Follow::flipped`]). The
+/// sampled mode reads no byte here: its work is at the submissions.
 pub fn flipped() {
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
-    #[cfg(feature = "diagnostics")]
     if check_on() && on() {
-        check();
+        #[allow(unused_variables)]
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
-        let lines = feed().follow.flipped(flips);
-        for line in lines {
-            tracing::debug!("{line}");
+        #[cfg(feature = "diagnostics")]
+        if exhaustive() {
+            check();
+            for line in feed().follow.flipped(flips) {
+                tracing::debug!("{line}");
+            }
         }
     }
 }
 
 /// The check's counts since the last report: flips checked, bytes that
-/// differed, the 4 KiB pages they lay in, and of the bytes those in the
-/// card's own ranges.
+/// differed, the 4 KiB pages they lay in, of the bytes those in the card's
+/// own ranges, and the bytes in pages of the model a failed take filled
+/// (which are no expectation and never a difference).
 #[cfg(feature = "diagnostics")]
-static CHECKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// At a flip, with the check: title memory over the heap's range but the
 /// transient pool against the model, under the feed's lock (no announcement
@@ -800,6 +1027,12 @@ fn check() {
     };
     let mut now = vec![0u8; CHUNK];
     let (mut bytes, mut pages, mut in_own, mut unread) = (0u64, 0u64, 0u64, 0u64);
+    // Bytes in pages of the model a failed take filled, and how many such
+    // pages: no expectation, so counted unread and never compared. The
+    // pages are counted across the whole scan, so a page a chunk or a
+    // range ends in is counted once ([`UnreadPages`]).
+    let (mut in_unread, mut unread_pages) = (0u64, 0u64);
+    let mut model_pages = UnreadPages::default();
     let mut last_page = usize::MAX;
     // The first differing bytes: the address, what went up, what title
     // memory holds.
@@ -809,26 +1042,33 @@ fn check() {
         while at < b {
             let n = (b - at).min(CHUNK);
             let now = &mut now[..n];
+            let (cover, cover_pages) = model_pages.cover(&model.unread, at - heap.start, n);
+            in_unread += cover;
+            unread_pages += cover_pages;
             if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n) && !crate::host::read_title(at as *const u8, now) {
-                unread += n as u64;
+                // The bytes that could not be read, less those already
+                // counted in unread pages: one count, not two.
+                unread += n as u64 - cover;
                 at += n;
                 continue;
             }
-            let was = &model[at - heap.start..at - heap.start + n];
-            if now != was {
-                for (i, (&is, &went)) in now.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y) {
-                    let address = at + i;
-                    bytes += 1;
-                    if address >> 12 != last_page {
-                        last_page = address >> 12;
-                        pages += 1;
-                    }
-                    in_own += u64::from(own(address));
-                    let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
-                    by_part[part.unwrap_or(feed.regions.len())] += 1;
-                    if first.len() < 16 {
-                        first.push((address, went, is));
-                    }
+            // A page the model holds as unread is no expectation: its bytes
+            // are counted unread above and left out of the comparison, so a
+            // take that failed never reads as "the same" (nor as a
+            // difference).
+            let was = &model.bytes[at - heap.start..at - heap.start + n];
+            for i in differing_places(now, was, at, heap.start, &model.unread) {
+                let address = at + i;
+                bytes += 1;
+                if address >> 12 != last_page {
+                    last_page = address >> 12;
+                    pages += 1;
+                }
+                in_own += u64::from(own(address));
+                let part = feed.regions.iter().position(|r| (r.from..r.to).contains(&address));
+                by_part[part.unwrap_or(feed.regions.len())] += 1;
+                if first.len() < 16 {
+                    first.push((address, was[i], now[i]));
                 }
             }
             at += n;
@@ -841,15 +1081,16 @@ fn check() {
         .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
         .collect();
     drop(feed);
-    for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
+    for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own, in_unread]) {
         c.fetch_add(v, Ordering::Relaxed);
     }
-    if bytes > 0 || unread > 0 {
+    if bytes > 0 || unread > 0 || in_unread > 0 {
         let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
         tracing::debug!(
             "the fed graphics heap at the flip: {bytes} bytes of title memory differ from what went up, in {pages} pages \
              of 4 KiB, {in_own} of them in the card's own ranges; by part: {}; the first (address, the byte that went \
-             up > the byte there now) {}; {unread} bytes could not be read",
+             up > the byte there now) {}; {unread} bytes could not be read; {in_unread} bytes in {unread_pages} model \
+             pages a failed take filled, no expectation and not compared",
             parts.join(", "),
             first.join(", ")
         );
@@ -857,16 +1098,16 @@ fn check() {
 }
 
 /// The frame heaps' flips since the check began ([`flipped`]): the clock
-/// the check measures lists and announcements by. The title records the
-/// lists of frame k between the flip that begins k and the next one, and
-/// states frame k's frame-heap bytes final at its write-back job (after
-/// the first flip) and at the next flip's ranges.
-#[cfg(feature = "diagnostics")]
+/// the check measures lists and announcements by, in either mode. The title
+/// records the lists of frame k between the flip that begins k and the next
+/// one, and states frame k's frame-heap bytes final at its write-back job
+/// (after the first flip) and at the next flip's ranges.
 static FLIPS: AtomicU64 = AtomicU64::new(0);
 
 /// A program whose bind asked for a range: its stage and the first 8 bytes
-/// of its hash, as other lines print programs.
-#[cfg(feature = "diagnostics")]
+/// of its hash, as other lines print programs. A release build carries the
+/// type (a reader's identity does) but never fills it in: it parses no hash.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Program {
     stage: &'static str,
@@ -881,10 +1122,11 @@ fn program_words(program: Option<Program>) -> String {
     }
 }
 
-#[cfg(feature = "diagnostics")]
 thread_local! {
     /// With the check: the program whose stage this thread binds
-    /// ([`Binding`]).
+    /// ([`Binding`], a diagnostics build's alone: naming a program costs a
+    /// hash read at every stage bind, which a release build does not pay, so
+    /// there it is always `None`).
     static PROGRAM: std::cell::Cell<Option<Program>> = const { std::cell::Cell::new(None) };
     /// With the check: the submission this thread prepares: its host
     /// queue ([`Submitting`], `usize::MAX` none), and whether its lists are
@@ -922,11 +1164,9 @@ impl Drop for Binding {
 
 /// With the check, while `Host::submit` prepares a submission on this
 /// thread: the host queue its lists go to (`crate::queues`).
-#[cfg(feature = "diagnostics")]
 #[must_use]
 pub(crate) struct Submitting(Option<usize>);
 
-#[cfg(feature = "diagnostics")]
 impl Submitting {
     pub(crate) fn to(queue: usize) -> Submitting {
         if !check_on() {
@@ -938,7 +1178,6 @@ impl Submitting {
     }
 }
 
-#[cfg(feature = "diagnostics")]
 impl Drop for Submitting {
     fn drop(&mut self) {
         if let Some(before) = self.0.take() {
@@ -949,11 +1188,9 @@ impl Drop for Submitting {
 
 /// With the check, while a part a queue held behind a wait is submitted
 /// (`crate::queue::release_held`): its lists are such a part.
-#[cfg(feature = "diagnostics")]
 #[must_use]
 pub(crate) struct Released(Option<bool>);
 
-#[cfg(feature = "diagnostics")]
 impl Released {
     pub(crate) fn part() -> Released {
         if !check_on() {
@@ -965,7 +1202,6 @@ impl Released {
     }
 }
 
-#[cfg(feature = "diagnostics")]
 impl Drop for Released {
     fn drop(&mut self) {
         if let Some(before) = self.0.take() {
@@ -975,50 +1211,472 @@ impl Drop for Released {
 }
 
 /// Who asked for a range: the bind's kind (`crate::askwhy`), and the
-/// program whose bind it was.
-#[cfg(feature = "diagnostics")]
+/// program whose bind it was (a diagnostics build's alone; `None` in a
+/// release build, which parses no hash at a bind).
 type Asker = (&'static str, Option<Program>);
 
-/// With the check: the ranges of the fed heap a list's binds read (each
-/// ask of the fed heap's copy, `Shadow::refresh`), each once, compared with
-/// the model at the list's submission ([`Reads::check`]). Left out: asks
-/// that declare no size, asks of what the card writes (unordered views, a
-/// copy's destination), asks spanning a whole copy, and asks of more than
-/// [`reads::WIDEST`] bytes (a view of a pool, a frame heap or the heap
-/// itself that its stage reads a part of by an index: most of it is other
-/// lists' memory, some still being written), each counted. A range asked
-/// for twice in a list is its first asker's.
-#[cfg(feature = "diagnostics")]
+/// The page the check holds its expectation and reads title memory by.
+const PAGE: usize = 4096;
+
+/// The bytes the feed queued, as the check's expectation: the heap's bytes
+/// as they went up, from the heap's start, and the pages of them whose
+/// bytes could not be read.
+///
+/// A page whose bytes could not be read is never an expectation. `take`
+/// fills zeros for a read that failed, and a faulted page is zeros in the
+/// model as it is zeros in the upload buffer, so holding title memory
+/// against it would report "0 bytes differ" while the card holds zeros (the
+/// fault surviving only as a bare count). Such a page is marked here, and an
+/// ask that touches it is counted unchecked instead: a run's `0 differing`
+/// then means every checked byte was readable and the same.
+struct Model {
+    /// The heap's bytes as they went up, from its start.
+    bytes: Vec<u8>,
+    /// Bit `p` (page `p` of [`PAGE`] bytes from the heap's start): its bytes
+    /// came from a read that failed and a later read has not replaced them.
+    unread: Vec<u64>,
+}
+
+/// Marks the pages of `unread` that `[at, at + len)` touches, from `at`'s
+/// page to the one `at + len` reaches: `read` false marks them, true clears
+/// them.
+fn mark(unread: &mut [u64], at: usize, len: usize, read: bool) {
+    if len == 0 {
+        return;
+    }
+    for page in at / PAGE..(at + len).div_ceil(PAGE) {
+        let bit = 1u64 << (page % 64);
+        let word = &mut unread[page / 64];
+        if read {
+            *word &= !bit;
+        } else {
+            *word |= bit;
+        }
+    }
+}
+
+impl Model {
+    fn new(len: usize) -> Model {
+        Model { bytes: vec![0; len], unread: vec![0; len.div_ceil(PAGE).div_ceil(64)] }
+    }
+
+    /// What went up over `[at, at + len)`: `None` when no copy of it was
+    /// queued, or when any page of it holds bytes from a read that failed.
+    fn expect(&self, at: usize, len: usize) -> Option<&[u8]> {
+        if len == 0 || at + len > self.bytes.len() {
+            return None;
+        }
+        if (at / PAGE..(at + len).div_ceil(PAGE)).any(|page| unread_page(&self.unread, page)) {
+            return None;
+        }
+        Some(&self.bytes[at..at + len])
+    }
+}
+
+/// Whether page `page` of the model's [`Model::unread`] was filled by a read
+/// that failed.
+fn unread_page(unread: &[u64], page: usize) -> bool {
+    unread[page / 64] & (1u64 << (page % 64)) != 0
+}
+
+/// The bytes of `[at, at + len)` that lie in pages `unread` holds unread, and
+/// how many of those pages: the model has no expectation there, so they are
+/// counted unread and never as a difference (a take that failed leaves zeros
+/// in the model, and title memory zeros there would otherwise read as "the
+/// same"). `at` is an offset from the heap's start, the mask's own index.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn unread_cover(unread: &[u64], at: usize, len: usize) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut pages = 0u64;
+    for page in at / PAGE..(at + len).div_ceil(PAGE) {
+        if unread_page(unread, page) {
+            bytes += (((page + 1) * PAGE).min(at + len) - (page * PAGE).max(at)) as u64;
+            pages += 1;
+        }
+    }
+    (bytes, pages)
+}
+
+/// The model's unread pages over one flip's scan, counted once each: the scan
+/// walks the heap in ascending chunks (and ranges the card's own memory cuts
+/// apart), so only the page a chunk or a range ends in can be asked about
+/// twice. Counting it twice would make `unread_pages` larger than the pages
+/// the mask holds.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Default)]
+struct UnreadPages {
+    /// The last page a chunk touched: the scan asks in ascending order.
+    last: Option<usize>,
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+impl UnreadPages {
+    /// The bytes of `[at, at + len)` in unread pages, and the unread pages
+    /// among them not counted before. `at` is an offset from the heap's
+    /// start, the mask's own index.
+    fn cover(&mut self, unread: &[u64], at: usize, len: usize) -> (u64, u64) {
+        if len == 0 {
+            return (0, 0);
+        }
+        let (bytes, pages) = unread_cover(unread, at, len);
+        let first = at / PAGE;
+        // The page `at` falls in was counted by the chunk before when that
+        // chunk ended in it and it holds unread (the mask does not move
+        // during a scan).
+        let again = u64::from(pages > 0 && self.last == Some(first) && unread_page(unread, first));
+        self.last = Some((at + len - 1) / PAGE);
+        (bytes, pages - again)
+    }
+}
+
+/// The places of `now` (title memory at `at`, title addresses) that differ
+/// from `was` (what went up), leaving out the bytes of pages `unread` holds
+/// unread: there the model has no expectation, and a difference is nothing
+/// to count. The mask is indexed from the heap's `start`, so `at - start` is
+/// the base it is asked at, never `at`: an absolute address indexes the
+/// mask's pages past its end (`heap.start` is 0x6a950000 in a recorded run,
+/// and the mask holds 696 words for 44,544 pages).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn differing_places<'a>(
+    now: &'a [u8],
+    was: &'a [u8],
+    at: usize,
+    start: usize,
+    unread: &'a [u64],
+) -> impl Iterator<Item = usize> + 'a {
+    let from = at - start;
+    now.iter()
+        .zip(was)
+        .enumerate()
+        .filter(move |(i, (x, y))| x != y && !unread_page(unread, (from + i) / PAGE))
+        .map(|(i, _)| i)
+}
+
+/// The runs of differing bytes between `now` (title memory) and `went`
+/// (what went up): bytes less than [`RUN_GAP`] apart are one run, the first
+/// [`RUNS`] runs are kept as offsets from the start of the range, and the
+/// others are counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Diff {
+    /// Bytes that differ.
+    differing: u64,
+    /// The first [`RUNS`] runs, `[from, to)` offsets from the range's start.
+    runs: Vec<(usize, usize)>,
+    /// Runs beyond those.
+    more: u32,
+}
+
+impl Diff {
+    /// Whether anything differs.
+    fn differs(&self) -> bool {
+        self.differing != 0
+    }
+
+    /// Where the first run begins.
+    fn first(&self) -> usize {
+        self.runs.first().map_or(0, |run| run.0)
+    }
+}
+
+/// The runs of differing bytes (see [`Diff`]).
+fn differing(now: &[u8], went: &[u8]) -> Diff {
+    let mut diff = Diff::default();
+    let mut end: Option<usize> = None;
+    let mut kept = false;
+    for (i, _) in now.iter().zip(went).enumerate().filter(|(_, (x, y))| x != y) {
+        diff.differing += 1;
+        if end.is_some_and(|e| i < e + RUN_GAP) {
+            if kept && let Some(run) = diff.runs.last_mut() {
+                run.1 = i + 1;
+            }
+        } else {
+            kept = diff.runs.len() < RUNS;
+            if kept {
+                diff.runs.push((i, i + 1));
+            } else {
+                diff.more += 1;
+            }
+        }
+        end = Some(i + 1);
+    }
+    diff
+}
+
+/// Whether ask `i` of a list's asks (0-based) is the check's this `turn`, at
+/// `n` asks: one in `n`, rotating with the submission's number, so each
+/// place in a list's asks is checked once in every `n` submissions.
+fn sampled(i: usize, n: u32, turn: u64) -> bool {
+    n <= 1 || i as u64 % u64::from(n) == turn % u64::from(n)
+}
+
+/// The bytes of one ask's `[a, b)` the check reads: the sampled check reads
+/// its first [`PAGE`] bytes, an exhaustive one all of them.
+fn checked_span(a: usize, b: usize, sampled: bool) -> (usize, usize) {
+    (a, if sampled { b.min(a + PAGE) } else { b })
+}
+
+/// The check's tally since the last line: the spans it saw, each counted once
+/// as checked, unchecked (no expectation to hold its bytes against, by
+/// reason) or not checked (the sample's turn, or the budget); the differing
+/// ranges among those checked; the announcements the control dropped; and the
+/// model pages a failed take filled. A sampled check makes one decision an
+/// ask — its first page — so its spans are asks; an exhaustive check counts
+/// every piece of an ask the card's own ranges cut (`walk_spans`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tally {
+    seen: u64,
+    checked: u64,
+    checked_bytes: u64,
+    differ: u64,
+    differ_bytes: u64,
+    differ_transient: u64,
+    /// Asks with a range of the card's own memory inside them.
+    own: u64,
+    /// Asks wholly inside the card's own memory.
+    own_all: u64,
+    no_size: u64,
+    kind: u64,
+    wide: u64,
+    outside: u64,
+    no_expectation: u64,
+    unread: u64,
+    /// Pages of the model a take that could not read title memory filled
+    /// since the last line: the model holds no expectation there, and a
+    /// release run has no `FAULTED` line to say so.
+    model_unread: u64,
+    not_checked: u64,
+    by_turn: u64,
+    by_cap: u64,
+    /// Announcements whose bytes the control did not record (`LARP_FEED_DROP`).
+    control: u64,
+}
+
+impl Tally {
+    const EMPTY: Tally = Tally {
+        seen: 0,
+        checked: 0,
+        checked_bytes: 0,
+        differ: 0,
+        differ_bytes: 0,
+        differ_transient: 0,
+        own: 0,
+        own_all: 0,
+        no_size: 0,
+        kind: 0,
+        wide: 0,
+        outside: 0,
+        no_expectation: 0,
+        unread: 0,
+        model_unread: 0,
+        not_checked: 0,
+        by_turn: 0,
+        by_cap: 0,
+        control: 0,
+    };
+
+    /// The asks it could not check for want of an expectation.
+    fn unchecked(&self) -> u64 {
+        self.own_all + self.no_size + self.kind + self.wide + self.outside + self.no_expectation + self.unread
+    }
+
+    /// The spans the sample would have read had its turn and the budget
+    /// allowed: what the delivered rate is measured against (asks left out
+    /// for their kind, width or place are not the sample's to read).
+    fn sampled(&self) -> u64 {
+        self.checked + self.by_turn + self.by_cap
+    }
+
+    /// The rate the sample actually delivered, as `1 in n`: the spans its
+    /// turn would have read (`sampled`) against the `checked` ones, so a
+    /// budget that binds reads as the larger number it is rather than the one
+    /// asked for. Both are counted in asks (`walk_spans`), so the figure is
+    /// the interval an ask is checked at, not the mean pieces a skipped ask
+    /// has. `None` when nothing was sampled.
+    fn delivered(&self) -> Option<f64> {
+        (self.checked > 0 && self.sampled() > 0).then(|| self.sampled() as f64 / self.checked as f64)
+    }
+
+    /// The identity the counters must keep, on every path: every span the
+    /// check saw is checked, or unchecked for a reason, or not checked for
+    /// the budget — exactly one of the three.
+    fn reconciles(&self) -> bool {
+        self.seen == self.checked + self.unchecked() + self.not_checked && self.not_checked == self.by_turn + self.by_cap
+    }
+}
+
+/// The sampled check's budget for one *list flush*: asks and bytes, so the
+/// oracle cannot become the stutter it measures. A list spends it, every list
+/// of the same submission shares it, and the next submission starts with it
+/// whole ([`budget_for`]). The key is the submission number taken at each
+/// list's flush, so two lists flushed in one frame each get a whole budget —
+/// the cap bounds a list, not a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Budget {
+    ranges: u32,
+    bytes: u64,
+}
+
+/// The asks and the bytes one submission's sampled check may spend: at the
+/// documented workload (3,000 asks in a list, one in 32 sampled) a
+/// submission spends 94 reads and 376 KiB, well inside it, so the cap does
+/// not bind and every submission of a report spans the same sample. It
+/// bounds the work one submission can make the oracle do — a list of 8,192
+/// asks or more at 1 in 32, or a small `1:<n>` — so the oracle cannot
+/// become the stutter it measures. The budget is per submission and not per
+/// report on purpose: spent by the first submissions of a report, a report's
+/// budget would sample the rest of its window not at all, and the cap would
+/// cancel the rotation instead of bounding one submission's cost.
+const CAP_RANGES: u32 = 256;
+const CAP_BYTES: u64 = 1 << 20;
+
+impl Budget {
+    /// Nothing spent: a submission's whole budget.
+    const FULL: Budget = Budget { ranges: CAP_RANGES, bytes: CAP_BYTES };
+    /// An exhaustive check reads every byte asked for: no budget.
+    const UNLIMITED: Budget = Budget { ranges: u32::MAX, bytes: u64::MAX };
+
+    /// Whether the budget has `bytes` for another ask: spends them if it has.
+    fn spend(&mut self, bytes: u64) -> bool {
+        if self.ranges == 0 || self.bytes < bytes {
+            return false;
+        }
+        self.ranges -= 1;
+        self.bytes -= bytes;
+        true
+    }
+}
+
+/// Sets `budget` for the submission `sent`: whole for a submission it was not
+/// last set for (every list of one submission shares it), nothing spent for
+/// an exhaustive check, which reads every byte asked for. `last` is the
+/// submission `budget` was last set for. An exhaustive check is unlimited
+/// from the first submission, so its first window is not capped either.
+fn budget_for(budget: &mut Budget, last: &mut u64, sent: u64, exhaustive: bool) {
+    if exhaustive {
+        *budget = Budget::UNLIMITED;
+    } else if *last != sent {
+        *budget = Budget::FULL;
+    }
+    *last = sent;
+}
+
+/// Why the check does not hold an ask's bytes against the model, decided
+/// where the ask is noted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    /// It does: the ask is checked at the list's submission.
+    Check,
+    /// Its kind reads what the card writes (an unordered view, a copy's
+    /// destination, the views of the view heap picked by index): title memory
+    /// is not the truth of those bytes.
+    Kind,
+    /// The title's call declares no size for it.
+    NoSize,
+    /// Wider than [`reads::WIDEST`]: a view of a pool, a frame heap or the
+    /// heap itself, most of it other lists' memory, some still being written.
+    Wide,
+    /// Nothing of it lies in the heap.
+    Outside,
+    /// All of it lies in the card's own memory.
+    Own,
+}
+
+/// What the check made of one ask whose bytes it read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged<'a> {
+    /// The same bytes went up.
+    Same,
+    /// They differ.
+    Differs(&'a Diff),
+    /// No expectation: no copy of it was queued, or the page went up from a
+    /// read that failed.
+    NoExpectation,
+    /// Title memory there could not be read now.
+    Unread,
+}
+
+/// Whether the check reads and judges span `i` of a list's asks this `turn`,
+/// counted in `tally` either way: `true` when the bytes are to be read,
+/// `false` when the span is left out for its kind, width, place in the heap or
+/// the card's own memory, or is not this turn's (the rotation) or the
+/// budget's. Called once per ask, or once per span of an ask the card's own
+/// ranges cut.
+fn checks(tally: &mut Tally, budget: &mut Budget, leave: Leave, i: usize, n: u32, turn: u64, bytes: u64) -> bool {
+    tally.seen += 1;
+    match leave {
+        Leave::Kind => tally.kind += 1,
+        Leave::NoSize => tally.no_size += 1,
+        Leave::Wide => tally.wide += 1,
+        Leave::Outside => tally.outside += 1,
+        Leave::Own => tally.own_all += 1,
+        Leave::Check if !sampled(i, n, turn) => {
+            tally.by_turn += 1;
+            tally.not_checked += 1;
+        }
+        Leave::Check if !budget.spend(bytes) => {
+            tally.by_cap += 1;
+            tally.not_checked += 1;
+        }
+        Leave::Check => return true,
+    }
+    false
+}
+
+/// The check's decision over the bytes it read for one ask, counted in
+/// `tally`: `expect` what went up over them, `now` what title memory holds
+/// there (`None`: it could not be read). `diff` is the caller's, reused.
+fn judged<'a>(tally: &mut Tally, expect: Option<&[u8]>, now: Option<&[u8]>, diff: &'a mut Diff) -> Judged<'a> {
+    let (Some(expect), Some(now)) = (expect, now) else {
+        if expect.is_none() {
+            tally.no_expectation += 1;
+            return Judged::NoExpectation;
+        }
+        tally.unread += 1;
+        return Judged::Unread;
+    };
+    *diff = differing(now, expect);
+    tally.checked += 1;
+    tally.checked_bytes += now.len() as u64;
+    if diff.differs() {
+        tally.differ += 1;
+        tally.differ_bytes += diff.differing;
+        Judged::Differs(diff)
+    } else {
+        Judged::Same
+    }
+}
+
+/// An ask of the fed heap a list's binds made: the title address, the bytes,
+/// who asked, and why the check leaves it out if it does.
+struct Read {
+    address: u64,
+    len: u64,
+    asker: Asker,
+    leave: Leave,
+}
+
+/// With the check: the ranges of the fed heap a list's binds read (each ask
+/// of the fed heap's copy, `Shadow::refresh`), each once, judged against the
+/// model at the list's submission ([`Reads::check`]): one ask in
+/// [`rate`]'s, one [`PAGE`] of it, or every byte of every ask in exhaustive
+/// mode. Asks left out (by kind, for no size, for their width, for lying
+/// outside the heap or wholly in the card's own memory) are noted with their
+/// reason and counted at the submission, so every ask is counted once there
+/// ([`Tally::reconciles`]). A range asked for twice in a list keeps its first
+/// asker's.
 #[derive(Default)]
 pub(crate) struct Reads {
-    /// The first address, the bytes, and who asked.
-    ranges: Vec<(u64, u64, Asker)>,
+    ranges: Vec<Read>,
     seen: std::collections::HashSet<(u64, u64)>,
     /// [`FLIPS`] when the first range was noted: the frame the list's
     /// binds were recorded in.
     recorded: u64,
 }
 
-/// The reads' counts since the last report: ranges compared and their
-/// bytes; ranges that differed, their differing bytes, and of the ranges
-/// those in the transient pool; asks left out for no size, for their kind;
-/// ranges cut for the card's own memory; ranges that could not be read;
-/// asks left out for their width.
-#[cfg(feature = "diagnostics")]
-static READS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-#[cfg(feature = "diagnostics")]
+/// The check's odds and ends: the widest ask it judges, the differing ranges
+/// it says in full, and the readers its line names.
 mod reads {
-    pub(super) const RANGES: usize = 0;
-    pub(super) const BYTES: usize = 1;
-    pub(super) const DIFFER: usize = 2;
-    pub(super) const DIFFER_BYTES: usize = 3;
-    pub(super) const DIFFER_TRANSIENT: usize = 4;
-    pub(super) const NO_SIZE: usize = 5;
-    pub(super) const KIND: usize = 6;
-    pub(super) const OWN: usize = 7;
-    pub(super) const UNREAD: usize = 8;
-    pub(super) const WIDE: usize = 9;
-    /// The bytes of the widest ask compared.
+    /// The bytes of the widest ask judged.
     pub(super) const WIDEST: u64 = 1 << 20;
     /// The differing ranges said in full between two reports, at most:
     /// this many for each part of the heap, none of them said before (the
@@ -1027,7 +1685,7 @@ mod reads {
     /// And in a whole run, at most: each differing range is looked for
     /// among those said.
     pub(super) const SAID_IN_ALL: usize = 1024;
-    /// The readers the report names, the most differing ranges first.
+    /// The readers the line names, the most differing ranges first.
     pub(super) const READERS_SAID: usize = 16;
 }
 
@@ -1035,7 +1693,6 @@ mod reads {
 /// queue (`usize::MAX`: not known), whether it is a part a queue held and
 /// released, its submission's number (`crate::host::started`), and
 /// [`FLIPS`] when its binds were recorded.
-#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
 struct Sent {
     queue: usize,
@@ -1047,25 +1704,20 @@ struct Sent {
 /// A reader of a differing range in the tally: who asked, the heap's part,
 /// the host queue, whether the list was a released part, and whether it was
 /// submitted after a flip that followed the recording of its binds.
-#[cfg(feature = "diagnostics")]
 type ReaderKey = (Asker, &'static str, usize, bool, bool);
 
-/// The differing ranges and their differing bytes since the last report, by
+/// The differing ranges and their differing bytes since the last line, by
 /// reader.
-#[cfg(feature = "diagnostics")]
 static READS_BY: Mutex<Vec<(ReaderKey, (u64, u64))>> = Mutex::new(Vec::new());
 
 /// The differing ranges said in full so far (their first address and
-/// bytes), and how many of each part of the heap since the last report
+/// bytes), and how many of each part of the heap since the last line
 /// ([`reads::SAID_MOST`]).
-#[cfg(feature = "diagnostics")]
 type Said = (Vec<(usize, usize)>, Vec<(&'static str, u32)>);
-#[cfg(feature = "diagnostics")]
 static READS_SAID: Mutex<Said> = Mutex::new((Vec::new(), Vec::new()));
 
 /// Whether the differing range `[a, b)` in `part` is to be said in full:
 /// not said before, and its part's count not full.
-#[cfg(feature = "diagnostics")]
 fn say(a: usize, b: usize, part: &'static str) -> bool {
     let mut said = READS_SAID.lock().unwrap_or_else(|e| e.into_inner());
     let (ranges, parts) = &mut *said;
@@ -1087,39 +1739,43 @@ fn say(a: usize, b: usize, part: &'static str) -> bool {
     true
 }
 
-#[cfg(feature = "diagnostics")]
 impl Reads {
     /// A bind asks for `len` bytes at title address `address` of the fed
     /// heap (cut to the heap's end), by `ask`, for the program this thread
-    /// binds ([`Binding`]).
+    /// binds ([`Binding`]). The ask is kept with what the check makes of it
+    /// ([`Leave`]) and counted at the submission.
     pub(crate) fn note(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask) {
         use crate::askwhy::Who;
-        if matches!(ask.who(), Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole) {
-            READS[reads::KIND].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let Some(declared) = ask.declared() else {
-            READS[reads::NO_SIZE].fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let len = len.min(declared);
-        if len > reads::WIDEST {
-            READS[reads::WIDE].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if len != 0 && self.seen.insert((address, len)) {
-            if self.ranges.is_empty() {
-                self.recorded = FLIPS.load(Ordering::Relaxed);
+        let leave = if matches!(ask.who(), Who::RootUav | Who::TableUav | Who::CopyDest | Who::HeapViews | Who::RtWhole) {
+            Leave::Kind
+        } else {
+            match ask.declared() {
+                None => Leave::NoSize,
+                Some(declared) if len.min(declared) > reads::WIDEST => Leave::Wide,
+                Some(declared) => {
+                    return self.keep(address, len.min(declared), ask, Leave::Check);
+                }
             }
-            self.ranges.push((address, len, (ask.who_words(), PROGRAM.get())));
+        };
+        self.keep(address, len, ask, leave);
+    }
+
+    /// Keeps the ask `len` bytes at `address`, once per range in this list.
+    fn keep(&mut self, address: u64, len: u64, ask: crate::askwhy::Ask, leave: Leave) {
+        if !self.seen.insert((address, len)) {
+            return;
         }
+        if self.ranges.is_empty() {
+            self.recorded = FLIPS.load(Ordering::Relaxed);
+        }
+        self.ranges.push(Read { address, len, asker: (ask.who_words(), PROGRAM.get()), leave });
     }
 
     /// At the list's submission, before the copies queued are sent: each
     /// range's bytes in title memory against the model, the submission
     /// as this thread prepares it ([`Submitting`], [`Released`]).
     pub(crate) fn check(&mut self) {
-        if !self.ranges.is_empty() {
+        if !self.ranges.is_empty() && check_on() {
             let (queue, held) = SUBMITTING.get();
             compare(&self.ranges, Sent { queue, held, number: crate::host::started(), recorded: self.recorded });
         }
@@ -1136,10 +1792,9 @@ impl Reads {
 }
 
 /// Differing bytes less than this far apart are one run.
-#[cfg(feature = "diagnostics")]
 const RUN_GAP: usize = 16;
-/// The runs of a differing range said and followed, at most: its first.
-#[cfg(feature = "diagnostics")]
+/// The runs of a differing range kept (and followed, in exhaustive mode), at
+/// most: its first.
 const RUNS: usize = 8;
 /// The bytes of title memory kept from a run's start at the submission,
 /// against which an announcement's are held ([`Stated::same`]).
@@ -1413,147 +2068,205 @@ impl Follow {
     }
 }
 
-/// The ranges a list being submitted reads in the fed heap (the first
-/// address, the bytes, who asked), outside the card's own: title memory now
-/// against the model, under the feed's lock (every announcement so far is
-/// in the model, and its copy goes ahead of the submission). A range that
-/// differs is counted by its reader ([`ReaderKey`]), followed ([`Follow`]),
-/// and the first [`reads::SAID_MOST`] apart ones of each part since the
-/// last report are said with
-/// the list's submission, the runs of differing bytes, and sixteen bytes of
-/// both from the first that differs.
-#[cfg(feature = "diagnostics")]
-fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
-    let add = |at: usize, n: u64| {
-        READS[at].fetch_add(n, Ordering::Relaxed);
-    };
+/// Walks one ask's spans for the check, calling `keep` with each span whose
+/// bytes it is to read: a sampled check (`one_page`) makes one decision an
+/// ask — its first piece's first page — and never looks at the ask's other
+/// pieces, so a skipped ask is one span, not one for each of its pieces. That
+/// is what `Tally::by_turn`, `Tally::by_cap` and `Tally::delivered` measure in
+/// (asks); counting a skipped ask's pieces would inflate the delivered rate by
+/// the mean pieces an ask has. An exhaustive check reads every piece.
+fn walk_spans(
+    tally: &mut Tally,
+    budget: &mut Budget,
+    pieces: &OutsidePieces,
+    one_page: bool,
+    i: usize,
+    n: u32,
+    turn: u64,
+    mut keep: impl FnMut(&mut Tally, usize, usize),
+) {
+    for (a, b) in pieces.iter().copied() {
+        let (a, b) = checked_span(a, b, one_page);
+        if !checks(tally, budget, Leave::Check, i, n, turn, (b - a) as u64) {
+            if one_page {
+                break;
+            }
+            continue;
+        }
+        keep(tally, a, b);
+        if one_page {
+            break;
+        }
+    }
+}
+
+/// The ranges a list being submitted reads in the fed heap (the address, the
+/// bytes, who asked, and what the check makes of them), outside the card's
+/// own: title memory now against the model, under the feed's lock (every
+/// announcement so far is in the model, and its copy goes ahead of the
+/// submission). The sampled check reads one ask in [`rate`]'s, one [`PAGE`] of
+/// it, within its budget ([`Budget`]); the exhaustive one every byte of every
+/// ask. Every read it takes is counted once ([`Tally::reconciles`]). A range
+/// that differs is counted by its reader ([`ReaderKey`]), followed
+/// ([`Follow`], exhaustive mode), and the first [`reads::SAID_MOST`] apart
+/// ones of each part since the last line are said with the list's submission,
+/// the runs of differing bytes, and sixteen bytes of both from the first that
+/// differs.
+fn compare(ranges: &[Read], sent: Sent) {
     let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
+    #[cfg(feature = "diagnostics")]
+    let Feed { heap, model, follow, cards_own, regions, tally, budget, budget_for: budget_submission, .. } = &mut *feed;
+    #[cfg(not(feature = "diagnostics"))]
+    let Feed { heap, model, cards_own, regions, tally, budget, budget_for: budget_submission, .. } = &mut *feed;
     let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
+    // The submission's number, used for the rotation and for the lines: one
+    // value, so the WARN says the submission whose turn chose these asks.
+    let turn = sent.number;
+    budget_for(budget, budget_submission, turn, exhaustive());
+    let one_page = !exhaustive();
+    let n = rate();
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
     let mut now: Vec<u8> = Vec::new();
-    for &(address, len, asker) in ranges {
-        let (from, to) = ((address as usize).max(heap.start), (address.saturating_add(len) as usize).min(heap.end));
-        if from >= to {
+    let mut diff = Diff::default();
+    for (i, ask) in ranges.iter().enumerate() {
+        let (from, to) = (
+            (ask.address as usize).max(heap.start),
+            (ask.address.saturating_add(ask.len) as usize).min(heap.end),
+        );
+        // The ask's spans in the heap outside the card's own ranges: the
+        // first piece's first page is what a sampled check reads (one
+        // decision an ask), every byte of all of them what an exhaustive one
+        // reads ([`walk_spans`]).
+        let pieces = outside(from, to, cards_own.as_slice());
+        let (mut spans, mut covered) = (0usize, 0usize);
+        for (a, b) in pieces.iter().copied() {
+            spans += 1;
+            covered += b - a;
+        }
+        // As before: only an ask the check would read is counted as cut for
+        // the card's own memory.
+        if ask.leave == Leave::Check && covered < to.saturating_sub(from) {
+            tally.own += 1;
+        }
+        let leave = match (ask.leave, from < to, spans) {
+            (Leave::Check, false, _) => Leave::Outside,
+            (Leave::Check, true, 0) => Leave::Own,
+            (leave, ..) => leave,
+        };
+        if leave != Leave::Check {
+            checks(tally, budget, leave, i, n, turn, 0);
             continue;
         }
-        let pieces = outside(from, to, cards_own.as_slice());
-        if pieces.iter().map(|&(a, b)| b - a).sum::<usize>() < to - from {
-            add(reads::OWN, 1);
-        }
-        for (a, b) in pieces {
+        walk_spans(tally, budget, &pieces, one_page, i, n, turn, |tally, a, b| {
             now.resize(b - a, 0);
-            if !crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a) && !crate::host::read_title(a as *const u8, &mut now) {
-                add(reads::UNREAD, 1);
-                continue;
-            }
-            add(reads::RANGES, 1);
-            add(reads::BYTES, (b - a) as u64);
-            let went = &model[a - heap.start..b - heap.start];
-            if now.as_slice() == went {
-                continue;
-            }
-            // The differing bytes, and their runs (offsets from `a`): the
-            // first [`RUNS`] kept, the others counted.
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            let (mut differing, mut more, mut end, mut kept) = (0u64, 0u32, None::<usize>, false);
-            for (i, _) in now.iter().zip(went).enumerate().filter(|(_, (x, y))| x != y) {
-                differing += 1;
-                if end.is_some_and(|e| i < e + RUN_GAP) {
-                    if kept && let Some(run) = runs.last_mut() {
-                        run.1 = i + 1;
-                    }
+            let read = crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a)
+                || crate::host::read_title(a as *const u8, &mut now);
+            let expect = model.expect(a - heap.start, b - a);
+            let verdict = judged(tally, expect, read.then_some(&now[..]), &mut diff);
+            if let Judged::Differs(d) = verdict {
+                let first = d.first();
+                let in_transient = (transient.0..transient.1).contains(&a);
+                let part = if in_transient {
+                    "the transient pool"
                 } else {
-                    kept = runs.len() < RUNS;
-                    if kept {
-                        runs.push((i, i + 1));
-                    } else {
-                        more += 1;
+                    regions.iter().find(|r| (r.from..r.to).contains(&a)).map_or("elsewhere in the heap", |r| r.name)
+                };
+                tally.differ_transient += u64::from(in_transient);
+                {
+                    let key = (ask.asker, part, sent.queue, sent.held, late > 0);
+                    let mut by = READS_BY.lock().unwrap_or_else(|e| e.into_inner());
+                    match by.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, n)) => {
+                            n.0 += 1;
+                            n.1 += d.differing;
+                        }
+                        None => by.push((key, (1, d.differing))),
                     }
                 }
-                end = Some(i + 1);
-            }
-            let first = runs.first().map_or(0, |r| r.0);
-            let in_transient = (transient.0..transient.1).contains(&a);
-            let part = if in_transient {
-                "the transient pool"
-            } else {
-                regions.iter().find(|r| (r.from..r.to).contains(&a)).map_or("elsewhere in the heap", |r| r.name)
-            };
-            add(reads::DIFFER, 1);
-            add(reads::DIFFER_BYTES, differing);
-            add(reads::DIFFER_TRANSIENT, u64::from(in_transient));
-            {
-                let key = (asker, part, sent.queue, sent.held, late > 0);
-                let mut by = READS_BY.lock().unwrap_or_else(|e| e.into_inner());
-                match by.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, n)) => {
-                        n.0 += 1;
-                        n.1 += differing;
-                    }
-                    None => by.push((key, (1, differing))),
-                }
-            }
-            let said = say(a, b, part);
-            let id = follow.add(a, &now, part, asker, sent, &runs, more, said);
-            if said {
-                let hex = |bytes: &[u8]| bytes[first..bytes.len().min(first + 16)].iter().map(|b| format!("{b:02x}")).collect::<String>();
-                let places: Vec<String> = runs.iter().map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x)).collect();
-                tracing::warn!(
-                    "the fed graphics heap at a list's submission (frame {}, submission {} to the {} queue{}, {late} flips after \
-                     its binds were recorded): the {:#x} bytes at {a:#x} in {part} that a {} of {} reads differ from what \
-                     went up in {differing} bytes, in {} runs (bytes under {RUN_GAP} apart are one run), the first {}; at \
-                     +{first:#x}: went up {}, there now {}; the ask was {len:#x} bytes at {address:#x}; {}",
-                    crate::frame::current(),
-                    sent.number,
-                    queue_words(sent.queue),
-                    if sent.held { ", a part held behind a wait and released" } else { "" },
-                    b - a,
-                    asker.0,
-                    program_words(asker.1),
-                    runs.len() + more as usize,
-                    places.join(", "),
-                    hex(went),
-                    hex(&now),
-                    match id {
+                let said = say(a, b, part);
+                #[cfg(feature = "diagnostics")]
+                let followed = exhaustive().then(|| follow.add(a, &now, part, ask.asker, sent, &d.runs, d.more, said)).flatten();
+                if said {
+                    let hex = |bytes: &[u8]| {
+                        let from = first.min(bytes.len());
+                        bytes[from..bytes.len().min(from + 16)].iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    };
+                    let places: Vec<String> = d.runs.iter().map(|&(x, y)| format!("+{x:#x} ({} bytes)", y - x)).collect();
+                    #[cfg(feature = "diagnostics")]
+                    let tail = match followed {
                         Some(id) => format!("followed as range {id}"),
-                        None => format!("not followed ({FOLLOW_MOST} are)"),
-                    },
-                );
+                        None if exhaustive() => format!("not followed ({FOLLOW_MOST} are)"),
+                        None => "not followed (the check is sampled)".to_owned(),
+                    };
+                    #[cfg(not(feature = "diagnostics"))]
+                    let tail = "not followed (the check is sampled)".to_owned();
+                    tracing::warn!(
+                        "the fed graphics heap at a list's submission (frame {}, submission {} to the {} queue{}, {late} flips \
+                         after its binds were recorded): the {:#x} bytes at {a:#x} in {part} that {} reads differ from what \
+                         went up in {} bytes, in {} runs (bytes under {RUN_GAP} apart are one run), the first {}; at \
+                         +{first:#x}: went up {}, there now {}; the ask was {:#x} bytes at {:#x}; {tail}",
+                        crate::frame::current(),
+                        turn,
+                        queue_words(sent.queue),
+                        if sent.held { ", a part held behind a wait and released" } else { "" },
+                        b - a,
+                        asker_words(ask.asker),
+                        d.differing,
+                        d.runs.len() + d.more as usize,
+                        places.join(", "),
+                        hex(expect.unwrap_or(&[])),
+                        hex(&now),
+                        ask.len,
+                        ask.address,
+                    );
+                }
             }
-        }
+        });
     }
 }
 
 /// A host queue's name for the check's lines.
-#[cfg(feature = "diagnostics")]
 fn queue_words(queue: usize) -> &'static str {
     if queue == usize::MAX { "unknown" } else { crate::queues::name(queue) }
 }
 
-/// The diagnostics report's lines of the check ([`CHECKED`], [`READS`],
-/// [`SETTLED`]), per frame.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn report(frames: f64) {
-    if !check_on() {
-        return;
+/// Who asked, in words: the bind's kind, and the program whose bind it was
+/// (a diagnostics build names it; a release build does not track programs).
+fn asker_words(asker: Asker) -> String {
+    #[cfg(feature = "diagnostics")]
+    {
+        format!("a {} of {}", asker.0, program_words(asker.1))
     }
-    let [flips, bytes, pages, own] = CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
-    tracing::debug!(
-        "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
-         from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
-    );
-    let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        format!("a {}", asker.0)
+    }
+}
+
+/// The check's figures since the last line, taken under the feed's lock, so
+/// the line's numbers are one instant's, and the identity they print
+/// ([`Tally::reconciles`]) is the tally's own. Nothing else: the budget is a
+/// submission's ([`budget_for`]), so a report neither resets nor spends it —
+/// a report cap here is what once spent the whole window's sample in its
+/// first tenth, and an exhaustive check's first window must not be capped.
+fn figures() -> Tally {
+    std::mem::take(&mut feed().tally)
+}
+
+/// The readers of differing ranges since the last line, the most differing
+/// ranges first: who asked, the heap's part, the queue, and the rest.
+fn readers_line() -> String {
     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
     let (named, rest) = by.split_at(by.len().min(reads::READERS_SAID));
     let mut readers: Vec<String> = named
         .iter()
-        .map(|&(((who, program), part, queue, held, late), (ranges, bytes))| {
+        .map(|&(key, (ranges, bytes))| {
+            let (asker, part, queue, held, late) = key;
             format!(
-                "a {who} of {} in {part}, {} queue{}{}: {ranges} ({bytes} bytes)",
-                program_words(program),
+                "{} in {part}, {} queue{}{}: {ranges} ({bytes} bytes)",
+                asker_words(asker),
                 queue_words(queue),
                 if held { ", released parts" } else { "" },
                 if late { ", submitted after a flip since their recording" } else { "" },
@@ -1568,24 +2281,233 @@ pub(crate) fn report(frames: f64) {
             rest.iter().map(|(_, (_, b))| b).sum::<u64>()
         ));
     }
+    readers.join(", ")
+}
+
+/// Why the asks of a tally were not checked, the non-zero reasons only.
+fn unchecked_words(tally: &Tally) -> String {
+    let reasons = [
+        (tally.no_expectation, "no expectation (never went up, or a page's read failed)"),
+        (tally.unread, "not readable"),
+        (tally.wide, "wider than the check's cap"),
+        (tally.no_size, "with no size declared"),
+        (tally.kind, "of what the card writes"),
+        (tally.own_all, "wholly in the card's own memory"),
+        (tally.outside, "outside the heap"),
+    ];
+    reasons
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, words)| format!("{n} {words}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One sampled report's words: the figures per frame over the frames the
+/// report spans (the line's own count, not a second's), the identity every
+/// span it saw is counted by ([`Tally::reconciles`]), the rate it asked for
+/// beside the one it delivered (a budget that binds must read as the larger
+/// number, never as the one asked for), the control, and the readers of the
+/// differing ones. Pure, so a test can hold the line's arithmetic to the
+/// tally's.
+///
+/// The verdict is a **count**, not a rate: `{differ} differing ({bytes}
+/// bytes)` is the report's own tally, so one differing range prints `1`, not
+/// `0.0` (1/300 frames rounds to zero, and the lane's verdict is the literal
+/// `0 differing (0 bytes)`). No line runs much past 200 columns
+/// (`logging.rs`'s habit): the identity, the control and the readers each
+/// continue on their own two-space-indented line.
+fn line_words(tally: &Tally, frames: f64, n: u32, control: &str, readers: &str) -> String {
+    let per = |v: u64| v as f64 / frames;
+    let delivered = match tally.delivered() {
+        Some(rate) => format!(
+            ", 1 in {rate:.1} delivered ({} of {} binds)",
+            tally.checked,
+            tally.sampled()
+        ),
+        None => String::new(),
+    };
+    let frame = crate::frame::current();
+    let mut words = format!(
+        "fed graphics heap reads checked per frame (frame {frame}, {frames:.0} frames): {:.1} reads ({:.2} MB) of \
+         {:.0} binds, 1 in {n} asked{delivered}; {} differing ({} bytes), expected 0\n  since the last line: seen {} \
+         spans = checked {} + unchecked {} + not checked {} (by the turn {}, by the cap {}); {} asks cut for the \
+         card's own memory; {} model pages unread",
+        per(tally.checked),
+        per(tally.checked_bytes) / 1e6,
+        per(tally.seen),
+        tally.differ,
+        tally.differ_bytes,
+        tally.seen,
+        tally.checked,
+        tally.unchecked(),
+        tally.not_checked,
+        tally.by_turn,
+        tally.by_cap,
+        tally.own,
+        tally.model_unread,
+    );
+    if !control.is_empty() {
+        words.push_str("\n  ");
+        words.push_str(control);
+    }
+    words.push_str("\n  by reader: ");
+    words.push_str(readers);
+    words
+}
+
+/// The lines of a run after which a control that kept nothing is called dead.
+/// Not the first: a class can first fire at 6 s, one report in, and warning at
+/// 5 s would call a working control a broken one (`control_proves_nothing`).
+const CONTROL_LINES: u64 = 3;
+
+/// Whether a run has proved nothing yet: `lines` reports have gone by without
+/// a span. The `seen 0` WARN waits for the same reason the control's does —
+/// a first window can be warm-up.
+fn saw_nothing(lines: u64, spans: u64) -> bool {
+    lines >= CONTROL_LINES && spans == 0
+}
+
+/// Whether a run's control has proved nothing yet: `lines` reports have gone
+/// by with nothing kept. A control that keeps something early never warns; one
+/// that first fires at 6 s does not warn at 5 s.
+fn control_proves_nothing(lines: u64, kept: u64) -> bool {
+    lines >= CONTROL_LINES && kept == 0
+}
+
+/// The sampled check's line: per frame, the reads it checked and the
+/// differing ranges among them, and since the last line the identity every
+/// span it saw is counted by ([`Tally::reconciles`]), then the readers of the
+/// differing ones. The exhaustive check's figures are its report's
+/// (`crate::copystat`'s, at `debug`). `frames` is the report's frame count
+/// (`Host::line_frames`), not the last second's: the counts are the report's.
+pub(crate) fn feed_line(frames: f64) {
+    if !check_on() || exhaustive() {
+        return;
+    }
+    let tally = figures();
+    let n = rate();
+    // The run's own count of reports and spans: a line with nothing checked
+    // is the instrument not running, and it says so only once a few lines
+    // have gone by (a first window can be warm-up, as for the control).
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static SPANS: AtomicU64 = AtomicU64::new(0);
+    let lines = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+    let spans = SPANS.fetch_add(tally.seen, Ordering::Relaxed) + tally.seen;
+    let readers = readers_line();
+    let readers = if readers.is_empty() { "none".to_owned() } else { readers };
+    // The control as the run asked for it, and what came of the ask: an
+    // unknown class is not the same absence as no control at all, so the
+    // line says which one it is.
+    let control = match (drop_asked(), drop_event()) {
+        (Some(word), Some(event)) => format!(
+            "the control (LARP_FEED_DROP={word}={}) kept {} announcements out of the expectation, expected more than 0",
+            event.name(),
+            tally.control
+        ),
+        (Some(word), None) => format!("the control (LARP_FEED_DROP={word}) is not armed: no such announcement class"),
+        (None, _) => String::new(),
+    };
+    tracing::info!("{}", line_words(&tally, frames, n, &control, &readers));
+    // A failed control must not read as a footnote, and must not be called
+    // dead by its first report: a class can first fire at 6 s, one line in.
+    // Only after [`CONTROL_LINES`] lines of the run with nothing kept does
+    // it say so, once.
+    if let Some(event) = drop_event() {
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        static KEPT: AtomicU64 = AtomicU64::new(0);
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        let lines = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+        let kept = KEPT.fetch_add(tally.control, Ordering::Relaxed) + tally.control;
+        if control_proves_nothing(lines, kept) && !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the fed graphics heap's check: the control (LARP_FEED_DROP={}) kept no announcement out of the \
+                 expectation in {lines} lines: a class whose ranges no list reads leaves a 0 that proves nothing \
+                 (said once this run)",
+                event.name()
+            );
+        }
+    }
+    // A run with no spans at all is the instrument not running (no fed bind
+    // reached a list's submission, or the heap was not fed): an ordinary line
+    // would read as a clean one, so it says so, once — and not on its first,
+    // for the reason [`CONTROL_LINES`] gives.
+    if saw_nothing(lines, spans) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the fed graphics heap's check: {lines} lines saw no spans, so nothing was checked (no fed bind \
+                 reached a list's submission, or the heap was not fed): a `0 differing` line here proves nothing \
+                 (said once this run)"
+            );
+        }
+    }
+    if tally.unchecked() > 0 {
+        tracing::info!("  unchecked: {}", unchecked_words(&tally));
+    }
+    // The identity is a debug_assert in a diagnostics test build; in a
+    // release run, where it is compiled out, the line itself must say that
+    // its counts do not reconcile.
+    if !tally.reconciles() {
+        tracing::warn!(
+            "the fed graphics heap's check: this line does not reconcile: seen {} spans against checked {} + unchecked \
+             {} + not checked {} (by the turn {}, by the cap {})",
+            tally.seen,
+            tally.checked,
+            tally.unchecked(),
+            tally.not_checked,
+            tally.by_turn,
+            tally.by_cap
+        );
+    }
+    debug_assert!(tally.reconciles(), "every span the check saw is counted once");
+}
+
+/// The diagnostics report's lines of the check ([`CHECKED`], the reads'
+/// tally, [`SETTLED`]), per frame. An exhaustive check's alone: a sampled
+/// one's line is [`feed_line`], at INFO.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report(frames: f64) {
+    if !exhaustive() {
+        return;
+    }
+    let [flips, bytes, pages, own, unread_pages] =
+        CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::debug!(
-        "the fed graphics heap's reads at lists' submissions per frame: {:.1} ranges ({:.2} MB) of binds compared with \
-         what went up, {:.2} differing ({:.1} bytes), {:.2} of them in the transient pool; not compared: {:.1} asks with \
-         no size, {:.1} of what the card writes or of a whole copy, {:.1} wider than {} bytes, {:.2} ranges cut for the \
-         card's own memory, {:.2} not readable; differing since the last line, by reader (ranges, not per frame): [{}]; \
-         said in full since the start {} (at most {} apart ones of each part between two lines)",
-        r[reads::RANGES],
-        r[reads::BYTES] / 1e6,
-        r[reads::DIFFER],
-        r[reads::DIFFER_BYTES],
-        r[reads::DIFFER_TRANSIENT],
-        r[reads::NO_SIZE],
-        r[reads::KIND],
-        r[reads::WIDE],
+        "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
+         from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges, {unread_pages:.0} \
+         bytes in pages the model holds unread (a failed take, no expectation and not compared)"
+    );
+    let t = figures();
+    let r = |v: u64| v as f64 / frames;
+    let readers = readers_line();
+    // Every span the check saw, by what it made of it: the buckets the line
+    // prints are all of them, so their sum is `seen` again (the identity
+    // [`Tally::reconciles`] keeps, said where an exhaustive run reads it).
+    tracing::debug!(
+        "the fed graphics heap's reads at lists' submissions per frame: {:.1} spanning reads ({:.2} MB) of binds checked \
+         against what went up, {:.2} differing ({:.1} bytes), {:.2} of them in the transient pool; seen {:.1} spans = \
+         checked {:.1} + not compared: {:.1} with no expectation, {:.1} not readable, {:.1} wider than {} bytes, {:.1} \
+         with no size, {:.1} of what the card writes, {:.1} wholly in the card's own memory, {:.1} outside the heap; and \
+         {:.1} checked asks cut for the card's own memory; differing since the last line, by reader (ranges, not per \
+         frame): [{}]; said in full since the start {} (at most {} apart ones of each part between two lines)",
+        r(t.checked),
+        r(t.checked_bytes) / 1e6,
+        r(t.differ),
+        r(t.differ_bytes),
+        r(t.differ_transient),
+        r(t.seen),
+        r(t.checked),
+        r(t.no_expectation),
+        r(t.unread),
+        r(t.wide),
         reads::WIDEST,
-        r[reads::OWN],
-        r[reads::UNREAD],
-        readers.join(", "),
+        r(t.no_size),
+        r(t.kind),
+        r(t.own_all),
+        r(t.outside),
+        r(t.own),
+        readers,
         READS_SAID.lock().unwrap_or_else(|e| e.into_inner()).0.len(),
         reads::SAID_MOST,
     );
@@ -1622,7 +2544,8 @@ pub(crate) fn report(frames: f64) {
 /// and their megabytes by [`Event`], the ranges refused and dropped, and
 /// the microseconds announcements held the feed's lock. (What the copy
 /// queue was sent, and the submissions put behind it: `crate::host`
-/// `copy_line`.)
+/// `copy_line`.) Its counts are the second's; the sampled check's line is
+/// [`feed_line`]'s, at the report's five-second cadence.
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
@@ -2162,5 +3085,591 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    #[test]
+    fn model_records_a_failed_take_as_unread_and_never_as_equal() {
+        let mut model = Model::new(3 * PAGE);
+        let seven = vec![7u8; PAGE];
+        model.bytes[..PAGE].copy_from_slice(&seven);
+        mark(&mut model.unread, 0, PAGE, true);
+        assert_eq!(model.expect(0, PAGE), Some(seven.as_slice()));
+
+        // A read that failed leaves zeros in the model, and title memory holds
+        // zeros there too (the page is not readable): the page must not read
+        // as "the same", or a faulted range would report 0 bytes differing
+        // while the card holds zeros.
+        mark(&mut model.unread, PAGE, PAGE, false);
+        let zeros = vec![0u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        assert_eq!(model.expect(PAGE, PAGE), None);
+        assert_eq!(judged(&mut tally, model.expect(PAGE, PAGE), Some(&zeros), &mut diff), Judged::NoExpectation);
+        assert_eq!((tally.no_expectation, tally.checked, tally.differ), (1, 0, 0));
+
+        // A range that spans the unread page is no expectation either.
+        assert_eq!(model.expect(0, 2 * PAGE), None);
+
+        // A later read that succeeded clears the page.
+        mark(&mut model.unread, PAGE, PAGE, true);
+        assert_eq!(model.expect(PAGE, PAGE), Some(zeros.as_slice()));
+    }
+
+    #[test]
+    fn judged_reports_equal_bytes_as_same_and_a_differing_byte_at_either_end() {
+        let went = [3u8; 64];
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        let mut now = went;
+        assert_eq!(judged(&mut tally, Some(&went), Some(&now), &mut diff), Judged::Same);
+        assert_eq!((tally.checked, tally.checked_bytes, tally.differ), (1, 64, 0));
+        for at in [0, 63] {
+            now = went;
+            now[at] = 9;
+            let verdict = judged(&mut tally, Some(&went), Some(&now), &mut diff);
+            assert!(matches!(verdict, Judged::Differs(_)), "the byte at {at}");
+            assert_eq!((diff.differing, diff.runs.clone()), (1, vec![(at, at + 1)]), "the byte at {at}");
+            assert_eq!(diff.first(), at);
+        }
+        assert_eq!((tally.checked, tally.differ, tally.differ_bytes), (3, 2, 2));
+    }
+
+    #[test]
+    fn judged_counts_a_page_with_no_expectation_as_unchecked_never_as_differing() {
+        let same = [0u8; 32];
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        assert_eq!(judged(&mut tally, None, Some(&same), &mut diff), Judged::NoExpectation);
+        assert_eq!(judged(&mut tally, Some(&same), None, &mut diff), Judged::Unread);
+        assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+        assert_eq!((tally.checked, tally.no_expectation, tally.unread), (1, 1, 1));
+        assert_eq!(tally.differ, 0, "nothing without an expectation is a difference");
+    }
+
+    #[test]
+    fn checks_samples_one_ask_in_n_rotating_so_every_place_is_checked_within_n_submissions() {
+        const N: u32 = 32;
+        const ASKS: usize = 96;
+        let same = [0u8; PAGE];
+        let mut checked = vec![0u32; ASKS];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        let mut last = u64::MAX;
+        let mut diff = Diff::default();
+        for turn in 0..u64::from(N) {
+            // Each submission of the rotation starts with its whole budget.
+            budget_for(&mut budget, &mut last, turn, false);
+            let mut this_turn = 0;
+            for i in 0..ASKS {
+                if checks(&mut tally, &mut budget, Leave::Check, i, N, turn, PAGE as u64) {
+                    checked[i] += 1;
+                    this_turn += 1;
+                    assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+                }
+            }
+            assert_eq!(this_turn, ASKS / N as usize, "turn {turn}");
+        }
+        assert!(checked.iter().all(|&n| n == 1), "every place once: {checked:?}");
+        assert_eq!(
+            (tally.seen, tally.checked, tally.by_turn),
+            (ASKS as u64 * u64::from(N), ASKS as u64, (u64::from(N) - 1) * ASKS as u64)
+        );
+        assert!(tally.reconciles());
+        // `1:<n>` with n = 1 is every ask.
+        let mut one = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        assert!(checks(&mut one, &mut budget, Leave::Check, 7, 1, 11, PAGE as u64));
+        assert!(checks(&mut one, &mut budget, Leave::Check, 8, 1, 11, PAGE as u64));
+    }
+
+    #[test]
+    fn checks_counts_the_budget_and_stops_at_the_cap() {
+        let same = [1u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget { ranges: 2, bytes: 3 * PAGE as u64 };
+        let mut diff = Diff::default();
+        for _ in 0..2 {
+            assert!(checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, PAGE as u64));
+            assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+        }
+        assert!(!checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, PAGE as u64));
+        assert_eq!((tally.checked, tally.not_checked, tally.by_cap, tally.by_turn), (2, 1, 1, 0));
+        assert!(tally.reconciles());
+        // A window the budget has no bytes for is not spent: the check stops
+        // rather than half-reading it.
+        let mut budget = Budget { ranges: 4, bytes: 100 };
+        assert!(!checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, 101));
+        assert_eq!(budget, Budget { ranges: 4, bytes: 100 });
+    }
+
+    #[test]
+    fn the_drop_control_takes_one_named_class_out_of_the_expectation() {
+        // What `Feed::queue` does with the model: the bytes go up either way,
+        // and the model takes them only for a class the control keeps.
+        fn went_up(model: &mut Model, event: Option<Event>, drop: Option<Event>, now: &[u8]) {
+            if event.is_none_or(|event| event.recorded(drop)) {
+                model.bytes[..now.len()].copy_from_slice(now);
+                mark(&mut model.unread, 0, now.len(), true);
+            }
+        }
+
+        let drop = Event::named("material");
+        assert_eq!(drop, Some(Event::Material));
+        assert_eq!(Event::named("Material"), Some(Event::Material));
+        assert_eq!(Event::named("materials"), None);
+        for event in Event::ALL {
+            assert_eq!(event.recorded(drop), event != Event::Material, "{}", event.name());
+        }
+
+        let went = [1u8; PAGE];
+        let now = [2u8; PAGE];
+        // Armed: the material announcement's bytes are not recorded, so the
+        // expectation keeps the fill's and the title's write reads as a
+        // difference — which is the whole point of the control.
+        let mut armed = Model::new(PAGE);
+        armed.bytes[..PAGE].copy_from_slice(&went);
+        went_up(&mut armed, Some(Event::Material), drop, &now);
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        let verdict = judged(&mut tally, armed.expect(0, PAGE), Some(&now), &mut diff);
+        assert!(matches!(verdict, Judged::Differs(_)), "the control must make the line read a difference");
+        assert_eq!((tally.differ, diff.differing), (1, PAGE as u64));
+
+        // Unarmed, the same announcement is recorded and the same read is no
+        // difference: nothing else made it one.
+        let mut unarmed = Model::new(PAGE);
+        unarmed.bytes[..PAGE].copy_from_slice(&went);
+        went_up(&mut unarmed, Some(Event::Material), None, &now);
+        let mut tally = Tally::EMPTY;
+        assert_eq!(judged(&mut tally, unarmed.expect(0, PAGE), Some(&now), &mut Diff::default()), Judged::Same);
+
+        // Another class is not dropped by it.
+        let mut other = Model::new(PAGE);
+        other.bytes[..PAGE].copy_from_slice(&went);
+        went_up(&mut other, Some(Event::Flip), drop, &now);
+        assert_eq!(other.expect(0, PAGE), Some(now.as_slice()));
+    }
+
+    #[test]
+    fn the_counters_reconcile_seen_equals_checked_plus_unchecked_plus_not_checked() {
+        let same = [5u8; 64];
+        let other = [6u8; 64];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget { ranges: 4, bytes: u64::MAX };
+        let mut diff = Diff::default();
+        for (leave, expect, now) in [
+            (Leave::Check, Some(&same[..]), Some(&same[..])),
+            (Leave::Check, Some(&same[..]), Some(&other[..])),
+            (Leave::Check, Some(&same[..]), None),
+            (Leave::Check, None, Some(&same[..])),
+        ] {
+            assert!(checks(&mut tally, &mut budget, leave, 0, 1, 0, 0));
+            judged(&mut tally, expect, now, &mut diff);
+        }
+        for leave in [Leave::Kind, Leave::Wide, Leave::Outside, Leave::Own, Leave::NoSize] {
+            assert!(!checks(&mut tally, &mut budget, leave, 0, 1, 0, 0));
+        }
+        // The budget's four ranges are spent: these two are the cap's.
+        for _ in 0..2 {
+            assert!(!checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, 0));
+        }
+        assert_eq!(
+            (tally.seen, tally.checked, tally.unchecked(), tally.not_checked),
+            (11, 2, 7, 2),
+            "seen = checked + unchecked + not checked, over every path of the decision"
+        );
+        assert!(tally.reconciles());
+        assert!(!Tally { seen: 12, ..tally }.reconciles(), "an ask counted twice would break the identity");
+        assert!(!Tally { checked: 3, ..tally }.reconciles(), "a checked ask and an unchecked one, both");
+    }
+
+    #[test]
+    fn differing_keeps_the_first_runs_and_counts_the_rest() {
+        let went = [0u8; 512];
+        assert!(!differing(&went, &went).differs());
+
+        // Bytes under RUN_GAP apart are one run; RUN_GAP apart, two.
+        let mut now = went;
+        now[10] = 1;
+        now[25] = 1;
+        let d = differing(&now, &went);
+        assert_eq!((d.differing, d.runs.clone()), (2, vec![(10, 26)]));
+        now[26] = 1;
+        assert_eq!(differing(&now, &went).runs, vec![(10, 27)]);
+        // RUN_GAP bytes on from the last differing byte, a run of its own.
+        now[26 + RUN_GAP + 1] = 1;
+        let d = differing(&now, &went);
+        assert_eq!((d.differing, d.runs.clone(), d.more), (4, vec![(10, 27), (43, 44)], 0));
+
+        // More runs than RUNS: the first kept, the others counted.
+        let mut now = went;
+        for k in 0..RUNS + 3 {
+            now[k * 32] = 1;
+        }
+        let d = differing(&now, &went);
+        assert_eq!((d.runs.len(), d.more, d.differing), (RUNS, 3, (RUNS + 3) as u64));
+    }
+
+    #[test]
+    fn a_differing_byte_outside_the_checked_window_is_not_checked() {
+        assert_eq!(checked_span(0x1000, 0x1000 + 2 * PAGE, true), (0x1000, 0x1000 + PAGE));
+        assert_eq!(checked_span(0x1000, 0x1000 + 64, true), (0x1000, 0x1040), "an ask under a page is read whole");
+        assert_eq!(checked_span(0x1000, 0x1000 + 2 * PAGE, false), (0x1000, 0x1000 + 2 * PAGE));
+
+        // The sampled check reads the page at the ask's start: a difference
+        // past it is not this turn's to see, and one inside it is.
+        let went = vec![0u8; 2 * PAGE];
+        let mut now = went.clone();
+        now[PAGE + 4] = 1;
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        assert_eq!(judged(&mut tally, Some(&went[..PAGE]), Some(&now[..PAGE]), &mut diff), Judged::Same);
+        assert_eq!((tally.differ, diff.differing), (0, 0));
+        now[4] = 1;
+        assert!(matches!(judged(&mut tally, Some(&went[..PAGE]), Some(&now[..PAGE]), &mut diff), Judged::Differs(_)));
+    }
+
+    #[test]
+    fn a_report_spans_its_own_frames_not_the_last_second_s() {
+        // A five-second report: 600 submissions of 3,000 asks at 1 in 32 over
+        // 300 frames. The tally spans the report; the divisor must too.
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        let mut last = u64::MAX;
+        let same = [0u8; PAGE];
+        let mut diff = Diff::default();
+        let mut read = 0u64;
+        for submission in 1..=600u64 {
+            budget_for(&mut budget, &mut last, submission, false);
+            for i in 0..3_000usize {
+                if checks(&mut tally, &mut budget, Leave::Check, i, 32, submission, PAGE as u64) {
+                    assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+                    read += 1;
+                }
+            }
+        }
+        // One place in 32 of an ask list of 3,000 is 94 or 93 asks a
+        // submission, by where the rotation's turn falls: 56,255 over 600.
+        let expected: u64 =
+            (1..=600u64).map(|turn| (0..3_000usize).filter(|i| *i as u64 % 32 == turn % 32).count() as u64).sum();
+        assert_eq!(expected, 56_255);
+        assert_eq!(read, expected);
+        let by_turn = 1_800_000 - expected;
+        assert_eq!((tally.seen, tally.not_checked, tally.by_cap), (1_800_000, by_turn, 0));
+        let words = line_words(&tally, 300.0, 32, "", "none");
+        // 56,255 reads over the report's 300 frames, not over a last
+        // second's 60 (which would read 937.6: the 5x the divisor cost).
+        assert!(words.contains("300 frames"), "{words}");
+        assert!(words.contains("187.5 reads (0.77 MB)"), "{words}");
+        assert!(!words.contains("937."), "a five-second tally over a one-second count: {words}");
+        // The identity and the rate it asked for beside the one it delivered.
+        assert!(
+            words.contains(&format!(
+                "seen 1800000 spans = checked {} + unchecked 0 + not checked {by_turn} (by the turn {by_turn}, by \
+                 the cap 0)",
+                expected
+            )),
+            "{words}"
+        );
+        assert!(
+            words.contains(&format!("1 in 32 asked, 1 in 32.0 delivered ({expected} of 1800000 binds)")),
+            "{words}"
+        );
+        // The dig's denominator: the binds the window's lists made, per frame.
+        assert!(words.contains("of 6000 binds"), "{words}");
+        assert!(tally.reconciles());
+    }
+
+    #[test]
+    fn the_budget_is_whole_for_every_submission_of_a_report_window() {
+        // The documented workload, over one report's window: 3,000 asks a
+        // submission at 1 in 32, 600 submissions (5 s at 120 a second). A
+        // report's budget once spent the whole sample in its first tenth;
+        // a submission's does not bind at all, so every submission is
+        // sampled alike and the rate asked for is the rate delivered.
+        const ASKS: usize = 3_000;
+        const SUBMISSIONS: u64 = 600;
+        let same = [0u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget { ranges: 0, bytes: 0 };
+        let mut last = u64::MAX;
+        let mut diff = Diff::default();
+        let mut read = 0u64;
+        for submission in 1..=SUBMISSIONS {
+            budget_for(&mut budget, &mut last, submission, false);
+            assert_eq!(budget, Budget::FULL, "submission {submission} starts whole");
+            for i in 0..ASKS {
+                if checks(&mut tally, &mut budget, Leave::Check, i, 32, submission, PAGE as u64) {
+                    assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+                    read += 1;
+                }
+            }
+            assert_eq!(tally.by_cap, 0, "the cap must not bind at the documented workload");
+        }
+        let expected: u64 = (1..=SUBMISSIONS)
+            .map(|turn| (0..ASKS).filter(|i| *i as u64 % 32 == turn % 32).count() as u64)
+            .sum();
+        assert_eq!(read, expected);
+        let delivered = tally.delivered().expect("something was sampled");
+        assert!((delivered - 32.0).abs() < 0.01, "delivered 1 in {delivered}");
+        assert!(tally.reconciles());
+        // Every list of one submission shares its budget: the second list of
+        // submission 600 does not start afresh.
+        let spent = budget;
+        budget_for(&mut budget, &mut last, SUBMISSIONS, false);
+        assert_eq!(budget, spent);
+    }
+
+    #[test]
+    fn the_printed_figures_obey_the_per_submission_cap() {
+        // One list of 4,096 asks, every ask sampled (`1:1`): the cap, not
+        // the list, decides what is read.
+        const ASKS: usize = 4_096;
+        let same = [0u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        let mut last = u64::MAX;
+        let mut diff = Diff::default();
+        budget_for(&mut budget, &mut last, 7, false);
+        for i in 0..ASKS {
+            if checks(&mut tally, &mut budget, Leave::Check, i, 1, 7, PAGE as u64) {
+                assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+            }
+        }
+        assert_eq!(tally.checked, u64::from(CAP_RANGES));
+        assert_eq!(tally.checked_bytes, CAP_BYTES);
+        assert!(tally.checked <= u64::from(CAP_RANGES), "more reads than the cap");
+        assert!(tally.checked_bytes <= CAP_BYTES, "more bytes than the cap");
+        assert_eq!(tally.by_cap, ASKS as u64 - u64::from(CAP_RANGES));
+        assert!(tally.reconciles());
+        // What the line prints is what the cap allowed: the figures can be
+        // held against the consts above, and the rate it delivered says the
+        // cap bound rather than the rate it asked for.
+        let words = line_words(&tally, 300.0, 1, "", "none");
+        assert!(words.contains("0.9 reads (0.00 MB)"), "{words}");
+        assert!(words.contains("checked 256 "), "{words}");
+        assert!(words.contains("by the cap 3840"), "{words}");
+        assert!(words.contains("1 in 16.0 delivered (256 of 4096 binds)"), "{words}");
+    }
+
+    #[test]
+    fn an_unread_model_page_is_counted_unread_and_never_differing() {
+        // The case the mask exists for: a take failed, so the model holds
+        // zeros there and title memory holds zeros there too. Nothing
+        // differs — and the page must still be counted unread, or a release
+        // run's `0 differing` would hide the fault entirely (no `FAULTED`
+        // line is printed there).
+        let mut model = Model::new(2 * PAGE);
+        mark(&mut model.unread, 0, PAGE, true);
+        mark(&mut model.unread, PAGE, PAGE, false);
+        let zeros = vec![0u8; 2 * PAGE];
+        assert_eq!(unread_cover(&model.unread, 0, 2 * PAGE), (PAGE as u64, 1));
+        assert!(differing_places(&zeros, &model.bytes, 0, 0, &model.unread).next().is_none());
+        // A difference on the readable page is still found ...
+        let mut now = zeros.clone();
+        now[4] = 1;
+        assert_eq!(differing_places(&now, &model.bytes, 0, 0, &model.unread).collect::<Vec<_>>(), vec![4]);
+        // ... and one on the unread page is no difference: no expectation.
+        now[PAGE + 4] = 1;
+        assert_eq!(differing_places(&now, &model.bytes, 0, 0, &model.unread).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(model.expect(PAGE, PAGE), None);
+        // The cover is clipped to the range it is asked about.
+        assert_eq!(unread_cover(&model.unread, PAGE + 16, 32), (32, 1));
+        assert_eq!(unread_cover(&model.unread, 0, 16), (0, 0));
+    }
+
+    #[test]
+    fn an_exhaustive_check_is_unlimited_from_its_first_window_and_its_buckets_sum() {
+        // The exhaustive mode's first window: no budget, so nothing is
+        // counted by the cap before a line has ever installed one.
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL; // the static's value before any report
+        let mut last = u64::MAX;
+        budget_for(&mut budget, &mut last, 1, true);
+        assert_eq!(budget, Budget::UNLIMITED);
+        for i in 0..10_000usize {
+            assert!(checks(&mut tally, &mut budget, Leave::Check, i, 1, 1, PAGE as u64), "ask {i}");
+        }
+        assert_eq!(budget.ranges, u32::MAX - 10_000, "an exhaustive check spends no budget");
+        assert_eq!(tally.by_cap, 0);
+
+        // The report's buckets: every span it saw is in exactly one, so the
+        // buckets it prints (the added `no_expectation`, `outside` and
+        // `own_all` included) sum to `seen` again.
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::UNLIMITED;
+        let same = [0u8; 64];
+        let mut diff = Diff::default();
+        for leave in [Leave::NoSize, Leave::Kind, Leave::Wide, Leave::Outside, Leave::Own] {
+            checks(&mut tally, &mut budget, leave, 0, 1, 1, 0);
+        }
+        for (expect, now) in
+            [(None, Some(&same[..])), (Some(&same[..]), None), (Some(&same[..]), Some(&same[..]))]
+        {
+            assert!(checks(&mut tally, &mut budget, Leave::Check, 0, 1, 1, 0));
+            judged(&mut tally, expect, now, &mut diff);
+        }
+        let buckets = tally.checked
+            + tally.no_expectation
+            + tally.unread
+            + tally.wide
+            + tally.no_size
+            + tally.kind
+            + tally.own_all
+            + tally.outside;
+        assert_eq!(buckets, tally.seen);
+        assert_eq!(tally.seen, 8);
+        assert!(tally.reconciles());
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn an_ask_is_at_most_two_bytes_in_a_release_build() {
+        assert!(
+            std::mem::size_of::<crate::askwhy::Ask>() <= 2,
+            "Ask is {} bytes in a release build",
+            std::mem::size_of::<crate::askwhy::Ask>()
+        );
+    }
+
+    #[test]
+    fn differing_places_indexes_the_mask_from_the_heap_s_start() {
+        // This title's heap: 0x6a950000 + 0xae00000 is 44,544 pages, 696
+        // mask words. An absolute title address where the mask wants an
+        // offset indexes word 6821 of 696 and panics inside the feed's lock;
+        // the base is the address less the heap's start.
+        const START: usize = 0x6a95_0000;
+        const LEN: usize = 0xae0_0000;
+        let mut model = Model::new(LEN);
+        assert_eq!(LEN / PAGE, 44_544);
+        assert_eq!(model.unread.len(), 696, "44,544 pages in u64 words");
+        assert_eq!((LEN / PAGE - 1) / 64, 695, "the last page's word");
+        // The heap's last page is unread: a difference there is no
+        // expectation and no difference; the page before it is one.
+        mark(&mut model.unread, LEN - PAGE, PAGE, false);
+        let was = vec![0u8; 2 * PAGE];
+        let mut now = was.clone();
+        now[PAGE - 1] = 1;
+        now[PAGE] = 1;
+        let at = START + LEN - 2 * PAGE;
+        assert_eq!(
+            differing_places(&now, &was, at, START, &model.unread).collect::<Vec<_>>(),
+            vec![PAGE - 1],
+            "a non-zero heap start, at the mask's last word"
+        );
+        // The heap's first page, a page in from its start: readable, then
+        // unread — the offset the mask is asked at is `at - start` either way.
+        let at = START + PAGE;
+        let was = vec![0u8; 2 * PAGE];
+        let mut now = was.clone();
+        now[0] = 1;
+        assert_eq!(differing_places(&now, &was, at, START, &model.unread).collect::<Vec<_>>(), vec![0]);
+        mark(&mut model.unread, PAGE, PAGE, false);
+        assert!(differing_places(&now, &was, at, START, &model.unread).next().is_none());
+    }
+
+    #[test]
+    fn a_page_two_chunks_straddle_is_counted_unread_once() {
+        // The flip scan walks the heap in 1 MiB chunks: a page a chunk
+        // boundary falls in holds unread bytes in both chunks and is one
+        // page, never two.
+        let mut mask = vec![0u64; 16];
+        mark(&mut mask, 256 * PAGE, 4 * PAGE, false);
+        let mut pages = UnreadPages::default();
+        let a = PAGE / 2;
+        let (first_bytes, first_pages) = pages.cover(&mask, a, 1 << 20);
+        let (second_bytes, second_pages) = pages.cover(&mask, a + (1 << 20), 2 * PAGE);
+        assert_eq!((first_pages, second_pages), (1, 2), "page 256 once, 257 and 258 once each");
+        assert_eq!(first_bytes + second_bytes, 5 * PAGE as u64 / 2);
+        assert_eq!(first_pages + second_pages, 3, "three pages, not the four the mask holds");
+    }
+
+    #[test]
+    fn the_verdict_is_a_count_not_a_rounded_rate() {
+        // 1 to 14 differing ranges over a report's 300 frames round to 0.0,
+        // and 1 to 149 bytes to 0: a run that found differences would print
+        // the lane's `0 differing (0 bytes)` verdict. The figures are the
+        // report's counts, printed as counts.
+        let mut tally = Tally { seen: 900_000, checked: 28_128, ..Tally::EMPTY };
+        assert!(line_words(&tally, 300.0, 32, "", "none").contains("0 differing (0 bytes), expected 0"));
+        for (ranges, bytes) in [(1u64, 1u64), (14, 149), (15, 150)] {
+            tally.differ = ranges;
+            tally.differ_bytes = bytes;
+            let words = line_words(&tally, 300.0, 32, "", "none");
+            assert!(words.contains(&format!("{ranges} differing ({bytes} bytes), expected 0")), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_multi_span_ask_is_one_span_an_ask_so_delivered_is_the_interval() {
+        // An ask the card's own ranges cut in three pieces. A sampled check
+        // decides once for the ask (its first piece's first page): at 1 in 2
+        // one of two asks is checked. If a skipped ask counted its three
+        // pieces, `delivered` would read 1 in 4 for a true 1 in 2.
+        const N: u32 = 2;
+        let pieces = outside(PAGE, 4 * PAGE, &[(2 * PAGE, 2 * PAGE + PAGE / 2), (3 * PAGE, 3 * PAGE + PAGE / 2)]);
+        assert_eq!(pieces.iter().count(), 3, "three pieces");
+        let same = [0u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        let mut last = u64::MAX;
+        let mut diff = Diff::default();
+        let mut keep = |tally: &mut Tally, a: usize, b: usize| {
+            assert!(b - a <= PAGE);
+            assert_eq!(judged(tally, Some(&same[..b - a]), Some(&same[..b - a]), &mut diff), Judged::Same);
+        };
+        for turn in 0..2u64 {
+            budget_for(&mut budget, &mut last, turn, false);
+            walk_spans(&mut tally, &mut budget, &pieces, true, 0, N, turn, &mut keep);
+        }
+        assert_eq!((tally.seen, tally.checked, tally.by_turn, tally.not_checked), (2, 1, 1, 1));
+        assert_eq!(tally.delivered(), Some(2.0), "1 in 2 delivered, not 1 in 4");
+        assert!(tally.reconciles());
+        // An exhaustive check reads every piece, so the same ask is three
+        // spans.
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        walk_spans(&mut tally, &mut budget, &pieces, false, 0, N, 0, &mut keep);
+        assert_eq!((tally.seen, tally.checked), (3, 3));
+        assert!(tally.reconciles());
+    }
+
+    #[test]
+    fn the_control_is_not_called_dead_by_its_first_line() {
+        // A class can first fire at 6 s, one report in: the first line kept
+        // nothing and must not WARN that the control proves nothing. Only
+        // after CONTROL_LINES lines with nothing kept does it.
+        assert!(!control_proves_nothing(1, 0));
+        assert!(!control_proves_nothing(CONTROL_LINES - 1, 0));
+        assert!(control_proves_nothing(CONTROL_LINES, 0));
+        assert!(!control_proves_nothing(CONTROL_LINES, 1), "a class that fired is not dead");
+        assert!(!control_proves_nothing(60, 7));
+        // The `seen 0` WARN waits alike: a first window can be warm-up.
+        assert!(!saw_nothing(1, 0));
+        assert!(saw_nothing(CONTROL_LINES, 0));
+        assert!(!saw_nothing(CONTROL_LINES, 1), "a run that saw a span is not silent");
+    }
+
+    #[test]
+    fn the_line_stays_near_two_hundred_columns() {
+        // `logging.rs`'s habit: no line much past 200 characters. The widest
+        // a five-second report prints: 900,000 spans, 28,128 checked, the
+        // control armed, a reader.
+        let tally = Tally {
+            seen: 900_000,
+            checked: 28_128,
+            checked_bytes: 28_128 * PAGE as u64,
+            not_checked: 871_872,
+            by_turn: 871_872,
+            ..Tally::EMPTY
+        };
+        let control = "the control (LARP_FEED_DROP=material=material) kept 7 announcements out of the expectation, \
+                       expected more than 0";
+        let readers = "a table SRV of 0f3c1a2b3c4d5e6f in the material constants, graphics queue: 4 (2048 bytes)";
+        let words = line_words(&tally, 300.0, 32, control, readers);
+        for line in words.lines() {
+            assert!(line.len() <= 200, "{} columns: {line}", line.len());
+        }
+        assert_eq!(words.lines().count(), 4, "the report, the identity, the control and the readers");
     }
 }
