@@ -19605,4 +19605,52 @@ mod mips_retire_batch_tests {
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
     }
+
+    /// A buffer the drain showed twice — one arena cut twice, so two clones
+    /// of one COM object — retires once, and the references the repeats held
+    /// are let go at the dedupe, not carried into the retirement: one
+    /// reference is what keeps the object alive until the submission it was
+    /// sent ahead of has finished (`retire_unique_upload_buffers` is called
+    /// after `card_sent`), and its bytes are counted once.
+    #[test]
+    fn a_buffer_two_shows_use_is_retired_once_and_the_repeats_let_go_at_the_dedupe() {
+        use std::sync::Arc;
+
+        /// A clone of an upload buffer: one reference to the object the
+        /// host holds (what `ID3D12Resource::clone` makes).
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+            object: Arc<()>,
+        }
+
+        let arena_a = Arc::new(());
+        let own_b = Arc::new(());
+        let input = vec![
+            Buf { ptr: 0x1000, bytes: 32 << 20, object: Arc::clone(&arena_a) },
+            Buf { ptr: 0x1000, bytes: 32 << 20, object: Arc::clone(&arena_a) },
+            Buf { ptr: 0x2000, bytes: 12 << 20, object: Arc::clone(&own_b) },
+            Buf { ptr: 0x1000, bytes: 32 << 20, object: Arc::clone(&arena_a) },
+        ];
+        assert_eq!(Arc::strong_count(&arena_a), 4);
+
+        let (unique, bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        // One per pointer, in the order the drain saw them, the first kept.
+        assert_eq!(unique.iter().map(|b| b.ptr).collect::<Vec<_>>(), vec![0x1000, 0x2000]);
+        assert_eq!(bytes, (32 + 12) << 20);
+        // The repeats are already gone: the test's own reference and the one
+        // the retired set will hold are all that is left.
+        assert_eq!(Arc::strong_count(&arena_a), 2);
+        assert_eq!(Arc::strong_count(&own_b), 2);
+
+        // What the retirement holds is those two, and the one kept per buffer
+        // is the clone the drain saw first (its reference is what outlives
+        // the submission); letting it go is what lets each object go.
+        assert!(Arc::ptr_eq(&unique[0].object, &arena_a));
+        assert!(Arc::ptr_eq(&unique[1].object, &own_b));
+        drop(unique);
+        assert_eq!(Arc::strong_count(&arena_a), 1);
+        assert_eq!(Arc::strong_count(&own_b), 1);
+    }
 }
