@@ -25,13 +25,15 @@
 //! creation at its start. Logged in the frame lines ([`report`]).
 //!
 //! Outside diagnostics builds only [`Who`] and a two-byte [`Ask`] exist (who
-//! and whether a size was declared; the fed heap's check names a reader by
-//! the first), so that the callers need no conditions.
+//! asked, and whether a size was declared; [`words`] names the first), so that
+//! the callers need no conditions. Both are read there: the fed heap's check
+//! names a reader by the first, and the read-cost tally (`crate::readcost`)
+//! names a key by it.
 
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 /// Who scheduled a refresh of a host copy.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
 pub(crate) enum Who {
     /// A root shader resource view the engine's setter gave a size.
@@ -85,11 +87,17 @@ const WHO_WORDS: [&str; WHOS] = [
     "ray-tracing whole copy",
 ];
 
+/// Who asked, in words (the read-cost line names a key by it).
+pub(crate) fn words(who: Who) -> &'static str {
+    WHO_WORDS[who as usize]
+}
+
 /// What a refresh was scheduled for: who, and the bytes from its address
 /// the title's call declares (`None`: no size is known). Who is carried in
-/// every build — the fed heap's check names a reader by it — and the size in
-/// a diagnostics build's alone: the check's width cap stands in its place in
-/// a release build, where a bind passes this by value.
+/// every build — the fed heap's check names a reader by it, and the read-cost
+/// tally names a key by it — and the size in a diagnostics build's alone: what
+/// a release build keeps of it is whether the call declared a size at all,
+/// where a bind passes this by value.
 #[derive(Clone, Copy)]
 pub(crate) struct Ask {
     who: Who,
@@ -101,6 +109,9 @@ pub(crate) struct Ask {
     sized: bool,
 }
 
+/// A bind passes this by value, so it stays at two bytes without the
+/// declared size (a released build needs the first byte of it: the fed heap's
+/// check and the read-cost line both do).
 #[cfg(not(feature = "diagnostics"))]
 const _: () = assert!(std::mem::size_of::<Ask>() <= 2);
 
@@ -131,7 +142,7 @@ impl Ask {
 
     /// Who asked, in words.
     pub(crate) fn who_words(&self) -> &'static str {
-        WHO_WORDS[self.who as usize]
+        words(self.who)
     }
 
     /// Who asked.
@@ -1001,5 +1012,20 @@ mod on {
                 g.wider,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A bind passes `Ask` by value, so a release build keeps it at two
+    /// bytes — and it still names who asked, which is what the read-cost
+    /// line (`crate::readcost`) keys a copy's bytes by.
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn ask_is_two_bytes_and_keeps_who() {
+        assert!(std::mem::size_of::<super::Ask>() <= 2, "a bind passes this by value");
+        assert_eq!(std::mem::size_of::<super::Ask>(), 2, "who and whether a size was declared");
+        assert_eq!(super::Ask::sized(super::Who::TableCbv, 8).who(), super::Who::TableCbv);
+        assert_eq!(super::Ask::sizeless(super::Who::Fill).who(), super::Who::Fill);
     }
 }
