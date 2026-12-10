@@ -39,6 +39,14 @@
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
+//!
+//! How much of a frame reads in place and how much the kernel reads is not
+//! reported in a build without the `diagnostics` feature: its report is
+//! below the level such a build logs. With `LARP_SAFECOPY_SPLIT` set it is
+//! counted, and a line behind the frame line says both, with their bytes and
+//! their time ([`split_line`]), the copies in place by what made them known
+//! readable and the ones that faulted. Unset, nothing of it is counted and
+//! nothing is printed.
 
 #[cfg(target_arch = "x86_64")]
 std::arch::global_asm!(
@@ -125,8 +133,15 @@ pub(crate) static NOT_IN_PLACE: [[std::sync::atomic::AtomicU64; 2]; 6] =
 
 /// Counts a read the kernel does, `why` as in [`NOT_IN_PLACE`].
 pub(crate) fn not_in_place(why: usize, len: usize) {
-    NOT_IN_PLACE[why][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    NOT_IN_PLACE[why][1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    NOT_IN_PLACE[why][0].fetch_add(1, Relaxed);
+    NOT_IN_PLACE[why][1].fetch_add(len as u64, Relaxed);
+    if split_on() {
+        // The read through the kernel, for the split line; its time is added
+        // where the call is made ([`split_kernel`]).
+        SPLIT[ROW_KERNEL][0].fetch_add(1, Relaxed);
+        SPLIT[ROW_KERNEL][1].fetch_add(len as u64, Relaxed);
+    }
 }
 
 /// How a copy or fill step's first read of title memory went
@@ -277,6 +292,9 @@ pub(crate) enum Fit {
     Kernel(u8),
 }
 
+/// Row 2 of [`NOT_IN_PLACE`]: the runtime was changing the range's mapping.
+const WHY_CHANGING: u8 = 2;
+
 /// [`read`]'s decision, from what the notes answer, asked in the order it
 /// asks them and only as far as it gets: `heap`; then, if it is not a heap,
 /// `held` (whether the read over the range's mapping was taken); then, while
@@ -284,8 +302,22 @@ pub(crate) enum Fit {
 /// answers arrive as arguments, so what is asked, and in what order, can be
 /// tested without title memory.
 pub(crate) fn fit(heap: bool, held: bool, shown: impl FnOnce() -> bool, why: impl FnOnce() -> u8) -> Fit {
-    let _ = (heap, held, shown, why);
-    unimplemented!("lane i1-safecopy: the decision's seam (its tests are committed before it)")
+    if heap {
+        return Fit::Heap;
+    }
+    if !held {
+        return Fit::Kernel(WHY_CHANGING);
+    }
+    if shown() {
+        return Fit::Views;
+    }
+    // Rows 3 to 5 of `NOT_IN_PLACE`: 2 more than the guards' own answer (1
+    // their lock held, 2 a block open for writing or absent, 3 memory they
+    // do not keep).
+    match why() {
+        0 => Fit::Guards,
+        why => Fit::Kernel(2 + why),
+    }
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
@@ -298,13 +330,19 @@ pub(crate) fn fit(heap: bool, held: bool, shown: impl FnOnce() -> bool, why: imp
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+///
+/// The copy goes forward, one byte at a time, as the copy instructions do
+/// (`rep movsb`, `DF` clear): a `dst` that begins below `src` is exact
+/// however far they overlap, and one that begins above it would smear as
+/// such a copy does. Nothing asks that: `dst` is memory of ours and `src`
+/// title memory.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { larp_read_in_place(dst, src, len) == 0 }
+        copy_in_place(src, dst, len, ROW_KNOWN)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -344,47 +382,37 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
-        if crate::regions::in_committed_heap(src as usize, len) {
-            // SAFETY: `dst` is the caller's mapped writable memory of `len`
-            // bytes; the source is committed readable memory of the
-            // title's for the run (a fault goes to the failure return).
-            let done = crate::vmcalls::timed(
-                || unsafe { larp_read_in_place(dst, src, len) } == 0,
-                |_| crate::vmcalls::Vm::ReadInPlace,
-            );
-            step_read(if done { how::HEAPS } else { how::FAULTED });
-            return done;
-        }
+        let heap = crate::regions::in_committed_heap(src as usize, len);
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
-        let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
-            not_in_place(2, len);
-            step_read(how::CHANGING);
-            return false;
-        };
-        // A source that views the runtime mapped show whole, asked while
-        // the mapping holds still: a step's or any other reader's.
-        let shown = crate::titleviews::shown(src as usize, len);
-        let taken = if shown {
-            how::VIEWS
-        } else {
+        let held = if heap { None } else { crate::watch::title_memory_reading_now(src as usize, len) };
+        let decided = fit(
+            heap,
+            held.is_some(),
+            // A source that views the runtime mapped show whole, asked while
+            // the mapping holds still: a step's or any other reader's.
+            || crate::titleviews::shown(src as usize, len),
             // Known readable, asked while the mapping holds still.
-            let why = crate::watch::read_only_why(src as usize, len);
-            if why != 0 {
-                not_in_place(2 + usize::from(why), len);
-                step_read(how::NOT_SHOWN);
+            || crate::watch::read_only_why(src as usize, len),
+        );
+        // How the copy in place went, for the split line, and for the step's
+        // count.
+        let (row, taken) = match decided {
+            Fit::Heap => (ROW_HEAPS, how::HEAPS),
+            Fit::Views => (ROW_VIEWS, how::VIEWS),
+            Fit::Guards => (ROW_GUARDS, how::GUARDS),
+            Fit::Kernel(why) => {
+                not_in_place(usize::from(why), len);
+                step_read(if why == WHY_CHANGING { how::CHANGING } else { how::NOT_SHOWN });
                 return false;
             }
-            how::GUARDS
         };
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; the source's pages are committed and read-only by our
-        // hand, or shown by views the runtime mapped committed, and stay
-        // committed while `_held` is held.
-        let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
-            |_| crate::vmcalls::Vm::ReadInPlace,
-        );
+        // bytes; the source is committed readable memory of the title's for
+        // the run (the heap's), or pages committed and read-only by our
+        // hand, or shown by views the runtime mapped committed, and stays
+        // committed while `held` is held.
+        let done = crate::vmcalls::timed(|| copy_in_place(src, dst, len, row), |_| crate::vmcalls::Vm::ReadInPlace);
         step_read(if done { taken } else { how::FAULTED });
         done
     }
@@ -425,8 +453,128 @@ pub(crate) struct Split {
 /// frame, carrying the frame the line is over (`frame`,
 /// `crate::frame::current`). Pure, so the figures can be read without a run.
 pub(crate) fn split_text(frames: f64, frame: u64, split: &Split) -> String {
-    let _ = (frames, frame, split);
-    unimplemented!("lane i1-safecopy: the split line's seam (its tests are committed before it)")
+    let per = |v: u64| v as f64 / frames;
+    let copies = |r: [u64; 3]| per(r[0]);
+    let mb = |r: [u64; 3]| per(r[1]) / 1e6;
+    let ms = |r: [u64; 3]| per(r[2]) / 1e6;
+    let (in_place, views, guards, heaps, known, faulted, kernel) =
+        (split.in_place, split.views, split.guards, split.heaps, split.known, split.faulted, split.kernel);
+    format!(
+        "reads of title memory in place and through the kernel (LARP_SAFECOPY_SPLIT), per frame over {frames:.0} frames, \
+         to frame {frame}: in place {:.0} copies, {:.2} MB, {:.3} ms; by the runtime's views {:.0} copies ({:.3} ms), \
+         by the guards' rule {:.0} ({:.3} ms), in a heap committed at its reservation {:.0} ({:.3} ms), known readable \
+         by its reader {:.0} ({:.3} ms); the copy in place faulted {:.0} copies ({:.3} MB), the kernel then read the \
+         range; through the kernel {:.0} copies, {:.2} MB, {:.3} ms",
+        copies(in_place),
+        mb(in_place),
+        ms(in_place),
+        copies(views),
+        ms(views),
+        copies(guards),
+        ms(guards),
+        copies(heaps),
+        ms(heaps),
+        copies(known),
+        ms(known),
+        copies(faulted),
+        mb(faulted),
+        copies(kernel),
+        mb(kernel),
+        ms(kernel),
+    )
+}
+
+/// Whether the split of reads in place and through the kernel is counted and
+/// reported in a line behind the frame line (`LARP_SAFECOPY_SPLIT`). Off
+/// unless set: what a normal build reports of the split is nothing, the log
+/// capped at INFO (`larp_core::logging`), which is what this switch answers.
+pub(crate) fn split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SAFECOPY_SPLIT"))
+}
+
+/// The rows of [`SPLIT`], in the order of [`Split`]'s figures.
+const ROW_IN_PLACE: usize = 0;
+const ROW_VIEWS: usize = 1;
+const ROW_GUARDS: usize = 2;
+const ROW_HEAPS: usize = 3;
+const ROW_KNOWN: usize = 4;
+const ROW_FAULTED: usize = 5;
+const ROW_KERNEL: usize = 6;
+const ROWS: usize = 7;
+
+/// With `LARP_SAFECOPY_SPLIT`: copies, bytes, nanoseconds since the last
+/// line, per row ([`Split`]).
+static SPLIT: [[std::sync::atomic::AtomicU64; 3]; ROWS] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; ROWS];
+
+/// Counts a copy of `len` bytes that went `row` of [`SPLIT`], in `time`;
+/// nothing unless `LARP_SAFECOPY_SPLIT` is set.
+#[inline]
+fn counted(row: usize, len: usize, time: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !split_on() {
+        return;
+    }
+    let r = &SPLIT[row];
+    r[0].fetch_add(1, Relaxed);
+    r[1].fetch_add(len as u64, Relaxed);
+    r[2].fetch_add(time.as_nanos() as u64, Relaxed);
+}
+
+/// Copies `len` bytes from `src` to `dst` in place with the routine's one
+/// instruction, counted in `row` of [`SPLIT`] (a copy that faulted is
+/// counted in [`ROW_IN_PLACE`] and [`ROW_FAULTED`], with the failed
+/// attempt's time); false if it faulted.
+#[inline]
+fn copy_in_place(src: *const u8, dst: *mut u8, len: usize, row: usize) -> bool {
+    let started = split_on().then(std::time::Instant::now);
+    // SAFETY: `dst` is the caller's mapped writable memory of `len` bytes;
+    // a fault reading the source goes to the failure return ([`install`]).
+    let done = unsafe { larp_read_in_place(dst, src, len) } == 0;
+    if let Some(started) = started {
+        let time = started.elapsed();
+        counted(ROW_IN_PLACE, len, time);
+        counted(if done { row } else { ROW_FAULTED }, len, time);
+    }
+    done
+}
+
+/// The kernel read a range in `time`: the other half of [`ROW_KERNEL`],
+/// timed where the call is made (`crate::vmcalls::timed`, whose call it is;
+/// the copy itself is counted by [`not_in_place`]).
+pub(crate) fn split_kernel(time: std::time::Duration) {
+    if !split_on() {
+        return;
+    }
+    SPLIT[ROW_KERNEL][2].fetch_add(time.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The counts since the last line, zeroed.
+fn take_split() -> Split {
+    use std::sync::atomic::Ordering::Relaxed;
+    let row = |r: usize| [0, 1, 2].map(|i| SPLIT[r][i].swap(0, Relaxed));
+    Split {
+        in_place: row(ROW_IN_PLACE),
+        views: row(ROW_VIEWS),
+        guards: row(ROW_GUARDS),
+        heaps: row(ROW_HEAPS),
+        known: row(ROW_KNOWN),
+        faulted: row(ROW_FAULTED),
+        kernel: row(ROW_KERNEL),
+    }
+}
+
+/// With `LARP_SAFECOPY_SPLIT`, behind the frame line: how title memory was
+/// read since the last line, in place and through the kernel, with their
+/// bytes and their time ([`split_text`]). An INFO line, because a normal
+/// build logs nothing below it, which is why the same figures in the
+/// `diagnostics` feature's reports are never seen in a recorded run.
+pub(crate) fn split_line(frames: f64) {
+    if !split_on() {
+        return;
+    }
+    tracing::info!("{}", split_text(frames, crate::frame::current(), &take_split()));
 }
 
 #[cfg(test)]

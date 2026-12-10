@@ -14832,6 +14832,8 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        // With `LARP_SAFECOPY_SPLIT`: the reads in place and through the kernel.
+        crate::safecopy::split_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
