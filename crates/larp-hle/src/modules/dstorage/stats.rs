@@ -310,3 +310,52 @@ mod on {
         store::report();
     }
 }
+
+#[cfg(test)]
+mod line_tests {
+    use super::{phase_line, read_rate};
+
+    /// Nothing to divide by: a report with no elapsed time, no bytes read or
+    /// no worker reads nothing at any rate (never a NaN or an infinity in
+    /// the log).
+    #[test]
+    fn read_rate_reports_nothing_without_time_or_bytes_or_workers() {
+        assert_eq!(read_rate(1_000_000, 0.0, 4), 0.0);
+        assert_eq!(read_rate(1_000_000, -1.0, 4), 0.0);
+        assert_eq!(read_rate(1_000_000, f64::NAN, 4), 0.0);
+        assert_eq!(read_rate(0, 5.0, 4), 0.0);
+        assert_eq!(read_rate(1_000_000, 5.0, 0), 0.0);
+    }
+
+    /// MB/s per worker: the bytes over the interval, shared between the
+    /// workers that read them, so twice the pool at the same bytes and time
+    /// is half the rate each.
+    #[test]
+    fn read_rate_divides_the_bytes_by_the_time_and_the_workers() {
+        assert_eq!(read_rate(10_000_000, 1.0, 1), 10.0);
+        assert_eq!(read_rate(10_000_000, 1.0, 10), 1.0);
+        assert_eq!(read_rate(10_000_000, 2.0, 4), 1.25);
+        assert_eq!(read_rate(10_000_000, 1.0, 2), read_rate(10_000_000, 1.0, 1) / 2.0);
+    }
+
+    /// The per-phase line carries the bytes read, the rate each worker got
+    /// and the pool they were shared between, in that order: bytes and rate
+    /// both `{:.0}` and both plausible, so a swap of the two reads as a
+    /// different line (`40 MB at 2 MB/s ... of 10` here, not `2 MB at 40`).
+    #[test]
+    fn the_phase_line_puts_the_bytes_before_the_rate_and_its_worker_count() {
+        assert_eq!(
+            phase_line(7.75, 40_000_000, 2.0, 10, "plain"),
+            "dstorage time per request, ms by phase (workers busy on average 7.75, source read \
+             40 MB at 2 MB/s per worker of 10; read_into only, store hits excluded): plain"
+        );
+        // One worker: the whole rate is its own, and the served classes
+        // follow the rate's clause unchanged.
+        assert_eq!(
+            phase_line(1.0, 40_000_000, 2.0, 1, "decoded 3 (0.1 MB): read 1.48"),
+            "dstorage time per request, ms by phase (workers busy on average 1.00, source read \
+             40 MB at 20 MB/s per worker of 1; read_into only, store hits excluded): decoded 3 \
+             (0.1 MB): read 1.48"
+        );
+    }
+}
