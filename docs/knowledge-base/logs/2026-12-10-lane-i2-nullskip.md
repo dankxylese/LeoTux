@@ -22,7 +22,10 @@ the other two cannot, and the reason is below rather than in a comment.
 | `8b728e94` | `test(larp-core)`: the second verdict's four belts, the slot reuse a DLL really does, and the counters line — seven tests, no production code. RED as committed: 11 `E0432`/`E0599` for names that did not exist yet. |
 | `65f7dc85` | `feat(larp-core)`: `unmap`'s length before its base under a CAS claim, `register`'s acquiring publish, `inside` and `contains`'s base re-read, `answers_in`, `CountsLine`. |
 | `6146f6ac` | `feat(larp-loader)`: `answers_in` before the `Rip` read; both counter lines print the `Display` as an argument. |
-| this log's commit | `docs`: the second verdict's record, and the two pages on which counter line a run shows when. |
+| `b070e84b` | `docs`: the second verdict's record, and the two pages on which counter line a run shows when. |
+| `425af1f2` | `test(larp-core)`: the skip-in-image assertion's reachability, the outside-image test's three `decide` calls inside the image, and the counters-line test's name. RED as committed: `E0425 cannot find function assert_skip_in_image`. |
+| `f2760774` | `feat(larp-core)`: `decide` checks every skip against the image table (debug builds), and `unmap`'s doc carries the condition its claim rests on. |
+| this log's commit | `docs`: the delta verdict's record. |
 
 ## Stage 1 — does this tree have a hook? (the dig, and its verdict)
 
@@ -105,11 +108,11 @@ the spans of every image it unmaps. The module itself holds no global: the loade
 fault in the runs recorded (the last in-world run was 4h17m and clean), and a skip that is wrong
 hides a real fault. A run arms what it wants to bisect; nothing answers a fault until it does.
 
-## Tests — 48, host, measured
+## Tests — 49, host, measured
 
-`cargo test -p larp-core --lib` → **78 passed, 0 failed** (all 48 `nullskip` tests; the lib's other
-30 pass too). The original twenty were not weakened; twenty-one were added in the second round and
-seven in the third.
+`cargo test -p larp-core --lib` → **79 passed, 0 failed** (all 49 `nullskip` tests; the lib's other
+30 pass too). The original twenty were not weakened; twenty-one were added in the second round,
+seven in the third, and one in the delta (the assertion's reachability).
 
 The original twenty (assertions unchanged; one image-table test now calls the production unregister
 shape, below): vtable skip, unprovable-load decline, outside image, register not null; chain word
@@ -164,7 +167,8 @@ Command: `cargo test -p larp-core --lib nullskip -- --test-threads=1` with the m
 | `inside`'s `base != 0` dropped (M2) | `a_free_slot_covers_no_address_whatever_its_length_says` |
 | `answers_in` always true (M6) | `a_fault_outside_every_image_is_no_guards_fault_whatever_its_shape` |
 | the chain guard's containment dropped (M7) | the three outside-image tests |
-| `counts_line_at` printing `(at exit)` for any moment (M8) | `the_counters_line_is_the_report_text_and_formats_without_building_a_string` |
+| `counts_line_at` printing `(at exit)` for any moment (M8) | `the_counters_line_is_the_report_text_and_names_the_moment` |
+| `assert_skip_in_image` made vacuous (M10) | `a_skip_at_a_rip_outside_every_image_fails_the_assertion` |
 | the winning registration's length store dropped (M9) | 29 tests — nothing is contained once no span has an extent — among them `a_freed_slot_takes_the_same_base_again_with_the_new_length` |
 | **`unmap` restored to the old store order** (M5: base, then length) | **nothing — 48 passed, measured.** The finding itself, and review-only: see S2 below. |
 
@@ -200,7 +204,7 @@ The host test suite the lane's tests actually run in:
 cargo test -p larp-core nullskip
 ```
 
-Measured here: `78 passed; 0 failed; 0 ignored` for `cargo test -p larp-core --lib` (48 of them
+Measured here: `79 passed; 0 failed; 0 ignored` for `cargo test -p larp-core --lib` (49 of them
 `nullskip`), `cargo check --locked -p larp-loader`, `-p larp-gpu` and `-p larp` all clean for
 `x86_64-pc-windows-msvc` (and `-p larp-loader --tests` clean, so the loader's test target still
 builds; no Windows test binary was run). The docs-test failure the first round excused is gone:
@@ -322,7 +326,7 @@ module would then have ignored.
   `a_free_slot_covers_no_address_whatever_its_length_says` for the predicate itself.
 - **Review-only, measured:** the *position* of the check in `skip_null_fault`. Deleting the three-line
   block leaves `cargo check --locked -p larp-loader --target x86_64-pc-windows-msvc` clean (not even a
-  warning: `answers_in` is `pub` in another crate) and the host suite at 78 passed. No host test can
+  warning: `answers_in` is `pub` in another crate) and the host suite at 79 passed. No host test can
   reach the handler — it would have to raise a real access violation inside a registered image, which
   is a Windows test binary this lane does not run. What makes the check sufficient is not the test but
   the module's own shape: containment is a precondition of all three guards, and the test above is
@@ -338,7 +342,10 @@ silently un-skippable, no counter and no WARN.
 The fix: `unmap` clears the **length first**, while the span is still that image's, then clears the
 base with a `compare_exchange` that re-reads it, `AcqRel`, so the length store cannot be moved after
 it. A reader that catches the gap sees a base with no extent and declines (the safe direction), and no
-store of `unmap`'s is left to land after a later registration's. `register`'s slot CAS now acquires,
+store of `unmap`'s is left to land after a later registration's — which holds because one image has
+one unloader (`LoadedImage::unload` takes the image by value, and the system does not map one base
+twice), not because the two stores are guarded against each other: an unload racing a load of the
+same base from two threads would let either order win. `register`'s slot CAS now acquires,
 so its length store cannot be hoisted before the base it publishes — the ordering its own comment has
 claimed since the first round, now actual. `contains` also re-reads the base after the length, so a
 slot that changed hands between the two loads cannot name one image's start with another's end.
@@ -350,7 +357,7 @@ slot that changed hands between the two loads cannot name one image's start with
   is the register-side shape, including "one base is one slot". The forty-distinct-base test is
   renamed `a_table_of_thirty_two_slots_serves_forty_failed_loads`, which is what it proves.
 - **Survives, and is stated as review-only:** restoring the old store order (`base`, then `len`)
-  passes all 48 tests — measured (M5 in the table above). The window is two adjacent atomic stores
+  passes all 49 tests — measured (M5 in the table above). The window is two adjacent atomic stores
   wide and the module has no hook between them, so a test of it would be a flake, not a pin; what is
   pinned instead is the pair of states the order leaves (a freed slot with no length; a reloaded base
   with the new length in the same slot), and the claim above is that no store of `unmap`'s follows the
@@ -377,13 +384,18 @@ same shape as the skip line — so the crash path adds no `String` before the su
 `Display`, so the text has one home. The module doc now says which is which instead of claiming "no
 allocation" for the whole module, and says plainly that the subscriber still takes its lock, as it
 does for the skip line: the lock is the cost of the line, not something this shape removes.
+**No test observes the no-allocation property**, and none can from here: it is a property of the two
+call sites (`crates/larp-loader/src/crash.rs`), and the only place a `String` would be visible is the
+subscriber's. `the_counters_line_is_the_report_text_and_names_the_moment` pins the `Display`/`String`
+agreement and the named moment, and its comment says so; the call sites are review-only, like the
+rest of the wiring.
 
 ### C3 — the unregister call site is review-only, and the subject says only that the call is there
 
 Measured, not asserted: deleting `crates/larp-loader/src/windows.rs:521`
 (`crate::crash::title_image_unmapped(self.base())`) leaves `cargo check --locked -p larp-loader
 --tests --target x86_64-pc-windows-msvc` finishing with one dead-code warning — `function
-title_image_unmapped is never used`, `crates/larp-loader/src/crash.rs:187` — and the host suite at 78
+title_image_unmapped is never used`, `crates/larp-loader/src/crash.rs:187` — and the host suite at 79
 passed. Nothing in the suite observes the call. `3efa12b1`'s subject, "unregister an image on
 unload", is therefore a statement that the call sits in the unload path, not that it is exercised: the
 module's `image_unmapped` is what the tests drive, and the line between them is reviewed by eye. The
@@ -402,10 +414,49 @@ Each is a one-line edit to `crates/larp-core/src/nullskip.rs`, applied exactly o
 one occurrence), restored from a copy, and measured with `cargo test -p larp-core --lib nullskip --
 --test-threads=1`: each read `47 passed; 1 failed`, naming exactly the test in its row (M1–M4 above).
 
+### Delta verdict — the invariant, and three sentences that claimed more than they checked
+
+The second verifier's delta pass: **ACCEPT**, with all eight of its mutations and the four belts dying,
+and M5 (the old `unmap` order) honestly surviving because single-threaded both orders end at `(0, 0)`.
+Two items before merge, both closed here.
+
+**The invariant.** `decide` now runs `choose` (the guards, unchanged) and then `assert_skip_in_image`:
+an `Outcome::Skipped` whose `Rip` is outside every registered image panics on a debug build, so a guard
+added later without its containment test fails the whole suite at the invariant instead of resting on
+the convention that each guard calls `contains`. `#[cfg(debug_assertions)]` only — a release run pays
+nothing on the fault path — and the panic names the `Rip` and the outcome.
+
+- **Reachable, measured:** `a_skip_at_a_rip_outside_every_image_fails_the_assertion`
+  (`#[cfg(debug_assertions)]`, `#[should_panic(expected = "outside every title image")]`) pairs a real
+  skip's `Answer` with a `Fault` at `Rip = IMAGE + IMAGE_LEN`, which is exactly what a guard without
+  its containment test produces, and the assertion fires (`nullskip.rs:422`).
+- **Not vacuous:** with the assertion made `true || …` (M10) that test is the one failure — `48 passed;
+  1 failed`. With the **chain guard's** containment dropped (M7), three tests now panic at the
+  assertion — `a skip at 0x… outside every title image the loader mapped` — instead of failing
+  something unrelated: the guard-class regression is named by the invariant.
+- The other direction is every other skip in the file; a condition that fired inside an image fails all
+  49.
+
+**The three overstatements.**
+
+1. `the_counters_line_is_the_report_text_and_formats_without_building_a_string` is
+   `…_and_names_the_moment`, with a comment saying what it pins (the `Display`/`String` agreement and
+   the moment) and what it does not: **no test observes the no-allocation property**, which lives in
+   the two call sites and would only be visible at the subscriber. C2 above says the same.
+2. `a_fault_outside_every_image_is_no_guards_fault_whatever_its_shape` closed by saying the same three
+   shapes "inside the image are answered" while asserting only `answers_in`. It now drives all three
+   `decide` calls inside the image and skips each, so the sentence and the assertions agree — which is
+   also what the assertion above rests on.
+3. `unmap`'s doc said "no store of ours is left to land after a later registration's" as if the stores
+   were guarded. It now carries the condition: one image has one unloader (`LoadedImage::unload` takes
+   the image by value, and the system does not map one base twice), so no `unmap` runs while a
+   `register` publishes that slot; an unload racing a load of the same base from two threads would let
+   either order win, and the module does not promise which. S2 above carries the same condition.
+
 ## Unverified
 
 - No Windows target test, no Wine, no launch: the orchestrator's. No Windows test binary was run.
-- Two interleavings are review-only, measured as such: `unmap`'s store order (M5 passes all 48 tests)
+- Two interleavings are review-only, measured as such: `unmap`'s store order (M5 passes all 49 tests)
   and `contains`'s base re-read. Neither has a hook in or between its two loads, so a host test of
   either would be a flake; the states they leave are pinned instead (S2 above).
 - Two call sites are review-only, measured by deletion: the `LoadedImage::unload` unregister and the
