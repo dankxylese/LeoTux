@@ -12,13 +12,17 @@
 //! porting them would be porting bytes and addresses, so they are not here, and a re-derivation has
 //! to start from a fault this base actually takes (see the lane's findings).
 //!
-//! This module is pure: no Windows types, no allocation, no lock, because the caller runs it inside
-//! the vectored exception handler on a thread that may hold any lock — the title's, the heap's or
-//! ours. The caller reads the fault and the sixteen general registers out of `EXCEPTION_RECORD` and
-//! `CONTEXT`, hands over the bytes at `Rip`, applies what comes back, and prints the skip line
-//! [`Answer::line`] names (the handler formats the same fields directly, so it allocates nothing of
-//! its own). That keeps the whole decision testable on the host, where the loader's own tests cannot
-//! run.
+//! The decision path is pure: no Windows types, no allocation, no lock, because the caller runs it
+//! inside the vectored exception handler on a thread that may hold any lock — the title's, the
+//! heap's or ours. The caller reads the fault and the sixteen general registers out of
+//! `EXCEPTION_RECORD` and `CONTEXT`, hands over the bytes at `Rip`, applies what comes back, and
+//! prints the skip line [`Answer::line`] names (the handler formats the same fields directly, so it
+//! allocates nothing of its own). Two things here are not allocation-free, and neither is on that
+//! path: [`NullSkip::report`] and [`NullSkip::report_at`] hand back an owned `String`, for an exit
+//! path or a test, and their text is [`NullSkip::counts_line_at`], the same line as a `Display` that
+//! the crash report prints as arguments — no `String` of its own before the subscriber formats it,
+//! though the subscriber still takes its lock, as it does for the skip line. That keeps the whole
+//! decision testable on the host, where the loader's own tests cannot run.
 //!
 //! Fail-closed, as a rule the module keeps for every guard: a skip that is wrong hides a real fault,
 //! which is worse than the crash it would have replaced. So a fault of any other shape, in any other
@@ -32,7 +36,7 @@
 //! tree relied on that reporting rule; this lane does not re-derive it. If a host names the base
 //! instead, the fault is simply not skipped — the inert direction, which is the safe one.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
 
 /// Below any object the title could have: a read or a write here is a null pointer's.
 pub const NULL_LIMIT: u64 = 0x1_0000;
@@ -326,10 +330,11 @@ impl Images {
             // The base first: it publishes the entry, and until the length follows a reader sees a
             // zero-length image and declines to skip in it — the safe direction. (The other order
             // lets a length land in a slot another thread's CAS then wins, naming that image's end
-            // from the wrong one.)
+            // from the wrong one.) The CAS acquires so that the length store below cannot be moved
+            // before it, which is what the sentence above relies on.
             if span
                 .base
-                .compare_exchange(0, base as usize, Relaxed, Relaxed)
+                .compare_exchange(0, base as usize, AcqRel, Relaxed)
                 .is_ok()
             {
                 span.len.store(len, Relaxed);
@@ -346,12 +351,27 @@ impl Images {
     /// free for the next image. (`LoadedImage::unload` reaches this through the loader's
     /// `crash::title_image_unmapped`, so a failed load cannot leave a span live over freed code or
     /// consume the table one load at a time.)
+    ///
+    /// The length goes **before** the base, while the span is still this image's, and the base is
+    /// cleared by a compare-exchange that re-reads it. Unmapping it the other way (base, then
+    /// length) let a registration that won the freed slot in the window have its own length
+    /// overwritten with zero: a live image, silently un-skippable, no counter and no WARN. Clearing
+    /// the length first leaves a reader that catches the gap a base with no extent, which declines
+    /// to skip in it — the safe direction — and leaves no store of ours to land after a later
+    /// registration's. The CAS releases, so the length store above is ordered before the slot can
+    /// change hands.
     pub fn unmap(&self, base: u64) {
+        if base == 0 {
+            return;
+        }
         for span in &self.spans {
-            if span.base.load(Relaxed) as u64 == base {
-                span.base.store(0, Relaxed);
-                span.len.store(0, Relaxed);
+            if span.base.load(Relaxed) as u64 != base {
+                continue;
             }
+            span.len.store(0, Relaxed);
+            let _ = span
+                .base
+                .compare_exchange(base as usize, 0, AcqRel, Relaxed);
         }
     }
 
@@ -359,10 +379,30 @@ impl Images {
     pub fn contains(&self, at: u64) -> bool {
         self.spans.iter().any(|span| {
             let base = span.base.load(Relaxed) as u64;
+            if base == 0 {
+                return false;
+            }
             let len = span.len.load(Relaxed) as u64;
-            base != 0 && at.wrapping_sub(base) < len
+            // The base again: a slot that changed hands between the two loads would name this
+            // image's start from one image and its end from another, and a `Rip` in the difference
+            // is outside every image there is.
+            span.base.load(Relaxed) as u64 == base && inside(base, len, at)
         })
     }
+
+    /// One slot's state, `(base, len)`, for the tests that pin what a registration and an unmap do
+    /// to it: a free slot holds no length, and one base is one slot.
+    #[cfg(test)]
+    fn slot(&self, index: usize) -> (u64, usize) {
+        let span = &self.spans[index];
+        (span.base.load(Relaxed) as u64, span.len.load(Relaxed))
+    }
+}
+
+/// Whether `at` lies in the span of `len` bytes at `base`. A slot with no base is free, and covers
+/// nothing whatever a length left beside it says.
+fn inside(base: u64, len: u64, at: u64) -> bool {
+    base != 0 && at.wrapping_sub(base) < len
 }
 
 /// Fault sites the loop breaker tracks: a fixed table, so that the handler allocates nothing and
@@ -482,6 +522,29 @@ impl Counts {
     }
 }
 
+/// The counters as the line a run prints, formatted where it is written (`Display`), so a caller
+/// inside the exception handler names it as an argument and allocates no `String` of its own: the
+/// same shape the skip line takes its fields in. [`NullSkip::report_at`] is this text as an owned
+/// `String`, for an exit path or a test.
+pub struct CountsLine<'a> {
+    counts: &'a Counts,
+    when: &'a str,
+}
+
+impl std::fmt::Display for CountsLine<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "null skips ({}): vtable {}, chain {}, small write {}, sites {}",
+            self.when,
+            self.counts.vtable(),
+            self.counts.chain(),
+            self.counts.small_write(),
+            self.counts.sites()
+        )
+    }
+}
+
 /// The module: the switches, the title images, the loop breaker and the counters.
 pub struct NullSkip {
     switches: Switches,
@@ -511,6 +574,22 @@ impl NullSkip {
 
     pub fn switches(&self) -> Switches {
         self.switches
+    }
+
+    /// Whether a fault at `rip` could be answered at all. Every guard skips only in a title image
+    /// the loader mapped, so a fault anywhere else is no guard's, whatever shape it has: the
+    /// vectored handler asks this **before** it reads the bytes at `Rip`, which is the one
+    /// dereference it makes of a page it does not own. A page that is not data-readable (an
+    /// execute-only image, or one a concurrent unload has unmapped since the fault) would raise a
+    /// second access violation inside the handler and replace the report of the first, for a fault
+    /// no guard would have answered.
+    ///
+    /// Asking the module for the same three shapes instead would give the same answer,
+    /// [`Outcome::Ignored`] — that every guard requires containment is what makes the early return
+    /// equivalent, and `a_fault_outside_every_image_is_no_guards_fault_whatever_its_shape` is the
+    /// test that keeps it so.
+    pub fn answers_in(&self, rip: u64) -> bool {
+        self.images.contains(rip)
     }
 
     /// The decision: what to do about `fault`, if anything, at unix time `now`.
@@ -547,13 +626,21 @@ impl NullSkip {
     /// run will not reach `atexit` (an unhandled exception). The counters are the one fact that must
     /// survive a crash.
     pub fn report_at(&self, when: &str) -> String {
-        format!(
-            "null skips ({when}): vtable {}, chain {}, small write {}, sites {}",
-            self.counts.vtable(),
-            self.counts.chain(),
-            self.counts.small_write(),
-            self.counts.sites()
-        )
+        self.counts_line_at(when).to_string()
+    }
+
+    /// [`report_at`](Self::report_at) as text on the way out: a crash path names this line as an
+    /// argument, so it allocates nothing of its own before the subscriber writes it.
+    pub fn counts_line(&self) -> CountsLine<'_> {
+        self.counts_line_at("at exit")
+    }
+
+    /// [`report_at`](Self::report_at) for a named moment, formatted where it is printed.
+    pub fn counts_line_at<'a>(&'a self, when: &'a str) -> CountsLine<'a> {
+        CountsLine {
+            counts: &self.counts,
+            when,
+        }
     }
 
     /// The image at `base` was unmapped: the loader's unload path calls this (through
@@ -2029,15 +2116,25 @@ mod tests {
         // `contains` is what keeps every guard inside a title image, so the ways it may say no are
         // pinned directly: a slot with no base is free however long its span reads (the state a
         // lost length would leave), and the end of a span belongs to the next image.
-        assert!(!inside(0, IMAGE_LEN as u64, 0x10), "a free slot covers nothing");
+        assert!(
+            !inside(0, IMAGE_LEN as u64, 0x10),
+            "a free slot covers nothing"
+        );
         assert!(!inside(0, IMAGE_LEN as u64, 0), "not even address 0");
         assert!(inside(IMAGE, IMAGE_LEN as u64, IMAGE));
-        assert!(inside(IMAGE, IMAGE_LEN as u64, IMAGE + IMAGE_LEN as u64 - 1));
+        assert!(inside(
+            IMAGE,
+            IMAGE_LEN as u64,
+            IMAGE + IMAGE_LEN as u64 - 1
+        ));
         assert!(
             !inside(IMAGE, IMAGE_LEN as u64, IMAGE + IMAGE_LEN as u64),
             "the end is the next image's"
         );
-        assert!(!inside(IMAGE, IMAGE_LEN as u64, IMAGE - 1), "nor the byte below it");
+        assert!(
+            !inside(IMAGE, IMAGE_LEN as u64, IMAGE - 1),
+            "nor the byte below it"
+        );
     }
 
     #[test]
