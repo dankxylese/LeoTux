@@ -3,11 +3,13 @@
 //! (`larp_gpu::on_report`). Requests by kind (zlib, BCPack by BC format,
 //! both, plain) with their destination bytes, destination sizes, the
 //! sources (file or memory), each request's time by phase (exclusive:
-//! the phase a stretch is in when it ends is charged it alone), the waits
-//! (in the queue before a worker takes the request; from the title's
-//! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! the phase a stretch is in when it ends is charged it alone, the detile
+//! that lands a read in its buffer among them), the waits (in the queue
+//! before a worker takes the request, and the longest of them; from the
+//! title's Submit to the status entry it polls), the queue's depth, the
+//! staging refusals, the bytes read and the rate they came at per worker,
+//! and the decoded-result store's counts. A release build keeps the same
+//! calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -23,6 +25,9 @@ pub(super) enum Phase {
     /// Looking up and reading the decoded-result store, and copying a
     /// decoded result for it.
     Store,
+    /// Landing the read in its destination: the detile of the buffer it
+    /// completes, and the copies it queues (`larp_gpu::mips::landed`).
+    Land,
 }
 
 /// How a request was served.
@@ -61,10 +66,48 @@ mod off {
         f()
     }
     pub(crate) fn started(_: Stamp) {}
+    /// The longest a request waited in a queue before a worker took it.
+    pub(crate) fn oldest(_: Stamp) {}
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+    /// Bytes a read asked its source for.
+    pub(crate) fn read_bytes(_: u64) {}
+    /// How many workers the pool started.
+    pub(crate) fn workers(_: usize) {}
+}
+
+/// Bytes as the lines print them: MB, decimal.
+#[cfg(any(feature = "diagnostics", test))]
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / 1e6
+}
+
+/// MB/s per worker: `bytes` read over `seconds` by `workers` workers. Zero
+/// for no bytes, no workers or no elapsed time — a report with nothing to
+/// divide by must not print `NaN` or `inf` MB/s.
+#[cfg(any(feature = "diagnostics", test))]
+fn read_rate(bytes: u64, seconds: f64, workers: u64) -> f64 {
+    if bytes == 0 || workers == 0 || seconds <= 0.0 || seconds.is_nan() {
+        return 0.0;
+    }
+    bytes as f64 / 1e6 / seconds / workers as f64
+}
+
+/// The per-phase line: what each class of request cost, and the read's rate
+/// per worker beside the workers' occupancy. `bytes` is what `read_into`
+/// was asked to fill (source bytes), not the destination bytes the classes
+/// print, so the two are not the same number and the line says which.
+#[cfg(any(feature = "diagnostics", test))]
+fn phase_line(busy: f64, bytes: u64, seconds: f64, workers: u64, served: &str) -> String {
+    format!(
+        "dstorage time per request, ms by phase (workers busy on average {busy:.2}, source read \
+         {:.0} MB at {:.0} MB/s per worker of {workers}; read_into only, store hits excluded): \
+         {served}",
+        mb(bytes),
+        read_rate(bytes, seconds, workers)
+    )
 }
 
 #[cfg(feature = "diagnostics")]
@@ -75,7 +118,7 @@ mod on {
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::{Phase, Served};
+    use super::{Phase, Served, mb, phase_line};
 
     /// When a request or status entry was submitted.
     #[derive(Clone, Copy)]
@@ -87,7 +130,7 @@ mod on {
         }
     }
 
-    const PHASES: usize = 5;
+    const PHASES: usize = 6;
     /// Plain, decoded, stored (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
@@ -108,6 +151,16 @@ mod on {
         [const { [const { AtomicU64::new(0) }; PHASES] }; SERVED];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
+    /// Microseconds: the longest wait any request had in a queue before a
+    /// worker took it.
+    static OLDEST_US: AtomicU64 = AtomicU64::new(0);
+    /// Bytes `read_into` was asked to fill: file sources and memory sources
+    /// alike, counted as the read starts, so a read that fails part-way
+    /// counts its whole source (the requests line's `failed` says whether
+    /// any did). Destination bytes and the store's hits are not in it.
+    static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// How many workers the pool started: what "per worker" divides by.
+    static WORKERS: AtomicU64 = AtomicU64::new(0);
     /// Microseconds: each request's wait in the queue, each status entry's
     /// from its Submit.
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -147,6 +200,26 @@ mod on {
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+    }
+
+    /// A worker takes a request submitted at `queued`: keeps the longest a
+    /// request has waited in a queue. It is the same sample the in-queue
+    /// list is given above (equal in all 30 windows of run12 that had a
+    /// wait), kept as its own number because the waits line printed it that
+    /// way and a run has to stay comparable with run12's.
+    pub(crate) fn oldest(queued: Stamp) {
+        let us = queued.0.elapsed().as_micros();
+        OLDEST_US.fetch_max(us.min(u128::from(u64::MAX)) as u64, Relaxed);
+    }
+
+    /// Bytes a read asked its source for (`read_into`), before it runs.
+    pub(crate) fn read_bytes(n: u64) {
+        READ_BYTES.fetch_add(n, Relaxed);
+    }
+
+    /// How many workers the pool started.
+    pub(crate) fn workers(n: usize) {
+        WORKERS.store(n as u64, Relaxed);
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
@@ -205,10 +278,6 @@ mod on {
 
     fn take(a: &AtomicU64) -> u64 {
         a.swap(0, Relaxed)
-    }
-
-    fn mb(bytes: u64) -> f64 {
-        bytes as f64 / 1e6
     }
 
     /// Median, 99th percentile and worst, in ms, and how many.
@@ -281,32 +350,88 @@ mod on {
                 busy += ns.iter().sum::<u64>();
                 let per = |p: usize| ns[p] as f64 / 1e6 / n.max(1) as f64;
                 format!(
-                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2} \
-                     ({:.1} s in all)",
+                    "{what} {n} ({:.1} MB): read {:.2}, inflate {:.2}, unpack {:.2}, write {:.2}, store {:.2}, \
+                     land {:.2} ({:.1} s in all)",
                     mb(b),
                     per(0),
                     per(1),
                     per(2),
                     per(3),
                     per(4),
+                    per(5),
                     ns.iter().sum::<u64>() as f64 / 1e9
                 )
             })
             .collect();
         tracing::debug!(
-            "dstorage time per request, ms by phase (workers busy on average {:.2}): {}",
-            busy as f64 / 1e9 / seconds,
-            served.join("; ")
+            "{}",
+            phase_line(
+                busy as f64 / 1e9 / seconds,
+                take(&READ_BYTES),
+                seconds,
+                WORKERS.load(Relaxed),
+                &served.join("; ")
+            )
         );
         let (waiting, running) = super::super::depth_now();
         tracing::debug!(
-            "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+            "dstorage waits: in the queue {}; Submit to status entry {}; oldest unstarted {:.1} ms; queue now \
+             {waiting} waiting, {running} running, most waiting after a Submit {}; staging refusals {}",
             spread(&QUEUE_US),
             spread(&STATUS_US),
+            take(&OLDEST_US) as f64 / 1e3,
             take(&DEPTH),
             take(&REFUSED)
         );
         store::report();
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::{phase_line, read_rate};
+
+    /// Nothing to divide by: a report with no elapsed time, no bytes read or
+    /// no worker reads nothing at any rate (never a NaN or an infinity in
+    /// the log).
+    #[test]
+    fn read_rate_reports_nothing_without_time_or_bytes_or_workers() {
+        assert_eq!(read_rate(1_000_000, 0.0, 4), 0.0);
+        assert_eq!(read_rate(1_000_000, -1.0, 4), 0.0);
+        assert_eq!(read_rate(1_000_000, f64::NAN, 4), 0.0);
+        assert_eq!(read_rate(0, 5.0, 4), 0.0);
+        assert_eq!(read_rate(1_000_000, 5.0, 0), 0.0);
+    }
+
+    /// MB/s per worker: the bytes over the interval, shared between the
+    /// workers that read them, so twice the pool at the same bytes and time
+    /// is half the rate each.
+    #[test]
+    fn read_rate_divides_the_bytes_by_the_time_and_the_workers() {
+        assert_eq!(read_rate(10_000_000, 1.0, 1), 10.0);
+        assert_eq!(read_rate(10_000_000, 1.0, 10), 1.0);
+        assert_eq!(read_rate(10_000_000, 2.0, 4), 1.25);
+        assert_eq!(read_rate(10_000_000, 1.0, 2), read_rate(10_000_000, 1.0, 1) / 2.0);
+    }
+
+    /// The per-phase line carries the bytes read, the rate each worker got
+    /// and the pool they were shared between, in that order: bytes and rate
+    /// both `{:.0}` and both plausible, so a swap of the two reads as a
+    /// different line (`40 MB at 2 MB/s ... of 10` here, not `2 MB at 40`).
+    #[test]
+    fn the_phase_line_puts_the_bytes_before_the_rate_and_its_worker_count() {
+        assert_eq!(
+            phase_line(7.75, 40_000_000, 2.0, 10, "plain"),
+            "dstorage time per request, ms by phase (workers busy on average 7.75, source read \
+             40 MB at 2 MB/s per worker of 10; read_into only, store hits excluded): plain"
+        );
+        // One worker: the whole rate is its own, and the served classes
+        // follow the rate's clause unchanged.
+        assert_eq!(
+            phase_line(1.0, 40_000_000, 2.0, 1, "decoded 3 (0.1 MB): read 1.48"),
+            "dstorage time per request, ms by phase (workers busy on average 1.00, source read \
+             40 MB at 20 MB/s per worker of 1; read_into only, store hits excluded): decoded 3 \
+             (0.1 MB): read 1.48"
+        );
     }
 }

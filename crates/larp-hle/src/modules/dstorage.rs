@@ -520,6 +520,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        stats::workers(started);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -586,7 +587,7 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            stats::timed(Phase::Land, || larp_gpu::mips::landed(into, result.is_ok()));
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
@@ -676,6 +677,7 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        stats::oldest(queued);
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -1306,9 +1308,18 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     Ok(Cow::Owned(bytes))
 }
 
-/// Fills `out` (the source size) from the request's file or memory.
+/// Fills `out` (the source size) from the request's file or memory, and
+/// counts what it asked for.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
+    // All of `out` is asked of the source at the start, so a read that fails
+    // part-way counts its whole source; the requests line's `failed` is how
+    // a window says whether any did. A memory source is a copy, not disk
+    // traffic, and the same line's `memory` count says how much of it there
+    // was. A store hit never comes through here — its decoded bytes come
+    // back from the store instead — which is why the rate is the read
+    // path's alone.
+    stats::read_bytes(out.len() as u64);
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
