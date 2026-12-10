@@ -271,8 +271,17 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_by_budget(f.budget))),
     })
+}
+
+/// Whether the host copies share at `budget` bytes: strictly under
+/// [`SHARE_UNDER`], so a card whose budget is exactly it keeps a host copy
+/// of its own for each resource. The budget is the system's DXGI local
+/// budget, or a lower `--card-budget`, which is how a large card is run as
+/// a small one.
+fn share_by_budget(budget: u64) -> bool {
+    budget < SHARE_UNDER
 }
 
 /// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
@@ -287,9 +296,10 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// ([`share_by_budget`]): as a Series S, with a host copy each, the layer
+/// held 9.4 to 9.7 GB on the card. (The system's budget is under the card's
+/// size — a card of 10 GB has about 9 — and `--card-budget` sets it lower
+/// still, so a large card run as a small one shares too.)
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
@@ -466,5 +476,21 @@ mod tests {
         for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
+    }
+
+    /// Sharing starts strictly under the ten GiB the docs name, and the
+    /// figure is that absolute one. Kills `<` → `<=` in [`share_by_budget`]
+    /// (the exactly-the-threshold case), `<` → `>`/`>=` (the zero and
+    /// `u64::MAX` cases), and a [`SHARE_UNDER`] drifted off the documented
+    /// ten GiB (the absolute assertion, which no in-term boundary covers).
+    #[test]
+    fn sharing_by_budget_ends_at_ten_gib_and_is_strictly_under_it() {
+        const TEN_GIB: u64 = 10 << 30;
+        assert_eq!(SHARE_UNDER, TEN_GIB, "the ten GiB `environment-variables.md` names");
+        assert!(!share_by_budget(TEN_GIB), "exactly the threshold keeps a copy of its own");
+        assert!(share_by_budget(TEN_GIB - 1));
+        assert!(!share_by_budget(TEN_GIB + 1));
+        assert!(share_by_budget(0), "a budget of nothing shares every copy it can");
+        assert!(!share_by_budget(u64::MAX));
     }
 }
