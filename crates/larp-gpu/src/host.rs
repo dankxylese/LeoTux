@@ -1812,17 +1812,38 @@ fn submitting(phase: u64, lists: usize) {
 /// What the submitting thread is doing now and for how long (the stall
 /// observer's report, `crate::stall::say`).
 pub(crate) fn submitting_now() -> String {
-    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
+    submitting_line(
+        SUBMITTING[0].load(Ordering::Relaxed),
+        SUBMITTING[1].load(Ordering::Relaxed),
+        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
+        crate::submitzones::stage_now().map(|(place, since)| {
+            (
+                place.name(),
+                now_us().saturating_sub(since) as f64 / 1000.0,
+            )
+        }),
+    )
+}
+
+/// [`submitting_now`]'s line: what the submitting thread is doing and for how
+/// long, and — while it prepares a submission — the stage it is in (`at`: the
+/// stage's name and the milliseconds it has been there). Pure, so the line can
+/// be read without a stall.
+fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str, f64)>) -> String {
+    let preparing = phase == 1;
+    let phase = match phase {
         0 => "between submissions",
         1 => "preparing a submission",
         2 => "waiting for the card to run a submission",
         _ => "copying back what a submission wrote",
     };
-    format!(
-        "the submitting thread is {phase} (of {} lists) for {:.1} ms",
-        SUBMITTING[1].load(Ordering::Relaxed),
-        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0
-    )
+    // A stage is a prepare's: between submissions the stage the last one ended
+    // in is not where the thread is.
+    let stage = at
+        .filter(|_| preparing)
+        .map(|(name, ms)| format!(", in '{name}' for {ms:.1} ms"))
+        .unwrap_or_default();
+    format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}")
 }
 
 /// What was going on when the host device went: whether a submission was
@@ -15050,6 +15071,9 @@ impl Meter {
         copy_line(frames);
         // With `LARP_SAFECOPY_SPLIT`: the reads in place and through the kernel.
         crate::safecopy::split_line(frames);
+        // With `LARP_CARD_TIMES`: the submitting thread's time in each stage of
+        // preparing a submission (the sends, the allocation behind them).
+        crate::submitzones::line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
