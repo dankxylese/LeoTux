@@ -11,6 +11,9 @@ Four commits of the lane, and this record:
 | `1b2b532b` (`ea819287` before the rebase) | `feat(larp-gpu)`: `fit` implemented and `read` rewritten around it (behaviour unchanged), the split's counters, `split_line` as an INFO line behind the frame line, one inserted line in `host.rs`, the kernel's timing hooked in `vmcalls::timed`, and the switch's row in `docs/environment-variables.md`. |
 | `4c92c97f` | `test(larp-gpu)`: five tests the verifier's findings 1, 2, 4 and 5 asked for — `fit`'s heap/hold order, the switch's gate and the row mapping, a faulted copy's row, and a fixture the counters can make. |
 | `8f3ee8bd` | `fix(larp-gpu)`: the line's kernel row counted at the kernel call (finding 3), so one population, and the diagnostics clock read moved inside the gate (finding 7). |
+| `52d20b3f` | `test(larp-gpu)`: the split's switch is three answers in a test build (`On`/`Off`/`Environment`), off unless a test says otherwise — the round-two isolation. |
+| `f49bd5d0` | `test(larp-gpu)`: `read`'s own row for every in-place `fit`, both kernel gates with the switch off, the faulted re-read composed, and the two test-only seams. |
+| `04e531ab` | `docs`: the split's two figures are lower bounds on a run's reads, not a partition. |
 
 `4aefd0ca` and `ea819287` are the names the orchestrator measured under Wine (below); the rebase
 onto `87733976` touched only `tests/test_docs_cli_flags.py`'s allowlist and not the crate, so those
@@ -75,7 +78,8 @@ beside a copy.
 ## Tests
 
 `safecopy.rs` has a test module for the first time. Eighteen tests: eleven written with the change
-(`4aefd0ca`), seven added after a verifier read the two commits (the section at the end of this one).
+(`4aefd0ca`), seven added after a verifier read the two commits (the section at the end of this one);
+five more closed the second verifier's four gaps (the round-two section below), twenty-three in all.
 
 **Predicted FAIL on `4aefd0ca` (7) — the finding is an absence, so they fail as named panics of the
 `unimplemented!()` seams, not as wrong numbers.** Said plainly rather than dressed up: no RED at
@@ -191,9 +195,12 @@ Measured by the orchestrator:
 - on `ea819287`: **463 passed; 0 failed; 33 ignored**, `a_fault_part_way_through_the_copy_…` among
   the passes. A `0 filtered out` beside a pass is a filter failure, not green.
 
-Expected on this branch's tip (master's 452 + this lane's 18): **470 passed; 0 failed; 33 ignored**.
+Expected on this branch's tip (its base `87733976`, whose tree is `032f0e15`'s 452 plus this lane's
+23): **475 passed; 0 failed; 33 ignored**. Merged into master `dc2787de` (485, the same arithmetic
+carried onto the two merges since): **508 passed; 0 failed; 34 ignored**. Both arithmetic, not
+measurements — no serial log of `dc2787de` exists here (the round-two section below has the sums).
 
-Focused: `… -- safecopy::tests::` should be `18 passed` on the tip and `7 failed; 4 passed` on
+Focused: `… -- safecopy::tests::` should be `23 passed` on the tip and `7 failed; 4 passed` on
 `4aefd0ca`.
 
 The one risk that was named in the target tests is settled: `a_fault_part_way_through_the_copy_…`
@@ -262,6 +269,96 @@ gaps, four cosmetics, one record to correct. What was done, in `4c92c97f` (tests
 | 8 | the knot-9 claim was unevidenced: the log said nothing ran | the measured gate is in this log, and the "not been run" sentences are gone |
 
 The verifier's informational notes and its mutation table needed nothing and were left as they stood.
+
+## Round two — the four test gaps, the isolation, and the doc's partition claim
+
+A second verifier read this branch's tip and returned PASS WITH NOTES: the code accepted, four
+substantive test gaps and one doc overstatement, all found by its own mutation run. Four commits
+close them — `52d20b3f` and `f49bd5d0` (tests), `04e531ab` (the doc), and this one (the record):
+
+| finding | what its mutation left green | closed by |
+|---|---|---|
+| 1 SUBSTANTIVE | `read`'s own row mapping (`safecopy.rs:396-399`): `Fit::Heap => (ROW_HEAPS, …)` changed to `ROW_VIEWS`, or `Fit::Views => (ROW_VIEWS, …)` to `ROW_GUARDS`, left 19 of 19 green. `each_way_a_copy_in_place_…` pins `copy_in_place`'s `row` argument, not `read`'s choice of it. | `read_books_a_copy_of_a_heap_committed_at_its_reservation_in_the_heaps_row`, `read_books_a_copy_of_a_range_the_views_show_in_the_views_row`, `read_books_a_copy_the_guards_hold_read_only_in_the_guards_row` — each drives `read` and asserts the row that moves and that no other does; the fourth `fit` (the kernel's) is the no-row case, asserted in `read_sends_memory_the_guards_do_not_keep_…`, which now holds the counters. Two test-only seams make the states without a title: `regions::committed_at_its_reservation` (the real `committed_heap`) and `watch::read_only_by_our_hand` (the real `protect`) |
+| 2 SUBSTANTIVE | `kernel_copy`'s and `split_kernel`'s own `if !split_on() { return; }` (the verifier's `safecopy.rs:570` and `:582`; `:596` and `:608` on this tip, the round-two tri-state above them): deleting either left 19 of 19 green, because the one test that touched them held the switch on | `kernel_copy_and_split_kernel_count_nothing_with_the_switch_off` calls both with it off and asserts the row does not move, then with it on (so the silence is not two functions that count nothing) |
+| 3 SUBSTANTIVE | isolation: with `LARP_SAFECOPY_SPLIT=1` in the environment the suite was flaky at default parallelism (the verifier: 2 of 5 runs, on `split.kernel == [0;3]`), because `split_on()` was then true on every thread and a test that counted nothing counted beside one that did | the override is an `Ask` — forced on, forced off, or the environment — and **off** is what a thread starts as, so a test that says nothing counts nothing whatever the environment sets; the one test that needs the environment's answer asks for it (`Switch::environment`). Measured below: 30 of 30 green across the environment matrix |
+| 4 SUBSTANTIVE | the faulted re-read's composition: `a_copy_that_faults_…` calls `copy_in_place` directly and asserts `split.kernel == [0;3]`; `a_range_read_through_the_kernel_…` covers only the refusal, so nothing tested the two together | `a_copy_that_faults_in_place_is_read_again_through_the_kernel_and_counted_once_in_each` — the guards hold the range read-only, the second page is taken away behind them, `host::read_title` is called: in place +1, faulted +1, kernel +1, each with the bytes it was asked for. It dies under "the kernel read counted nowhere" and "counted twice" (measured) |
+| 5 COSMETIC | — | `docs/environment-variables.md:137` said a faulted copy "is counted in place and through the kernel" and then that "each read of title memory is in exactly one of the two groups": a contradiction, and the population was overstated (the row put a partition where the counters put two lower bounds). `04e531ab` |
+| 6 COSMETIC | — | `vmcalls.rs:218`'s `&& split_on()` is **not testable by construction**, and nothing here claims it: what it gates is a clock read (`started.elapsed()` and a call that returns at once), not a count — with the gate gone, a diagnostics build with the switch off takes one `Instant::now` more per kernel read and the row is unchanged, because `split_kernel` has its own gate (finding 2's, which *is* tested). Its cost is the thing a run would show, not a test |
+
+The verifier's finding 3 also said the override "can only force ON". Read against the code it could
+force either way (`Option<bool>`), but what it could not do was leave a test that said *nothing*
+silent: `None` was the only "defer", so on every thread that set no override `LARP_SAFECOPY_SPLIT=1`
+counted. That is the state the third `Ask` variant names, and the default is now the opposite of it.
+
+### Measured off-target, and what stays Wine-only
+
+The module and its **whole** test module were cut from `safecopy.rs` by markers
+(`~/.hermes/cache/scratch/i1c/build_harness.py`, `harness/`) and run on the host, with only the
+Windows boundaries replaced: the copy routine (`rep movsb`) is a copy that stops at a page a test
+took away and returns the failure return, the vectored handler's `install` is a no-op, and
+`VirtualAlloc`/`VirtualProtect`/`VirtualFree` are memory of the test's own whose `PAGE_NOACCESS`
+ranges that copy routine and the kernel read consult; `host::read_title` is `host.rs`'s `read_to`
+(counted at the call, then the kernel's read), and `regions`/`watch`/`titleviews`/`vmcalls` answer as
+a run's state does.
+
+- **`23 passed; 0 failed`**, the module's 18 tests and the 5 added ones, `--test-threads=1`.
+- **The isolation, as the brief asked for it measured**: the environment variable unset, `1` and
+  `garbage`, at `--test-threads=1` and `4`, five runs each — **30 of 30 green**. The same module
+  with the override defaulting to `Environment` (the old behaviour), four threads and
+  `LARP_SAFECOPY_SPLIT=1`: **2 of 20 runs red**, on
+  `a_copy_that_faults_in_place_is_read_again_through_the_kernel_and_counted_once_in_each` reading
+  `split.kernel` as two copies — another test's kernel read inside the counting test's window, the
+  verifier's flake by name.
+- **Mutations, each run alone, each killed by name** (`mutate.py`; every replacement asserted to
+  apply exactly once):
+
+| mutation | failed |
+|---|---|
+| `Fit::Heap`'s row → the views' row | `read_books_a_copy_of_a_heap_committed_at_its_reservation_in_the_heaps_row` |
+| `Fit::Views`' row → the guards' row | `read_books_a_copy_of_a_range_the_views_show_in_the_views_row` |
+| `Fit::Guards`' row → the views' row | `read_books_a_copy_the_guards_hold_read_only_in_the_guards_row` |
+| `kernel_copy` loses its gate | `kernel_copy_and_split_kernel_count_nothing_with_the_switch_off` |
+| `split_kernel` loses its gate | `kernel_copy_and_split_kernel_count_nothing_with_the_switch_off` |
+| the kernel read counted nowhere (`read_to`'s `kernel_copy` deleted) | `a_copy_that_faults_in_place_is_read_again_through_the_kernel_and_counted_once_in_each`, `a_range_read_through_the_kernel_is_one_kernel_row_copy_with_its_bytes_and_its_time`, `read_sends_memory_the_guards_do_not_keep_to_the_kernel_and_the_kernel_copies_it_whole` |
+| the kernel read counted twice | the same three |
+| the override defaulting to the environment (the isolation before this round) | 2 of 20 runs red, as above |
+
+**What the harness cannot settle, and stays Wine-only**: that `watch::read_only_by_our_hand`'s
+`VirtualProtect(PAGE_READONLY)` succeeds on a page of the test's own and that
+`read_only_why` answers 0 afterwards (the guards tests' precondition, asserted there so it fails
+loudly if not); that the copy in place really faults on a `PAGE_NOACCESS` page and the vectored
+handler returns it (the composition test's fault, and `a_fault_part_way_through_the_copy_…`'s);
+that `ReadProcessMemory` fails on that page, so the composed `read_title` returns false; and that
+`titleviews::shown` agrees with `title_memory_view` for a `Vec`'s bytes. The harness models those
+four at the boundary; the counters and the rows it runs are the file's own. So: **the arithmetic of
+all five new tests is verified here, their Windows half is the orchestrator's gate.**
+
+Also true of the new tests and worth knowing before reading a red: the heap test **leaks** its
+`Vec` on purpose (`regions` keeps a committed heap for the run and has no way to forget one, and a
+page given back could be handed to another test, which `read` would then take for a heap), and the
+guards and composition tests give their page back — protection, then the guards' note
+(`title_memory_view_again`), then `VirtualFree` — because a block left read-only in a set the whole
+process shares would follow whatever is mapped there next.
+
+### The gate this branch expects
+
+Two totals, because the branch's tree is not master's: this worktree stands on `87733976`, whose
+tree is `032f0e15`'s measured **452 passed / 33 ignored** and nothing else (that commit is docs),
+so the branch's own serial run should read **475 passed; 0 failed; 33 ignored** — 452 plus this
+lane's 23, and the same figure the earlier section predicted as 470 for the eighteen.
+
+Merged, master `dc2787de` has no serial log on this box, so its total is arithmetic: the gates
+skill's measured **462** (452 plus the ten tests of the merges it then carried) plus what the two
+later merges added — `git diff 76382e5a..master -- crates/larp-gpu` holds 24 `#[test]`, one of them
+`#[ignore = "microbenchmark"]` — giving **485 passed / 34 ignored**, and **508 passed; 0 failed; 34
+ignored** with this lane's 23. The raw attribute counts agree from either end: 489 `#[test]` in
+`crates/larp-gpu` on `032f0e15` and 523 on master, +34 — the ten below the 462 and the twenty-four
+above it. A prediction either way; the orchestrator's serial run is what settles it. Same command
+as above, from this worktree.
+
+The crate's own checks were run here: `cargo check --locked -p larp-gpu --tests --target
+x86_64-pc-windows-msvc` clean, no warning (52.4 s, cold), and the same with `--features diagnostics`
+clean (14.4 s) — the new tests compile in the crate they live in, which a harness cannot prove.
 
 ## Open questions
 
