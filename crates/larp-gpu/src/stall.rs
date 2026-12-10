@@ -410,6 +410,10 @@ mod tests {
         assert_eq!(parse_stall_stacks(Some("2")), StackDumps::After(2.0));
         assert_eq!(parse_stall_stacks(Some("0.5")), StackDumps::After(0.5));
         assert_eq!(parse_stall_stacks(Some("0")), StackDumps::Once);
+        // Zero is no threshold, however it is written: `After(0.0)` would dump at
+        // the first report and read as `each` with a different line.
+        assert_eq!(parse_stall_stacks(Some("0.0")), StackDumps::Once);
+        assert_eq!(parse_stall_stacks(Some(" 0.00 ")), StackDumps::Once);
         assert_eq!(parse_stall_stacks(Some("-1")), StackDumps::Once);
         assert_eq!(parse_stall_stacks(Some("soon")), StackDumps::Once);
     }
