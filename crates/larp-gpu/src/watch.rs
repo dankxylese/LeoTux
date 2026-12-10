@@ -2376,6 +2376,82 @@ mod tests {
         assert!(g.alias_of.is_empty());
     }
 
+    /// Under Wine, a run to guard that starts in a view and ends in
+    /// committed memory that is no view (here an allocation right behind
+    /// it) leaves the other memory writable: [`protect`] asks the system
+    /// what each region of the run is, and guards only the view. With the
+    /// block-by-block `protect_run` in its place every block of the run is
+    /// made read-only — a thread whose stack is there dies at its next push.
+    ///
+    /// This pins the dispatcher our stack takes ([`protect`], reached from
+    /// [`guard`] through [`guard_view_locked`]), not `protect_views` alone:
+    /// under Wine it must ask, and it must still not touch other memory.
+    /// Off Wine `protect` is `protect_run` by design, so the test is skipped.
+    #[test]
+    fn a_guarded_run_into_other_memory_leaves_that_memory_writable_under_wine() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MapViewOfFileEx, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree, VirtualQuery,
+        };
+        if !crate::host::on_wine() {
+            return;
+        }
+        let protection = |at: usize| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            info.Protect
+        };
+        let half = 4 * BLOCK;
+        // SAFETY: memory of this test's own, given back below.
+        unsafe {
+            let mapping =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, half as u32, std::ptr::null());
+            assert!(!mapping.is_null());
+            // A view with an allocation right behind it: found by reserving
+            // both, giving the addresses back and taking them again (another
+            // thread may take one in between, so a few tries).
+            let mut placed = None;
+            for _ in 0..64 {
+                let base = VirtualAlloc(std::ptr::null(), 2 * half, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(base, 0);
+                VirtualFree(base as *mut _, 0, MEM_RELEASE);
+                let view = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, half, base as *const _);
+                if view.Value.is_null() {
+                    continue;
+                }
+                let other = VirtualAlloc((base + half) as *const _, half, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if other.is_null() {
+                    UnmapViewOfFile(view);
+                    continue;
+                }
+                placed = Some(base);
+                break;
+            }
+            let base = placed.expect("a view with an allocation right behind it");
+            let first = base / BLOCK;
+
+            let mut g = empty_guards();
+            protect(&mut g, first, first + 8);
+            assert_eq!(g.protected.iter().copied().collect::<Vec<_>>(), (first..first + 4).collect::<Vec<_>>());
+            assert_eq!(g.clean, g.protected);
+            for block in first + 4..first + 8 {
+                assert!(!g.absent.contains(&block), "other memory is in no set of the guards': absent");
+            }
+            assert_eq!(protection(base), PAGE_READONLY);
+            assert_eq!(protection(base + half), PAGE_READWRITE);
+            // Still written like any memory of its owner's.
+            ((base + half) as *mut u8).write_volatile(1);
+
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut _ });
+            VirtualFree((base + half) as *mut _, 0, MEM_RELEASE);
+            CloseHandle(mapping);
+        }
+    }
+
     #[test]
     #[ignore = "manual release benchmark"]
     fn benchmark_watch_clean_guard_and_ahead_bsearch() {
