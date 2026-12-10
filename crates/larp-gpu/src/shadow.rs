@@ -5514,7 +5514,7 @@ mod retire_tests {
 #[cfg(test)]
 mod carded_tests {
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex, RwLock, Weak};
+    use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
     use std::thread;
 
     use super::{Entry, card_dirty_from, note_carded_in};
@@ -5552,11 +5552,17 @@ mod carded_tests {
         assert!(carded.lock().unwrap().is_empty());
     }
 
+    /// The order `lookup` takes: a copy is in `CARDED` before its `entry.shadow` is published, so
+    /// a sweep at the publication finds the ranges it holds. The reader is admitted at the
+    /// boundary itself — the writer is told to publish only once the reader has found the copy
+    /// registered — so a registration moved after the publication fails on its first iteration,
+    /// not when a schedule happens to lose.
     #[test]
     fn carded_registration_is_visible_as_soon_as_shadow_is_published() {
+        const KEYS: u64 = 8;
         let carded: Arc<Mutex<Vec<Weak<MockCard>>>> = Arc::new(Mutex::new(Vec::new()));
         let table: Arc<RwLock<BTreeMap<(u64, usize), Entry<Arc<MockCard>>>>> = Arc::new(RwLock::new(
-            (0..64u64)
+            (0..KEYS)
                 .map(|i| {
                     (
                         (0x1000 * (i + 1), 1),
@@ -5568,30 +5574,33 @@ mod carded_tests {
 
         let carded_writer = Arc::clone(&carded);
         let table_writer = Arc::clone(&table);
+        let (registered_tx, registered_rx) = mpsc::channel::<u64>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (published_tx, published_rx) = mpsc::channel::<()>();
         let writer = thread::spawn(move || {
-            for i in 0..64u64 {
+            for i in 0..KEYS {
                 let key = (0x1000 * (i + 1), 1);
                 let copy = Arc::new(MockCard::default());
+                // Production's order (`lookup`): registered in `CARDED`, then published.
                 note_carded_in(&carded_writer, &copy);
-                let mut map = table_writer.write().unwrap();
-                map.get_mut(&key).unwrap().shadow = Some(Arc::clone(&copy));
-                drop(map);
-                // Simulate extra post-unlock work (`owned_upload_held` / `retire`) that previously ran
-                // before `CARDED.push`, widening the race window.
-                thread::yield_now();
+                registered_tx.send(i).expect("the reader");
+                go_rx.recv().expect("the reader");
+                table_writer.write().unwrap().get_mut(&key).unwrap().shadow = Some(copy);
+                published_tx.send(()).expect("the reader");
             }
         });
 
-        for i in 0..64u64 {
+        for i in 0..KEYS {
             let key = (0x1000 * (i + 1), 1);
-            let seen = loop {
-                let map = table.read().unwrap();
-                if let Some(shadow) = map.get(&key).and_then(|e| e.shadow.clone()) {
-                    break shadow;
-                }
-                drop(map);
-                thread::yield_now();
-            };
+            assert_eq!(registered_rx.recv().expect("the writer"), i);
+            assert_eq!(
+                carded.lock().unwrap().len() as u64,
+                i + 1,
+                "copy #{i} must be registered before it is published, so a sweep at the publication finds it"
+            );
+            go_tx.send(()).expect("the writer");
+            published_rx.recv().expect("the writer");
+            let seen = table.read().unwrap().get(&key).and_then(|e| e.shadow.clone()).expect("published");
             seen.dirty.lock().unwrap().push((i as usize * 16, i as usize * 16 + 16));
             let flushed = card_dirty_from(&carded, take_mock_dirty);
             assert!(
@@ -5601,5 +5610,308 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+}
+
+/// Copies of title memory, and the pages they read it from, built by a test with no device: a
+/// copy's `buffer` is a mock object that answers `AddRef` and `Release` alone, its bytes and the
+/// bytes of title memory it mirrors are memory of the test's own, and a page made read-only
+/// stands in for memory the title decommitted under us.
+#[cfg(test)]
+mod test_copies {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Resource, ID3D12Resource_Vtbl};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
+    };
+
+    use super::{CARD_BYTES, CARD_LEAST, Card, SMALL, Shadow};
+
+    /// `ID3D12Resource`'s vtable in its slots: `IUnknown`'s three, then the resource's. (As
+    /// `crate::host`'s mock command list counts its own.)
+    const SLOTS: usize = size_of::<ID3D12Resource_Vtbl>() / size_of::<*const ()>();
+    const SLOT_ADD_REF: usize = 1;
+    const SLOT_RELEASE: usize = 2;
+
+    /// Calls to the test buffers that were not `AddRef` or `Release`: a copy of a test's asks its
+    /// buffer nothing else ([`asked`]).
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+
+    /// A COM object with what an interface pointer and its reference count take, and nothing of a
+    /// `ID3D12Resource` behind the vtable.
+    #[repr(C)]
+    struct Stub {
+        vtbl: *const [*const (); SLOTS],
+        refs: AtomicU32,
+    }
+
+    unsafe extern "system" fn asked_instead(_this: *mut c_void) -> usize {
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: our own object, reached by the interface the test made of it.
+        let stub = unsafe { &*this.cast::<Stub>() };
+        stub.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: as `add_ref`.
+        let stub = unsafe { &*this.cast::<Stub>() };
+        let left = stub.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            // SAFETY: the one reference `buffer` took, given back once.
+            drop(unsafe { Box::from_raw(this.cast::<Stub>()) });
+        }
+        left
+    }
+
+    const fn vtbl() -> [*const (); SLOTS] {
+        let mut slots = [asked_instead as *const (); SLOTS];
+        slots[SLOT_ADD_REF] = add_ref as *const ();
+        slots[SLOT_RELEASE] = release as *const ();
+        slots
+    }
+
+    struct SyncVtbl([*const (); SLOTS]);
+
+    // SAFETY: code addresses, written once and only read.
+    unsafe impl Sync for SyncVtbl {}
+
+    static VTBL: SyncVtbl = SyncVtbl(vtbl());
+
+    /// A buffer object of a test's: no device is made, and the object is asked `AddRef` and
+    /// `Release` alone.
+    fn buffer() -> ID3D12Resource {
+        let raw = Box::into_raw(Box::new(Stub { vtbl: &raw const VTBL.0, refs: AtomicU32::new(1) }));
+        // SAFETY: our own object, its first field an `ID3D12Resource` vtable; the interface takes
+        // the one reference `release` gives back.
+        unsafe { ID3D12Resource::from_raw(raw.cast()) }
+    }
+
+    /// How many calls to the test buffers were not `AddRef`/`Release`: 0 when the copies of the
+    /// test asked their buffers nothing, as a merge of a copy does not.
+    pub(super) fn asked() -> u32 {
+        ASKED.load(Ordering::Relaxed)
+    }
+
+    /// A copy of `len` bytes of title memory at `start`, holding what `data` holds (memory of the
+    /// test's), made as `mirrored` makes one but for the device: its buffer is the stub above.
+    /// Counted as that maker counts one, so its drop takes back what it took.
+    pub(super) fn copy(start: u64, len: u64, data: *mut u8) -> Shadow {
+        let shadow = Shadow::new(buffer(), data, 0, start, len);
+        if len.next_multiple_of(1 << 16) < CARD_LEAST {
+            SMALL[0].fetch_add(1, Ordering::Relaxed);
+        }
+        shadow
+    }
+
+    /// [`copy`] of a copy in the card's memory: the CPU's side at `data`, `size` the bytes of the
+    /// card's side.
+    pub(super) fn carded(start: u64, len: u64, data: *mut u8, size: u64) -> Shadow {
+        let mut shadow = Shadow::new(buffer(), data, 0, start, len);
+        shadow.card = Some(Card {
+            staging: buffer(),
+            before: Mutex::new(None),
+            dirty: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
+            size,
+        });
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        shadow
+    }
+
+    /// A page of the test's own standing in for title memory: readable as the title's is
+    /// (`crate::host::read_into`), and from [`read_only`](Page::read_only) not writable
+    /// (`crate::host::write_mapped`), as a page the title decommitted under us.
+    pub(super) struct Page {
+        at: *mut u8,
+        len: usize,
+    }
+
+    impl Page {
+        /// A page of `len` bytes (a whole number of pages at least one), zeroed, writable.
+        pub(super) fn new(len: usize) -> Page {
+            let len = len.next_multiple_of(0x1000).max(0x1000);
+            // SAFETY: memory of the test's own, reserved and committed whole.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!at.is_null(), "a page of the test's");
+            Page { at: at.cast(), len }
+        }
+
+        /// `[from, len)` of the page cannot be written from here on, and is still readable.
+        pub(super) fn read_only(&self, from: usize) {
+            let mut was = 0;
+            // SAFETY: this page, from `from` to its end, whole pages of it.
+            let ok = unsafe { VirtualProtect(self.at.add(from).cast(), self.len - from, PAGE_READONLY, &mut was) };
+            assert!(ok != 0, "the page set read-only");
+        }
+
+        /// Where the page is.
+        pub(super) fn address(&self) -> u64 {
+            self.at as u64
+        }
+
+        /// What the page holds, `len` bytes from its start.
+        pub(super) fn bytes(&self, len: usize) -> &[u8] {
+            // SAFETY: the test's own page, `len` bytes of it, readable.
+            unsafe { std::slice::from_raw_parts(self.at, len) }
+        }
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            // SAFETY: the page this made, released whole.
+            unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::store_runs;
+    use super::test_copies::Page;
+
+    /// A store counts the runs that landed and names the ones that did not: a run that crossed
+    /// into memory the title no longer holds is not counted as stored, the run before it is, and
+    /// the run that failed is named.
+    #[test]
+    fn a_store_counts_the_runs_that_landed_and_names_the_ones_that_did_not() {
+        let page = Page::new(0x2000);
+        page.read_only(0x1000); // the second page: memory the title decommitted
+        let bytes = [0xA5u8; 0x1018];
+        let runs = [(0x1000 - 8, 8), (0x1010, 8)];
+        let mut failed = Vec::new();
+        let stored = store_runs(page.address() as usize, &bytes, &runs, &mut failed);
+        assert_eq!(stored, 8, "one run landed");
+        assert_eq!(failed, vec![(0x1010, 8)], "the run into the memory not there is named");
+        assert_eq!(&page.bytes(0x1018)[0x1000 - 8..0x1000], &[0xA5u8; 8][..], "the run before it was stored");
+        assert_eq!(&page.bytes(0x1018)[0x1010..0x1018], &[0u8; 8][..], "and the failed one was not");
+        // No runs: no store, and no address is touched.
+        let mut failed = Vec::new();
+        assert_eq!(store_runs(0, &[], &[], &mut failed), 0);
+        assert!(failed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::test_copies::{Page, asked, carded, copy};
+
+    /// A relay's reference (the copy's snapshot) takes the card's bytes where the run reached
+    /// title memory and keeps its own where it did not: with the title's page unwritable the
+    /// snapshot still differs from the card's bytes, so the next relay of the range stores them
+    /// again.
+    #[test]
+    fn a_relay_keeps_the_snapshots_bytes_where_the_run_did_not_reach_title_memory() {
+        let title = Page::new(0x1000);
+        title.read_only(0);
+        let mut card = vec![0u8; 0x40];
+        card[..8].fill(0xAA);
+        let held = copy(title.address(), 0x40, card.as_mut_ptr());
+        *held.before.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![0u8; 0x40]);
+        let (mut now, mut merged) = (Vec::new(), Vec::new());
+        assert_eq!(held.relay_merge(0, 0x40, &mut now, &mut merged), 0, "no run reached title memory");
+        // Title memory was read and the card's bytes merged into the scratch, so the 0 above is
+        // the store refusing, not the title being unreadable.
+        assert_eq!(&merged[..8], &[0xAAu8; 8][..], "the merge read title memory and took the card's bytes");
+        let snapshot = held.before.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(snapshot.as_deref(), Some(&[0u8; 0x40][..]), "the reference kept what it held");
+        drop(snapshot);
+        assert_eq!(title.bytes(0x40), &[0u8; 0x40][..], "and title memory did not take it");
+        assert_eq!(asked(), 0, "a relay asks the copy's buffer nothing");
+    }
+
+    /// The other way: a run that reached title memory is taken, into title memory and into the
+    /// snapshot.
+    #[test]
+    fn a_relay_takes_the_runs_that_reached_title_memory() {
+        let title = Page::new(0x1000);
+        let mut card = vec![0u8; 0x40];
+        card[..8].fill(0xAA);
+        let held = copy(title.address(), 0x40, card.as_mut_ptr());
+        *held.before.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![0u8; 0x40]);
+        let (mut now, mut merged) = (Vec::new(), Vec::new());
+        assert_eq!(held.relay_merge(0, 0x40, &mut now, &mut merged), 8, "the run landed");
+        let snapshot = held.before.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(&snapshot.as_deref().expect("a snapshot")[..8], &[0xAAu8; 8][..], "the snapshot took it");
+        drop(snapshot);
+        assert_eq!(title.bytes(8), &[0xAAu8; 8][..], "and title memory holds it");
+        assert_eq!(asked(), 0, "a relay asks the copy's buffer nothing");
+    }
+
+    /// A card copy's relay takes a part's bytes only where the runs of that part reached title
+    /// memory, and leaves the part the title's own bytes hold (`card.dirty`) alone: with the
+    /// title's page unwritable the CPU's side keeps its bytes for both.
+    #[test]
+    fn a_card_relay_keeps_the_cpu_sides_bytes_where_the_run_did_not_reach_title_memory() {
+        let title = Page::new(0x1000);
+        title.read_only(0);
+        let mut cpu = vec![0u8; 0x40];
+        let mut gpu = cpu.clone();
+        gpu[..8].fill(0xAA); // what the card's shaders wrote
+        gpu[0x10..0x18].fill(0xBB); // and what it holds where the title's bytes have not gone up
+        let side = carded(title.address(), 0x40, cpu.as_mut_ptr(), 0x1000);
+        side.card.as_ref().expect("a card copy").dirty.lock().unwrap_or_else(|e| e.into_inner()).push((0x10, 0x18));
+        let mut merged = Vec::new();
+        assert_eq!(side.card_merge_relay(0, &gpu, 0, &mut merged), 0, "no run reached title memory");
+        // Title memory was read and the part merged into the scratch (and not the part the
+        // title's bytes cover), so the 0 above is the store refusing, not the title being
+        // unreadable.
+        assert_eq!(&merged[..8], &[0xAAu8; 8][..], "the merge read title memory and took the card's bytes");
+        assert_eq!(&merged[0x10..0x18], &[0u8; 8][..], "and left the part the title's bytes cover");
+        assert_eq!(cpu, vec![0u8; 0x40], "neither the failed run nor the title's part was taken");
+        assert_eq!(title.bytes(0x18), &[0u8; 0x18][..], "and title memory did not take it");
+        assert_eq!(asked(), 0, "a merge asks the copy's buffers nothing");
+    }
+
+    /// And where the run landed it is taken, while the part the title's bytes hold stays the
+    /// title's.
+    #[test]
+    fn a_card_relay_takes_the_runs_that_reached_title_memory_and_not_the_titles_bytes() {
+        let title = Page::new(0x1000);
+        let mut cpu = vec![0u8; 0x40];
+        let mut gpu = cpu.clone();
+        gpu[..8].fill(0xAA);
+        gpu[0x10..0x18].fill(0xBB);
+        let side = carded(title.address(), 0x40, cpu.as_mut_ptr(), 0x1000);
+        side.card.as_ref().expect("a card copy").dirty.lock().unwrap_or_else(|e| e.into_inner()).push((0x10, 0x18));
+        let mut merged = Vec::new();
+        assert_eq!(side.card_merge_relay(0, &gpu, 0, &mut merged), 8, "the run landed");
+        assert_eq!(&cpu[..8], &[0xAAu8; 8][..], "and the CPU's side took it");
+        assert_eq!(&cpu[0x10..0x18], &[0u8; 8][..], "the title's bytes there were not taken for shader writes");
+        assert_eq!(asked(), 0, "a merge asks the copy's buffers nothing");
+    }
+}
+
+#[cfg(test)]
+mod whole_gate_tests {
+    use super::test_copies::{asked, copy};
+
+    /// The gate a frame opens for a whole refresh is the copy's own: one copy admits a frame
+    /// once, a later frame is admitted, an earlier one after it is not, and a copy made at an
+    /// address another copy has held is due in the frame too — the gate is no map of addresses
+    /// and no one counter for all copies.
+    #[test]
+    fn each_copy_has_its_own_frame_gate() {
+        let mut bytes = [0u8; 0x40];
+        let first = copy(0x4000_0000, 0x40, bytes.as_mut_ptr());
+        let second = copy(0x4000_0000, 0x40, bytes.as_mut_ptr());
+        assert!(first.whole_due(7), "a copy is due the first time it is asked in a frame");
+        assert!(!first.whole_due(7), "and not twice in the same one");
+        assert!(first.whole_due(9), "a later frame is");
+        assert!(!first.whole_due(8), "one before the last is not");
+        // A copy let go and another made at its address, in the frame the first has taken.
+        assert!(second.whole_due(9), "a copy made at an address another has held is due in the frame");
+        assert!(!second.whole_due(9), "and admits it once");
+        assert_ne!(first.id, second.id, "no copy has another's id, though it may have its address");
+        assert_eq!(asked(), 0, "a frame gate asks the copy's buffer nothing");
     }
 }
