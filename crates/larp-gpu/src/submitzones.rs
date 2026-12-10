@@ -81,11 +81,17 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    /// Not a place: how many of them there are ([`STAGES`]). Its discriminant
+    /// is the count, so a place added above it and left out of [`Place::ALL`]
+    /// is a length mismatch at compile time, not an index past [`SPENT_US`]
+    /// at run time.
+    #[doc(hidden)]
+    Count,
 }
 
 impl Place {
     /// Every place, in the order [`Place::id`] counts them.
-    const ALL: [Place; 26] = [
+    const ALL: [Place; STAGES] = [
         Place::Lock,
         Place::Plan,
         Place::Blocked,
@@ -156,21 +162,59 @@ impl Place {
             Place::Signal => "the title's queue Signal",
             Place::Wait => "the title's queue Wait",
             Place::FrameWait => "frame event wait",
+            Place::Count => "?",
         }
     }
 }
 
-/// How many places there are ([`Place::ALL`]).
-const STAGES: usize = Place::ALL.len();
+/// How many places there are: [`Place::Count`]'s discriminant, which is the
+/// length [`Place::ALL`] must have.
+const STAGES: usize = Place::Count as usize;
 
-/// The stage the submitting thread is in (`u32::MAX`: none) and the moment it
-/// began (microseconds, [`crate::host::now_us`]): read by the stall line, in
-/// every build ([`stage_now`]).
-static PUBLISHED: [AtomicU64; 2] = [AtomicU64::new(u32::MAX as u64), AtomicU64::new(0)];
+/// The word [`PUBLISHED`] holds: the publishing thread's id in the high 32 bits,
+/// its stage's [`Place::id`] in the low 32 (`0`: nothing published — a thread id
+/// is never 0, and no place is entered unpublished).
+const NOTHING: u64 = 0;
 
-/// Per place, the submitting thread's microseconds in it since the last frame
-/// line ([`line`]).
+fn published_word(tid: u32, place: Place) -> u64 {
+    (u64::from(tid) << 32) | u64::from(place.id())
+}
+
+/// The stage the submitting thread that holds the submission lock is in: the
+/// word above, and the moment it began (microseconds,
+/// [`crate::host::now_us`]). Read by the stall line, in every build
+/// ([`stage_now`]).
+static PUBLISHED: [AtomicU64; 2] = [AtomicU64::new(NOTHING), AtomicU64::new(0)];
+
+/// Per place, the microseconds the submission-lock holder spent in it since the
+/// last frame line ([`line`]).
 static SPENT_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+
+/// Whether the per-stage sums are kept (`LARP_CARD_TIMES`). A test build may
+/// force it either way ([`set_sums_for_test`]), as `crate::safecopy`'s switch
+/// does, so a wiring test counts its own stages and nobody else's.
+fn sums_on() -> bool {
+    #[cfg(test)]
+    match SUMS_TEST.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::cardzones::times()
+}
+
+/// 0: the environment's, 1: on, 2: off (tests only).
+#[cfg(test)]
+static SUMS_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn set_sums_for_test(on: Option<bool>) {
+    SUMS_TEST.store(match on {
+        Some(true) => 1,
+        Some(false) => 2,
+        None => 0,
+    }, Relaxed);
+}
 
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
@@ -189,10 +233,14 @@ thread_local! {
     static STAGE: RefCell<Option<(Place, Zone)>> = const { RefCell::new(None) };
     /// When this thread's stage began (`crate::host::now_us`).
     static SINCE: Cell<u64> = const { Cell::new(0) };
-    /// Whether this thread is inside `Host::submit` ([`submission`]): only its
-    /// stages are summed and published — a title thread's queue call is not a
-    /// prepare.
+    /// Whether this thread is on the submit path ([`submission`]).
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread holds the submission lock ([`preparing`]): only its
+    /// stages are summed and published. Two submitters overlap (a title thread
+    /// in `execute` and the relay in `execute_late`), and the one *waiting* for
+    /// the lock would otherwise publish "submit: the submission lock" over the
+    /// stage the one inside it has been in for seconds.
+    static HOLDING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn of(place: Place) -> Zone {
@@ -227,41 +275,72 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::Count => return Zone::off(),
     })
 }
 
 /// This thread goes from the stage it is in to `next` (`None`: no stage). The
-/// time it spent in the stage it leaves is summed, and inside a submission the
-/// stage it enters is published as from now ([`stage_now`]).
+/// time it spent in the stage it leaves is summed and, while it holds the
+/// submission lock, the stage it enters is published as from now
+/// ([`stage_now`]).
 fn leave_for(next: Option<Place>) {
     let now = crate::host::now_us();
     if INSIDE.with(|i| i.get())
+        && HOLDING.with(|h| h.get())
         && let Some(before) = STAGE.with(|s| s.borrow().as_ref().map(|(place, _)| *place))
     {
+        let tid = crate::stall::thread_id();
         // The sums are a `LARP_CARD_TIMES` switch's; the published stage is
         // every build's (the stall line reads it).
-        if crate::cardzones::times() {
+        if sums_on()
+            && let Some(slot) = SPENT_US.get(before.id() as usize)
+        {
             let spent = now.saturating_sub(SINCE.with(|s| s.get()));
-            SPENT_US[before.id() as usize].fetch_add(spent, Relaxed);
+            slot.fetch_add(spent, Relaxed);
         }
         match next {
             Some(next) => {
                 // The moment before the stage, so a reader that sees the stage
                 // sees a time no later than now.
                 PUBLISHED[1].store(now, Relaxed);
-                PUBLISHED[0].store(u64::from(next.id()), Release);
+                PUBLISHED[0].store(published_word(tid, next), Release);
             }
-            None => PUBLISHED[0].store(u64::MAX, Release),
+            None => PUBLISHED[0].store(NOTHING, Release),
         }
     }
     SINCE.with(|s| s.set(now));
 }
 
-/// The stage the submitting thread is in now, and since when (microseconds,
-/// [`crate::host::now_us`]): the stall line's word for where a prepare stands.
+/// This thread holds the submission lock: from here until [`prepared`] its
+/// stages are published ([`stage_now`]) and summed. Called by
+/// [`crate::host`]'s `submitting(1, …)`, which is where the lock has just been
+/// taken — `submission` is entered before it, so a second submitter waiting for
+/// the lock publishes nothing.
+pub(crate) fn preparing() {
+    HOLDING.with(|h| h.set(true));
+    // The stage it is already in begins now.
+    leave_for(STAGE.with(|s| s.borrow().as_ref().map(|(place, _)| *place)));
+}
+
+/// The submission lock let go ([`preparing`]): nothing more is published, and
+/// no time is summed into the stage it was in.
+pub(crate) fn prepared() {
+    leave_for(None);
+    HOLDING.with(|h| h.set(false));
+}
+
+/// The stage the thread that holds the submission lock is in now, and since when
+/// (microseconds, [`crate::host::now_us`]): the stall line's word for where a
+/// prepare stands. `None` unless the publisher is the thread
+/// [`crate::host`] names as the submitter (`SUBMITTING[3]`), so a stale word
+/// from a submission that ended cannot be read as the current one.
 pub(crate) fn stage_now() -> Option<(Place, u64)> {
-    let id = PUBLISHED[0].load(Acquire);
-    Place::from_id(id as u32).map(|place| (place, PUBLISHED[1].load(Relaxed)))
+    let word = PUBLISHED[0].load(Acquire);
+    let tid = (word >> 32) as u32;
+    if word == NOTHING || tid != crate::host::submitting_tid() {
+        return None;
+    }
+    Place::from_id(word as u32).map(|place| (place, PUBLISHED[1].load(Relaxed)))
 }
 
 /// A place's zone and the stage it interrupts, until the guard goes.
@@ -358,35 +437,35 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
-/// The line [`line`] prints, or nothing when no stage was spent in. Pure, so
-/// the figures can be read without a run.
-pub(crate) fn text(frames: f64, frame: u64, spent: &[u64; STAGES]) -> String {
-    let ms = |us: u64| us as f64 / 1e3 / frames;
-    let named: Vec<String> = Place::ALL
+/// The least a stage has to cost a frame to be worth a name in [`text`].
+const SHOWN_MS: f64 = 0.005;
+
+/// The stages [`text`] names and counts, with their milliseconds a frame: the
+/// one list both the names and the total are made from, so the total cannot
+/// come out as a sum of other stages than those printed.
+fn shown(spent: &[u64; STAGES], frames: f64) -> impl Iterator<Item = (Place, f64)> + use<'_> {
+    Place::ALL
         .iter()
         .zip(spent)
-        .filter(|(_, us)| ms(**us) >= 0.005)
-        .map(|(place, us)| format!("{} {:.2} ms", place.name(), ms(*us)))
-        .collect();
-    if named.is_empty() {
+        .map(move |(place, us)| (*place, *us as f64 / 1e3 / frames))
+        .filter(|(_, ms)| *ms >= SHOWN_MS)
+}
+
+/// The line [`line`] prints, or nothing when no stage was worth a name. Pure, so
+/// the figures can be read without a run.
+pub(crate) fn text(frames: f64, frame: u64, spent: &[u64; STAGES]) -> String {
+    let stages: Vec<(Place, f64)> = shown(spent, frames).collect();
+    if stages.is_empty() {
         return String::new();
     }
-    let all: f64 = placed_total(spent, frames);
+    let named: Vec<String> = stages.iter().map(|(place, ms)| format!("{} {ms:.2} ms", place.name())).collect();
+    // The total is of the stages named, and of no others.
+    let all: f64 = stages.iter().map(|(_, ms)| ms).sum();
     format!(
         "the submitting thread's stages of a submission (LARP_CARD_TIMES), per frame over {frames:.0} frames, \
          to frame {frame}: {}; {all:.2} ms in all of them",
         named.join(", ")
     )
-}
-
-/// The milliseconds a frame of the stages that [`text`] names — the same stages,
-/// so the list and its total agree.
-fn placed_total(spent: &[u64; STAGES], frames: f64) -> f64 {
-    spent
-        .iter()
-        .filter(|us| **us as f64 / 1e3 / frames >= 0.005)
-        .map(|us| *us as f64 / 1e3 / frames)
-        .sum()
 }
 
 #[cfg(test)]
@@ -409,6 +488,25 @@ mod tests {
         assert_eq!(Place::CardBefore.name(), "submit: card_before");
     }
 
+    /// What the line names: a stage at or over the floor ([`SHOWN_MS`]) is in it,
+    /// one under it is not — the total is the sum of the stages named, so a
+    /// stage the line leaves out cannot be in its total either.
+    #[test]
+    fn only_stages_at_or_over_the_floor_are_named_and_counted() {
+        // Over 2000 frames: 0.005 ms a frame is exactly 10_000 us, and a stage
+        // under the floor is 9_999.
+        let frames = 2000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::PiecesSend.id() as usize] = 10_000;
+        spent[Place::SmallSend.id() as usize] = 9_999;
+        let named: Vec<Place> = shown(&spent, frames).map(|(place, _)| place).collect();
+        assert_eq!(named, vec![Place::PiecesSend], "the floor counts, a stage under it does not");
+        let text = text(frames, 1, &spent);
+        assert!(text.contains("submit: pieces_send 0.01 ms"), "0.005 ms a frame, shown to 2 places: {text}");
+        assert!(!text.contains("submit: small_send"), "{text}");
+        assert!(text.contains("0.01 ms in all of them"), "the total is the named stages': {text}");
+    }
+
     /// The stage line behind the frame line (`LARP_CARD_TIMES`): the send and
     /// allocation stages carry their own milliseconds a frame, which is where a
     /// multi-second prepare has to show up if `heaps::take` and the driver calls
@@ -425,5 +523,88 @@ mod tests {
         assert!(!text.contains("submit: sweep"), "a stage with no time is left out: {text}");
         assert!(text.contains("per frame over 60 frames, to frame 4242"), "{text}");
         assert!(text.contains("4.60 ms in all of them"), "{text}");
+    }
+
+    /// One test at a time on the globals this module keeps.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The wiring of item 1: only the thread that holds the submission lock
+    /// publishes a stage, and only while `crate::host` names it as the submitter.
+    /// A second submitter waiting for the lock — `execute_late`'s, when a title
+    /// thread already has it — is on the submit path and passes through stages,
+    /// and none of them may be read as the prepare's.
+    #[test]
+    fn only_the_thread_holding_the_submission_lock_publishes_a_stage() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        let sub = submission();
+        to(Place::Sweep);
+        assert_eq!(stage_now(), None, "a submitter waiting for the lock publishes nothing");
+        preparing();
+        to(Place::PiecesSend);
+        assert_eq!(stage_now().map(|(place, _)| place), Some(Place::PiecesSend));
+        // The word carries the publisher's thread: a stage that thread did not
+        // publish is not the submitter's, whatever the slot holds.
+        crate::host::set_submitting_tid(me.wrapping_add(1));
+        assert_eq!(stage_now(), None, "another thread's stage is not the submitter's");
+        crate::host::set_submitting_tid(me);
+        assert_eq!(stage_now().map(|(place, _)| place), Some(Place::PiecesSend));
+        // Let go: nothing is published, and a stale word is not read later.
+        prepared();
+        assert_eq!(stage_now(), None);
+        to(Place::PiecesSend);
+        assert_eq!(stage_now(), None, "off the lock, stages are not published at all");
+        drop(sub);
+        crate::host::set_submitting_tid(0);
+    }
+
+    /// The sums are the lock holder's: a submitter waiting for the lock adds
+    /// nothing, and the holder's stages carry their own microseconds.
+    #[test]
+    fn the_stage_sums_count_the_lock_holder_only() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        to(Place::Sweep);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        to(Place::Plan);
+        assert_eq!(take_spent(), [0; STAGES], "a submitter waiting for the lock sums nothing");
+        preparing();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        to(Place::PiecesSend);
+        let spent = take_spent();
+        assert!(
+            spent[Place::PiecesSend.id() as usize] >= 2_000,
+            "the holder's stage carries its own time: {spent:?}"
+        );
+        assert_eq!(spent[Place::Sweep.id() as usize], 0, "the lock's own wait is not a stage");
+        prepared();
+        drop(sub);
+        set_sums_for_test(None);
+        crate::host::set_submitting_tid(0);
+    }
+
+    /// The sums are a switch's (`LARP_CARD_TIMES`): off, a stage costs nothing to
+    /// keep, and the published stage is still there for the stall line.
+    #[test]
+    fn with_the_sums_off_the_stage_is_still_published() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(false));
+        let sub = submission();
+        preparing();
+        to(Place::SmallSend);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        to(Place::CardBefore);
+        assert_eq!(take_spent(), [0; STAGES], "nothing is summed with the switch off");
+        assert_eq!(stage_now().map(|(place, _)| place), Some(Place::CardBefore));
+        prepared();
+        drop(sub);
+        set_sums_for_test(None);
+        crate::host::set_submitting_tid(0);
     }
 }

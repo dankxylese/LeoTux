@@ -1800,13 +1800,37 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
 
 /// What the submitting thread is doing (0 nothing: between submissions,
 /// 1 preparing one, 2 waiting for the card to run it, 3 copying back what
-/// it wrote), the lists of that submission, and since when ([`now_us`]).
-static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// it wrote), the lists of that submission, since when ([`now_us`]), and the
+/// thread that holds the submission lock (0: none — `crate::submitzones`
+/// publishes a stage only while this names it).
+static SUBMITTING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
+    // A prepare is the submission lock held: the stages of the thread that has
+    // it are published and summed from here, and a second submitter waiting
+    // for the lock publishes nothing (`crate::submitzones`).
+    SUBMITTING[3].store(if phase == 1 { u64::from(thread_id()) } else { 0 }, Ordering::Relaxed);
+    if phase == 1 {
+        crate::submitzones::preparing();
+    } else {
+        crate::submitzones::prepared();
+    }
     SUBMITTING[0].store(phase, Ordering::Relaxed);
+}
+
+/// The thread that holds the submission lock, as [`submitting`] notes it (0:
+/// none).
+pub(crate) fn submitting_tid() -> u32 {
+    SUBMITTING[3].load(Ordering::Relaxed) as u32
+}
+
+/// Tests drive the stage publisher without a submission: it answers on the
+/// thread named here.
+#[cfg(test)]
+pub(crate) fn set_submitting_tid(tid: u32) {
+    SUBMITTING[3].store(u64::from(tid), Ordering::Relaxed);
 }
 
 /// What the submitting thread is doing now and for how long (the stall
