@@ -1800,12 +1800,34 @@ mod tests {
         titled(&guard);
         skip(chain_at(&guard, IMAGE + 0x800, 0));
 
-        guard.images().unmap(IMAGE);
+        // The loader's unload path (`LoadedImage::unload` -> `crash::title_image_unmapped`) goes
+        // through this method.
+        guard.image_unmapped(IMAGE);
 
         assert_eq!(
             chain_at(&guard, IMAGE + 0x840, 0),
             Outcome::Ignored,
             "no code there is the title's any more"
+        );
+    }
+
+    #[test]
+    fn unmapping_frees_the_slot_for_the_next_image() {
+        let guard = NullSkip::new(Switches::all());
+        // Forty failed loads, each mapped at a different base and unmapped again: without the
+        // unregister call the 32-slot table fills, and later images are never skipped in.
+        let mut last = 0;
+        for i in 0..40u64 {
+            last = IMAGE + i * 0x1000_0000;
+            guard.images().register(last, IMAGE_LEN);
+            assert!(guard.images().contains(last), "image {i} registered");
+            guard.image_unmapped(last);
+            assert!(!guard.images().contains(last), "image {i} unregistered");
+        }
+        guard.images().register(last, IMAGE_LEN);
+        assert!(
+            guard.images().contains(last),
+            "the slot the unmap freed is reused"
         );
     }
 }
