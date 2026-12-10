@@ -1643,14 +1643,50 @@ mod tests {
             "no family answered, so no early return of the handler can change an answer"
         );
 
-        // The same three shapes inside the image are answered: containment is the only thing the
-        // handler now tests before it reads, and it is not what refuses a real fault.
+        // The same three shapes inside the image are answered — containment is the only thing the
+        // handler now checks before it reads, and it is not what refuses a real fault.
         titled(&guard);
-        assert!(guard.answers_in(rip));
+        assert!(guard.answers_in(outside + 0x200));
         assert!(
             !guard.answers_in(outside + IMAGE_LEN as u64),
             "the end is not in it"
         );
+
+        // the vtable shape
+        let mut r = regs();
+        r[RDI] = 0x1234;
+        let rip = outside + 0x100;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
+        skip(guard.decide(Fault::read(0x8, rip + 3), &state, &code, 0));
+
+        // the chain shape
+        skip(chain_at(&guard, outside + 0x200, 0));
+
+        // the small-write shape
+        let mut r = regs();
+        r[RAX] = 0xf0;
+        let rip = outside + 0x300;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x88, 0x50, 0x08]);
+        skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
+    }
+
+    /// The assertion `decide` makes on a debug build is reachable: a guard added without its
+    /// containment test would answer exactly this — a real skip's `Answer` at a `Rip` outside every
+    /// image — and the module fails loudly on it rather than skipping our code's fault. (The other
+    /// direction is every skip in this file: a condition that fired inside an image would fail all
+    /// 48.)
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "outside every title image")]
+    fn a_skip_at_a_rip_outside_every_image_fails_the_assertion() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let answer = skip(chain_at(&guard, IMAGE + 0x200, 0));
+        let outside = Fault::read(0x18, IMAGE + IMAGE_LEN as u64);
+
+        super::assert_skip_in_image(guard.images(), outside, &Outcome::Skipped(answer));
     }
 
     // --- the address bounds -----------------------------------------------
@@ -1936,10 +1972,12 @@ mod tests {
     }
 
     #[test]
-    fn the_counters_line_is_the_report_text_and_formats_without_building_a_string() {
-        // The crash paths print this line from inside the exception handler, so it formats as
-        // arguments (`Display`, through `format_args`) rather than through an owned `String`;
-        // `report` and `report_at` are the same text as one.
+    fn the_counters_line_is_the_report_text_and_names_the_moment() {
+        // What this pins: the `Display` and the owned `String` (`report`, `report_at`) are the same
+        // text, for each moment the crash path names. It does **not** pin the no-allocation
+        // property — a `Display` named as a tracing argument is that by construction, and the only
+        // place the difference could be observed is the subscriber's, which no test here reaches:
+        // the two call sites (`crates/larp-loader/src/crash.rs`) are review-only.
         let guard = NullSkip::new(Switches::all());
         titled(&guard);
         assert_eq!(guard.counts_line().to_string(), guard.report());
