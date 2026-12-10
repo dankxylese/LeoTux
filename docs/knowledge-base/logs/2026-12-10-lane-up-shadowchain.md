@@ -1,25 +1,27 @@
 # Lane up-shadowchain — the four-commit shadow chain (#4178, #5122, #5470, #5561)
 
-Worktree `worktrees/up-shadowchain`, branch `lane/up-shadowchain`, base `032f0e15`. Four upstream
-commits from `larpcity/larp` (`git fetch https://github.com/larpcity/larp main`), each its own
-`cherry-pick -x` commit. No game launch, no Wine, no Windows test binary.
+Worktree `worktrees/up-shadowchain`, branch `lane/up-shadowchain`, base `032f0e15` (rebased onto
+`87733976`). Four upstream commits from `larpcity/larp` (`git fetch https://github.com/larpcity/larp
+main`), each its own `cherry-pick -x` commit. No game launch, no Wine, no Windows test binary.
 
-| ours | upstream | PR | state |
+| ours (after the rebase) | upstream | PR | state |
 |---|---|---|---|
-| `5a8ce168` | `549b0dfc` | #4178 cache `heap_buffers` published spans, skip unchanged slots, replace WHOLE map | applied clean |
-| `0dafc81d` | `cdaa2a7` | #5122 a relay's reference takes only what reached title memory | applied clean |
-| `3f4051b7` | `db1f46b` | #5470 retire removed/replaced shadows outside `BUFFERS.write()` | applied clean |
-| `ba572b24` | `1af474ed` | #5561 register carded copies in `CARDED` before publishing `entry.shadow` | applied clean |
+| `898a2520` | `549b0dfc` | #4178 cache `heap_buffers` published spans, skip unchanged slots, replace WHOLE map | applied clean |
+| `386a80e0` | `cdaa2a7` | #5122 a relay's reference takes only what reached title memory | applied clean |
+| `af0e1ad9` | `db1f46b` | #5470 retire removed/replaced shadows outside `BUFFERS.write()` | applied clean |
+| `28fb0a0c` | `1af474ed` | #5561 register carded copies in `CARDED` before publishing `entry.shadow` | applied clean |
 
-Plus the commit that adds this file. Total: `draw.rs` +521, `shadow.rs` +467, `host.rs` ±10.
+Plus the commit that adds the tests below, and the commit that adds this file. The import is
+`draw.rs` +521, `shadow.rs` +467, `host.rs` ±10; the tests are a further `shadow.rs` +~330 and are
+ours, not upstream's.
 
 ## The brief's order is not the chain's order
 
-The four are one lineage: `549b0dfc → cdaa2a7 → db1f46b → 1af474ed` (`git merge-base
---is-ancestor` on every pair), all after our base, none after the tip's own later work. Taking
-`1af474ed` second, as the brief lists it, conflicts by construction: its test hunk is appended after
-`mod retire_tests`, which `db1f46b` introduces. Taken in ancestry order the conflict never occurs.
-That is the only deviation from the brief, and it is a reordering, not a subset.
+The four are one lineage: `549b0dfc → cdaa2a7 → db1f46b → 1af474ed` (each an ancestor of the next,
+checked with `git merge-base` on every pair), all after our base, none after the tip's own later
+work. Taking `1af474ed` second, as the brief lists it, conflicts by construction: its test hunk is
+appended after `mod retire_tests`, which `db1f46b` introduces. Taken in ancestry order the conflict
+never occurs. That is the only deviation from the brief, and it is a reordering, not a subset.
 
 ## Conflicts: one, and it was the order
 
@@ -28,15 +30,36 @@ With `1af474ed` tried in the brief's position, the cherry-pick conflicted at the
 resolution needed. In ancestry order: no conflict in any of the four. `draw.rs` and `host.rs`
 auto-merged (`Автоматичне злиття`), `shadow.rs` likewise.
 
-Checked rather than assumed — each commit's diff against upstream's:
+## The deltas are byte-identical; `draw.rs` is not
 
-```
-diff <(git show <upstream> --format='') <(git show <ours> --format='')   # per file
-```
+Checked rather than assumed — each commit's diff against upstream's, per file, the commit header
+taken off and the two compared line by line with `diff`.
 
-Identical for every file except `index` lines and hunk line numbers (ours sit 89–107 lines earlier
-because we do not carry upstream's unrelated draw.rs/host.rs drift between `645cc19` and
-`549b0dfc^`). **No hunk dropped, none rewritten, no test adapted.**
+The delta of every file is identical but for `index` lines and hunk line numbers (ours sit 89–107
+lines earlier because we do not carry upstream's unrelated `draw.rs` drift between `645cc19` and
+`549b0dfc^`). **No hunk dropped, none rewritten, no test adapted.** That is a statement about the
+deltas.
+
+**It is not a statement about the files, and for `draw.rs` reading it as one would be wrong.**
+`shadow.rs` and `host.rs` at our base are byte-identical to upstream's at `549b0dfc^`; `draw.rs` is
+not. Our base carries upstream `645cc19`'s `draw.rs`, and upstream's `draw.rs` moved **133 lines
+(129 insertions, 4 deletions: `git diff --stat 645cc19 549b0dfc^ -- crates/larp-gpu/src/draw.rs`)**
+in five commits before `549b0dfc`:
+
+| upstream | what it puts in `draw.rs` |
+|---|---|
+| `fab4a9d7` | `vertices_fit` — `rectangles()`'s vertex range bounded in u64 |
+| `fe21e45c` | `sized_for` — a table's list built whole when the list before has words or places of another size |
+| `adeaab51` | `names_the_same` — the same when the list before is short of records |
+| `038c34ec` | the `USER_ZERO` arm — a user-data read counted and zeroed (#433, NVIDIA mesh shaders) |
+| `437167f3` | `Merge release/v1.3.0 into main`, the merge that carried the four above to main |
+
+So this lane carries #4178's 521 lines and **not** `names_the_same`/`sized_for`, `vertices_fit`, the
+short-of-records build-whole fix or the `USER_ZERO` arm. The cherry-pick applied cleanly because the
+two sides' hunks are apart; that is not the same as the file matching upstream's. A later reader must
+not think we carry those five: taking one here is its own import, in ancestry order, checked the same
+way. (None of the five is needed by #4178 — they are what makes our hunks sit 89–107 lines earlier,
+nothing more.)
 
 ## Why there was nothing of ours to resolve against
 
@@ -70,23 +93,81 @@ replaced copy is retired with `BUFFERS.write()` released (`insert_entry`/`unregi
 release arm itself fires exactly as before. If the 2 s arm is what faults, this set alone does not
 prove it closed — we have never seen a fault, and the release counters are diagnostics-only.
 
-## Tests: 13 added, all upstream's, none run here
+## Tests: the 13 imported, and the six that kill the surviving mutations
 
-`#4178` 7 (cached-span identity and churn, both frame gates incl. saturation, `Picked::same`,
-`unheard`, and one `#[ignore]` microbenchmark), `#5122` 2 (`take_stored`, a `VirtualAlloc` store
-test), `#5470` 2 (`unregister_from` lock order, `insert_entry` replacement), `#5561` 2
-(`note_carded_in`/`card_dirty_from` pruning, and the ordering race test
-`carded_registration_is_visible_as_soon_as_shadow_is_published`).
+The four commits bring 13 tests of upstream's: `#4178` 7 (cached-span identity and churn, both frame
+gates incl. saturation, `Picked::same`, `unheard`, and one `#[ignore]` microbenchmark), `#5122` 2
+(`take_stored`, a `VirtualAlloc` store test), `#5470` 2 (`unregister_from` lock order, `insert_entry`
+replacement), `#5561` 2 (`note_carded_in`/`card_dirty_from` pruning, and the ordering test).
 
-No test of our own: #5561 already carries the "carded copy is in `CARDED` before its
-`entry.shadow` is published" property as a race test over the pair production uses, and a pure
-predicate over the real table is unreachable without a device (`lookup` makes a `Shadow` through
-`window_mapped_for` → D3D12).
+A fresh verifier then measured five mutations of the actual bugs surviving those tests. All five now
+die, tests only — no line of the imported hunks changed — with one caveat stated where it belongs:
+#5561's order is pinned at the boundary a test can hold (the test's writer), not inside `lookup`,
+which no test reaches without a device. `insert()`'s deferral, the brief's sixth item, is not
+pinned. Both gaps, and the three-line seams that would close them, are at the end.
+
+### A copy with no device
+
+`mod test_copies` (bottom of `shadow.rs`) builds the states these decisions act on without a D3D12
+device: a `Shadow` whose `buffer` is a mock COM object that answers `AddRef`/`Release` and counts
+anything else (`ASKED`, asserted 0 by every test that uses it; the same shape as `host`'s mock
+command list in `pix_test_support`), whose `data` and title memory are `VirtualAlloc` pages of the
+test's own, and whose snapshot and card side are those of a real copy. A page made `PAGE_READONLY`
+stands in for *title memory the title decommitted under us*: readable, so `host::read_into`
+succeeds and the merge reaches the store, and not writable, so `host::write_mapped` refuses it —
+under Wine by the write check `write_mapped`'s own comment names, on Windows by
+`NtWriteVirtualMemory`. The two counters the drop takes back (`SMALL`, `CARD_BYTES`) are added by
+the makers, so a test leaves the memory line where it found it.
+
+### The six, and the mutation each kills
+
+| test | mutation it kills |
+|---|---|
+| `store_tests::a_store_counts_the_runs_that_landed_and_names_the_ones_that_did_not` | `store_runs` (`:697`) counting every run stored and keeping no `failed` list: one run lands in a writable page, the next crosses into a read-only one; `stored` must be 8, not 16, `failed` must name `(0x1010, 8)`, and the page must show the first stored and the second not. Also the empty case: no runs, no address touched. |
+| `relay_tests::a_relay_keeps_the_snapshots_bytes_where_the_run_did_not_reach_title_memory` | `relay_merge` (`:2586`) back to `held.copy_from_slice(now)`: title memory refuses the run, so the snapshot must keep what it held — and still differ from the card's bytes, which is what makes the next relay store them again. The mutant writes the card's bytes into the reference; the assert fails. |
+| `relay_tests::a_relay_takes_the_runs_that_reached_title_memory` | the other direction, so the take cannot be dropped instead of the copy: the run lands, and title memory and the snapshot must both hold it. |
+| `relay_tests::a_card_relay_keeps_the_cpu_sides_bytes_where_the_run_did_not_reach_title_memory` | `card_merge_relay` (`:3385`) copying every part unconditionally: the run fails, and `card.dirty` covers the part the title's own bytes hold. The CPU's side must keep its bytes in both. |
+| `relay_tests::a_card_relay_takes_the_runs_that_reached_title_memory_and_not_the_titles_bytes` | the same mutation the other way, and a merge that honours neither `failed` nor `skip`: the run is taken, the `card.dirty` part is not. |
+| `whole_gate_tests::each_copy_has_its_own_frame_gate` | `whole_at` as a global map, as one counter for all copies, or a stamp keyed by address: two copies at **one address** (one let go, one made) are each due in the same frame, one copy admits a frame once, and a frame before the last is refused. With `assert_ne!(first.id, second.id)`: an id is no name for an address. |
+
+One imported test is rewritten, test-only, and it is the only change to a line upstream wrote:
+
+- `carded_tests::carded_registration_is_visible_as_soon_as_shadow_is_published` was a race: its
+  writer published after registering, its reader polled, and with the order restored to
+  register-after-publish it still passed 31 runs in 40. It is now a handshake at the publication
+  boundary — the writer registers, says so, and publishes only once the reader has looked — so the
+  reader's look at `CARDED` cannot be beaten by a lucky schedule: the pre-fix order fails on the
+  first of its 8 iterations, every run. The registration still goes through production's
+  `note_carded_in` and the sweep through production's `card_dirty_from`.
+
+The other four imported test modules are upstream's, byte for byte.
+
+### What is still not pinned, and why
+
+Both would need a seam this lane may not add: it is a faithful import, and its worth is that each of
+the four commits is still upstream's and independently revertable.
+
+- **`lookup`'s own order** (`:4684-4688`). The test above pins the order at the boundary where a
+  sweep can see it, but **no test calls `lookup`**: `lookup` makes its copy through
+  `mirrored`/`window_mapped_for`/`owned_copy`, all D3D12, and returns `None` before the
+  registration when they fail. So a mutant that moves `note_carded_in` after
+  `entry.shadow = Some(copy.clone())` *in `lookup`* would still survive this suite. To pin it: a
+  `#[cfg(test)]` hook in `lookup` at the publication (or a `publish(entry, copy)` step that
+  registers and stores, which `lookup` and a test both call) — three lines, its own review, not
+  taken here.
+- **`insert()`'s deferral** (`:3736-3738`). `insert` collects `stale` under `BUFFERS.write()` and
+  retires after the block, but no test can see the lock state at the moment `host::retire` is
+  entered — `host::RETIRE_ENTRY_HOOK` is exactly that hook, and is thread-local and private to
+  `host`. A `#[cfg(test)] pub(crate) fn set_retire_entry_hook(…)` there (three lines, in `host.rs`)
+  would let a shadow test assert `BUFFERS.try_read().is_ok()` at entry, and kill the mutation that
+  moves the retire loop inside the lock. Not taken here, same reason.
+
+`insert_entry` and `unregister_from` stay pinned by upstream's own two tests.
 
 ## Gate
 
 ```
-systemctl --user list-units 'gta6-*' --state=running --no-legend    # empty before every check
+systemctl list-units 'gta6-*'      # in the user session: nothing running before every check
 cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc                        # clean
 cargo check … -p larp-gpu --features diagnostics                                        # clean
 cargo check … -p larp-gpu --tests                                                       # clean (compiles only)
@@ -94,18 +175,23 @@ cargo check … -p larp-gpu --tests --features diagnostics                      
 cargo check … -p larp                                                                    # clean
 ```
 
-No warnings in any of the five. Nothing was executed: the Windows test binary is the
-orchestrator's, and none was built or run.
+No warnings in any of the five, at the tests commit. Nothing was executed: the Windows test binary
+is the orchestrator's, and none was built or run. The mock-COM copies and the read-only pages are
+reasoned from the code paths (`read_into` → `safecopy`/`ReadProcessMemory`; `write_mapped`'s Wine
+write check and `NtWriteVirtualMemory`), not measured here.
 
 ## Next gate for the orchestrator
 
-1. Cherry-pick order and diffs are settled; merge `lane/up-shadowchain` as four commits (each is
-   independently revertable; `#5470` before `#5561` is required textually).
-2. `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc` (+ `--features diagnostics`)
-   from the integration branch — already clean here at `ba572b24`.
-3. Windows unit run of `larp-gpu`: the 13 new tests, of which the two `#5561` ones are the ones
-   that matter (a race test and a mock-table sweep). Expect `store_runs`/`take_stored` to be
-   exercised only by the `VirtualAlloc` test.
+1. Cherry-pick order and diffs are settled; merge `lane/up-shadowchain` as five commits (each is
+   independently revertable; `#5470` before `#5561` is required textually, the tests are their own
+   commit, this log its own).
+2. `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc` (+ `--features diagnostics`,
+   and both `--tests` forms) from the integration branch — already clean here at the tests commit.
+3. Windows unit run of `larp-gpu`: the 13 imported tests plus the six above. Watch
+   `store_tests` and the two `relay_merge`/`card_merge_relay` pairs first — their failure mode would
+   be a page-protection assumption, not the logic — then
+   `carded_registration_is_visible_as_soon_as_shadow_is_published`, whose only lock-up mode is a
+   channel.
 4. A run is the only thing that can speak to the frame-time claim of #4178 (the pass' cached spans
    and the `whole_due` stamp replace ~80,000 hashed slots and a global map per frame). Watch, on a
    diagnostics build: the heap-pass line (`HEAP_PASS_VIEWS`, pass count per frame), `HEAP_SWEEP_FOUND`
@@ -113,7 +199,16 @@ orchestrator's, and none was built or run.
    `sweep: N host copies of windows … let go` trail — that last is the 2 s arm's own counter and the
    one figure that would say whether it ever fires with card-backed windows. No perf claim is made
    here.
-5. Adjacent, not taken, tested for applicability: `b99238c7` (#5646, lock-free `card_dirty` fast
-   path) applies cleanly on top of #5561 and is the cheapest follow-on; `f22954ef` (#5504) and
-   `7605b88d` (#5664, the `WHOLE_PASS` stall between sibling recorders) both conflict on draw.rs and
-   need `f22954ef` first plus a manual rebase.
+5. Adjacent, not taken, tested for applicability:
+   - `b99238c7` (#5646, lock-free `card_dirty` fast path and zero-alloc watch range scans) applies
+     cleanly on top of #5561 — and **is not to be taken here**: 575 lines across `shadow.rs` (454)
+     and `watch.rs` (187), its own concurrency change; it belongs after a run has said what the
+     frame line's `card_dirty` cost is. One lane, one review, measured.
+   - `7605b88d` (#5664, the `WHOLE_PASS` stall between sibling recorders) conflicts on `draw.rs` and
+     needs a rebase, and — to be readable in a run — a wait counter first: it moves the frame claim
+     in front of `WHOLE_PASS` so siblings return instead of stalling, and neither existing figure can
+     show that wait. `HEAP_BUFFER_MICROS` starts *after* `WHOLE_PASS.lock()` and after
+     `admit_heap_pass_frame`, so it excludes the wait; `HEAP_BUFFER_PASSES` counts admitted passes
+     only, so a thread that returns early counts in neither. A `HEAP_PASS_WAIT_MICROS` taken around
+     the lock is what a run would read.
+   - `f22954ef` (#5504) still conflicts on `draw.rs`, and `7605b88d` needs it first.
