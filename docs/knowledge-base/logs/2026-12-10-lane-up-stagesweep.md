@@ -219,3 +219,33 @@ Read from `play.log`, in the first 20 minutes and the last 20 minutes of the ses
 - **Two submitter threads** now sweep concurrently; the loser skips, so on a frame with both a
   present copy and an execute in flight the sweep rate is halved again. The counters would show it as
   a slower `let go` rate, not as a fault.
+
+## The verifier's round (2026-12-10)
+
+Verdict PASS WITH NOTES; fidelity exact (body-identical cherry-pick, no adaptation), no blocker. It
+corrected the *reason* the change is safe, which matters for reading the run:
+
+- **The staging slot was never gated by the submit lock.** `Staged::drop` (`stage.rs:268-277`)
+  returns a slot under `Order::ready` (`stage.rs:436-446`) alone, and the present-copy path never
+  settled. What the move really changes: the sweep now runs concurrently with another thread's
+  submission machinery (try-locks and leaf mutexes only; lock order `e.kept -> RANGED` preserved,
+  no inversion found), and it can now take the idle retire gate (`reg_count == 0`,
+  `host.rs:220-226`), so sweep drops can be inline on the submitting thread instead of deferred to
+  RETIRED. `ORDER` is the lock that serialises retirement against `Live::begin/end` - the actual
+  safety mechanism - and the note should name it.
+- **`ranged.remove` conditional is equivalent today**: the row and the entry's held view are
+  created and removed under the same entry lock, and every other key-clearing path leaves the row
+  for the sweep; a failed `held.try_lock` leaves `used != 0`, so nothing is skipped permanently.
+- **The three added tests are weaker than the commit message reads**: test 1 is a regression pin
+  (it passes on master's semantics), test 2 is the only true discriminator (its "fourth walk"
+  comment is off by one), and test 3 pins the array, not the loop (`&SWEEP_TARGETS[..1]` stays
+  green). Also, if the `ranged` conditional regresses, `sweep_skips_ranged_lock_...` deadlocks
+  rather than fails - under `--test-threads=1` that reads as a hang.
+- **Cost**: at a full 1024-page high-water mark the sweep walks 256 pages x 4096 entries (~1M
+  `used` loads) per call on the submitting/presenting thread - outside the submit lock now, but
+  still on that thread's path.
+- **The arm, sharpened**: add the counters that react first to a slow handback - `made at a single
+  slot (no staging slot)` and the `refused` block (`stage.rs:2539-2552`) - read the in-use staging
+  figure as `next - free.len()`, not `back`, and **record `flying()`**: `!behind` is true for every
+  non-late submission (`host.rs:1203`), so the 5 s cadence leg only ever bites the late path, and
+  if the line is never in the air the run tests only the quarter-per-call walk.
