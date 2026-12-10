@@ -216,6 +216,27 @@ fn set_sums_for_test(on: Option<bool>) {
     }, Relaxed);
 }
 
+/// A clean slate for a test of this module's globals — the sums zeroed, nothing
+/// published, the switch back to the environment's, the stage dropped and this
+/// thread off the submit path. They outlive a test (a static outlives every
+/// thread), so a wiring test that does not do this sees the last one's array,
+/// and its verdict depends on the order the harness ran them in.
+#[cfg(test)]
+fn reset_for_test() {
+    for slot in SPENT_US.each_ref() {
+        slot.store(0, Relaxed);
+    }
+    PUBLISHED[1].store(0, Relaxed);
+    PUBLISHED[0].store(NOTHING, Release);
+    SUMS_TEST.store(0, Relaxed);
+    STAGE.with(|s| s.take());
+    SINCE.with(|s| s.set(0));
+    HOLDING.with(|h| h.set(false));
+    INSIDE.with(|i| i.set(false));
+    // The submitter `stage_now` filters on is a static of `crate::host`'s.
+    crate::host::set_submitting_tid(0);
+}
+
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -525,8 +546,28 @@ mod tests {
         assert!(text.contains("4.60 ms in all of them"), "{text}");
     }
 
-    /// One test at a time on the globals this module keeps.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The module's globals, clean for one test and clean again after it —
+    /// panics included — so no test's array depends on the order the harness ran
+    /// them in. One test at a time on them.
+    struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Clean {
+        fn take() -> Clean {
+            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            reset_for_test();
+            Clean(one)
+        }
+    }
+
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            // After the test's own guards have gone (it is taken first, so it
+            // drops last): a submission's `Opened` may still add its last few
+            // microseconds on the way out.
+            reset_for_test();
+        }
+    }
 
     /// The wiring of item 1: only the thread that holds the submission lock
     /// publishes a stage, and only while `crate::host` names it as the submitter.
@@ -535,7 +576,7 @@ mod tests {
     /// and none of them may be read as the prepare's.
     #[test]
     fn only_the_thread_holding_the_submission_lock_publishes_a_stage() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = Clean::take();
         let me = crate::stall::thread_id();
         crate::host::set_submitting_tid(me);
         let sub = submission();
@@ -556,42 +597,44 @@ mod tests {
         to(Place::PiecesSend);
         assert_eq!(stage_now(), None, "off the lock, stages are not published at all");
         drop(sub);
-        crate::host::set_submitting_tid(0);
     }
 
     /// The sums are the lock holder's: a submitter waiting for the lock adds
-    /// nothing, and the holder's stages carry their own microseconds.
+    /// nothing, and the holder's time is charged to the stage it was *in* when it
+    /// left it — one slot, all the others zero.
     #[test]
     fn the_stage_sums_count_the_lock_holder_only() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = Clean::take();
         let me = crate::stall::thread_id();
         crate::host::set_submitting_tid(me);
         set_sums_for_test(Some(true));
         let sub = submission();
+        // Waiting for the lock: stages go by, and none of them is the prepare's.
         to(Place::Sweep);
         std::thread::sleep(std::time::Duration::from_millis(2));
         to(Place::Plan);
+        to(Place::PiecesSend);
         assert_eq!(take_spent(), [0; STAGES], "a submitter waiting for the lock sums nothing");
+        // The lock taken there: the time it spends in `PiecesSend` is that
+        // stage's, charged when it moves on.
         preparing();
         std::thread::sleep(std::time::Duration::from_millis(3));
-        to(Place::PiecesSend);
+        to(Place::CardBefore);
         let spent = take_spent();
-        assert!(
-            spent[Place::PiecesSend.id() as usize] >= 2_000,
-            "the holder's stage carries its own time: {spent:?}"
-        );
-        assert_eq!(spent[Place::Sweep.id() as usize], 0, "the lock's own wait is not a stage");
+        let slot = Place::PiecesSend.id() as usize;
+        let mut expected = [0u64; STAGES];
+        expected[slot] = spent[slot];
+        assert_eq!(spent, expected, "only the stage left is charged: {spent:?}");
+        assert!(spent[slot] >= 2_000, "PiecesSend carries its 3 ms: {spent:?}");
         prepared();
         drop(sub);
-        set_sums_for_test(None);
-        crate::host::set_submitting_tid(0);
     }
 
     /// The sums are a switch's (`LARP_CARD_TIMES`): off, a stage costs nothing to
     /// keep, and the published stage is still there for the stall line.
     #[test]
     fn with_the_sums_off_the_stage_is_still_published() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _clean = Clean::take();
         let me = crate::stall::thread_id();
         crate::host::set_submitting_tid(me);
         set_sums_for_test(Some(false));
@@ -602,9 +645,11 @@ mod tests {
         to(Place::CardBefore);
         assert_eq!(take_spent(), [0; STAGES], "nothing is summed with the switch off");
         assert_eq!(stage_now().map(|(place, _)| place), Some(Place::CardBefore));
+        // And it stays that way: the published stage is the only record kept.
+        to(Place::PiecesSend);
+        assert_eq!(take_spent(), [0; STAGES], "no stage is summed at any transition");
+        assert_eq!(stage_now().map(|(place, _)| place), Some(Place::PiecesSend));
         prepared();
         drop(sub);
-        set_sums_for_test(None);
-        crate::host::set_submitting_tid(0);
     }
 }
