@@ -516,6 +516,9 @@ impl LoadedImage {
     /// No title code may be running or run later, and no pointer into the
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
+        // No code in the range is the title's once this returns; until it is gone a later mapping
+        // there would count as title code, and the span table would keep spending a slot.
+        crate::crash::title_image_unmapped(self.base());
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };

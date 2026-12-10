@@ -9,8 +9,13 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! The null-skip counters print at exit, and also at the crash report: this file's filter returns
+//! `EXCEPTION_CONTINUE_SEARCH`, so a run that ends in an unhandled exception goes to WER /
+//! `TerminateProcess` without running `atexit` — the run whose skips most need counting.
 
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
@@ -113,7 +118,8 @@ pub fn report_crashes() {
         SetUnhandledExceptionFilter(Some(filter));
     }
     // The null-skip guards: which of them this run armed, and their counters when it ends. A run
-    // that answered a fault must not read like one that never took one.
+    // that answered a fault must not read like one that never took one. `atexit` covers a normal
+    // end; `null_skips_at_crash` covers the crash paths, where it never runs.
     let armed = null_skip().switches().armed();
     tracing::info!(target: "larp::nullskip", "null skips armed: {armed}");
     // SAFETY: registers one exit function with the CRT, as `threads::mapped` registers its own.
@@ -129,6 +135,25 @@ unsafe extern "C" {
 /// Process exit: the null-skip counters, every one by name, zero or not.
 extern "C" fn null_skips_at_exit() {
     tracing::info!(target: "larp::nullskip", "{}", null_skip().report());
+}
+
+/// Set once the counters have been printed on a crash path: a fatal exception may be reported
+/// first-chance more than once, and the unhandled filter may follow it, but one line per run is
+/// the contract the docs name.
+static NULL_SKIPS_AT_CRASH: AtomicBool = AtomicBool::new(false);
+
+/// Prints the counters at the crash report. `atexit` does not run after an unhandled exception (the
+/// filter below returns `EXCEPTION_CONTINUE_SEARCH`, so the process ends in WER or
+/// `TerminateProcess`), and that is exactly the run a skip matters in.
+fn null_skips_at_crash() {
+    if NULL_SKIPS_AT_CRASH.swap(true, Relaxed) {
+        return;
+    }
+    tracing::error!(
+        target: "larp::nullskip",
+        "{}",
+        null_skip().report_at("at crash report")
+    );
 }
 
 /// The null-skip guards (`larp_core::nullskip`): the switches read once here, the title images as
@@ -148,6 +173,13 @@ fn null_skip() -> &'static larp_core::nullskip::NullSkip {
 /// hidden as the title's.
 pub(crate) fn title_image(base: usize, len: usize) {
     null_skip().images().register(base as u64, len);
+}
+
+/// Notes that the title image at `base` was unmapped: no code in the freed range is the title's any
+/// more, and the image table's slot is free for the next load. The loader's `LoadedImage::unload`
+/// calls this, so a failed DLL chain cannot leave live spans over freed code or spend the 32 slots.
+pub(crate) fn title_image_unmapped(base: usize) {
+    null_skip().image_unmapped(base as u64);
 }
 
 /// The sixteen general registers as instructions encode them.
@@ -183,7 +215,8 @@ fn apply_state(context: &mut CONTEXT, state: &State) {
 
 /// Answers an access violation of a shape `larp_core::nullskip` decides, if a switch armed the
 /// guard that has it and the guard says yes. Called from the vectored handler on the faulting
-/// thread: no allocation, no lock, and no environment read (the switches were read at install).
+/// thread: no allocation, no lock, and no environment read (the switches were read once, when the
+/// first title image was registered).
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched, and is not null.
@@ -231,30 +264,92 @@ unsafe fn skip_null_fault(info: *const EXCEPTION_POINTERS) -> bool {
         Outcome::Skipped(answer) => {
             answer.apply(&mut state);
             apply_state(context, &state);
-            tracing::info!(target: "larp::nullskip", "{}", answer.line());
+            // The same words as `Answer::line`, through `format_args`, so the handler allocates
+            // nothing before the subscriber does (it runs on a thread that may hold any lock).
+            tracing::info!(
+                target: "larp::nullskip",
+                "skipped: {} at {:#x}, fault {:#x}, count {} (family total {})",
+                answer.family.name(),
+                answer.site,
+                answer.fault,
+                answer.skip,
+                answer.total
+            );
             true
         }
-        Outcome::Declined(Decline::LoadUnproven(family)) => {
-            tracing::warn!(
-                target: "larp::nullskip",
-                site = format_args!("{rip:#x}"),
-                "{} not skipped: no load of the call's register between the walk back's reach and \
-                 the call",
-                family.name()
-            );
-            false
-        }
-        Outcome::Declined(Decline::SiteLimit(family)) => {
-            tracing::warn!(
-                target: "larp::nullskip",
-                site = format_args!("{rip:#x}"),
-                "{} not skipped: too many at this site",
-                family.name()
-            );
+        Outcome::Declined(decline) => {
+            // A declining site is exactly the loop breaker's case: the same fault arrives again
+            // and again. One WARN a site a minute, not one a fault.
+            if decline_worth_a_warning(rip, now) {
+                match decline {
+                    Decline::LoadUnproven(family) => tracing::warn!(
+                        target: "larp::nullskip",
+                        site = format_args!("{rip:#x}"),
+                        "{} not skipped: no load of the call's register between the walk back's \
+                         reach and the call",
+                        family.name()
+                    ),
+                    Decline::SiteLimit(family) => tracing::warn!(
+                        target: "larp::nullskip",
+                        site = format_args!("{rip:#x}"),
+                        "{} not skipped: too many at this site",
+                        family.name()
+                    ),
+                }
+            }
             false
         }
         Outcome::Ignored => false,
     }
+}
+
+/// Sites whose decline has been logged in the current minute. Fixed, lock-free and allocation-free
+/// like the rest of the handler; a site that declines more than once a window is exactly the case
+/// the loop breaker exists for, and it must not turn the log into the loop.
+const DECLINE_SITES: usize = 16;
+const DECLINE_WINDOW: u64 = 60;
+
+struct DeclinedSite {
+    site: AtomicUsize,
+    at: AtomicU64,
+}
+
+impl DeclinedSite {
+    const fn new() -> Self {
+        Self {
+            site: AtomicUsize::new(0),
+            at: AtomicU64::new(0),
+        }
+    }
+}
+
+static DECLINED: [DeclinedSite; DECLINE_SITES] = [const { DeclinedSite::new() }; DECLINE_SITES];
+
+/// Whether this decline should print: once a site a window. A concurrent pair may both pass (the
+/// table is atomics, not a lock), which is the harmless direction.
+fn decline_worth_a_warning(site: usize, now: u64) -> bool {
+    for entry in &DECLINED {
+        if entry.site.load(Relaxed) == site {
+            if now.saturating_sub(entry.at.load(Relaxed)) < DECLINE_WINDOW {
+                return false;
+            }
+            entry.at.store(now, Relaxed);
+            return true;
+        }
+    }
+    for entry in &DECLINED {
+        if entry.site.load(Relaxed) == 0
+            && entry
+                .site
+                .compare_exchange(0, site, Relaxed, Relaxed)
+                .is_ok()
+        {
+            entry.at.store(now, Relaxed);
+            return true;
+        }
+    }
+    // Every entry names another site: stay silent rather than print without a bound.
+    false
 }
 
 /// What the vectored handler reports as it happens.
@@ -522,6 +617,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
+        // A run that ends here never reaches `atexit`; the counters go out with the report.
+        null_skips_at_crash();
         // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
@@ -555,8 +652,11 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // The end of the run: print the null-skip counters before the process goes to WER, because
+    // `atexit` will not run. (No-op if a first-chance fatal report already printed them.)
+    null_skips_at_crash();
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    unsafe { report("unhandled exception", info, true) }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
