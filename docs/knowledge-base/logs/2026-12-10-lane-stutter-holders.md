@@ -84,6 +84,42 @@ without `larp-gpu/diagnostics,larp-loader/diagnostics`. No game unit ran during 
   made the answer depend on remembering to set it, which is exactly how `LARP_STACKS` was lost.
   Cost: two clock reads per memory-map call (~2,400 a frame while the world streams).
 
+## The verifier's round (substantive)
+
+Five findings came back on the first pass, four of them real. Fixed on the branch, one commit per
+class of defect (`01d74219`, `28c2eae7`, `23a25fc9`, `6033ee83`, `a59d17c5`):
+
+- **The published stage was whichever submitter wrote last.** `submission()` is entered before the
+  submission lock, `execute_late` runs `submit` from the relay too, so the *waiting* submitter
+  published `submit: the submission lock` over the multi-second stage of the one inside it — the
+  exact misreport the lane exists to end. The word is now `{tid, place}` in one atomic (with `since`
+  beside it), written only by the thread that took the lock (`preparing`/`prepared`, driven from
+  `host::submitting`'s phase 1, so `execute_own` is covered), and read only while `SUBMITTING[3]`
+  names that same thread. The per-stage sums are the lock holder's alone.
+- **A 10 ms per-call bar could not rule Wine's memory-map lock in or out**, and the line's absence
+  proved nothing (it printed only when a call was huge). `timed` now counts every call: total calls
+  and microseconds, and apart from the total the calls at or over the bar. The line prints whenever
+  any call was made.
+- **A lock found held with no thread noted printed "thread 0 … for <process uptime>".** It now says
+  `the thread holding it is not noted`, the queue line's words, and `no take noted` for a taker that
+  was never stamped. The journal's note is the readers': a count, cleared by the last one out.
+- **`SPENT_US` was sized by `ALL` and indexed by a discriminant**, so a place added to the enum and
+  left out of `ALL` panicked inside `leave_for` on the submit path. `Place::Count` now sets `STAGES`
+  and `ALL` is typed by it (compile-time), and the index goes through `get` (no abort even then).
+- **The tests pinned rendering, not wiring.** Added: the publisher driven without a device (a
+  waiting submitter publishes nothing, another thread's word is not the submitter's, nothing
+  survives the lock), the sums (holder-only, off with the switch, a stage at/under the floor), the
+  holder note (first reader in, last out), the counter (`>=` at the bar, every call counted), the
+  report schedule (1/3/6/9 s, a threshold at 6 s), and the thread naming (three cases on a real
+  description). What stays review-only: the one-line `stacks_each()` environment read and the
+  `preparing()`/`prepared()` call sites in `host::submitting`.
+
+Cosmetics taken: the queue's gatherer clears its note after the lock is let go (as `watch.rs`'s
+`Held` does), the holder notes are one packed word each (no torn tid/moment pair), the layer may
+replace a name it gave itself (a thread that presented first is still `title: submits`), and the
+watcher keeps reporting every `3 x LARP_STALL_S` while a stall lasts — so
+`LARP_STALL_STACKS=<seconds>` above the second report is now reachable.
+
 ## For the next run
 
 `LARP_STALL_S=1 LARP_CARD_TIMES=1 LARP_STALL_STACKS=each` (`LARP_STACKS` may stay unset, and now
