@@ -615,7 +615,13 @@ impl NullSkip {
     /// Two fail-closed rules beyond the old guard's: the fault must not be at exactly address 0,
     /// which on this base is the title's deliberate watchdog kill (`crash::writes_zero`) and must
     /// end the run as it always has; and the address bound keeps every page we own out of reach.
-    fn small_write(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Option<Outcome> {
+    fn small_write(
+        &self,
+        fault: Fault,
+        state: &State,
+        code: &Code<'_>,
+        now: u64,
+    ) -> Option<Outcome> {
         if fault.access != Access::Write
             || fault.address >= NULL_LIMIT
             || fault.address == 0
@@ -1002,9 +1008,7 @@ fn small_store(code: &Code<'_>, at: u64) -> Option<SmallStore> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Answer, Code, Decline, Family, Fault, NullSkip, Outcome, State, Switches,
-    };
+    use super::{Answer, Code, Decline, Family, Fault, NullSkip, Outcome, State, Switches};
 
     /// A title image the guards may skip in: a base and a length, as the loader
     /// registers one when it maps an image.
@@ -1044,10 +1048,7 @@ mod tests {
         let rip = IMAGE + 0x100;
         let state = State::new(rip, r);
         // mov rax,[rdi] ; mov rcx,rax ; call qword [rax+8]
-        let code = Code::new(
-            rip,
-            &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08],
-        );
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08]);
 
         let answer = skip(guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0));
 
@@ -1084,10 +1085,7 @@ mod tests {
         let guard = NullSkip::new(Switches::all());
         let rip = IMAGE + 0x100;
         let state = State::new(rip, regs());
-        let code = Code::new(
-            rip,
-            &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08],
-        );
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08]);
 
         assert_eq!(
             guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0),
@@ -1104,10 +1102,7 @@ mod tests {
         r[RAX] = 0x2_0000_0000;
         let rip = IMAGE + 0x100;
         let state = State::new(rip, r);
-        let code = Code::new(
-            rip,
-            &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08],
-        );
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08]);
 
         assert_eq!(
             guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0),
@@ -1353,18 +1348,12 @@ mod tests {
 
         // one vtable call
         let rip = IMAGE + 0x500;
-        let state = State::new(
-            rip,
-            {
-                let mut r = regs();
-                r[RDI] = 0x10;
-                r
-            },
-        );
-        let code = Code::new(
-            rip,
-            &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08],
-        );
+        let state = State::new(rip, {
+            let mut r = regs();
+            r[RDI] = 0x10;
+            r
+        });
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08]);
         skip(guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0));
 
         // two chain loads at two sites
@@ -1373,14 +1362,11 @@ mod tests {
 
         // one small write
         let rip = IMAGE + 0x700;
-        let state = State::new(
-            rip,
-            {
-                let mut r = regs();
-                r[RAX] = 0xf0;
-                r
-            },
-        );
+        let state = State::new(rip, {
+            let mut r = regs();
+            r[RAX] = 0xf0;
+            r
+        });
         let code = Code::new(rip, &[0x88, 0x50, 0x08]);
         skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
 
@@ -1420,10 +1406,7 @@ mod tests {
         r[RDI] = 0x10;
         let rip = IMAGE + 0x500;
         let state = State::new(rip, r);
-        let code = Code::new(
-            rip,
-            &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08],
-        );
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0x48, 0x89, 0xc1, 0xff, 0x50, 0x08]);
         assert_eq!(
             guard.decide(Fault::read(0x8, rip + 6), &state, &code, 0),
             Outcome::Ignored
