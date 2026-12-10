@@ -2163,4 +2163,243 @@ mod tests {
             old_outside_ms / new_outside_ms
         );
     }
+
+    #[test]
+    fn model_records_a_failed_take_as_unread_and_never_as_equal() {
+        let mut model = Model::new(3 * PAGE);
+        let seven = vec![7u8; PAGE];
+        model.bytes[..PAGE].copy_from_slice(&seven);
+        mark(&mut model.unread, 0, PAGE, true);
+        assert_eq!(model.expect(0, PAGE), Some(seven.as_slice()));
+
+        // A read that failed leaves zeros in the model, and title memory holds
+        // zeros there too (the page is not readable): the page must not read
+        // as "the same", or a faulted range would report 0 bytes differing
+        // while the card holds zeros.
+        mark(&mut model.unread, PAGE, PAGE, false);
+        let zeros = vec![0u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        assert_eq!(model.expect(PAGE, PAGE), None);
+        assert_eq!(judged(&mut tally, model.expect(PAGE, PAGE), Some(&zeros), &mut diff), Judged::NoExpectation);
+        assert_eq!((tally.no_expectation, tally.checked, tally.differ), (1, 0, 0));
+
+        // A range that spans the unread page is no expectation either.
+        assert_eq!(model.expect(0, 2 * PAGE), None);
+
+        // A later read that succeeded clears the page.
+        mark(&mut model.unread, PAGE, PAGE, true);
+        assert_eq!(model.expect(PAGE, PAGE), Some(zeros.as_slice()));
+    }
+
+    #[test]
+    fn judged_reports_equal_bytes_as_same_and_a_differing_byte_at_either_end() {
+        let went = [3u8; 64];
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        let mut now = went;
+        assert_eq!(judged(&mut tally, Some(&went), Some(&now), &mut diff), Judged::Same);
+        assert_eq!((tally.checked, tally.checked_bytes, tally.differ), (1, 64, 0));
+        for at in [0, 63] {
+            now = went;
+            now[at] = 9;
+            let verdict = judged(&mut tally, Some(&went), Some(&now), &mut diff);
+            assert!(matches!(verdict, Judged::Differs(_)), "the byte at {at}");
+            assert_eq!((diff.differing, diff.runs.clone()), (1, vec![(at, at + 1)]), "the byte at {at}");
+            assert_eq!(diff.first(), at);
+        }
+        assert_eq!((tally.checked, tally.differ, tally.differ_bytes), (3, 2, 2));
+    }
+
+    #[test]
+    fn judged_counts_a_page_with_no_expectation_as_unchecked_never_as_differing() {
+        let same = [0u8; 32];
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        assert_eq!(judged(&mut tally, None, Some(&same), &mut diff), Judged::NoExpectation);
+        assert_eq!(judged(&mut tally, Some(&same), None, &mut diff), Judged::Unread);
+        assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+        assert_eq!((tally.checked, tally.no_expectation, tally.unread), (1, 1, 1));
+        assert_eq!(tally.differ, 0, "nothing without an expectation is a difference");
+    }
+
+    #[test]
+    fn checks_samples_one_ask_in_n_rotating_so_every_place_is_checked_within_n_submissions() {
+        const N: u32 = 32;
+        const ASKS: usize = 96;
+        let same = [0u8; PAGE];
+        let mut checked = vec![0u32; ASKS];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        let mut diff = Diff::default();
+        for turn in 0..u64::from(N) {
+            let mut this_turn = 0;
+            for i in 0..ASKS {
+                if checks(&mut tally, &mut budget, Leave::Check, i, N, turn, PAGE as u64) {
+                    checked[i] += 1;
+                    this_turn += 1;
+                    assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+                }
+            }
+            assert_eq!(this_turn, ASKS / N as usize, "turn {turn}");
+        }
+        assert!(checked.iter().all(|&n| n == 1), "every place once: {checked:?}");
+        assert_eq!(
+            (tally.seen, tally.checked, tally.by_turn),
+            (ASKS as u64 * u64::from(N), ASKS as u64, (u64::from(N) - 1) * ASKS as u64)
+        );
+        assert!(tally.reconciles());
+        // `1:<n>` with n = 1 is every ask.
+        let mut one = Tally::EMPTY;
+        let mut budget = Budget::FULL;
+        assert!(checks(&mut one, &mut budget, Leave::Check, 7, 1, 11, PAGE as u64));
+        assert!(checks(&mut one, &mut budget, Leave::Check, 8, 1, 11, PAGE as u64));
+    }
+
+    #[test]
+    fn checks_counts_the_budget_and_stops_at_the_cap() {
+        let same = [1u8; PAGE];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget { ranges: 2, bytes: 3 * PAGE as u64 };
+        let mut diff = Diff::default();
+        for _ in 0..2 {
+            assert!(checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, PAGE as u64));
+            assert_eq!(judged(&mut tally, Some(&same), Some(&same), &mut diff), Judged::Same);
+        }
+        assert!(!checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, PAGE as u64));
+        assert_eq!((tally.checked, tally.not_checked, tally.by_cap, tally.by_turn), (2, 1, 1, 0));
+        assert!(tally.reconciles());
+        // A window the budget has no bytes for is not spent: the check stops
+        // rather than half-reading it.
+        let mut budget = Budget { ranges: 4, bytes: 100 };
+        assert!(!checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, 101));
+        assert_eq!(budget, Budget { ranges: 4, bytes: 100 });
+    }
+
+    #[test]
+    fn the_drop_control_takes_one_named_class_out_of_the_expectation() {
+        // What `Feed::queue` does with the model: the bytes go up either way,
+        // and the model takes them only for a class the control keeps.
+        fn went_up(model: &mut Model, event: Option<Event>, drop: Option<Event>, now: &[u8]) {
+            if event.is_none_or(|event| event.recorded(drop)) {
+                model.bytes[..now.len()].copy_from_slice(now);
+                mark(&mut model.unread, 0, now.len(), true);
+            }
+        }
+
+        let drop = Event::named("material");
+        assert_eq!(drop, Some(Event::Material));
+        assert_eq!(Event::named("Material"), Some(Event::Material));
+        assert_eq!(Event::named("materials"), None);
+        for event in Event::ALL {
+            assert_eq!(event.recorded(drop), event != Event::Material, "{}", event.name());
+        }
+
+        let went = [1u8; PAGE];
+        let now = [2u8; PAGE];
+        // Armed: the material announcement's bytes are not recorded, so the
+        // expectation keeps the fill's and the title's write reads as a
+        // difference — which is the whole point of the control.
+        let mut armed = Model::new(PAGE);
+        armed.bytes[..PAGE].copy_from_slice(&went);
+        went_up(&mut armed, Some(Event::Material), drop, &now);
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        let verdict = judged(&mut tally, armed.expect(0, PAGE), Some(&now), &mut diff);
+        assert!(matches!(verdict, Judged::Differs(_)), "the control must make the line read a difference");
+        assert_eq!((tally.differ, diff.differing), (1, PAGE as u64));
+
+        // Unarmed, the same announcement is recorded and the same read is no
+        // difference: nothing else made it one.
+        let mut unarmed = Model::new(PAGE);
+        unarmed.bytes[..PAGE].copy_from_slice(&went);
+        went_up(&mut unarmed, Some(Event::Material), None, &now);
+        let mut tally = Tally::EMPTY;
+        assert_eq!(judged(&mut tally, unarmed.expect(0, PAGE), Some(&now), &mut Diff::default()), Judged::Same);
+
+        // Another class is not dropped by it.
+        let mut other = Model::new(PAGE);
+        other.bytes[..PAGE].copy_from_slice(&went);
+        went_up(&mut other, Some(Event::Flip), drop, &now);
+        assert_eq!(other.expect(0, PAGE), Some(now.as_slice()));
+    }
+
+    #[test]
+    fn the_counters_reconcile_seen_equals_checked_plus_unchecked_plus_not_checked() {
+        let same = [5u8; 64];
+        let other = [6u8; 64];
+        let mut tally = Tally::EMPTY;
+        let mut budget = Budget { ranges: 4, bytes: u64::MAX };
+        let mut diff = Diff::default();
+        for (leave, expect, now) in [
+            (Leave::Check, Some(&same[..]), Some(&same[..])),
+            (Leave::Check, Some(&same[..]), Some(&other[..])),
+            (Leave::Check, Some(&same[..]), None),
+            (Leave::Check, None, Some(&same[..])),
+        ] {
+            assert!(checks(&mut tally, &mut budget, leave, 0, 1, 0, 0));
+            judged(&mut tally, expect, now, &mut diff);
+        }
+        for leave in [Leave::Kind, Leave::Wide, Leave::Outside, Leave::Own, Leave::NoSize] {
+            assert!(!checks(&mut tally, &mut budget, leave, 0, 1, 0, 0));
+        }
+        // The budget's four ranges are spent: these two are the cap's.
+        for _ in 0..2 {
+            assert!(!checks(&mut tally, &mut budget, Leave::Check, 0, 1, 0, 0));
+        }
+        assert_eq!(
+            (tally.seen, tally.checked, tally.unchecked(), tally.not_checked),
+            (11, 2, 7, 2),
+            "seen = checked + unchecked + not checked, over every path of the decision"
+        );
+        assert!(tally.reconciles());
+        assert!(!Tally { seen: 12, ..tally }.reconciles(), "an ask counted twice would break the identity");
+        assert!(!Tally { checked: 3, ..tally }.reconciles(), "a checked ask and an unchecked one, both");
+    }
+
+    #[test]
+    fn differing_keeps_the_first_runs_and_counts_the_rest() {
+        let went = [0u8; 512];
+        assert!(!differing(&went, &went).differs());
+
+        // Bytes under RUN_GAP apart are one run; RUN_GAP apart, two.
+        let mut now = went;
+        now[10] = 1;
+        now[25] = 1;
+        let d = differing(&now, &went);
+        assert_eq!((d.differing, d.runs.clone()), (2, vec![(10, 26)]));
+        now[26] = 1;
+        assert_eq!(differing(&now, &went).runs, vec![(10, 27)]);
+        // RUN_GAP bytes on from the last differing byte, a run of its own.
+        now[26 + RUN_GAP + 1] = 1;
+        let d = differing(&now, &went);
+        assert_eq!((d.differing, d.runs.clone(), d.more), (4, vec![(10, 27), (43, 44)], 0));
+
+        // More runs than RUNS: the first kept, the others counted.
+        let mut now = went;
+        for k in 0..RUNS + 3 {
+            now[k * 32] = 1;
+        }
+        let d = differing(&now, &went);
+        assert_eq!((d.runs.len(), d.more, d.differing), (RUNS, 3, (RUNS + 3) as u64));
+    }
+
+    #[test]
+    fn a_differing_byte_outside_the_checked_window_is_not_checked() {
+        assert_eq!(checked_span(0x1000, 0x1000 + 2 * PAGE, true), (0x1000, 0x1000 + PAGE));
+        assert_eq!(checked_span(0x1000, 0x1000 + 64, true), (0x1000, 0x1040), "an ask under a page is read whole");
+        assert_eq!(checked_span(0x1000, 0x1000 + 2 * PAGE, false), (0x1000, 0x1000 + 2 * PAGE));
+
+        // The sampled check reads the page at the ask's start: a difference
+        // past it is not this turn's to see, and one inside it is.
+        let went = vec![0u8; 2 * PAGE];
+        let mut now = went.clone();
+        now[PAGE + 4] = 1;
+        let mut tally = Tally::EMPTY;
+        let mut diff = Diff::default();
+        assert_eq!(judged(&mut tally, Some(&went[..PAGE]), Some(&now[..PAGE]), &mut diff), Judged::Same);
+        assert_eq!((tally.differ, diff.differing), (0, 0));
+        now[4] = 1;
+        assert!(matches!(judged(&mut tally, Some(&went[..PAGE]), Some(&now[..PAGE]), &mut diff), Judged::Differs(_)));
+    }
 }
