@@ -10,6 +10,9 @@ branch and cherry-pick unchanged onto it (`git cherry-pick aa91b224 ef8b661d`). 
 |---|---|
 | `aa91b224` | test-first: the failed-read policy as a pure block above `mod host` — `READ_ATTEMPTS`, `READ_BACKOFF`/`READ_BACKOFF_CAP`, `ReadFault`, `read_timed_out`, `read_fault`, `AfterRead`, `Failures` — every seam declared and `unimplemented!()`. Five tests. Predicted RED: `not implemented: Failures::failed` (2), `not implemented: read_fault` (2), `not implemented: read_timed_out` (1). |
 | `ef8b661d` | the policy filled in and the reader wired to it at its three exits (`ReadFile` did not start; the wait ended with something other than a timeout; a completed read with nothing in it). `why="exiting"` untouched. |
+| `39a6696a` | this log. |
+| `8b7cd3fc` | test-first, on the verifier's findings: only 258 is a quiet read (1460 and 996 cannot come from this wait), and `read_fault(0)` — the code a 0-byte completion passes — is pinned `Transient`, which kills the mutation that restores master's instant drop. Predicted RED: `a_quiet_pad_is_not_a_failed_read` panics at `!read_timed_out(996)`; measured on the host, `error 996`, exit 101. |
+| `44ef2a44` | the fix for those two: `read_timed_out` is `error == 258`, so a code it does not know is retried and the read re-issued rather than re-polling a dead `OVERLAPPED`; the backoff's cap is expressed once (saturating, so a future `READ_ATTEMPTS` bump cannot overflow a shift); the first failure of a run is logged at INFO, the rest at DEBUG. |
 
 ## What it fixes
 
@@ -30,10 +33,14 @@ reader was giving up too early.
 - 6 failed reads in a row; waits 50, 100, 200, 400, 400 ms (1150 ms a run); a report resets the run.
 - `ERROR_INVALID_HANDLE` (6), `ERROR_DEVICE_NOT_CONNECTED` (1167), `ERROR_DEVICE_REMOVED` (1617) leave
   at once — `ReadFault::Gone`; every other code retries.
-- `WAIT_TIMEOUT` (258), `ERROR_TIMEOUT` (1460) and `ERROR_IO_INCOMPLETE` (996) are a quiet pad, not a
-  failure (the `QUIET_MS` probe already answers that case); master accepted only 258.
-- a DEBUG per retry (`attempt`, `of`, `error`), one WARN on a run's last drop (`attempts`, `error`,
-  `pad`, `bluetooth`), and no WARN when the first read already saw the device go.
+- `WAIT_TIMEOUT` (258) alone is a quiet pad, not a failure (the `QUIET_MS` probe already answers that
+  case). `ERROR_TIMEOUT` (1460) and `ERROR_IO_INCOMPLETE` (996) are deliberately not: 996 needs a
+  zero-millisecond wait or bit 1 of the handle and 1460 is `STATUS_TIMEOUT`, not an IRP status, so
+  neither can come from this wait — read as timeouts they would re-poll the same `OVERLAPPED` instead
+  of issuing the read, a loop that delivers nothing and cannot drop the pad.
+- the first failure of a run at INFO (a run that recovers is the hiccup a recorded run should show),
+  the rest at DEBUG per retry (`attempt`, `of`, `error`); one WARN on a run's last drop (`attempts`,
+  `error`, `pad`, `bluetooth`), and no WARN when the first read already saw the device go.
 - shutdown stays prompt: `pause` sleeps in 25 ms slices and stops on `RELEASING`.
 
 ## Tests
@@ -42,13 +49,15 @@ Five in `playstation::tests`: `a_run_of_failed_reads_is_retried_with_a_growing_w
 `a_report_clears_the_run_of_failed_reads`,
 `a_removed_device_leaves_the_pad_on_the_read_that_saw_it_go`,
 `a_read_error_that_is_not_a_removal_is_retried`, `a_quiet_pad_is_not_a_failed_read`. They kill: give up
-on the first failure, no reset on a report, every code transient, every code gone, a fixed wait, no
-cap, a budget off by one, a timeout counted as a fault.
+on the first failure, no reset on a report, every code transient, every code gone, 0 in the `Gone` arm
+(the verifier's M14), 1460/996 read as timeouts, a fixed wait, no cap, a budget off by one, a timeout
+counted as a fault.
 
 Measured without a Windows test binary: the policy block was extracted verbatim into a host harness
 (`rustc`, Linux) with the same assertions and run — 50/100/200/400/400, `GiveUp` at 6, 1150 ms, the
-gone and transient classes, the quiet-pad codes, all as asserted. The crate's own run of these tests
-on `x86_64-pc-windows-msvc` is the orchestrator's.
+gone and transient classes, the quiet-pad code, all as asserted; and three mutants of the block are
+killed (`0` in the `Gone` arm, `258 | 1460 | 996` as the timeout set, no cap). The crate's own run of
+these tests on `x86_64-pc-windows-msvc` is the orchestrator's.
 
 Only a pad can settle whether the 2026-12-10 fault is one of the `Transient` codes (if it is in fact
 `ERROR_DEVICE_NOT_CONNECTED`, the new code leaves at once, as master did — a real removal) and what
@@ -56,5 +65,5 @@ the DEBUG/WARN lines look like live. The reader's wiring at the three sites is a
 
 ## Gate
 
-`cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc` clean at `ef8b661d`, and clean with
+`cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc` clean at `44ef2a44`, and clean with
 `--features diagnostics`; `--tests` clean. Nothing run under Wine, no game launched.
