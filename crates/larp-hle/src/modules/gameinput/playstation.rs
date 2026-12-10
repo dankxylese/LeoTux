@@ -4,7 +4,10 @@
 //! Input, DS4Windows) XInput never lists them. Reports can be USB or
 //! Bluetooth. A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away, and
-//! sends the pad the motor speeds the title last asked for. A read that fails
+//! sends the pad the motor speeds the title last asked for. A pad that stops
+//! reporting reports a neutral state under the same connection until it goes
+//! away: silence is not a removal, and a reading that is gone is what the
+//! title reads as a disconnected controller. A read that fails
 //! is retried on the same handle before the pad is given up on: one failed
 //! read is not the pad going away, and only a removed device or a run of
 //! failures leaves it to the scan thread. By default XInput has priority over
@@ -1313,9 +1316,10 @@ mod host {
     const SCAN: Duration = Duration::from_secs(2);
 
     /// A pad in full-report mode sends reports all the time (hundreds a
-    /// second); this long without one and we ask it whether it is still
-    /// there. Over Bluetooth Windows can keep the device after the pad is
-    /// switched off or out of range, and a read then waits for ever.
+    /// second); this long without one and we report it holding nothing and
+    /// ask it whether it is still there. Over Bluetooth Windows can keep the
+    /// device after the pad is switched off or out of range, and a read then
+    /// waits for ever.
     const QUIET_MS: u32 = 500;
 
     /// The longest a reader waits for a rumble report to go out before it
@@ -1346,7 +1350,8 @@ mod host {
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
-        /// `None` until the first report, and while the pad is silent.
+        /// `None` until the first report; [`PadState::neutral`] once the pad
+        /// has gone quiet, so silence is not reported as a pad that is gone.
         state: Option<PadState>,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
         /// on poll until its expiration so it never sticks if HID reports pause.
@@ -1391,8 +1396,9 @@ mod host {
     }
 
     /// Fills `out` with the open pads' latest states and connection ids, oldest
-    /// connection first, without the pads that are silent or yet to report;
-    /// the first call starts looking for them.
+    /// connection first, without the pads that have not reported yet; a pad
+    /// that has gone quiet is listed holding nothing, since silence is not a
+    /// removal. The first call starts looking for them.
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
@@ -2065,10 +2071,13 @@ mod host {
                     }
                     break 'pad "exiting";
                 }
-                // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
+                // Silent: whatever was held is not held any more. The pad
+                // stays listed with a neutral state under the same connection
+                // id — a reading that is gone is a pad that is gone, which the
+                // title shows as 'Controller Disconnected' — and only a pad
+                // that does not answer below leaves.
                 touchpad.reset();
-                set(None, Some(None));
+                set(Some(PadState::neutral()), Some(None));
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.

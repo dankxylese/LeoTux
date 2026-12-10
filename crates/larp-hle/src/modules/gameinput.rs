@@ -242,6 +242,25 @@ struct PadState {
 }
 
 impl PadState {
+    /// A pad that is there and holding nothing: every button released, both
+    /// sticks centred, both triggers at rest. What a pad reports once its
+    /// reports stop — a pad whose reading is gone is a disconnected controller
+    /// to the title, and one whose reading is stale keeps its input held.
+    ///
+    /// Written out rather than `default()`, so a field added to this type has
+    /// to say what a released pad holds.
+    fn neutral() -> Self {
+        Self {
+            buttons: 0,
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            left_x: 0.0,
+            left_y: 0.0,
+            right_x: 0.0,
+            right_y: 0.0,
+        }
+    }
+
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
         self.buttons != 0
