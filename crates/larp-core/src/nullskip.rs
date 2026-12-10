@@ -25,6 +25,11 @@
 //! exactly address 0 (the title's deliberate watchdog kill), through a register that is not exactly
 //! what the race leaves, or at a site the loop breaker cannot count is **not** skipped. The caller
 //! reports it exactly as it did before this module existed.
+//!
+//! One assumption is inherited rather than proven: the chain guard answers a fault through a
+//! non-canonical base only when Windows reports the all-ones address (see [`SENTINEL`]). The old
+//! tree relied on that reporting rule; this lane does not re-derive it. If a host names the base
+//! instead, the fault is simply not skipped — the inert direction, which is the safe one.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -33,7 +38,9 @@ pub const NULL_LIMIT: u64 = 0x1_0000;
 
 /// The all-ones address: no mapping is there, and a pointer slot that holds it holds the sentinel a
 /// failed lookup leaves (`(size_t)-1`). A load through it is the same race as one through a null
-/// base. Windows also reports it as the fault address of a load through a non-canonical base.
+/// base. Windows is documented to report it as the fault address of a load through a non-canonical
+/// base — a rule the old tree relied on and this lane inherits rather than proves; a host that
+/// reports the base instead leaves the fault unskipped, which is the safe direction.
 pub const SENTINEL: u64 = u64::MAX;
 
 /// How the faulting access was made, as `ExceptionInformation[0]` has it.
@@ -229,7 +236,14 @@ impl Switches {
         }
     }
 
-    /// Read once at install, so the handler reads no environment on a thread that may hold a lock.
+    /// Read once, before any title image runs: the first image the loader registers is the first
+    /// call (that happens before `report_crashes`, so "at install" would be the wrong moment). The
+    /// handler then reads no environment on a thread that may hold a lock.
+    ///
+    /// The shared switch reader treats a value that is none of its words (`1`, `on`, `true`, `yes`,
+    /// `0`, `off`, `false`, `no`, empty) as **on**, with a warning. For this family that is the
+    /// armed direction — a typo in `LARP_SKIP_NULL_*` arms a guard — so leave the variable unset or
+    /// set it to `0` to keep one off.
     pub fn from_env() -> Self {
         Self {
             vtable: crate::switch::on("LARP_SKIP_NULL_VTABLE"),
@@ -307,13 +321,16 @@ impl Images {
             if span.base.load(Relaxed) != 0 {
                 continue;
             }
-            // The length first, then the base that publishes the entry.
-            span.len.store(len, Relaxed);
+            // The base first: it publishes the entry, and until the length follows a reader sees a
+            // zero-length image and declines to skip in it — the safe direction. (The other order
+            // lets a length land in a slot another thread's CAS then wins, naming that image's end
+            // from the wrong one.)
             if span
                 .base
                 .compare_exchange(0, base as usize, Relaxed, Relaxed)
                 .is_ok()
             {
+                span.len.store(len, Relaxed);
                 return;
             }
         }
@@ -323,7 +340,10 @@ impl Images {
         );
     }
 
-    /// The image at `base` is unmapped: no code there is the title's any more.
+    /// The image at `base` is unmapped: no code there is the title's any more, and the slot is
+    /// free for the next image. (`LoadedImage::unload` reaches this through the loader's
+    /// `crash::title_image_unmapped`, so a failed load cannot leave a span live over freed code or
+    /// consume the table one load at a time.)
     pub fn unmap(&self, base: u64) {
         for span in &self.spans {
             if span.base.load(Relaxed) as u64 == base {
@@ -429,14 +449,6 @@ impl Sites {
         site.skips.store(1, Relaxed);
         Some(1)
     }
-
-    /// How many sites the breaker is tracking.
-    fn taken(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|site| site.rip.load(Relaxed) != 0)
-            .count()
-    }
 }
 
 /// What each guard has answered, for the line a run prints: a title that limps must not read like
@@ -526,13 +538,27 @@ impl NullSkip {
     /// The line a run prints at exit: every counter by name, zero or not, so a run that limped
     /// through a guard is not read as one that did not.
     pub fn report(&self) -> String {
+        self.report_at("at exit")
+    }
+
+    /// The same line for a named moment: `(at exit)` for a normal end, `(at crash report)` when the
+    /// run will not reach `atexit` (an unhandled exception). The counters are the one fact that must
+    /// survive a crash.
+    pub fn report_at(&self, when: &str) -> String {
         format!(
-            "null skips (at exit): vtable {}, chain {}, small write {}, sites {}",
+            "null skips ({when}): vtable {}, chain {}, small write {}, sites {}",
             self.counts.vtable(),
             self.counts.chain(),
             self.counts.small_write(),
-            self.sites.taken()
+            self.counts.sites()
         )
+    }
+
+    /// The image at `base` was unmapped: the loader's unload path calls this (through
+    /// `crash::title_image_unmapped`), so no code in the freed range counts as title code and the
+    /// image table's slot is free again.
+    pub fn image_unmapped(&self, base: u64) {
+        self.images.unmap(base);
     }
 
     /// A virtual call through a null vtable pointer: `mov reg,[reg2]` and `call|jmp *disp(reg)`,
@@ -585,7 +611,8 @@ impl NullSkip {
         // access was to the very address the load makes of it. A wild base — non-canonical, so no
         // run of this race can name memory with it — is the same fault when Windows reports the
         // all-ones address the CPU gives for one, which is the corroboration that it was wild and
-        // not a real address of ours.
+        // not a real address of ours. That reporting rule is inherited from the old tree, not
+        // re-derived here; without it the fault is merely reported, never skipped.
         let base = state.gpr(load.base);
         let wild = !canonical(base) && fault.address == SENTINEL;
         if !wild
