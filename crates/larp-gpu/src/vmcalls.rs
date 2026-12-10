@@ -210,12 +210,32 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
         if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
             stats::LONGEST[1].store(k as u64, Relaxed);
         }
+        // The kernel's read of title memory, timed for the split line too
+        // (`crate::safecopy`; its copies are counted at the call, and its
+        // timing is here because this is the call). The clock is read inside
+        // the gate: with the switch off, a diagnostics build takes no read it
+        // would not have taken.
+        if k == Vm::Read as usize && crate::safecopy::split_on() {
+            crate::safecopy::split_kernel(started.elapsed());
+        }
         r
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = kind;
-        f()
+        // Without the `diagnostics` feature nothing else is timed: with
+        // `LARP_SAFECOPY_SPLIT`, the kernel's read of title memory is, for
+        // the split line (`crate::safecopy::split_line`).
+        if crate::safecopy::split_on() {
+            let started = std::time::Instant::now();
+            let r = f();
+            if matches!(kind(&r), Vm::Read) {
+                crate::safecopy::split_kernel(started.elapsed());
+            }
+            r
+        } else {
+            let _ = kind;
+            f()
+        }
     }
 }
 

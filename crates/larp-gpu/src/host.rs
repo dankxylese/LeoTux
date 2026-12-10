@@ -14140,6 +14140,11 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
     let mut done = 0;
+    // With `LARP_SAFECOPY_SPLIT`: the kernel's read of title memory, counted
+    // where it is made — whether it follows a refusal or a copy in place that
+    // faulted, so the line's kernel figures are the calls and not the reasons
+    // (`crate::safecopy::kernel_copy`).
+    crate::safecopy::kernel_copy(len);
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     // (timed with `crate::vmcalls` in diagnostics builds)
@@ -14832,6 +14837,8 @@ impl Meter {
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
+        // With `LARP_SAFECOPY_SPLIT`: the reads in place and through the kernel.
+        crate::safecopy::split_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {

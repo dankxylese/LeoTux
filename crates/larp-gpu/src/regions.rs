@@ -851,6 +851,17 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
     COMMITTED.contains(at, len)
 }
 
+/// Test-only: notes `[base, base + len)` as a heap the title committed at its
+/// reservation, as `XMemVirtualAlloc` does through [`committed_heap`] for the
+/// write-combined heap ([`WC_HEAP`]), so a test can drive
+/// `crate::safecopy::read`'s heap case without a title. `COMMITTED` keeps a
+/// heap for the run and has no way to forget one: a test that calls this
+/// keeps the range it noted.
+#[cfg(test)]
+pub(crate) fn committed_at_its_reservation(base: usize, len: usize) {
+    committed_heap(base, len, WC_HEAP.0, WC_HEAP.1, WC_HEAP.2);
+}
+
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's or one labelled GPU coherent, and the call
 /// commits it readable and writable.
