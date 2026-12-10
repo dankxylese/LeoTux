@@ -1028,8 +1028,11 @@ fn check() {
     let mut now = vec![0u8; CHUNK];
     let (mut bytes, mut pages, mut in_own, mut unread) = (0u64, 0u64, 0u64, 0u64);
     // Bytes in pages of the model a failed take filled, and how many such
-    // pages: no expectation, so counted unread and never compared.
+    // pages: no expectation, so counted unread and never compared. The
+    // pages are counted across the whole scan, so a page a chunk or a
+    // range ends in is counted once ([`UnreadPages`]).
     let (mut in_unread, mut unread_pages) = (0u64, 0u64);
+    let mut model_pages = UnreadPages::default();
     let mut last_page = usize::MAX;
     // The first differing bytes: the address, what went up, what title
     // memory holds.
@@ -1039,11 +1042,13 @@ fn check() {
         while at < b {
             let n = (b - at).min(CHUNK);
             let now = &mut now[..n];
-            let (cover, cover_pages) = unread_cover(&model.unread, at - heap.start, n);
+            let (cover, cover_pages) = model_pages.cover(&model.unread, at - heap.start, n);
             in_unread += cover;
             unread_pages += cover_pages;
             if !crate::safecopy::copy_known(at as *const u8, now.as_mut_ptr(), n) && !crate::host::read_title(at as *const u8, now) {
-                unread += n as u64;
+                // The bytes that could not be read, less those already
+                // counted in unread pages: one count, not two.
+                unread += n as u64 - cover;
                 at += n;
                 continue;
             }
@@ -1052,7 +1057,7 @@ fn check() {
             // take that failed never reads as "the same" (nor as a
             // difference).
             let was = &model.bytes[at - heap.start..at - heap.start + n];
-            for i in differing_places(now, was, at, &model.unread) {
+            for i in differing_places(now, was, at, heap.start, &model.unread) {
                 let address = at + i;
                 bytes += 1;
                 if address >> 12 != last_page {
@@ -1278,7 +1283,7 @@ fn unread_page(unread: &[u64], page: usize) -> bool {
 /// how many of those pages: the model has no expectation there, so they are
 /// counted unread and never as a difference (a take that failed leaves zeros
 /// in the model, and title memory zeros there would otherwise read as "the
-/// same").
+/// same"). `at` is an offset from the heap's start, the mask's own index.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn unread_cover(unread: &[u64], at: usize, len: usize) -> (u64, u64) {
     let mut bytes = 0u64;
@@ -1292,20 +1297,58 @@ fn unread_cover(unread: &[u64], at: usize, len: usize) -> (u64, u64) {
     (bytes, pages)
 }
 
-/// The places of `now` (title memory at `base`) that differ from `was` (what
-/// went up), leaving out the bytes of pages `unread` holds unread: there the
-/// model has no expectation, and a difference is nothing to count.
+/// The model's unread pages over one flip's scan, counted once each: the scan
+/// walks the heap in ascending chunks (and ranges the card's own memory cuts
+/// apart), so only the page a chunk or a range ends in can be asked about
+/// twice. Counting it twice would make `unread_pages` larger than the pages
+/// the mask holds.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Default)]
+struct UnreadPages {
+    /// The last page a chunk touched: the scan asks in ascending order.
+    last: Option<usize>,
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+impl UnreadPages {
+    /// The bytes of `[at, at + len)` in unread pages, and the unread pages
+    /// among them not counted before. `at` is an offset from the heap's
+    /// start, the mask's own index.
+    fn cover(&mut self, unread: &[u64], at: usize, len: usize) -> (u64, u64) {
+        if len == 0 {
+            return (0, 0);
+        }
+        let (bytes, pages) = unread_cover(unread, at, len);
+        let first = at / PAGE;
+        // The page `at` falls in was counted by the chunk before when that
+        // chunk ended in it and it holds unread (the mask does not move
+        // during a scan).
+        let again = u64::from(pages > 0 && self.last == Some(first) && unread_page(unread, first));
+        self.last = Some((at + len - 1) / PAGE);
+        (bytes, pages - again)
+    }
+}
+
+/// The places of `now` (title memory at `at`, title addresses) that differ
+/// from `was` (what went up), leaving out the bytes of pages `unread` holds
+/// unread: there the model has no expectation, and a difference is nothing
+/// to count. The mask is indexed from the heap's `start`, so `at - start` is
+/// the base it is asked at, never `at`: an absolute address indexes the
+/// mask's pages past its end (`heap.start` is 0x6a950000 in a recorded run,
+/// and the mask holds 696 words for 44,544 pages).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn differing_places<'a>(
     now: &'a [u8],
     was: &'a [u8],
-    base: usize,
+    at: usize,
+    start: usize,
     unread: &'a [u64],
 ) -> impl Iterator<Item = usize> + 'a {
+    let from = at - start;
     now.iter()
         .zip(was)
         .enumerate()
-        .filter(move |(i, (x, y))| x != y && !unread_page(unread, (base + i) / PAGE))
+        .filter(move |(i, (x, y))| x != y && !unread_page(unread, (from + i) / PAGE))
         .map(|(i, _)| i)
 }
 
@@ -2078,10 +2121,6 @@ fn compare(ranges: &[Read], sent: Sent) {
             continue;
         }
         for (a, b) in pieces.iter().copied() {
-            let (a, b) = checked_span(a, b, one_page);
-            if !checks(tally, budget, Leave::Check, i, n, turn, (b - a) as u64) {
-                continue;
-            }
             now.resize(b - a, 0);
             let read = crate::safecopy::copy_known(a as *const u8, now.as_mut_ptr(), b - a)
                 || crate::host::read_title(a as *const u8, &mut now);
@@ -3326,14 +3365,14 @@ mod tests {
         mark(&mut model.unread, PAGE, PAGE, false);
         let zeros = vec![0u8; 2 * PAGE];
         assert_eq!(unread_cover(&model.unread, 0, 2 * PAGE), (PAGE as u64, 1));
-        assert!(differing_places(&zeros, &model.bytes, 0, &model.unread).next().is_none());
+        assert!(differing_places(&zeros, &model.bytes, 0, 0, &model.unread).next().is_none());
         // A difference on the readable page is still found ...
         let mut now = zeros.clone();
         now[4] = 1;
-        assert_eq!(differing_places(&now, &model.bytes, 0, &model.unread).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(differing_places(&now, &model.bytes, 0, 0, &model.unread).collect::<Vec<_>>(), vec![4]);
         // ... and one on the unread page is no difference: no expectation.
         now[PAGE + 4] = 1;
-        assert_eq!(differing_places(&now, &model.bytes, 0, &model.unread).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(differing_places(&now, &model.bytes, 0, 0, &model.unread).collect::<Vec<_>>(), vec![4]);
         assert_eq!(model.expect(PAGE, PAGE), None);
         // The cover is clipped to the range it is asked about.
         assert_eq!(unread_cover(&model.unread, PAGE + 16, 32), (32, 1));
@@ -3392,5 +3431,57 @@ mod tests {
             "Ask is {} bytes in a release build",
             std::mem::size_of::<crate::askwhy::Ask>()
         );
+    }
+
+    #[test]
+    fn differing_places_indexes_the_mask_from_the_heap_s_start() {
+        // This title's heap: 0x6a950000 + 0xae00000 is 44,544 pages, 696
+        // mask words. An absolute title address where the mask wants an
+        // offset indexes word 6821 of 696 and panics inside the feed's lock;
+        // the base is the address less the heap's start.
+        const START: usize = 0x6a95_0000;
+        const LEN: usize = 0xae0_0000;
+        let mut model = Model::new(LEN);
+        assert_eq!(LEN / PAGE, 44_544);
+        assert_eq!(model.unread.len(), 696, "44,544 pages in u64 words");
+        assert_eq!((LEN / PAGE - 1) / 64, 695, "the last page's word");
+        // The heap's last page is unread: a difference there is no
+        // expectation and no difference; the page before it is one.
+        mark(&mut model.unread, LEN - PAGE, PAGE, false);
+        let was = vec![0u8; 2 * PAGE];
+        let mut now = was.clone();
+        now[PAGE - 1] = 1;
+        now[PAGE] = 1;
+        let at = START + LEN - 2 * PAGE;
+        assert_eq!(
+            differing_places(&now, &was, at, START, &model.unread).collect::<Vec<_>>(),
+            vec![PAGE - 1],
+            "a non-zero heap start, at the mask's last word"
+        );
+        // The heap's first page, a page in from its start: readable, then
+        // unread — the offset the mask is asked at is `at - start` either way.
+        let at = START + PAGE;
+        let was = vec![0u8; 2 * PAGE];
+        let mut now = was.clone();
+        now[0] = 1;
+        assert_eq!(differing_places(&now, &was, at, START, &model.unread).collect::<Vec<_>>(), vec![0]);
+        mark(&mut model.unread, PAGE, PAGE, false);
+        assert!(differing_places(&now, &was, at, START, &model.unread).next().is_none());
+    }
+
+    #[test]
+    fn a_page_two_chunks_straddle_is_counted_unread_once() {
+        // The flip scan walks the heap in 1 MiB chunks: a page a chunk
+        // boundary falls in holds unread bytes in both chunks and is one
+        // page, never two.
+        let mut mask = vec![0u64; 16];
+        mark(&mut mask, 256 * PAGE, 4 * PAGE, false);
+        let mut pages = UnreadPages::default();
+        let a = PAGE / 2;
+        let (first_bytes, first_pages) = pages.cover(&mask, a, 1 << 20);
+        let (second_bytes, second_pages) = pages.cover(&mask, a + (1 << 20), 2 * PAGE);
+        assert_eq!((first_pages, second_pages), (1, 2), "page 256 once, 257 and 258 once each");
+        assert_eq!(first_bytes + second_bytes, 5 * PAGE as u64 / 2);
+        assert_eq!(first_pages + second_pages, 3, "three pages, not the four the mask holds");
     }
 }
