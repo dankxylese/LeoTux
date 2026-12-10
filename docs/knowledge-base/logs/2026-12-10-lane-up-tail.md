@@ -173,11 +173,14 @@ not against another lane's number, and read `passed` beside `ignored`.
 ### What stays review-only
 
 `share_pool`'s own wiring — the env read, both statics, the `Rule::of(*ASKED)` call site — has no
-test, and one mutation survives the tree by construction: a renamed `"LARP_ALIAS_SHARE"` literal. The
-name is observable only in `word_in`'s warning text, and pinning it means mutating the process
-environment and reading a fresh `LazyLock` in a new process, which no test in this crate does. It is
-a read-only argument to the parser and review-visible in one line; the rule it feeds is tested at
-every boundary above. Treat the wiring as review-only, not as covered.
+test, and mutations of its witness lines survive the tree by construction: a renamed
+`"LARP_ALIAS_SHARE"` literal (that line is the environment read itself, so the rename changes which
+variable every run reads, not merely a warning), inverting `Rule::Word(share)`'s sign, gating the word
+on `figures().is_some()`, and asking `figures()` before the word. They survive only because no test
+calls the dispatch — pinning any of them means mutating the process environment and reading a fresh
+`LazyLock` in a new process, which no test in this crate does. Each is a one-line, review-visible
+argument to the parser; the rule it feeds is tested at every boundary above. Treat the wiring as
+review-only, not as covered.
 
 Gates for the three commits (`gta6-*` running units: none):
 
