@@ -1039,6 +1039,7 @@ fn small_store(code: &Code<'_>, at: u64) -> Option<SmallStore> {
 mod tests {
     use super::{
         Answer, Code, Decline, Family, Fault, NULL_LIMIT, NullSkip, Outcome, State, Switches,
+        TITLE_IMAGES, inside,
     };
 
     /// A title image the guards may skip in: a base and a length, as the loader
@@ -1141,6 +1142,27 @@ mod tests {
             Outcome::Ignored,
             "the fault must be the null slot the call reads, not one near it"
         );
+    }
+
+    #[test]
+    fn a_vtable_call_whose_access_is_a_write_is_refused() {
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        let mut r = regs();
+        r[RAX] = 0; // the call goes through a null vtable pointer
+        r[RDI] = 0x1234;
+        let rip = IMAGE + 0x100;
+        let state = State::new(rip, r);
+        // mov rax,[rdi] ; call qword [rax+8], and a write to that slot: a call reads it, so a
+        // store of the same shape is no virtual call and no guard's.
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
+
+        assert_eq!(
+            guard.decide(Fault::write(0x8, rip + 3), &state, &code, 0),
+            Outcome::Ignored,
+            "the access direction is part of the shape"
+        );
+        assert_eq!(guard.counts().vtable(), 0);
     }
 
     #[test]
@@ -1489,6 +1511,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_fault_outside_every_image_is_no_guards_fault_whatever_its_shape() {
+        // The handler asks `answers_in` before it reads the faulting page (that read is the one
+        // dereference it makes of a page it does not own), so a `Rip` outside the table must be
+        // one no guard could answer: every family's exact skip shape, at a base nothing registered,
+        // and the module still ignores all three.
+        let guard = NullSkip::new(Switches::all());
+        let outside = IMAGE;
+        assert!(!guard.answers_in(outside), "nothing is registered yet");
+
+        // the vtable shape
+        let mut r = regs();
+        r[RDI] = 0x1234;
+        let rip = outside + 0x100;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
+        assert_eq!(
+            guard.decide(Fault::read(0x8, rip + 3), &state, &code, 0),
+            Outcome::Ignored
+        );
+
+        // the chain shape
+        assert_eq!(chain_at(&guard, outside + 0x200, 0), Outcome::Ignored);
+
+        // the small-write shape
+        let mut r = regs();
+        r[RAX] = 0xf0;
+        let rip = outside + 0x300;
+        let state = State::new(rip, r);
+        let code = Code::new(rip, &[0x88, 0x50, 0x08]);
+        assert_eq!(
+            guard.decide(Fault::write(0xf8, rip), &state, &code, 0),
+            Outcome::Ignored
+        );
+
+        assert_eq!(
+            (
+                guard.counts().vtable(),
+                guard.counts().chain(),
+                guard.counts().small_write()
+            ),
+            (0, 0, 0),
+            "no family answered, so no early return of the handler can change an answer"
+        );
+
+        // The same three shapes inside the image are answered: containment is the only thing the
+        // handler now tests before it reads, and it is not what refuses a real fault.
+        titled(&guard);
+        assert!(guard.answers_in(rip));
+        assert!(
+            !guard.answers_in(outside + IMAGE_LEN as u64),
+            "the end is not in it"
+        );
+    }
+
     // --- the address bounds -----------------------------------------------
 
     #[test]
@@ -1772,6 +1849,30 @@ mod tests {
     }
 
     #[test]
+    fn the_counters_line_is_the_report_text_and_formats_without_building_a_string() {
+        // The crash paths print this line from inside the exception handler, so it formats as
+        // arguments (`Display`, through `format_args`) rather than through an owned `String`;
+        // `report` and `report_at` are the same text as one.
+        let guard = NullSkip::new(Switches::all());
+        titled(&guard);
+        assert_eq!(guard.counts_line().to_string(), guard.report());
+        assert_eq!(
+            guard.counts_line_at("at crash report").to_string(),
+            guard.report_at("at crash report")
+        );
+        assert_eq!(
+            guard.counts_line().to_string(),
+            "null skips (at exit): vtable 0, chain 0, small write 0, sites 0"
+        );
+
+        skip(chain_at(&guard, IMAGE + 0x200, 0));
+        assert_eq!(
+            guard.counts_line_at("at crash report").to_string(),
+            "null skips (at crash report): vtable 0, chain 1, small write 0, sites 1"
+        );
+    }
+
+    #[test]
     fn the_skip_line_names_the_family_the_site_the_fault_and_the_number_at_the_site() {
         let guard = NullSkip::new(Switches::all());
         titled(&guard);
@@ -1842,7 +1943,105 @@ mod tests {
     }
 
     #[test]
-    fn unmapping_frees_the_slot_for_the_next_image() {
+    fn a_freed_slot_keeps_no_length_so_the_next_image_is_never_read_with_the_old_end() {
+        // The slot's own state, not `contains`: a freed slot must hold neither a base nor an
+        // extent. A length left behind is what a registration that wins the slot in the window
+        // would be read with — a live image, silently un-skippable, no counter and no WARN.
+        let guard = NullSkip::new(Switches::all());
+        guard.images().register(IMAGE, IMAGE_LEN);
+        let index = (0..TITLE_IMAGES)
+            .find(|&i| guard.images().slot(i).0 == IMAGE)
+            .expect("the image took a slot");
+
+        guard.image_unmapped(IMAGE);
+
+        assert_eq!(
+            guard.images().slot(index),
+            (0, 0),
+            "a freed slot holds no base and no length"
+        );
+    }
+
+    /// FreeLibrary-then-LoadLibrary: the same base, a different length. The production shape of a
+    /// slot's reuse — a DLL that fails and is loaded again lands at the address the first one had.
+    #[test]
+    fn a_freed_slot_takes_the_same_base_again_with_the_new_length() {
+        let guard = NullSkip::new(Switches::all());
+        guard.images().register(IMAGE, IMAGE_LEN);
+        skip(chain_at(&guard, IMAGE + 0x200, 0));
+
+        guard.image_unmapped(IMAGE);
+        assert!(!guard.images().contains(IMAGE + 0x200), "unmapped");
+        assert_eq!(
+            chain_at(&guard, IMAGE + 0x200, 0),
+            Outcome::Ignored,
+            "no code in the freed range is the title's"
+        );
+
+        let short: usize = 0x8000;
+        let short_end = IMAGE + short as u64;
+        guard.images().register(IMAGE, short);
+        assert!(
+            guard.images().contains(IMAGE + 0x200),
+            "the reloaded image's code is skipped in again"
+        );
+        assert!(
+            guard.images().contains(short_end - 1),
+            "its last byte is in it"
+        );
+        assert!(
+            !guard.images().contains(short_end),
+            "and the first byte past it is not: the length is the new image's, not the old one's"
+        );
+        skip(chain_at(&guard, IMAGE + 0x200, 0));
+        assert_eq!(guard.counts().chain(), 2);
+    }
+
+    /// A base registered while it is already live is one span with the new length: the reload
+    /// Windows maps at an address it did not free, and the update path that keeps 32 slots for 32
+    /// images.
+    #[test]
+    fn registering_a_live_base_again_updates_its_length_in_place() {
+        let guard = NullSkip::new(Switches::all());
+        let short: usize = 0x8000;
+        let short_end = IMAGE + short as u64;
+        guard.images().register(IMAGE, IMAGE_LEN);
+        assert!(guard.images().contains(IMAGE + IMAGE_LEN as u64 - 1));
+
+        guard.images().register(IMAGE, short);
+
+        assert!(
+            !guard.images().contains(short_end),
+            "the old, longer end is gone"
+        );
+        assert!(guard.images().contains(short_end - 1), "the new end");
+        assert_eq!(
+            (0..TITLE_IMAGES)
+                .filter(|&i| guard.images().slot(i).0 != 0)
+                .count(),
+            1,
+            "one base is one slot, not a second span over the first"
+        );
+    }
+
+    #[test]
+    fn a_free_slot_covers_no_address_whatever_its_length_says() {
+        // `contains` is what keeps every guard inside a title image, so the ways it may say no are
+        // pinned directly: a slot with no base is free however long its span reads (the state a
+        // lost length would leave), and the end of a span belongs to the next image.
+        assert!(!inside(0, IMAGE_LEN as u64, 0x10), "a free slot covers nothing");
+        assert!(!inside(0, IMAGE_LEN as u64, 0), "not even address 0");
+        assert!(inside(IMAGE, IMAGE_LEN as u64, IMAGE));
+        assert!(inside(IMAGE, IMAGE_LEN as u64, IMAGE + IMAGE_LEN as u64 - 1));
+        assert!(
+            !inside(IMAGE, IMAGE_LEN as u64, IMAGE + IMAGE_LEN as u64),
+            "the end is the next image's"
+        );
+        assert!(!inside(IMAGE, IMAGE_LEN as u64, IMAGE - 1), "nor the byte below it");
+    }
+
+    #[test]
+    fn a_table_of_thirty_two_slots_serves_forty_failed_loads() {
         let guard = NullSkip::new(Switches::all());
         // Forty failed loads, each mapped at a different base and unmapped again: without the
         // unregister call the 32-slot table fills, and later images are never skipped in.
