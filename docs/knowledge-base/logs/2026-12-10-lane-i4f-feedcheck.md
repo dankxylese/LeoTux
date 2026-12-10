@@ -1,9 +1,12 @@
 # Lane i4f-feedcheck — the feed read oracle at INFO in a release build (I4.1)
 
-Branch `lane/i4f-feedcheck`, worktree `worktrees/i4f-feedcheck`, rebased onto master `87733976`. The
+Branch `lane/i4f-feedcheck`, worktree `worktrees/i4f-feedcheck`, rebased onto master `84afae7b`. The
 original two commits were the tests alone (`4af181d3`) and the production change (`643f065b`); the
 verifier's findings are answered in five commits on top (the divisor, the budget, the mask, the
-exhaustive window and the line, the cosmetics). No game data, no run, no launch.
+exhaustive window and the line, the cosmetics). A second verifier pass found three substantive
+defects in those answers; they are fixed in four commits on top of the rebase (`## Round two`
+below), each with the test that kills its mutation (and this record on top). No game data, no run,
+no launch.
 
 ## What the dig asked for, and what was done
 
@@ -107,6 +110,54 @@ readable and the same.
    submission number is the local the rotation used; `size_of::<Ask>() <= 2` is a `const` assert
    and a test.
 
+## Round two: the second verifier pass
+
+Three substantive defects, all in the answers above, and the cosmetics. Fixed after the rebase onto
+`84afae7b`; each commit is one class and each test was run against its named mutation.
+
+1. **The mask's page index (a crash).** `check()`'s flip scan asked `differing_places` at the title
+   address while the mask is indexed from the heap's start, so the mask's page was right only when
+   the heap began at 0. With this title's heap (`0x6a950000 + 0xae00000`, 44,544 pages, 696 mask
+   words) the first differing byte indexed word 6821 of 696 and panicked `index out of bounds`
+   inside `feed()`'s guard on the present thread. `differing_places` now takes the address *and*
+   the heap's start and computes the offset itself, so the call site cannot pass the address where
+   the offset belongs.
+   - Test `differing_places_indexes_the_mask_from_the_heap_s_start` — the real heap's size and mask
+     width, a difference in the last page (word 695) and in the second page of a non-zero start.
+     Mutation: `let from = at - start` → `let from = at` (the crash itself); the test dies on the
+     out-of-bounds index.
+2. **The verdict rounded to zero.** `{:.1} differing ({:.0} bytes)` divided by the report's 300
+   frames, so 1–14 differing ranges and 1–149 differing bytes printed `0.0 differing (0 bytes)` —
+   the literal condition the lane log and the findings file set as the run's verdict, and a run
+   that found differences could be recorded clean. The figures are the report's own counts now,
+   printed as counts: `0 differing (0 bytes)`.
+   - Test `the_verdict_is_a_count_not_a_rounded_rate` — 0, and 1/14/15 ranges with 1/149/150 bytes,
+     each line holding the integer figures. Mutation: the format back to `{:.1}`/`{:.0}` over
+     `per()`.
+3. **The delivered rate divided spans by asks.** `compare` breaks after the first span of a
+   checked ask but counted every span of a skipped one, so `by_turn` was inflated by the mean
+   pieces a skipped ask has (measured 1 in 4.0 printed for a true 1 in 2 at three pieces an ask).
+   The sampled walk is now one decision an ask — its first piece's first page — so a skipped ask is
+   one span too and `delivered` is the interval an ask is checked at.
+   - Test `a_multi_span_ask_is_one_span_an_ask_so_delivered_is_the_interval` — an ask the card's
+     own ranges cut in three pieces, at 1 in 2: `seen 2 = checked 1 + not checked 1`, delivered
+     `2.0`; exhaustive mode still counts all three pieces. Mutations: the skipped ask's pieces
+     counted again (delivered 4.0), and the checked ask read whole (checked 3).
+   - The rate's seam is `walk_spans`, a helper `compare` calls with the judging closure, so the
+     loop's arithmetic is testable without the feed's globals.
+
+Cosmetics, all taken: (5) the identity says `not checked`, not `not checked for the budget`; (6)
+the control WARNs only after `CONTROL_LINES` (3) lines of a run kept nothing — a class that first
+fires at 6 s is no longer called dead at 5 s (test `the_control_is_not_called_dead_by_its_first_line`,
+mutation `lines >= 1`); (7) a failed chunk's bytes are counted once (`n - cover`, not `n` over
+bytes already in unread pages) and `UnreadPages` counts a page two chunks or two ranges straddle
+once (test `a_page_two_chunks_straddle_is_counted_unread_once`, mutation `pages - again` → `pages`);
+(8) a run that saw no spans at all WARNs once, after the same three lines; (9) the line is four
+lines — report, identity, control, readers — none past 200 columns (test
+`the_line_stays_near_two_hundred_columns`); (10) the dig's denominator is back: `of 6000 binds`
+per frame and `(N of M binds)` for the rate; (11) the budget's key is documented as the submission
+number taken at each **list flush**, so two lists of one frame each get a whole budget.
+
 ## Tests
 
 Nine tests came with the first commit (`4af181d3`, tests alone), all still green:
@@ -135,6 +186,21 @@ The verifier's findings added six:
     `budget_for` that leaves an exhaustive check on `FULL`, and a report missing a bucket.
 15. `an_ask_is_at_most_two_bytes_in_a_release_build` — kills a release `Ask` wider than two bytes.
 
+The second pass added six:
+
+16. `differing_places_indexes_the_mask_from_the_heap_s_start` — kills the absolute address where
+    the mask wants the offset (the crash: word 6821 of 696 on this title's heap).
+17. `a_page_two_chunks_straddle_is_counted_unread_once` — kills a page a chunk boundary falls in
+    being counted in both chunks (`pages - again` → `pages`).
+18. `the_verdict_is_a_count_not_a_rounded_rate` — kills the per-frame rate that printed
+    `0.0 differing (0 bytes)` for 1–14 ranges / 1–149 bytes.
+19. `a_multi_span_ask_is_one_span_an_ask_so_delivered_is_the_interval` — kills a skipped ask
+    counted by its pieces (delivered 1 in 4 for a true 1 in 2) and a checked one read whole.
+20. `the_control_is_not_called_dead_by_its_first_line` — kills the WARN on the first report
+    (`lines >= 1`), the false `proves nothing` for a class that first fires at 6 s.
+21. `the_line_stays_near_two_hundred_columns` — kills a line past 200 columns (the old identity
+    with its readers was 450).
+
 **RED**: `cargo check -p larp-gpu --tests --target x86_64-pc-windows-msvc` on the first commit
 fails to build the test target — 151 error lines, all `cannot find ... in this scope` / `no method
 named recorded`, naming the items the branch does not have (`PAGE`, `Model`, `mark`, `Diff`,
@@ -142,45 +208,54 @@ named recorded`, naming the items the branch does not have (`PAGE`, `Model`, `ma
 `checked_span`, `Event::ALL/named/recorded`). No test runs.
 
 **GREEN, as far as this lane can measure it**: the Windows test binary is the orchestrator's. The
-pure items and all fifteen test bodies were extracted verbatim into a host program and run on the
-Linux host: **15 passed, 0 failed**. Each new test was then run against its named mutation in that
-program and read red (the divisor, the missing per-submission reset, the mask, the exhaustive
-budget, the `Ask` width; the byte-cap spend is killed by tests 5 and 7). That is evidence about
-the logic, not a substitute for the orchestrator's run.
+pure items and nineteen of the test bodies — every one that does not need `Event` or `Ask` — were
+extracted verbatim into a host program and run on the Linux host: **19 passed, 0 failed**. Each of
+the six new tests was then run against its named mutation in that program and read red, one at a
+time (the absolute index, the rounded figure, the skipped ask's pieces and the checked ask's, the
+first-line control WARN, the double-counted page; the label and the denominator are killed by the
+two tests that print them). That is evidence about the logic, not a substitute for the
+orchestrator's run.
 
 ## Gates
 
 | gate | result |
 |---|---|
-| `cargo check -p larp-gpu --tests` (release) | clean |
+| `cargo check -p larp-gpu --tests` | clean |
 | `cargo check -p larp-gpu --features diagnostics --tests` | clean |
-| `cargo check -p larp-gpu` (release) | clean |
+| `cargo check -p larp-gpu` | clean |
 | `cargo check -p larp-gpu --features diagnostics` | clean |
-| `cargo check -p larp` (release), per AGENTS.md's build-check | clean |
+| `cargo check -p larp` | clean |
 | `cargo check -p larp --features diagnostics` | clean |
 | `tests/test_docs_*.py`, `tests/test_check_no_game_data.py`, `check_no_game_data.py` | all OK |
 
+All six are the Windows target (`--target x86_64-pc-windows-msvc`), debug profile, the xwin
+toolchain; no Windows test binary was built or run.
+
 The pre-existing `test_docs_cli_flags` failure at `032f0e15` is gone after the rebase onto
-`87733976` (`--tests` joins the foreign flags), which is what the lane predicted.
+`84afae7b` (`--tests` joins the foreign flags), which is what the lane predicted.
 
 ## The line, exactly
 
-Two `info!` lines from one report (a third only when some spans went unchecked), produced by the
-real format string with a five-second report of 300 frames, 300 submissions (one a frame), 3,000
-asks a submission and 1 in 32:
+Three `info!` lines from one report, four with the control armed, and one more when some spans went
+unchecked — produced by the real format string with a five-second report of 300 frames, 600
+submissions (one a frame), 3,000 asks a submission and 1 in 32:
 
 ```
-fed graphics heap reads checked per frame (frame 4123, 300 frames): 93.8 reads (0.38 MB) at 1 in 32 asked, 1 in 32.0 delivered (28128 of 900000 sampled spans checked); 0.0 differing (0 bytes), expected 0
-  since the last line: seen 900000 spans = checked 28128 + unchecked 0 + not checked for the budget 871872 (by the sample's turn 871872, by the cap 0); 0 asks cut for the card's own memory; 0 model pages unread; by reader: none
+fed graphics heap reads checked per frame (frame 4123, 300 frames): 187.5 reads (0.77 MB) of 6000 binds, 1 in 32 asked, 1 in 32.0 delivered (56255 of 1800000 binds); 0 differing (0 bytes), expected 0
+  since the last line: seen 1800000 spans = checked 56255 + unchecked 0 + not checked 1743745 (by the turn 1743745, by the cap 0); 0 asks cut for the card's own memory; 0 model pages unread
+  by reader: none
 ```
 
-28,128 is 9 rotations of 3,000 asks plus 12 turns (300 submissions = 9×32 + 12), 94 reads and
-376 KiB a submission — under 256 reads / 1 MiB **each**, so `by the cap 0` is possible; the old
-figure (28,800 checked against 4,096 reads / 8 MiB a report) was not.
+(With the control armed, a line sits between the identity and the readers; without it, the report
+is three lines.) 56,255 is a 3,000-ask list at 1 in 32 over 600 submissions — 18 rotations of the
+32 turns plus 24 turns — 94 reads and 376 KiB a submission, under 256 reads / 1 MiB **each**, so
+`by the cap 0` is possible; the old figure (28,800 checked against 4,096 reads / 8 MiB a report)
+was not. The verdict is the report's **count**: a run that found one differing range prints
+`1 differing (N bytes), expected 0`, never the `0.0` a per-frame rate rounded to.
 
-With the control armed, line 2 also carries
-`; the control (LARP_FEED_DROP=flip) kept <n> announcements out of the expectation, expected more than 0`
-(and `; the control (LARP_FEED_DROP=<word>) is not armed: no such announcement class` when the
+With the control armed, the third line carries
+`the control (LARP_FEED_DROP=flip) kept <n> announcements out of the expectation, expected more than 0`
+(and `the control (LARP_FEED_DROP=<word>) is not armed: no such announcement class` when the
 word names none — so "no control" and "control refused" are not the same silence), and a
 difference adds the dig's WARN, one per differing range, at most 8 per heap part between two lines
 and 1,024 a run:
@@ -203,19 +278,26 @@ Release build, the N3 reference spot, 60 s in world:
    heap's own `the title's graphics heap …: one buffer in the card's memory` line too (an unfed
    heap never reaches the check).
 2. Live means, per report: `reads` > 0 and `checked` > 0 in the identity, and
-   `not checked … by the sample's turn` non-zero (the rotation is doing the skipping). A `0` for
-   `seen` is the instrument not running (no fed binds, or the heap was not fed).
-3. Verdict: `0.0 differing (0 bytes), expected 0` on every line, `unchecked 0`, over ≥ 12 lines
-   (one a five-second report, 60 s in world). Any `unchecked` reason with a non-zero count is read
-   as a caveat on the verdict, which is why the line prints them; `model pages unread` must be 0
-   too, since a page a failed take filled is no expectation.
+   `not checked … by the turn` non-zero (the rotation is doing the skipping). A `0` for
+   `seen` is the instrument not running (no fed binds, or the heap was not fed), and now WARNs.
+3. Verdict: `0 differing (0 bytes), expected 0` on every line — the counts, not a rounded rate —
+   with `unchecked 0`, over **≥ 11 lines** (a five-second report over 60 s gives 12, and the gate
+   keeps one line of margin), and **no WARN at all** in the run (the identity's WARN means the
+   counters did not reconcile; the control's and the `seen 0` WARNs mean the line proves nothing).
+   Any `unchecked` reason with a non-zero count is read as a caveat on the verdict, which is why
+   the line prints them; `model pages unread` must be 0 too, since a page a failed take filled is
+   no expectation.
 4. **Negative control, mandatory**: the same run with `LARP_FEED_DROP=flip` (or `write-back`,
    `material`) must read `differing` > 0 within a few lines and name the class in the startup line
-   plus `kept <n> announcements` in the identity; a `kept 0` line now also WARNs. Without that, a
-   `0` proves nothing — the old fault book's failure mode.
+   plus `kept <n> announcements` in the third line; a control that kept nothing WARNs after three
+   lines (`CONTROL_LINES`), not on its first, so a class that first fires at 6 s is not called
+   dead at 5 s. Without a difference, a `0` proves nothing — the old fault book's failure mode.
 
 ## Open questions for the orchestrator
 
+- **The findings file's verdict string**: the findings file outside this tree still writes the gate
+  as `0.0 differing (0 bytes)`. The count form `0 differing (0 bytes)` is the one that holds — the
+  line prints the report's counts now — and this log's run gate is the one to run.
 - **Model memory**: 174 MiB (`0xae00000`) is the heap in every recorded run on disk. It is
   allocated only when a switch is on, and the sampled check needs it (the expectation is the bytes
   that went up). A page-store variant would cost ~16 MiB and lose the exhaustive mode's exactness;
