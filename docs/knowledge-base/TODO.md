@@ -148,8 +148,10 @@ merged (shader 52 lib + 2 decode; `larp-gpu` 446/0/31); the slot walk scans ever
 2 s, so a hitch at that cadence is the walk. The three scans are in `upstream-checks/report-scan-*`:
 next was **`LARP_ALIAS_SHARE=1`**, and that A/B is now run: with it, nine hours of play peaked at
 14,632 MB of a ~15,000 budget (97.5%); without it the 1h44m control reached 16,800 MB of 16,368
-(102.6%), and the earlier 78-minute play did the same. Set it in the local
-`~/.config/larp/linux.env` and treat it as a launcher-default candidate. Issue #3003's stutter shape
+(102.6%), and the earlier 78-minute play did the same. Set in the local
+`~/.config/larp/linux.env` on 2026-12-10 (owner's call) and recorded here as a launcher-default
+candidate: the A/B is two default-stack sessions over budget against one sharing session under it
+for nine hours, and the var is inert on cards that already share. Issue #3003's stutter shape
 has no upstream fix; the streaming PRs #3635/#3629 are open. The pacing gate is also closed:
 `LARP_CARD_TIMES=1` shows the origin is polled, so `LARP_EVEN_PACING` cannot act here.
 

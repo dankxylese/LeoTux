@@ -67,8 +67,8 @@ off by default. The alias-share A/B is a **real result**: with `LARP_ALIAS_SHARE
 play peaked at **14,632 MB of a ~15,000 budget (97.5%)**; without it, the 1h44m control climbed to
 **16,800 MB of 16,368 (102.6%)**, and the earlier 78-minute play run did the same (16,960 of
 16,368). Two default-stack sessions over budget, one sharing session under it for nine hours - the
-recommendation is to set `LARP_ALIAS_SHARE=1` in the local `~/.config/larp/linux.env` and record it
-as a launcher-default candidate. The slot walk's live arm fired twice on real releases
+recommendation - taken by the owner on 2026-12-10 - is `LARP_ALIAS_SHARE=1` in the local
+`~/.config/larp/linux.env`, recorded as a launcher-default candidate. The slot walk's live arm fired twice on real releases
 (`slots=20 textures=2`, `slots=30 textures=3`, `not_counted_made=0`).
 
 **`3db0348` is closed as not our bug.** A read-only review settled it: our `copy_into_block` never
