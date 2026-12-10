@@ -32,7 +32,7 @@ SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", "
 FOREIGN = {
     "--search", "--state", "--index-url", "--help", "--test-threads",
     "--duplicate-of", "--contains", "--jq", "--lib", "--workspace", "--tests",
-    "--all-targets", "--user", "--no-legend",
+    "--all-targets", "--user", "--no-legend", "--no-run",
 }
 # Pages that quote another project's tree (SCARAB, americas-recomp) — and the frozen forks, which keep
 # their own tools' documentation and are not this repository's.
