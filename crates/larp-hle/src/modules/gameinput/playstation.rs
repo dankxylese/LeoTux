@@ -4,8 +4,11 @@
 //! Input, DS4Windows) XInput never lists them. Reports can be USB or
 //! Bluetooth. A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away, and
-//! sends the pad the motor speeds the title last asked for. By default XInput
-//! has priority over HID, since a remapper can present the same pad twice.
+//! sends the pad the motor speeds the title last asked for. A read that fails
+//! is retried on the same handle before the pad is given up on: one failed
+//! read is not the pad going away, and only a removed device or a run of
+//! failures leaves it to the scan thread. By default XInput has priority over
+//! HID, since a remapper can present the same pad twice.
 //!
 //! Unset, `LARP_DS_TRIGGERS` defaults to on when a PlayStation controller is
 //! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
@@ -17,6 +20,8 @@
 //! marquezini), GPL-3.0 like this crate. Its report layouts are the ones
 //! Linux's `hid-playstation` and `hid-sony` drivers read and write. This
 //! reader opens Sony's pads only; other HID pads are [`super::generic`]'s.
+
+use std::time::Duration;
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -1161,6 +1166,112 @@ pub(super) fn slots(
     xinput
 }
 
+// ---- A failed read is not a missing pad ------------------------------------
+//
+// The reader polls its HID handle with overlapped I/O. One read can fail on a
+// pad that is still plugged in: a driver hiccup, an abort that was not ours, a
+// device that answered badly. Leaving on that read cost the pad its state and
+// its slot until the scan loop reopened the path — the 2026-12-10 session lost
+// a USB DualShock 4 three times in a minute that way, 1.1 s to 5.3 s of no
+// input each time (run-dirs/leotux-645cc19/play-2026-12-10-restored.stdout).
+// So a failed read is retried on the same handle, and only a removed device or
+// a run of failures leaves the pad to the scan loop.
+
+/// Reads in a row a pad's reader lets fail before it leaves the pad to the
+/// scan loop.
+const READ_ATTEMPTS: u32 = 6;
+
+/// The wait before the first retry of a failed read: doubled per attempt, at
+/// most [`READ_BACKOFF_CAP`], so a run of [`READ_ATTEMPTS`] spans about 1.1 s.
+const READ_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The longest wait between retries: long enough for a driver to settle, short
+/// enough that a pad that is really gone is back within a scan or two.
+const READ_BACKOFF_CAP: Duration = Duration::from_millis(400);
+
+/// Whether one failed read says the pad is gone, or only that this read did not
+/// go through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadFault {
+    /// The handle or the device behind it is gone: another read on it cannot
+    /// succeed, and leaving lets the scan loop open the path when the pad is
+    /// back.
+    Gone,
+    /// A retry can clear this.
+    Transient,
+}
+
+/// Whether a wait on an overlapped read ended because it ran out with the read
+/// still pending: `WAIT_TIMEOUT` (258) and nothing else. A pad with nothing to
+/// say has not failed a read — the `QUIET_MS` probe answers it — and reading
+/// one as a failure would drop an idle pad.
+///
+/// `ERROR_IO_INCOMPLETE` (996) needs a zero-millisecond wait or bit 1 of the
+/// handle, and `ERROR_TIMEOUT` (1460) is `STATUS_TIMEOUT`, not an IRP status,
+/// so neither can come from this wait. Taking one for a timeout would re-poll
+/// the same `OVERLAPPED` instead of issuing the read again — a loop that
+/// delivers nothing and cannot drop the pad, worse than leaving it.
+fn read_timed_out(error: u32) -> bool {
+    error == 258
+}
+
+/// The [`ReadFault`] a failed read's error code is — `ERROR_INVALID_HANDLE`,
+/// `ERROR_DEVICE_NOT_CONNECTED`, `ERROR_DEVICE_REMOVED` say the pad is gone.
+/// A code not named here is [`ReadFault::Transient`]: an unknown failure is not
+/// evidence the pad left, and the run of [`READ_ATTEMPTS`] ends the retries
+/// anyway.
+fn read_fault(error: u32) -> ReadFault {
+    /// `ERROR_INVALID_HANDLE`: the handle no longer names the pad.
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    /// `ERROR_DEVICE_NOT_CONNECTED`: the device behind the handle is gone.
+    const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+    /// `ERROR_DEVICE_REMOVED`: the device was removed while the read was out.
+    const ERROR_DEVICE_REMOVED: u32 = 1617;
+
+    match error {
+        ERROR_INVALID_HANDLE | ERROR_DEVICE_NOT_CONNECTED | ERROR_DEVICE_REMOVED => ReadFault::Gone,
+        _ => ReadFault::Transient,
+    }
+}
+
+/// What a reader does after one failed read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterRead {
+    /// Wait this long, then read again on the same handle.
+    Retry(Duration),
+    /// Leave the pad: `attempts` reads in a row failed.
+    GiveUp { attempts: u32 },
+}
+
+/// The reads that failed in a row on one pad.
+#[derive(Debug, Default)]
+struct Failures(u32);
+
+impl Failures {
+    /// A report arrived: nothing is failing.
+    fn answered(&mut self) {
+        self.0 = 0;
+    }
+
+    /// One read failed with `fault`: whether to read again.
+    fn failed(&mut self, fault: ReadFault) -> AfterRead {
+        self.0 = self.0.saturating_add(1);
+        if fault == ReadFault::Gone || self.0 >= READ_ATTEMPTS {
+            return AfterRead::GiveUp { attempts: self.0 };
+        }
+        // Doubled per failure and capped: 50, 100, 200, 400, 400 ms.
+        let wait = READ_BACKOFF
+            .saturating_mul(2u32.saturating_pow(self.0 - 1))
+            .min(READ_BACKOFF_CAP);
+        AfterRead::Retry(wait)
+    }
+
+    /// The reads that failed in a row.
+    fn count(&self) -> u32 {
+        self.0
+    }
+}
+
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1179,7 +1290,7 @@ mod host {
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -1191,10 +1302,11 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers,
+        AfterRead, CONNECTED_NOW, DONGLE, Failures, PadState, READ_ATTEMPTS, RELEASING, SONY,
+        Sony, Triggers, apply_split_click, clear_effects, dongle_empty, effect_off, enabled,
+        lightbar, mac, parse, raw_clicks, read_fault, read_timed_out, release_report,
+        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
+        triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1209,6 +1321,21 @@ mod host {
     /// The longest a reader waits for a rumble report to go out before it
     /// gives up on it and reads on.
     const WRITE_MS: u32 = 100;
+
+    /// How long [`pause`] sleeps between checks for a shutdown, so a reader
+    /// held up by a retry still sends its release report promptly.
+    const RETRY_SLICE: Duration = Duration::from_millis(25);
+
+    /// Waits out a retry, or stops waiting as soon as the process is exiting.
+    fn pause(wait: Duration) {
+        let end = Instant::now() + wait;
+        while !RELEASING.load(Ordering::Acquire) {
+            let Some(left) = end.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            std::thread::sleep(left.min(RETRY_SLICE));
+        }
+    }
 
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
@@ -1720,6 +1847,58 @@ mod host {
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        // The reads that failed in a row: a run of them leaves the pad, one of
+        // them does not.
+        let mut failures = Failures::default();
+        // One read that did not complete: `None` to read again (the retry was
+        // logged and waited out), `Some(reason)` to leave the pad with it. The
+        // counter is passed in rather than captured, so a report can clear it
+        // between two calls.
+        let failed = |failures: &mut Failures, error: u32, why: &'static str| {
+            match failures.failed(read_fault(error)) {
+                AfterRead::Retry(wait) => {
+                    let attempt = failures.count();
+                    if attempt == 1 {
+                        // The first failure of a run is a read lost on a pad
+                        // that is still here: at INFO, so a run that recovers
+                        // is visible in a recorded run, where the rest of the
+                        // retries are DEBUG.
+                        tracing::info!(
+                            error,
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad read did not go through; retrying it"
+                        );
+                    } else {
+                        tracing::debug!(
+                            attempt,
+                            of = READ_ATTEMPTS,
+                            error,
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad read did not go through again; retrying it"
+                        );
+                    }
+                    pause(wait);
+                    None
+                }
+                AfterRead::GiveUp { attempts } => {
+                    // One `ERROR_INVALID_HANDLE` is a pad that was unplugged,
+                    // which the line below already says; a run of failures is
+                    // the fault worth a warning.
+                    if attempts > 1 {
+                        tracing::warn!(
+                            attempts,
+                            error,
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad read kept failing; leaving it to the scan loop"
+                        );
+                    }
+                    Some(why)
+                }
+            }
+        };
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1778,13 +1957,20 @@ mod host {
                     &mut overlapped,
                 )
             };
-            // SAFETY: plain query.
-            if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-                break 'pad if RELEASING.load(Ordering::Acquire) {
-                    "exiting"
-                } else {
-                    "read failed"
-                };
+            if started == 0 {
+                // SAFETY: plain query.
+                let error = unsafe { GetLastError() };
+                if error != ERROR_IO_PENDING {
+                    if RELEASING.load(Ordering::Acquire) {
+                        break 'pad "exiting";
+                    }
+                    // The read never started, so nothing is pending in the
+                    // buffer and another one can be issued as it stands.
+                    if let Some(why) = failed(&mut failures, error, "read failed") {
+                        break 'pad why;
+                    }
+                    continue;
+                }
             }
             loop {
                 // SAFETY: the read started above.
@@ -1792,17 +1978,34 @@ mod host {
                     unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
                 if done != 0 {
                     if got == 0 {
-                        break 'pad "read nothing";
+                        // A completed read with nothing in it: the pad had
+                        // nothing to say, or the driver gave back an empty
+                        // report. Counted with the failed reads, with no error
+                        // code to name, so a pad that keeps doing it still
+                        // leaves.
+                        if let Some(why) = failed(&mut failures, 0, "read nothing") {
+                            break 'pad why;
+                        }
+                        continue 'pad;
                     }
                     break;
                 }
                 // SAFETY: plain query.
-                if unsafe { GetLastError() } != WAIT_TIMEOUT {
-                    break 'pad if RELEASING.load(Ordering::Acquire) {
-                        "exiting"
-                    } else {
-                        "read failed"
-                    };
+                let error = unsafe { GetLastError() };
+                if !read_timed_out(error) {
+                    if RELEASING.load(Ordering::Acquire) {
+                        break 'pad "exiting";
+                    }
+                    // Only a wait that ran out leaves the read pending. Any
+                    // other code is taken as the read being over — completed
+                    // or failed — so a fresh `ReadFile` may be issued, which
+                    // is also the honest answer for a code this wait should
+                    // not return (1460, 996): re-polling here would spin on
+                    // an `OVERLAPPED` that may never finish.
+                    if let Some(why) = failed(&mut failures, error, "read failed") {
+                        break 'pad why;
+                    }
+                    continue 'pad;
                 }
                 if RELEASING.load(Ordering::Acquire) {
                     // SAFETY: cancel the read and wait for it to end before leaving.
@@ -1827,6 +2030,7 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            failures.answered();
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
@@ -2794,6 +2998,127 @@ mod tests {
         // Late `set_levels` during shutdown must not repopulate trigger state.
         set_levels(1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    // The retry policy a pad reader applies to a failed read. What is tested
+    // here is the decision only: whether another read can be issued is the
+    // reader's (a failed or empty completion leaves no I/O in the buffer), and
+    // whether the pad is still there is the pad's.
+
+    #[test]
+    fn a_run_of_failed_reads_is_retried_with_a_growing_wait_and_then_given_up() {
+        use std::time::Duration;
+
+        use super::{AfterRead, Failures, READ_ATTEMPTS, ReadFault};
+
+        let mut failures = Failures::default();
+        let waits = [
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+        ];
+        for (attempt, wait) in waits.iter().enumerate() {
+            assert_eq!(
+                failures.failed(ReadFault::Transient),
+                AfterRead::Retry(*wait),
+                "failure {} is retried after {wait:?}",
+                attempt + 1
+            );
+            assert_eq!(failures.count(), attempt as u32 + 1);
+        }
+        assert_eq!(
+            failures.failed(ReadFault::Transient),
+            AfterRead::GiveUp {
+                attempts: READ_ATTEMPTS
+            },
+            "the {READ_ATTEMPTS}th failure in a row leaves the pad"
+        );
+    }
+
+    #[test]
+    fn a_report_clears_the_run_of_failed_reads() {
+        use std::time::Duration;
+
+        use super::{AfterRead, Failures, ReadFault};
+
+        let mut failures = Failures::default();
+        for _ in 0..4 {
+            assert!(matches!(
+                failures.failed(ReadFault::Transient),
+                AfterRead::Retry(_)
+            ));
+        }
+        assert_eq!(failures.count(), 4);
+        failures.answered();
+        assert_eq!(failures.count(), 0);
+        // The next failure starts a run of its own, at the first wait.
+        assert_eq!(
+            failures.failed(ReadFault::Transient),
+            AfterRead::Retry(Duration::from_millis(50))
+        );
+        assert_eq!(failures.count(), 1);
+    }
+
+    #[test]
+    fn a_removed_device_leaves_the_pad_on_the_read_that_saw_it_go() {
+        use super::{AfterRead, Failures, ReadFault, read_fault};
+
+        // ERROR_INVALID_HANDLE, ERROR_DEVICE_NOT_CONNECTED, ERROR_DEVICE_REMOVED.
+        for error in [6, 1167, 1617] {
+            assert_eq!(read_fault(error), ReadFault::Gone, "error {error}");
+            let mut failures = Failures::default();
+            for _ in 0..3 {
+                assert!(matches!(
+                    failures.failed(ReadFault::Transient),
+                    AfterRead::Retry(_)
+                ));
+            }
+            assert_eq!(
+                failures.failed(read_fault(error)),
+                AfterRead::GiveUp { attempts: 4 },
+                "error {error}: the pad goes without spending the remaining retries, \
+                 and the run is still counted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_error_that_is_not_a_removal_is_retried() {
+        use super::{ReadFault, read_fault};
+
+        // 0 is what the reader passes when a read completes with no bytes in
+        // it: an empty completion is something a quiet — or a just-removed —
+        // HID device produces between reports, so it says nothing about the
+        // pad being gone and belongs with the retried codes.
+        //
+        // Then ERROR_ACCESS_DENIED, ERROR_NOT_ENOUGH_MEMORY,
+        // ERROR_INVALID_PARAMETER, ERROR_OPERATION_ABORTED, ERROR_IO_DEVICE.
+        for error in [0, 5, 8, 87, 995, 1117] {
+            assert_eq!(read_fault(error), ReadFault::Transient, "error {error}");
+        }
+    }
+
+    #[test]
+    fn a_quiet_pad_is_not_a_failed_read() {
+        use super::{ReadFault, read_fault, read_timed_out};
+
+        // 258 `WAIT_TIMEOUT` is the one code this wait returns while the read
+        // is still pending. 996 `ERROR_IO_INCOMPLETE` needs a
+        // zero-millisecond wait (or bit 1 of the handle) and 1460
+        // `ERROR_TIMEOUT` is not an IRP status at all, so neither can come
+        // from this call; read as a timeout they would re-poll the same
+        // OVERLAPPED for ever instead of issuing the read again.
+        assert!(read_timed_out(258));
+        for error in [0, 5, 6, 87, 995, 996, 1117, 1167, 1460, 1617] {
+            assert!(!read_timed_out(error), "error {error}");
+        }
+        // And none of them is classed as the pad leaving: a read that is not
+        // still pending is over, so the reader retries it and issues it again.
+        for error in [258, 996, 1460] {
+            assert_eq!(read_fault(error), ReadFault::Transient, "error {error}");
+        }
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then
