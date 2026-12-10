@@ -2356,6 +2356,25 @@ fn line_words(tally: &Tally, frames: f64, n: u32, control: &str, readers: &str) 
     words
 }
 
+/// The lines of a run after which a control that kept nothing is called dead.
+/// Not the first: a class can first fire at 6 s, one report in, and warning at
+/// 5 s would call a working control a broken one (`control_proves_nothing`).
+const CONTROL_LINES: u64 = 3;
+
+/// Whether a run has proved nothing yet: `lines` reports have gone by without
+/// a span. The `seen 0` WARN waits for the same reason the control's does —
+/// a first window can be warm-up.
+fn saw_nothing(lines: u64, spans: u64) -> bool {
+    lines >= CONTROL_LINES && spans == 0
+}
+
+/// Whether a run's control has proved nothing yet: `lines` reports have gone
+/// by with nothing kept. A control that keeps something early never warns; one
+/// that first fires at 6 s does not warn at 5 s.
+fn control_proves_nothing(lines: u64, kept: u64) -> bool {
+    lines >= CONTROL_LINES && kept == 0
+}
+
 /// The sampled check's line: per frame, the reads it checked and the
 /// differing ranges among them, and since the last line the identity every
 /// span it saw is counted by ([`Tally::reconciles`]), then the readers of the
@@ -2368,6 +2387,13 @@ pub(crate) fn feed_line(frames: f64) {
     }
     let tally = figures();
     let n = rate();
+    // The run's own count of reports and spans: a line with nothing checked
+    // is the instrument not running, and it says so only once a few lines
+    // have gone by (a first window can be warm-up, as for the control).
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static SPANS: AtomicU64 = AtomicU64::new(0);
+    let lines = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+    let spans = SPANS.fetch_add(tally.seen, Ordering::Relaxed) + tally.seen;
     let readers = readers_line();
     let readers = if readers.is_empty() { "none".to_owned() } else { readers };
     // The control as the run asked for it, and what came of the ask: an
@@ -2375,26 +2401,44 @@ pub(crate) fn feed_line(frames: f64) {
     // line says which one it is.
     let control = match (drop_asked(), drop_event()) {
         (Some(word), Some(event)) => format!(
-            "; the control (LARP_FEED_DROP={word}={}) kept {} announcements out of the expectation, expected more than 0",
+            "the control (LARP_FEED_DROP={word}={}) kept {} announcements out of the expectation, expected more than 0",
             event.name(),
             tally.control
         ),
-        (Some(word), None) => format!("; the control (LARP_FEED_DROP={word}) is not armed: no such announcement class"),
+        (Some(word), None) => format!("the control (LARP_FEED_DROP={word}) is not armed: no such announcement class"),
         (None, _) => String::new(),
     };
     tracing::info!("{}", line_words(&tally, frames, n, &control, &readers));
-    // A failed control must not read as a footnote: a class that fires
-    // nowhere says so, once.
-    if let Some(event) = drop_event()
-        && tally.control == 0
-    {
+    // A failed control must not read as a footnote, and must not be called
+    // dead by its first report: a class can first fire at 6 s, one line in.
+    // Only after [`CONTROL_LINES`] lines of the run with nothing kept does
+    // it say so, once.
+    if let Some(event) = drop_event() {
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        static KEPT: AtomicU64 = AtomicU64::new(0);
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        let lines = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+        let kept = KEPT.fetch_add(tally.control, Ordering::Relaxed) + tally.control;
+        if control_proves_nothing(lines, kept) && !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the fed graphics heap's check: the control (LARP_FEED_DROP={}) kept no announcement out of the \
+                 expectation in {lines} lines: a class whose ranges no list reads leaves a 0 that proves nothing \
+                 (said once this run)",
+                event.name()
+            );
+        }
+    }
+    // A run with no spans at all is the instrument not running (no fed bind
+    // reached a list's submission, or the heap was not fed): an ordinary line
+    // would read as a clean one, so it says so, once — and not on its first,
+    // for the reason [`CONTROL_LINES`] gives.
+    if saw_nothing(lines, spans) {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                "the fed graphics heap's check: the control (LARP_FEED_DROP={}) kept no announcement out of the \
-                 expectation since the last line: a class whose ranges no list reads leaves a 0 that proves nothing \
-                 (said once this run)",
-                event.name()
+                "the fed graphics heap's check: {lines} lines saw no spans, so nothing was checked (no fed bind \
+                 reached a list's submission, or the heap was not fed): a `0 differing` line here proves nothing \
+                 (said once this run)"
             );
         }
     }
@@ -3588,6 +3632,22 @@ mod tests {
         walk_spans(&mut tally, &mut budget, &pieces, false, 0, N, 0, &mut keep);
         assert_eq!((tally.seen, tally.checked), (3, 3));
         assert!(tally.reconciles());
+    }
+
+    #[test]
+    fn the_control_is_not_called_dead_by_its_first_line() {
+        // A class can first fire at 6 s, one report in: the first line kept
+        // nothing and must not WARN that the control proves nothing. Only
+        // after CONTROL_LINES lines with nothing kept does it.
+        assert!(!control_proves_nothing(1, 0));
+        assert!(!control_proves_nothing(CONTROL_LINES - 1, 0));
+        assert!(control_proves_nothing(CONTROL_LINES, 0));
+        assert!(!control_proves_nothing(CONTROL_LINES, 1), "a class that fired is not dead");
+        assert!(!control_proves_nothing(60, 7));
+        // The `seen 0` WARN waits alike: a first window can be warm-up.
+        assert!(!saw_nothing(1, 0));
+        assert!(saw_nothing(CONTROL_LINES, 0));
+        assert!(!saw_nothing(CONTROL_LINES, 1), "a run that saw a span is not silent");
     }
 
     #[test]
