@@ -49,8 +49,7 @@ pub(crate) enum Vm {
 }
 #[cfg(feature = "diagnostics")]
 const KINDS: usize = 11;
-#[cfg(feature = "diagnostics")]
-const KIND_NAMES: [&str; KINDS] = [
+const KIND_NAMES: [&str; 11] = [
     "write watch",
     "write watch failing",
     "protect",
@@ -63,6 +62,17 @@ const KIND_NAMES: [&str; KINDS] = [
     "placeholder split failing (runtime)",
     "read in place (no call)",
 ];
+
+/// A call this long is not the call: it is the wait for the one lock Wine keeps
+/// over the process's memory map, which every one of these takes and the title's
+/// changes of mapping hold across their wineserver requests.
+const SLOW_US: u64 = 10_000;
+
+/// Calls of [`SLOW_US`] or more since the last frame line, in every build:
+/// calls, microseconds, the longest, and its [`Vm`] kind. `timed` counts them
+/// where the `diagnostics` feature is off; with it on, the report's own table
+/// carries the same figure per phase.
+static SLOW: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Where a call is made: the phase of a submission on the submitting
 /// thread, or anything else.
@@ -207,6 +217,15 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
             c[2].fetch_add(1, Relaxed);
             c[3].fetch_add(us, Relaxed);
         }
+        // The frame line's own count of the longest calls (`slow_line`), from
+        // the same clock read: a bookkeeping build says it too.
+        if us >= SLOW_US {
+            SLOW[0].fetch_add(1, Relaxed);
+            SLOW[1].fetch_add(us, Relaxed);
+            if SLOW[2].fetch_max(us, Relaxed) < us {
+                SLOW[3].store(k as u64, Relaxed);
+            }
+        }
         if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
             stats::LONGEST[1].store(k as u64, Relaxed);
         }
@@ -222,20 +241,27 @@ pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T 
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        // Without the `diagnostics` feature nothing else is timed: with
-        // `LARP_SAFECOPY_SPLIT`, the kernel's read of title memory is, for
+        // Without the `diagnostics` feature nothing is timed per phase: a call
+        // of `SLOW_US` or more is counted for the frame line's line (`slow_line`),
+        // so Wine's lock can be ruled in or out on a release run; and with
+        // `LARP_SAFECOPY_SPLIT`, the kernel's read of title memory is timed for
         // the split line (`crate::safecopy::split_line`).
-        if crate::safecopy::split_on() {
-            let started = std::time::Instant::now();
-            let r = f();
-            if matches!(kind(&r), Vm::Read) {
-                crate::safecopy::split_kernel(started.elapsed());
+        use std::sync::atomic::Ordering::Relaxed;
+        let started = std::time::Instant::now();
+        let r = f();
+        let us = started.elapsed().as_micros() as u64;
+        let k = kind(&r) as u64;
+        if us >= SLOW_US {
+            SLOW[0].fetch_add(1, Relaxed);
+            SLOW[1].fetch_add(us, Relaxed);
+            if SLOW[2].fetch_max(us, Relaxed) < us {
+                SLOW[3].store(k, Relaxed);
             }
-            r
-        } else {
-            let _ = kind;
-            f()
         }
+        if k == Vm::Read as u64 && crate::safecopy::split_on() {
+            crate::safecopy::split_kernel(std::time::Duration::from_micros(us));
+        }
+        r
     }
 }
 
@@ -477,6 +503,36 @@ pub(crate) fn report(frames: f64) {
         per(all[3]) / 1e3,
         longest as f64 / 1e3
     );
+}
+
+/// The frame line's word for [`SLOW`]: calls into the system's memory functions
+/// of [`SLOW_US`] or more, in this build too, so the one lock Wine keeps over
+/// the process's memory map can be ruled in or out on a release run's log.
+/// Nothing is printed when no call was that long: the line's absence is the
+/// answer.
+pub(crate) fn slow_line(frames: f64, frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let slow = SLOW.each_ref().map(|s| s.swap(0, Relaxed));
+    if let Some(text) = slow_text(frames, frame, slow) {
+        tracing::info!("{text}");
+    }
+}
+
+/// [`slow_line`]'s text, or `None` when no call took [`SLOW_US`]. Pure, so the
+/// figures can be read without a run.
+pub(crate) fn slow_text(frames: f64, frame: u64, slow: [u64; 4]) -> Option<String> {
+    let [calls, us, longest, kind] = slow;
+    if calls == 0 {
+        return None;
+    }
+    let kind = KIND_NAMES.get(kind as usize).copied().unwrap_or("?");
+    Some(format!(
+        "memory-map calls of 10 ms or more, in every build, per frame over {frames:.0} frames, to frame {frame}: \
+         {:.2} calls ({calls} calls), {:.2} ms a frame; the longest {:.1} ms ({kind})",
+        calls as f64 / frames,
+        us as f64 / 1e3 / frames,
+        longest as f64 / 1e3
+    ))
 }
 
 #[cfg(test)]

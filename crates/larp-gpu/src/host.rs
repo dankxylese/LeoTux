@@ -15074,6 +15074,9 @@ impl Meter {
         // With `LARP_CARD_TIMES`: the submitting thread's time in each stage of
         // preparing a submission (the sends, the allocation behind them).
         crate::submitzones::line(frames);
+        // Calls into the system's memory functions of 10 ms or more, in every
+        // build: Wine's one lock over the process's memory map, or not.
+        crate::vmcalls::slow_line(frames, crate::frame::current());
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
