@@ -376,7 +376,8 @@ mod tests {
     }
 
     /// When each report dumps. The report count starts at 1, `s` is the seconds
-    /// without a frame N, `dumped` what this stall has already dumped.
+    /// without a frame N, `dumped` what this stall has already dumped — so at a
+    /// report, `dumped` is at most one behind it.
     #[test]
     fn stack_dumps_happen_at_the_report_the_switch_names() {
         // Once: the second report (3 x LARP_STALL_S), once per run.
@@ -387,10 +388,19 @@ mod tests {
         assert!(StackDumps::Each.wants(1, 1, 0));
         assert!(StackDumps::Each.wants(2, 3, 1));
         assert!(!StackDumps::Each.wants(2, 3, 2), "a dump for every report, not every tick");
-        // A threshold: only from that many seconds on.
+        // A threshold: at every report from that many seconds on, once each.
+        // Report 1 is short of it, so nothing.
         assert!(!StackDumps::After(1.5).wants(1, 1, 0));
+        // Report 2 at 3 s is past it, with nothing dumped yet.
         assert!(StackDumps::After(1.5).wants(2, 3, 0));
-        assert!(!StackDumps::After(1.5).wants(2, 3, 1));
+        // And one dump in (report 1), report 2 is past it too: it dumps again —
+        // `dumped` one behind `report` is that state, not "already dumped here".
+        assert!(StackDumps::After(1.5).wants(2, 3, 1));
+        // The report already dumped is the one that does not.
+        assert!(!StackDumps::After(1.5).wants(2, 3, 2));
+        // The threshold itself counts: a whole second at it dumps (`>=`).
+        assert!(StackDumps::After(2.0).wants(1, 2, 0));
+        assert!(!StackDumps::After(2.0).wants(1, 1, 0));
     }
 
     /// The line before the dump: it says whether this dump is the run's one.
