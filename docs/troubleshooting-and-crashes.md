@@ -90,6 +90,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus
+- **Cause:** larp makes the render-target alias pool's host copies share memory (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM — by itself on cards whose DXGI local budget is under 10 GiB, and for the run when `LARP_ALIAS_SHARE=1` says so whatever the card. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
+- **Workaround:** Set `LARP_ALIAS_SHARE=0` (in `~/.config/larp/linux.env`, or your shell before starting `linux/run.sh`) to give each alias-pool target its own backing memory.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
