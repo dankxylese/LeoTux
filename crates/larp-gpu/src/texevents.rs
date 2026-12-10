@@ -2589,25 +2589,31 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at one of
-/// `addresses` (a mip handle's, `crate::mips`), in the order the addresses
-/// come and then in the registry's order within an address.
-///
-/// The drain's selection held apart from the registry so it can be asked
-/// without one (`crate::texevents::slots_showing_batch` takes it for every
-/// handle a drain shows at once). The shape today: one address's slots per
-/// address named, so an address named twice lists its slots twice.
-fn collect_slots_showing<T>(addresses: &[u64], by_address: &BTreeMap<u64, Vec<(u64, T)>>) -> Vec<u64> {
+/// Collects every distinct title slot showing a texture at any of `addresses`,
+/// preserving first-seen order without repeating duplicate addresses or slots.
+fn collect_slots_showing<T>(
+    addresses: &[u64],
+    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+) -> Vec<u64> {
+    let mut seen_addrs = crate::host::FastSet::default();
+    let mut seen_slots = crate::host::FastSet::default();
     let mut out = Vec::new();
     for &address in addresses {
+        if !seen_addrs.insert(address) {
+            continue;
+        }
         if let Some(entries) = by_address.get(&address) {
-            out.extend(entries.iter().map(|(slot, _)| *slot));
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
         }
     }
     out
 }
 
-/// The title slots whose host slot shows a texture of the entry at any of
+/// All distinct title slots whose host slot shows a texture at any of
 /// `addresses`, gathered under one registry lock.
 pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
     if addresses.is_empty() {
@@ -5009,5 +5015,16 @@ mod slots_showing_batch_tests {
         }
         assert_eq!(first, vec![21, 22, 23, 24, 25]);
         assert_eq!(collect_slots_showing(&handles, &by_address), first);
+    }
+
+    /// The port's: duplicate address 0x1000 and shared slot 12 are each
+    /// emitted once, preserving first-seen order; missing address 0x9999 is
+    /// ignored.
+    #[test]
+    fn collects_distinct_slots_across_addresses_and_skips_duplicates() {
+        let by_address = map();
+        let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
+        assert_eq!(slots, vec![11, 12, 13]);
+        assert!(collect_slots_showing(&[], &by_address).is_empty());
     }
 }
