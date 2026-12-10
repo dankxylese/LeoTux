@@ -1,4 +1,1004 @@
-//! Fail-closed null skips: the title's own lifecycle race, answered.
+//! Fail-closed skips for the title's own null race: the decisions, the loop breaker, the counters.
+//!
+//! The old tree carried five guards that answered a null fault in the title's own code instead of
+//! ending the process, each behind its own switch, each counted, each with a per-site loop breaker
+//! (`victory-loader/src/crash.rs` on `old-leotux-base`: `skip_null_vtable`, `skip_null_chain_load`,
+//! `skip_null_scan`, `skip_small_write`, `skip_null_probe`, `skip_null_faults`). The fault it
+//! answers is the title's own lifecycle race — an object read before it exists — and no coherence
+//! model retires it, so the decision logic comes over. Three of the five come over as *shapes*: an
+//! instruction form decoded from the bytes the CPU refused, which is the publisher's opcode table
+//! and not the title's code. The other two (`scan`, `probe`) were written against the whole body of
+//! one function of one build, byte for byte, with that build's absolute addresses in their comments;
+//! porting them would be porting bytes and addresses, so they are not here, and a re-derivation has
+//! to start from a fault this base actually takes (see the lane's findings).
+//!
+//! This module is pure: no Windows types, no allocation, no lock, because the caller runs it inside
+//! the vectored exception handler on a thread that may hold any lock — the title's, the heap's or
+//! ours. The caller reads the fault and the sixteen general registers out of `EXCEPTION_RECORD` and
+//! `CONTEXT`, hands over the bytes at `Rip`, applies what comes back, and prints
+//! [`Answer::line`]. That keeps the whole decision testable on the host, where the loader's own
+//! tests cannot run.
+//!
+//! Fail-closed, as a rule the module keeps for every guard: a skip that is wrong hides a real fault,
+//! which is worse than the crash it would have replaced. So a fault of any other shape, in any other
+//! access direction, at an address above [`NULL_LIMIT`], outside a title image the loader mapped, to
+//! exactly address 0 (the title's deliberate watchdog kill), through a register that is not exactly
+//! what the race leaves, or at a site the loop breaker cannot count is **not** skipped. The caller
+//! reports it exactly as it did before this module existed.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+/// Below any object the title could have: a read or a write here is a null pointer's.
+pub const NULL_LIMIT: u64 = 0x1_0000;
+
+/// The all-ones address: no mapping is there, and a pointer slot that holds it holds the sentinel a
+/// failed lookup leaves (`(size_t)-1`). A load through it is the same race as one through a null
+/// base. Windows also reports it as the fault address of a load through a non-canonical base.
+pub const SENTINEL: u64 = u64::MAX;
+
+/// How the faulting access was made, as `ExceptionInformation[0]` has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+/// One access violation, as the record describes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub access: Access,
+    pub address: u64,
+    pub rip: u64,
+}
+
+impl Fault {
+    /// A read of `address` by the instruction at `rip`.
+    pub fn read(address: u64, rip: u64) -> Self {
+        Self {
+            access: Access::Read,
+            address,
+            rip,
+        }
+    }
+
+    /// A write of `address` by the instruction at `rip`.
+    pub fn write(address: u64, rip: u64) -> Self {
+        Self {
+            access: Access::Write,
+            address,
+            rip,
+        }
+    }
+}
+
+/// The faulting thread's general registers, numbered as instructions encode them (`0` is `rax`,
+/// `8` to `15` are `r8` to `r15`), and its instruction pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    pub regs: [u64; 16],
+    pub rip: u64,
+}
+
+impl State {
+    pub fn new(rip: u64, regs: [u64; 16]) -> Self {
+        Self { regs, rip }
+    }
+
+    fn gpr(&self, n: u8) -> u64 {
+        self.regs[usize::from(n & 15)]
+    }
+
+    fn set_gpr(&mut self, n: u8, value: u64) {
+        self.regs[usize::from(n & 15)] = value;
+    }
+}
+
+/// The code bytes at the fault, as the caller read them: `data` is mapped at `base`. A byte outside
+/// the window is `None`, and every decoder refuses on it — the window is cut at the faulting
+/// instruction's page, because the next page may not be mapped.
+#[derive(Clone, Copy, Debug)]
+pub struct Code<'a> {
+    base: u64,
+    data: &'a [u8],
+}
+
+impl<'a> Code<'a> {
+    pub fn new(base: u64, data: &'a [u8]) -> Self {
+        Self { base, data }
+    }
+
+    fn at(&self, addr: u64) -> Option<u8> {
+        let offset = addr.checked_sub(self.base)?;
+        self.data.get(usize::try_from(offset).ok()?).copied()
+    }
+}
+
+/// Which guard answered: the caller prints it, and the counters are kept apart by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// A virtual call through a null vtable pointer.
+    Vtable,
+    /// A load of a field through a null (or sentinel) base.
+    Chain,
+    /// A store through a small non-null pointer: a size or a count where a pointer belongs.
+    SmallWrite,
+}
+
+impl Family {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vtable => "null vtable call",
+            Self::Chain => "null chain load",
+            Self::SmallWrite => "small write",
+        }
+    }
+}
+
+/// What a guard did to the thread's state, and what it is counted as.
+///
+/// Applying it is part of the decision, so it is described here rather than done here: the caller
+/// owns the `CONTEXT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub family: Family,
+    /// The instruction pointer to resume at: past the skipped instruction, or at the loop's exit.
+    pub rip: u64,
+    /// The register written and the value, where the guard emulates one.
+    pub reg: Option<(u8, u64)>,
+    /// The address the guard answered at (the faulting instruction).
+    pub site: u64,
+    /// The address that faulted.
+    pub fault: u64,
+    /// This skip's number at the site, in its window.
+    pub skip: u32,
+    /// Every skip of this family so far, across sites.
+    pub total: u64,
+}
+
+impl Answer {
+    /// Writes the answer into the thread's state: the register the guard emulates, then the
+    /// instruction pointer. Nothing else is touched, because nothing else is known.
+    pub fn apply(&self, state: &mut State) {
+        if let Some((reg, value)) = self.reg {
+            state.set_gpr(reg, value);
+        }
+        state.rip = self.rip;
+    }
+
+    /// The one line a skip prints as it is taken.
+    pub fn line(&self) -> String {
+        format!(
+            "skipped: {} at {:#x}, fault {:#x}, count {} (family total {})",
+            self.family.name(),
+            self.site,
+            self.fault,
+            self.skip,
+            self.total
+        )
+    }
+}
+
+/// A fault that had a guard's shape and was refused anyway. Both are worth a line in the log: the
+/// first says the title's compiler put something between a load and a call that the walk back does
+/// not know, the second says a site is looping and the guards have stopped answering it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decline {
+    /// The call had the shape, but no load of its register could be proven.
+    LoadUnproven(Family),
+    /// The site has used its allowance for the window.
+    SiteLimit(Family),
+}
+
+/// What the module decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Answer the fault: apply [`Answer`] and continue.
+    Skipped(Answer),
+    /// The fault had a guard's shape and was refused; the caller reports it, and says why.
+    Declined(Decline),
+    /// None of the guards' fault: the caller reports it as it did before.
+    Ignored,
+}
+
+/// The five switches of the old family, three of them here: each guard on or off on its own, so a
+/// run can want one answered and another reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switches {
+    pub vtable: bool,
+    pub chain: bool,
+    pub small_write: bool,
+}
+
+impl Switches {
+    /// Every guard off: the module answers nothing (the default).
+    pub fn none() -> Self {
+        Self {
+            vtable: false,
+            chain: false,
+            small_write: false,
+        }
+    }
+
+    /// Every guard on.
+    pub fn all() -> Self {
+        Self {
+            vtable: true,
+            chain: true,
+            small_write: true,
+        }
+    }
+
+    /// Read once at install, so the handler reads no environment on a thread that may hold a lock.
+    pub fn from_env() -> Self {
+        Self {
+            vtable: crate::switch::on("LARP_SKIP_NULL_VTABLE"),
+            chain: crate::switch::on("LARP_SKIP_NULL_CHAIN"),
+            small_write: crate::switch::on("LARP_SKIP_SMALL_WRITE"),
+        }
+    }
+
+    /// The families that are on, for the line the install prints.
+    pub fn armed(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        if self.vtable {
+            names.push(Family::Vtable.name());
+        }
+        if self.chain {
+            names.push(Family::Chain.name());
+        }
+        if self.small_write {
+            names.push(Family::SmallWrite.name());
+        }
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    }
+}
+
+/// Title images the loader mapped, that the guards may skip in: a fixed table, so that the handler
+/// reads it without a lock (the faulting thread may hold any of the title's, ours or the heap's).
+/// More images than a title ships; one that does not fit is not skipped in, which is the safe way to
+/// be wrong.
+const TITLE_IMAGES: usize = 32;
+
+/// Where one title image lies: `base` is 0 until an image takes the entry.
+struct ImageSpan {
+    base: AtomicUsize,
+    /// Bytes from `base`, the image's `SizeOfImage`.
+    len: AtomicUsize,
+}
+
+impl ImageSpan {
+    const fn new() -> Self {
+        Self {
+            base: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// The title's images, as the loader maps and unmaps them.
+pub struct Images {
+    spans: [ImageSpan; TITLE_IMAGES],
+}
+
+impl Images {
+    const fn new() -> Self {
+        Self {
+            spans: [const { ImageSpan::new() }; TITLE_IMAGES],
+        }
+    }
+
+    /// Notes the image just mapped at `base`, `len` bytes long.
+    pub fn register(&self, base: u64, len: usize) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        for span in &self.spans {
+            if span.base.load(Relaxed) as u64 == base {
+                span.len.store(len, Relaxed);
+                return;
+            }
+        }
+        for span in &self.spans {
+            if span.base.load(Relaxed) != 0 {
+                continue;
+            }
+            // The length first, then the base that publishes the entry.
+            span.len.store(len, Relaxed);
+            if span
+                .base
+                .compare_exchange(0, base as usize, Relaxed, Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        tracing::warn!(
+            base = format_args!("{base:#x}"),
+            "no room left in the title image table: the null guards skip nothing in it"
+        );
+    }
+
+    /// The image at `base` is unmapped: no code there is the title's any more.
+    pub fn unmap(&self, base: u64) {
+        for span in &self.spans {
+            if span.base.load(Relaxed) as u64 == base {
+                span.base.store(0, Relaxed);
+                span.len.store(0, Relaxed);
+            }
+        }
+    }
+
+    /// Whether `at` is inside a title image the loader mapped.
+    pub fn contains(&self, at: u64) -> bool {
+        self.spans.iter().any(|span| {
+            let base = span.base.load(Relaxed) as u64;
+            let len = span.len.load(Relaxed) as u64;
+            base != 0 && at.wrapping_sub(base) < len
+        })
+    }
+}
+
+/// Fault sites the loop breaker tracks: a fixed table, so that the handler allocates nothing and
+/// waits for no lock.
+const SKIP_SITES: usize = 64;
+/// A site skipped more often than this within [`SKIP_WINDOW`] stops being skipped: a guard that
+/// hides an infinite loop is worse than the crash it hides.
+const SKIP_LIMIT: u32 = 8;
+/// Seconds of the window: a site's allowance comes back after this long.
+const SKIP_WINDOW: u64 = 60;
+
+/// One fault site the breaker tracks, and how often lately.
+struct Site {
+    rip: AtomicUsize,
+    skips: AtomicU32,
+    /// Unix time of the first skip in the current window.
+    since: AtomicU64,
+}
+
+impl Site {
+    const fn new() -> Self {
+        Self {
+            rip: AtomicUsize::new(0),
+            skips: AtomicU32::new(0),
+            since: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The per-site loop breaker: a faulting site is a faulting site, whatever shape it has, and one
+/// that repeats forever must stop being skipped just the same.
+struct Sites {
+    entries: [Site; SKIP_SITES],
+}
+
+impl Sites {
+    const fn new() -> Self {
+        Self {
+            entries: [const { Site::new() }; SKIP_SITES],
+        }
+    }
+
+    /// The entry for `rip`, taking a free one if the site is new; `None` with every entry taken by
+    /// other sites (the guard then refuses, rather than skip a site it cannot count).
+    fn for_site<'s>(&'s self, rip: u64, counts: &Counts) -> Option<&'s Site> {
+        let first = usize::try_from((rip >> 4) % SKIP_SITES as u64).unwrap_or(0);
+        for i in 0..SKIP_SITES {
+            let site = &self.entries[(first + i) % SKIP_SITES];
+            if site.rip.load(Relaxed) as u64 == rip {
+                return Some(site);
+            }
+            if site.rip.load(Relaxed) == 0
+                && site
+                    .rip
+                    .compare_exchange(0, rip as usize, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                counts.sites.fetch_add(1, Relaxed);
+                return Some(site);
+            }
+        }
+        None
+    }
+
+    /// Counts one skip at `rip` and says whether it may happen: its number at the site (to log), or
+    /// `None` past [`SKIP_LIMIT`] within [`SKIP_WINDOW`], which leaves the exception to be reported
+    /// as usual.
+    fn count(&self, rip: u64, now: u64, counts: &Counts) -> Option<u32> {
+        let site = self.for_site(rip, counts)?;
+        let n = site.skips.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            site.since.store(now, Relaxed);
+        }
+        let since = match site.since.load(Relaxed) {
+            0 => now,
+            since => since,
+        };
+        if n <= SKIP_LIMIT {
+            return Some(n);
+        }
+        if now.saturating_sub(since) < SKIP_WINDOW {
+            return None;
+        }
+        // The site behaved for a window: its allowance starts again.
+        site.since.store(now, Relaxed);
+        site.skips.store(1, Relaxed);
+        Some(1)
+    }
+
+    /// How many sites the breaker is tracking.
+    fn taken(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|site| site.rip.load(Relaxed) != 0)
+            .count()
+    }
+}
+
+/// What each guard has answered, for the line a run prints: a title that limps must not read like
+/// one that never faltered.
+#[derive(Default)]
+pub struct Counts {
+    vtable: AtomicU64,
+    chain: AtomicU64,
+    small_write: AtomicU64,
+    sites: AtomicUsize,
+}
+
+impl Counts {
+    pub fn vtable(&self) -> u64 {
+        self.vtable.load(Relaxed)
+    }
+
+    pub fn chain(&self) -> u64 {
+        self.chain.load(Relaxed)
+    }
+
+    pub fn small_write(&self) -> u64 {
+        self.small_write.load(Relaxed)
+    }
+
+    /// Sites the loop breaker is tracking (each one has been skipped at least once).
+    pub fn sites(&self) -> usize {
+        self.sites.load(Relaxed)
+    }
+}
+
+/// The module: the switches, the title images, the loop breaker and the counters.
+pub struct NullSkip {
+    switches: Switches,
+    images: Images,
+    sites: Sites,
+    counts: Counts,
+}
+
+impl NullSkip {
+    pub fn new(switches: Switches) -> Self {
+        Self {
+            switches,
+            images: Images::new(),
+            sites: Sites::new(),
+            counts: Counts::default(),
+        }
+    }
+
+    /// The title image table, for the loader to fill as it maps images.
+    pub fn images(&self) -> &Images {
+        &self.images
+    }
+
+    pub fn counts(&self) -> &Counts {
+        &self.counts
+    }
+
+    pub fn switches(&self) -> Switches {
+        self.switches
+    }
+
+    /// The decision: what to do about `fault`, if anything, at unix time `now`.
+    ///
+    /// The guards run in the old order — vtable, chain, small write — and each has its own switch.
+    /// `now` is passed in rather than read, so the loop breaker's window is testable and the handler
+    /// calls no clock it could block on.
+    pub fn decide(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Outcome {
+        if self.switches.vtable
+            && let Some(outcome) = self.vtable(fault, state, code, now)
+        {
+            return outcome;
+        }
+        if self.switches.chain
+            && let Some(outcome) = self.chain(fault, state, code, now)
+        {
+            return outcome;
+        }
+        if self.switches.small_write
+            && let Some(outcome) = self.small_write(fault, state, code, now)
+        {
+            return outcome;
+        }
+        Outcome::Ignored
+    }
+
+    /// The line a run prints at exit: every counter by name, zero or not, so a run that limped
+    /// through a guard is not read as one that did not.
+    pub fn report(&self) -> String {
+        format!(
+            "null skips (at exit): vtable {}, chain {}, small write {}, sites {}",
+            self.counts.vtable(),
+            self.counts.chain(),
+            self.counts.small_write(),
+            self.sites.taken()
+        )
+    }
+
+    /// A virtual call through a null vtable pointer: `mov reg,[reg2]` and `call|jmp *disp(reg)`,
+    /// with the register null and the fault the slot read itself. Answered with `rax = 0` (a call
+    /// returns in it, and the title's use of the result is a pointer it has to check anyway) and
+    /// `rip` past the call; the flags are left as they were, as a call leaves them.
+    fn vtable(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Option<Outcome> {
+        if fault.access != Access::Read
+            || fault.address >= NULL_LIMIT
+            || !self.images.contains(fault.rip)
+        {
+            return None;
+        }
+        let call = indirect_call(code, fault.rip)?;
+        // The state as well as the bytes: the register the call reads holds the vtable pointer, it
+        // is null, and the access was to that slot itself.
+        if state.gpr(call.vtable) != 0 || fault.address != call.slot {
+            return None;
+        }
+        if !vtable_load(code, fault.rip, call.vtable) {
+            return Some(Outcome::Declined(Decline::LoadUnproven(Family::Vtable)));
+        }
+        let Some(skip) = self.sites.count(fault.rip, now, &self.counts) else {
+            return Some(Outcome::Declined(Decline::SiteLimit(Family::Vtable)));
+        };
+        let total = self.counts.vtable.fetch_add(1, Relaxed) + 1;
+        Some(Outcome::Skipped(Answer {
+            family: Family::Vtable,
+            rip: fault.rip.wrapping_add(call.len as u64),
+            reg: Some((0, 0)),
+            site: fault.rip,
+            fault: fault.address,
+            skip,
+            total,
+        }))
+    }
+
+    /// A load of a field through a null base in a chain of them: the destination takes 0, so the
+    /// chain goes on as a null pointer, which is the value the title's own null test after it
+    /// expects, and the race would have left had it gone the other way.
+    fn chain(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Option<Outcome> {
+        if fault.access != Access::Read
+            || (fault.address >= NULL_LIMIT && fault.address != SENTINEL)
+            || !self.images.contains(fault.rip)
+        {
+            return None;
+        }
+        let load = chain_load(code, fault.rip)?;
+        // The state as well as the bytes: the base is null (or the all-ones sentinel), and the
+        // access was to the very address the load makes of it. A wild base — non-canonical, so no
+        // run of this race can name memory with it — is the same fault when Windows reports the
+        // all-ones address the CPU gives for one, which is the corroboration that it was wild and
+        // not a real address of ours.
+        let base = state.gpr(load.base);
+        let wild = !canonical(base) && fault.address == SENTINEL;
+        if !wild
+            && ((base != 0 && base != SENTINEL) || base.wrapping_add(load.disp) != fault.address)
+        {
+            return None;
+        }
+        let Some(skip) = self.sites.count(fault.rip, now, &self.counts) else {
+            return Some(Outcome::Declined(Decline::SiteLimit(Family::Chain)));
+        };
+        let total = self.counts.chain.fetch_add(1, Relaxed) + 1;
+        Some(Outcome::Skipped(Answer {
+            family: Family::Chain,
+            rip: fault.rip.wrapping_add(load.len as u64),
+            reg: Some((load.dst, 0)),
+            site: fault.rip,
+            fault: fault.address,
+            skip,
+            total,
+        }))
+    }
+
+    /// A store through a small non-null pointer — a size or a count where a pointer belongs. The
+    /// store is skipped whole: the record is one the title's next generation overwrites, and a
+    /// record whose pointer slot held a size is one it drops anyway.
+    ///
+    /// Two fail-closed rules beyond the old guard's: the fault must not be at exactly address 0,
+    /// which on this base is the title's deliberate watchdog kill (`crash::writes_zero`) and must
+    /// end the run as it always has; and the address bound keeps every page we own out of reach.
+    fn small_write(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Option<Outcome> {
+        if fault.access != Access::Write
+            || fault.address >= NULL_LIMIT
+            || fault.address == 0
+            || !self.images.contains(fault.rip)
+        {
+            return None;
+        }
+        let store = small_store(code, fault.rip)?;
+        // The state as well as the bytes: the base the store is through is small — 0, a size, a
+        // count — and the access was to exactly the address the store makes of it.
+        let base = state.gpr(store.base);
+        if base >= NULL_LIMIT || base.wrapping_add(store.disp) != fault.address {
+            return None;
+        }
+        let Some(skip) = self.sites.count(fault.rip, now, &self.counts) else {
+            return Some(Outcome::Declined(Decline::SiteLimit(Family::SmallWrite)));
+        };
+        let total = self.counts.small_write.fetch_add(1, Relaxed) + 1;
+        Some(Outcome::Skipped(Answer {
+            family: Family::SmallWrite,
+            rip: fault.rip.wrapping_add(store.len as u64),
+            reg: None,
+            site: fault.rip,
+            fault: fault.address,
+            skip,
+            total,
+        }))
+    }
+}
+
+/// Whether `base` is a canonical address: bits 63:48 are the sign extension of bit 47. Only a
+/// canonical address can name memory, so a fault through one that is not is the race's, not a
+/// read of anything.
+///
+/// (The old tree wrote this as `(base << 16) >> 16 != base`, which asks only whether the top 16
+/// bits are zero and so leaves the negative half of the address space out; it also says, in its
+/// own comment, what this says.)
+fn canonical(base: u64) -> bool {
+    ((base << 16) as i64) >> 16 == base as i64
+}
+
+// --- the decoders -----------------------------------------------------------------------------
+//
+// Each decodes one instruction *form* (an opcode pattern the publisher documents), at an absolute
+// address in a [`Code`] window, and refuses on any byte outside it: a half instruction is no
+// instruction to skip.
+
+/// An indirect call through a slot of an object: `call|jmp *disp(reg)` and the slot read through it.
+struct IndirectCall {
+    /// Bytes from the call to the instruction after it.
+    len: usize,
+    /// The register holding the vtable pointer, as instructions encode it.
+    vtable: u8,
+    /// The slot read through it, which is the address faulted on when the vtable pointer is null.
+    slot: u64,
+}
+
+/// The indirect call at `at`, if it has exactly the shape of a call through a slot of an object: a
+/// `call` or a `jmp` (a tail call's) through memory, a SIB with a base and no scaled index, not
+/// RIP-relative, and a slot that is one (`0` to `0x78`, a multiple of 8). `reg`, the base and the
+/// slot are free: a title's crash moves from site to site, not its idiom.
+///
+/// Whether a `mov` filled that register is [`vtable_load`]'s question: the two are separate so that
+/// a call of the shape whose load does not check out is a fault the guard refuses to skip, and says
+/// so.
+fn indirect_call(code: &Code<'_>, at: u64) -> Option<IndirectCall> {
+    let b = |i: u64| code.at(at.wrapping_add(i));
+    let (rex, mut i) = match b(0)? {
+        rex @ 0x40..=0x4f => (rex, 1),
+        _ => (0, 0),
+    };
+    if b(i)? != 0xff {
+        return None;
+    }
+    let modrm = b(i + 1)?;
+    // /2 is `call`, /4 `jmp`, both through memory.
+    if !matches!((modrm >> 3) & 7, 2 | 4) {
+        return None;
+    }
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    if mode == 3 {
+        return None;
+    }
+    i += 2;
+    let mut has_sib = false;
+    let base = if rm == 4 {
+        let sib = b(i)?;
+        // A base register and no index: a scaled index is no vtable slot.
+        if (sib >> 3) & 7 != 4 || rex & 2 != 0 {
+            return None;
+        }
+        has_sib = true;
+        i += 1;
+        sib & 7
+    } else if rm == 5 && mode == 0 {
+        // RIP-relative: no object's vtable.
+        return None;
+    } else {
+        rm
+    };
+    // A SIB with no base register at all (an absolute address).
+    if has_sib && mode == 0 && base == 5 && rex & 1 == 0 {
+        return None;
+    }
+    let (disp, size) = match mode {
+        0 => (0i64, 0u64),
+        1 => (i64::from(b(i)? as i8), 1),
+        _ => (
+            i64::from(i32::from_le_bytes([b(i)?, b(i + 1)?, b(i + 2)?, b(i + 3)?])),
+            4,
+        ),
+    };
+    let len = usize::try_from(i + size).ok()?;
+    if !(0..=0x78).contains(&disp) || disp % 8 != 0 {
+        return None;
+    }
+    Some(IndirectCall {
+        len,
+        vtable: base | (rex & 1) << 3,
+        slot: disp as u64,
+    })
+}
+
+/// How far before the call the load of its register may be: the title's code puts a few
+/// `mov reg, reg` between them, and no more.
+const VTABLE_REACH: u64 = 16;
+
+/// Whether a `mov reg, [reg2]` into `vtable` ends exactly at `end` — the call — or ends at most
+/// [`VTABLE_REACH`] bytes before it and only argument setup came between: `mov reg, reg`
+/// instructions that write neither `vtable` nor any memory.
+///
+/// Fail-closed: the nearest load into that register is taken only if every byte between it and the
+/// call is such a move. An instruction that writes the register, reads or writes memory, or that is
+/// not a register move ends the walk, and the answer is no — a skip on a valid call corrupts the
+/// title silently.
+fn vtable_load(code: &Code<'_>, end: u64, vtable: u8) -> bool {
+    let first = end.saturating_sub(VTABLE_REACH);
+    (first..=end.saturating_sub(3))
+        .rev()
+        .any(|at| load_into(code, at) == Some(vtable) && register_setup(code, at + 3, end, vtable))
+}
+
+/// Whether `code[from..to]` is argument setup only: instructions that move one register into
+/// another, none of them writing `keep`, and none of them reading or writing memory. The bytes must
+/// tile exactly: a range that decodes to anything else, or that a move overruns, is no setup.
+fn register_setup(code: &Code<'_>, from: u64, to: u64, keep: u8) -> bool {
+    let mut at = from;
+    while at < to {
+        let Some((len, dst)) = move_register(code, at) else {
+            return false;
+        };
+        // (The move must end inside the range, not past it.)
+        if dst == keep || at + len as u64 > to {
+            return false;
+        }
+        at += len as u64;
+    }
+    at == to
+}
+
+/// `mov reg, reg` at `at`: an optional REX prefix, `88`/`89` (the modrm's `rm` is written) or
+/// `8a`/`8b` (`reg` is), `modrm` mod 11 — a register as the source and as the destination. Its
+/// length and the register written. Anything with a memory operand is a load or a store and is no
+/// argument setup; so is anything else, and both end the walk back.
+fn move_register(code: &Code<'_>, at: u64) -> Option<(usize, u8)> {
+    let rex = match code.at(at)? {
+        rex @ 0x40..=0x4f => rex,
+        _ => 0,
+    };
+    let i = at + u64::from(rex != 0);
+    let op = code.at(i)?;
+    let modrm = code.at(i + 1)?;
+    if !matches!(op, 0x88..=0x8b) || modrm >> 6 != 3 {
+        return None;
+    }
+    // 88/89 write `rm`, 8a/8b write `reg`. An 8- or 16-bit move writes its register too: which part
+    // of it does not matter to the walk.
+    let dst = if op & 2 == 0 {
+        modrm & 7 | (rex & 1) << 3
+    } else {
+        (modrm >> 3) & 7 | (rex & 4) << 1
+    };
+    Some((usize::try_from(i + 2 - at).ok()?, dst))
+}
+
+/// The register `mov reg, [reg2]` at `at` loads, if that is one instruction of three bytes:
+/// `REX.W(+R/B) 8B /r`, mod 00, no SIB, no displacement.
+fn load_into(code: &Code<'_>, at: u64) -> Option<u8> {
+    let (rex, op, modrm) = (code.at(at)?, code.at(at + 1)?, code.at(at + 2)?);
+    if !(0x48..=0x4f).contains(&rex) || op != 0x8b {
+        return None;
+    }
+    if modrm >> 6 != 0 || matches!(modrm & 7, 4 | 5) {
+        return None;
+    }
+    Some((modrm >> 3) & 7 | (rex & 4) << 1)
+}
+
+/// A load of a field through a base register: `mov reg, [base + disp]`.
+struct ChainLoad {
+    /// Bytes from the load to the instruction after it.
+    len: usize,
+    /// The register loaded, as instructions encode it.
+    dst: u8,
+    /// The register read through, the one that is null at the title's sites.
+    base: u8,
+    /// The offset read, which is the address that faults through a null base.
+    disp: u64,
+    /// The bytes the load reads: 8 for `mov`, 2 for `movzx`/`movsx` of a word, 1 for one of a byte.
+    #[allow(dead_code)]
+    width: u8,
+}
+
+/// The load at `at`, if it is exactly the load of a chain, with REX.B and REX.X clear (so the base
+/// is one of the first eight registers and no index is in play), `modrm` mod 00, 01 or 10, `rm`
+/// neither 100 (a SIB) nor, at mod 00, 101 (RIP-relative: no base register at all), and a
+/// displacement from 0 up to [`NULL_LIMIT`]. The chain the title builds offsets forward from the
+/// object it should have had; a negative displacement is not that shape.
+///
+/// Five forms of it, which are the same fault when the base is null or the all-ones sentinel:
+///
+/// * `REX.W 8B /r` — `mov reg, [base + disp]`, eight bytes;
+/// * `REX? 0F B7 /r` — `movzx reg, WORD [base + disp]`, two bytes;
+/// * `REX? 0F BF /r` — `movsx reg, WORD [base + disp]`, two bytes;
+/// * `REX? 0F B6 /r` — `movzx reg, BYTE [base + disp]`, one byte;
+/// * `REX? 0F BE /r` — `movsx reg, BYTE [base + disp]`, one byte.
+///
+/// The word and byte forms are the same idiom at a narrower width, and they need no REX.W: `movzx
+/// r8d, …` is a 32-bit destination and still a chain, and the skip writes 0 into the whole
+/// register, which is the value at any width (a 32-bit destination zero-extends it, and a sign
+/// extension of 0 is 0).
+fn chain_load(code: &Code<'_>, at: u64) -> Option<ChainLoad> {
+    // A REX prefix, with X clear (no scaled index), R allowed (a destination above r7), B allowed
+    // (the base is any register), W allowed (the eight-byte `mov`).
+    let (rex, mut i) = match code.at(at)? {
+        rex @ 0x40..=0x4f if rex & 0x02 == 0 => (rex, at + 1),
+        0x40..=0x4f => return None,
+        _ => (0, at),
+    };
+    let width = match (code.at(i)?, code.at(i + 1)?) {
+        (0x8b, _) if rex & 0x08 != 0 => {
+            i += 1;
+            8u8
+        }
+        // `movzx` and `movsx`: the same shape with a narrower read.
+        (0x0f, 0xb6 | 0xbe) => {
+            i += 2;
+            1
+        }
+        (0x0f, 0xb7 | 0xbf) => {
+            i += 2;
+            2
+        }
+        _ => return None,
+    };
+    let modrm = code.at(i)?;
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    if mode == 3 || rm == 4 || (mode == 0 && rm == 5) {
+        return None;
+    }
+    i += 1;
+    let (disp, size) = match mode {
+        0 => (0i64, 0u64),
+        1 => (i64::from(code.at(i)? as i8), 1),
+        _ => (
+            i64::from(i32::from_le_bytes([
+                code.at(i)?,
+                code.at(i + 1)?,
+                code.at(i + 2)?,
+                code.at(i + 3)?,
+            ])),
+            4,
+        ),
+    };
+    if !(0..NULL_LIMIT as i64).contains(&disp) {
+        return None;
+    }
+    Some(ChainLoad {
+        len: usize::try_from(i + size - at).ok()?,
+        dst: (modrm >> 3) & 7 | (rex & 4) << 1,
+        base: rm | (rex & 1) << 3,
+        disp: disp as u64,
+        width,
+    })
+}
+
+/// A store through a base register: `mov [base + disp], reg` (or an immediate).
+struct SmallStore {
+    /// Bytes from the store to the instruction after it.
+    len: usize,
+    /// The register the store is through, as instructions encode it.
+    base: u8,
+    /// The offset the store adds to it, sign-extended as the encoding has it.
+    disp: u64,
+}
+
+/// The store at `at`, if it is exactly a store of one register (or one immediate) through one base
+/// register: an optional operand-size prefix and REX prefix, then `88`/`89` (a register is stored)
+/// or `C6`/`C7` with `modrm`'s `reg` field 0 (an immediate is), `modrm` mod 00, 01 or 10, `rm`
+/// neither 100 (a SIB: a scaled index is no base register) nor, at mod 00, 101 (RIP-relative: no
+/// base at all). The immediate and the displacement are part of the length, so that the whole store
+/// is skipped and not half of it. A VEX `0F 11` store is the same shape vectorized (`vmovsd
+/// [rax+0x70],xmm2`); only the store form is accepted, a load is not a write.
+fn small_store(code: &Code<'_>, at: u64) -> Option<SmallStore> {
+    let mut i = at;
+    let mut vex = false;
+    let sized = match code.at(i)? {
+        0x66 => {
+            i += 1;
+            true
+        }
+        // VEX 2-byte prefix: only the store form (VEX.0F 11 /r) is accepted below.
+        0xc5 => {
+            vex = true;
+            i += 2; // C5 + the VEX payload byte
+            false
+        }
+        _ => false,
+    };
+    let rex = match code.at(i)? {
+        rex @ 0x40..=0x4f if !vex => {
+            i += 1;
+            rex
+        }
+        _ => 0,
+    };
+    let op = code.at(i)?;
+    let modrm = code.at(i + 1)?;
+    let imm = if vex {
+        // VEX.0F 11 /r: vmovups/vmovsd/vmovdqa store, no immediate.
+        if op != 0x11 {
+            return None;
+        }
+        0u64
+    } else {
+        match op {
+            0x88 | 0x89 => 0,
+            // (`reg` field 0: the only immediate forms of the store; `/7` is `xbegin` and the rest
+            // are not stores.)
+            0xc6 | 0xc7 if (modrm >> 3) & 7 == 0 => {
+                if op == 0xc6 {
+                    1
+                } else if sized {
+                    2
+                } else {
+                    4
+                }
+            }
+            _ => return None,
+        }
+    };
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    if mode == 3 || rm == 4 || (mode == 0 && rm == 5) {
+        return None;
+    }
+    i += 2;
+    let (disp, size) = match mode {
+        0 => (0i64, 0u64),
+        1 => (i64::from(code.at(i)? as i8), 1),
+        _ => (
+            i64::from(i32::from_le_bytes([
+                code.at(i)?,
+                code.at(i + 1)?,
+                code.at(i + 2)?,
+                code.at(i + 3)?,
+            ])),
+            4,
+        ),
+    };
+    i += size;
+    // The immediate's bytes are part of the store: an instruction cut off before its end is not one
+    // to skip.
+    if imm > 0 {
+        code.at(i)?;
+        code.at(i + imm - 1)?;
+    }
+    i += imm;
+    Some(SmallStore {
+        len: usize::try_from(i - at).ok()?,
+        base: rm | (rex & 1) << 3,
+        disp: disp as u64,
+    })
+}
 
 #[cfg(test)]
 mod tests {
