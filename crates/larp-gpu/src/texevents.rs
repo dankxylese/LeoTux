@@ -1948,7 +1948,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing`]), and a release lets
+/// [`handle_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -2505,7 +2505,7 @@ pub(crate) fn handle_released(handle: u64) {
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
 /// makes it the entry ([`handle_sent`]) and then the slots that show the
-/// handle again ([`slots_showing`]) under [`hold`], which keeps each on the
+/// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
 /// slot it writes is read by every list that names it, those of a
@@ -2589,10 +2589,31 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// The title slots whose host slot shows a texture of the entry at one of
+/// `addresses` (a mip handle's, `crate::mips`), in the order the addresses
+/// come and then in the registry's order within an address.
+///
+/// The drain's selection held apart from the registry so it can be asked
+/// without one (`crate::texevents::slots_showing_batch` takes it for every
+/// handle a drain shows at once). The shape today: one address's slots per
+/// address named, so an address named twice lists its slots twice.
+fn collect_slots_showing<T>(addresses: &[u64], by_address: &BTreeMap<u64, Vec<(u64, T)>>) -> Vec<u64> {
+    let mut out = Vec::new();
+    for &address in addresses {
+        if let Some(entries) = by_address.get(&address) {
+            out.extend(entries.iter().map(|(slot, _)| *slot));
+        }
+    }
+    out
+}
+
+/// The title slots whose host slot shows a texture of the entry at any of
+/// `addresses`, gathered under one registry lock.
+pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
+    if addresses.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| collect_slots_showing(addresses, &r.by_address))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -4906,5 +4927,87 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod slots_showing_batch_tests {
+    use std::collections::BTreeMap;
+
+    use super::collect_slots_showing;
+
+    /// Three addresses, one slot (12) shown by two of them.
+    fn map() -> BTreeMap<u64, Vec<(u64, ())>> {
+        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        by_address.insert(0x1000, vec![(11, ()), (12, ())]);
+        by_address.insert(0x2000, vec![(12, ()), (13, ())]);
+        by_address.insert(0x3000, vec![(14, ())]);
+        by_address
+    }
+
+    /// No slot of these is shown by another address: the batch must make the
+    /// slots in the order the per-show loop made them (`Host::mips_send`
+    /// before the batch), address by address, and so retire whatever each
+    /// held at the same point.
+    fn distinct() -> BTreeMap<u64, Vec<(u64, ())>> {
+        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        by_address.insert(0x5000, vec![(21, ()), (22, ())]);
+        by_address.insert(0x6000, vec![(23, ())]);
+        by_address.insert(0x7000, vec![(24, ()), (25, ())]);
+        by_address
+    }
+
+    /// The shape the drain had: one registry call per handle, its slots in
+    /// registry order, so a handle shown twice lists its slots twice and a
+    /// slot two handles show is made twice.
+    fn per_show<T: Copy>(handles: &[u64], by_address: &BTreeMap<u64, Vec<(u64, T)>>) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &handle in handles {
+            out.extend(collect_slots_showing(&[handle], by_address));
+        }
+        out
+    }
+
+    /// A slot two handles show is made once, at the first of them: the
+    /// second show adds nothing, so `mips::remade` counts one make and the
+    /// texture the slot held leaves at the first make, not again at a
+    /// repeat.
+    #[test]
+    fn a_slot_two_handles_show_is_made_again_once() {
+        let by_address = map();
+        let handles = [0x1000, 0x9999, 0x2000, 0x1000];
+        assert_eq!(per_show(&handles, &by_address), vec![11, 12, 12, 13, 11, 12]);
+        assert_eq!(collect_slots_showing(&handles, &by_address), vec![11, 12, 13]);
+        assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+
+    /// The batch is the per-show sequence with its repeats taken out, not a
+    /// reordering of it: with no slot shown by two handles it is that
+    /// sequence exactly, so no slot is made (and nothing it held retired)
+    /// at a different point than before.
+    #[test]
+    fn a_batch_of_distinct_handles_makes_the_slots_in_the_per_show_order() {
+        let by_address = distinct();
+        let handles = [0x5000, 0x6000, 0x7000];
+        assert_eq!(per_show(&handles, &by_address), vec![21, 22, 23, 24, 25]);
+        assert_eq!(collect_slots_showing(&handles, &by_address), per_show(&handles, &by_address));
+    }
+
+    /// A handle shown twice keeps its slots where its first show put them,
+    /// ahead of the handles shown between: the repeats go, the order stays.
+    #[test]
+    fn the_makes_keep_the_per_show_order_with_repeats_removed() {
+        let by_address = distinct();
+        let handles = [0x5000, 0x6000, 0x7000, 0x5000];
+        let per_show = per_show(&handles, &by_address);
+        assert_eq!(per_show, vec![21, 22, 23, 24, 25, 21, 22]);
+        let mut first = Vec::new();
+        for slot in per_show {
+            if !first.contains(&slot) {
+                first.push(slot);
+            }
+        }
+        assert_eq!(first, vec![21, 22, 23, 24, 25]);
+        assert_eq!(collect_slots_showing(&handles, &by_address), first);
     }
 }

@@ -8789,12 +8789,15 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        // Every handle the drain showed, in the order it showed them: their
+        // slots are made again in one pass, and the registry is asked once
+        // for all of them (`crate::texevents::slots_showing_batch`), which
+        // `crate::mips::remade` counts makes for.
+        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
