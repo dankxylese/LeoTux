@@ -19891,3 +19891,41 @@ mod mips_retire_batch_tests {
         assert_eq!(Arc::strong_count(&own_b), 1);
     }
 }
+
+#[cfg(test)]
+mod submitting_line_tests {
+    use super::submitting_line;
+
+    /// The stall head's word for the submitting thread, while it prepares a
+    /// submission: which stage of the prepare it is in and how long it has been
+    /// there (`crate::submitzones::stage_now`). The 3.1 s prepare the
+    /// stutter-hunt dig found sat between `started` and `prepared` and nothing
+    /// release-visible could say which stage: 25 frames of "preparing", no name.
+    #[test]
+    fn submitting_line_names_the_stage_a_prepare_is_in_and_its_ms() {
+        assert_eq!(
+            submitting_line(1, 1, 3_097.9, Some(("submit: pieces_send", 12.3))),
+            "the submitting thread is preparing a submission (of 1 lists) for 3097.9 ms, \
+             in 'submit: pieces_send' for 12.3 ms"
+        );
+    }
+
+    /// A stage is a prepare's: between submissions (and while the card runs one)
+    /// the last stage a submission ended in would be a lie, so it is left out.
+    #[test]
+    fn submitting_line_leaves_the_stage_out_between_submissions() {
+        assert_eq!(
+            submitting_line(0, 0, 4.0, Some(("submit: pieces_send", 12.3))),
+            "the submitting thread is between submissions (of 0 lists) for 4.0 ms"
+        );
+        assert_eq!(
+            submitting_line(2, 4, 12.0, Some(("submit: execute and signal", 1.0))),
+            "the submitting thread is waiting for the card to run a submission (of 4 lists) for 12.0 ms"
+        );
+        // Preparing with nothing published (a submission before its first stage).
+        assert_eq!(
+            submitting_line(1, 2, 0.5, None),
+            "the submitting thread is preparing a submission (of 2 lists) for 0.5 ms"
+        );
+    }
+}

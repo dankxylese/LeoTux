@@ -1943,4 +1943,31 @@ mod tests {
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
     }
+
+    /// A queue whose `held` cannot be taken: the stall line names the thread
+    /// that holds it and how long it has held it (`held_report`). Before this
+    /// the line said only that *someone* was inside the queue's lock, which is
+    /// how a 3.1 s prepare read as an unnamed holder (the stutter-hunt dig).
+    #[test]
+    fn held_locked_line_names_the_holder_its_thread_and_how_long_it_has_held_the_queue() {
+        assert_eq!(
+            held_locked_line(0xb940000, 0, Some((740, "title: submits", 1_000)), 4_109),
+            "queue 0xb940000 kind 0: what it holds is locked; held by thread 740 \"title: submits\" for 3109 ms"
+        );
+    }
+
+    /// The lock found held with no thread stamped on it: said as it is, never
+    /// with a thread that was not noted.
+    #[test]
+    fn held_locked_line_says_when_no_thread_stamped_the_lock() {
+        assert_eq!(
+            held_locked_line(0xb940000, 1, None, 4_109),
+            "queue 0xb940000 kind 1: what it holds is locked; the thread holding it is not noted"
+        );
+        // A thread with no description keeps its number and an empty name.
+        assert_eq!(
+            held_locked_line(0xb940000, 0, Some((740, "", 1_000)), 4_109),
+            "queue 0xb940000 kind 0: what it holds is locked; held by thread 740 \"\" for 3109 ms"
+        );
+    }
 }

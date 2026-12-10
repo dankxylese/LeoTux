@@ -478,3 +478,30 @@ pub(crate) fn report(frames: f64) {
         longest as f64 / 1e3
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{slow_text, Vm};
+
+    /// Item 6: calls into the system's memory functions that took 10 ms or more,
+    /// counted in a release build, so Wine's one lock over the process's memory
+    /// map can be ruled in or out on a log from a plain run (the stutter-hunt
+    /// dig's second suspect: 2,400 changes of mapping a frame under way 1.9 s).
+    #[test]
+    fn slow_calls_of_ten_ms_are_counted_and_named() {
+        let text = slow_text(60.0, 4242, [3, 34_000, 21_000, Vm::Watch as u64]).expect("a line");
+        assert!(
+            text.contains("memory-map calls of 10 ms or more, in every build"),
+            "{text}"
+        );
+        assert!(text.contains("per frame over 60 frames, to frame 4242"), "{text}");
+        assert!(text.contains("0.05 calls (3 calls), 0.57 ms a frame"), "{text}");
+        assert!(text.contains("the longest 21.0 ms (write watch)"), "{text}");
+    }
+
+    /// No call that long: no line at all, so its absence is the answer.
+    #[test]
+    fn slow_text_is_none_when_no_call_took_ten_ms() {
+        assert_eq!(slow_text(60.0, 4242, [0, 0, 0, 0]), None);
+    }
+}

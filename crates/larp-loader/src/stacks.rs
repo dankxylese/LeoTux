@@ -224,3 +224,22 @@ fn name_of(thread: HANDLE) -> String {
         text
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::times_of;
+
+    /// `LARP_STACKS` is read in every build now (`dump_stacks_on_schedule`), so
+    /// a value that names no time has to be told apart from an unset one: the
+    /// first is a switch that was set and cannot be honoured and warns.
+    #[test]
+    fn stacks_times_reads_the_seconds_list_and_refuses_an_empty_one() {
+        assert_eq!(times_of("2,4,240"), vec![2.0, 4.0, 240.0]);
+        assert_eq!(times_of(" 4 , 2 "), vec![2.0, 4.0], "trimmed, in order");
+        // An entry it cannot read is dropped; the rest is honoured.
+        assert_eq!(times_of("3, x"), vec![3.0]);
+        assert!(times_of("").is_empty());
+        assert!(times_of("soon").is_empty());
+        assert!(times_of(" , ").is_empty());
+    }
+}

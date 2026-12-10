@@ -193,3 +193,42 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every stage has its own id, in the order they are declared, and a name
+    /// the lines print: `id` is what the published stage and the per-stage sums
+    /// are indexed by, so a stage added without a slot would shift every other
+    /// stage's figures.
+    #[test]
+    fn every_stage_has_its_own_id_and_its_printed_name() {
+        for (i, place) in Place::ALL.iter().enumerate() {
+            assert_eq!(place.id() as usize, i, "{place:?}");
+            assert_eq!(Place::from_id(i as u32), Some(*place), "{place:?}");
+        }
+        assert_eq!(Place::from_id(u32::MAX), None, "the sentinel is no stage");
+        assert_eq!(Place::PiecesSend.name(), "submit: pieces_send");
+        assert_eq!(Place::SmallSend.name(), "submit: small_send");
+        assert_eq!(Place::CardBefore.name(), "submit: card_before");
+    }
+
+    /// The stage line behind the frame line (`LARP_CARD_TIMES`): the send and
+    /// allocation stages carry their own milliseconds a frame, which is where a
+    /// multi-second prepare has to show up if `heaps::take` and the driver calls
+    /// behind it are the cost.
+    #[test]
+    fn stage_text_gives_the_send_stages_their_ms_a_frame() {
+        let mut spent = [0u64; STAGES];
+        spent[Place::PiecesSend.id() as usize] = 246_000; // 4.10 ms a frame over 60
+        spent[Place::SmallSend.id() as usize] = 30_000; // 0.50 ms
+        spent[Place::Sweep.id() as usize] = 0; // not printed
+        let text = text(60.0, 4242, &spent);
+        assert!(text.contains("submit: pieces_send 4.10 ms"), "{text}");
+        assert!(text.contains("submit: small_send 0.50 ms"), "{text}");
+        assert!(!text.contains("submit: sweep"), "a stage with no time is left out: {text}");
+        assert!(text.contains("per frame over 60 frames, to frame 4242"), "{text}");
+        assert!(text.contains("4.60 ms in all of them"), "{text}");
+    }
+}

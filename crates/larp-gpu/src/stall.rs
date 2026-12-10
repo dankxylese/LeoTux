@@ -253,7 +253,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::{parse_stall_s, parse_stall_stacks, stacks_line, StackDumps};
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -263,6 +263,83 @@ mod tests {
         assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
         assert_eq!(parse_stall_s(Some("soon")), 20);
         assert_eq!(parse_stall_s(Some("-1")), 20);
+    }
+
+    /// `LARP_STALL_STACKS`: unset or `once` is today's behaviour (one dump a
+    /// run, at the second report), `each` dumps at every report, a number dumps
+    /// at every report once the stall has lasted that many seconds.
+    #[test]
+    fn parse_stall_stacks_reads_once_each_and_a_threshold_of_seconds() {
+        assert_eq!(parse_stall_stacks(None), StackDumps::Once);
+        assert_eq!(parse_stall_stacks(Some("")), StackDumps::Once);
+        assert_eq!(parse_stall_stacks(Some(" 1 ")), StackDumps::After(1.0));
+        assert_eq!(parse_stall_stacks(Some("once")), StackDumps::Once);
+        assert_eq!(parse_stall_stacks(Some("EACH")), StackDumps::Each);
+        assert_eq!(parse_stall_stacks(Some(" each ")), StackDumps::Each);
+        assert_eq!(parse_stall_stacks(Some("2")), StackDumps::After(2.0));
+        assert_eq!(parse_stall_stacks(Some("0.5")), StackDumps::After(0.5));
+        assert_eq!(parse_stall_stacks(Some("0")), StackDumps::Once);
+        assert_eq!(parse_stall_stacks(Some("-1")), StackDumps::Once);
+        assert_eq!(parse_stall_stacks(Some("soon")), StackDumps::Once);
+    }
+
+    /// When each report dumps. The report count starts at 1, `s` is the seconds
+    /// without a frame N, `dumped` what this stall has already dumped.
+    #[test]
+    fn stack_dumps_happen_at_the_report_the_switch_names() {
+        // Once: the second report (3 x LARP_STALL_S), once per run.
+        assert!(!StackDumps::Once.wants(1, 1, 0));
+        assert!(StackDumps::Once.wants(2, 3, 0));
+        assert!(!StackDumps::Once.wants(2, 3, 1), "said once");
+        // Each: the first report on, so a 1 s in-world stall gets one.
+        assert!(StackDumps::Each.wants(1, 1, 0));
+        assert!(StackDumps::Each.wants(2, 3, 1));
+        assert!(!StackDumps::Each.wants(2, 3, 2), "a dump for every report, not every tick");
+        // A threshold: only from that many seconds on.
+        assert!(!StackDumps::After(1.5).wants(1, 1, 0));
+        assert!(StackDumps::After(1.5).wants(2, 3, 0));
+        assert!(!StackDumps::After(1.5).wants(2, 3, 1));
+    }
+
+    /// The line before the dump: it says whether this dump is the run's one.
+    #[test]
+    fn stacks_line_says_whether_the_dump_repeats() {
+        assert_eq!(
+            stacks_line("still no frame", true),
+            "stall: still no frame; every thread's stack follows (LARP_STALL_STACKS: every report)"
+        );
+        assert_eq!(
+            stacks_line("still no frame", false),
+            "stall: still no frame; every thread's stack follows (said once)"
+        );
+    }
+
+    /// Item 5: the guards' word names the thread holding the lock *now*, not
+    /// only the last taker — the 0.8-1.2 s "between submissions" stalls are read
+    /// from it. Its taker is a different thread here: the holder replaced it.
+    #[test]
+    fn lock_word_names_the_current_holder_of_a_lock_that_is_not_free() {
+        let word = lock_word(
+            "guards' lock",
+            Some((740, "title: submits", 1_000)),
+            (741, "dstorage-2", 4_000),
+            4_109,
+        );
+        assert_eq!(
+            word,
+            "guards' lock held (last taken by thread 741 \"dstorage-2\" 109 ms ago; \
+             held by thread 740 \"title: submits\" for 3109 ms)"
+        );
+        // Free: the holder clause is not there — nothing holds it to name.
+        assert_eq!(
+            lock_word("guards' lock", None, (741, "dstorage-2", 4_000), 4_109),
+            "guards' lock free (last taken by thread 741 \"dstorage-2\" 109 ms ago)"
+        );
+        // Held by a thread that has no description and never stamped: said.
+        assert_eq!(
+            lock_word("journal's", Some((0, "", 0)), (0, "", 0), 4_109),
+            "journal's held (last taken by thread 0 \"\" 4109 ms ago; held by thread 0 \"\" for 4109 ms)"
+        );
     }
 }
 
