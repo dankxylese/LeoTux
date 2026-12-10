@@ -1379,10 +1379,7 @@ mod tests {
         let rip = IMAGE + 0x300;
         let state = store_state(rip);
         // mov dword [rax+8], 0x12345678: C7 /0 with its four immediate bytes.
-        let code = Code::new(
-            rip,
-            &[0xc7, 0x40, 0x08, 0x78, 0x56, 0x34, 0x12],
-        );
+        let code = Code::new(rip, &[0xc7, 0x40, 0x08, 0x78, 0x56, 0x34, 0x12]);
 
         let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
 
@@ -1417,7 +1414,11 @@ mod tests {
         let answer = skip(guard.decide(Fault::write(0xf8, rip), &state, &code, 0));
 
         assert_eq!(answer.family, Family::SmallWrite);
-        assert_eq!(answer.rip, rip + 5, "the VEX prefix bytes are part of the store");
+        assert_eq!(
+            answer.rip,
+            rip + 5,
+            "the VEX prefix bytes are part of the store"
+        );
     }
 
     #[test]
@@ -1505,9 +1506,9 @@ mod tests {
         let code = Code::new(rip, &[0x48, 0x8b, 0x07, 0xff, 0x50, 0x08]);
 
         assert_eq!(
-            guard.decide(Fault::read(NULL_LIMIT, rip + 3), &state, &code, 0),
+            guard.decide(Fault::read(0x1_0000, rip + 3), &state, &code, 0),
             Outcome::Ignored,
-            "the limit itself is already no null page"
+            "the limit itself (64 KiB) is already no null page"
         );
     }
 
@@ -1533,14 +1534,14 @@ mod tests {
         let guard = NullSkip::new(Switches::all());
         titled(&guard);
         let mut r = regs();
-        r[RAX] = NULL_LIMIT; // one byte above the null page, not a size or a count
+        r[RAX] = 0x1_0000; // one byte above the null page, not a size or a count
         let rip = IMAGE + 0x200;
         let state = State::new(rip, r);
         // mov rax,[rax], with the base itself at the limit.
         let code = Code::new(rip, &[0x48, 0x8b, 0x00]);
 
         assert_eq!(
-            guard.decide(Fault::read(NULL_LIMIT, rip), &state, &code, 0),
+            guard.decide(Fault::read(0x1_0000, rip), &state, &code, 0),
             Outcome::Ignored,
             "a base at the limit is not small"
         );
@@ -1593,7 +1594,7 @@ mod tests {
         let code = Code::new(rip, &[0x88, 0x50, 0x08]);
 
         assert_eq!(
-            guard.decide(Fault::write(NULL_LIMIT, rip), &state, &code, 0),
+            guard.decide(Fault::write(0x1_0000, rip), &state, &code, 0),
             Outcome::Ignored,
             "one byte past 64 KiB is no header word"
         );
