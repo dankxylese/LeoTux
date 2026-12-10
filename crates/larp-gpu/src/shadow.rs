@@ -5643,6 +5643,10 @@ mod test_copies {
     /// buffer nothing else ([`asked`]).
     static ASKED: AtomicU32 = AtomicU32::new(0);
 
+    /// Releases past the last reference: a bug of a test's, counted so a test can say there is
+    /// none ([`over`]).
+    static OVER: AtomicU32 = AtomicU32::new(0);
+
     /// A COM object with what an interface pointer and its reference count take, and nothing of a
     /// `ID3D12Resource` behind the vtable.
     #[repr(C)]
@@ -5663,14 +5667,18 @@ mod test_copies {
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        // SAFETY: as `add_ref`.
+        // SAFETY: our own object, reached by the interface the test made of it. A stub is never
+        // freed (`buffer_counted`), so the count is still readable after the last reference goes,
+        // and a release past it has nothing to write into freed memory.
         let stub = unsafe { &*this.cast::<Stub>() };
-        let left = stub.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-        if left == 0 {
-            // SAFETY: the one reference `buffer` took, given back once.
-            drop(unsafe { Box::from_raw(this.cast::<Stub>()) });
+        // Pinned at zero: a reference given back twice is counted, not wrapped around.
+        match stub.refs.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |refs| refs.checked_sub(1)) {
+            Ok(previous) => previous - 1,
+            Err(_) => {
+                OVER.fetch_add(1, Ordering::Relaxed);
+                0
+            }
         }
-        left
     }
 
     const fn vtbl() -> [*const (); SLOTS] {
@@ -5687,13 +5695,21 @@ mod test_copies {
 
     static VTBL: SyncVtbl = SyncVtbl(vtbl());
 
-    /// A buffer object of a test's: no device is made, and the object is asked `AddRef` and
-    /// `Release` alone.
-    fn buffer() -> ID3D12Resource {
-        let raw = Box::into_raw(Box::new(Stub { vtbl: &raw const VTBL.0, refs: AtomicU32::new(1) }));
+    /// A buffer object of a test's and the references it has: no device is made, the object is
+    /// asked `AddRef` and `Release` alone, and it lives until the process ends — so a test reads
+    /// the count before and after the copy that holds it goes, and a copy that never gives the
+    /// reference back cannot be green.
+    fn buffer_counted() -> (ID3D12Resource, &'static AtomicU32) {
+        let stub: &'static Stub = Box::leak(Box::new(Stub { vtbl: &raw const VTBL.0, refs: AtomicU32::new(1) }));
         // SAFETY: our own object, its first field an `ID3D12Resource` vtable; the interface takes
         // the one reference `release` gives back.
-        unsafe { ID3D12Resource::from_raw(raw.cast()) }
+        let buffer = unsafe { ID3D12Resource::from_raw(std::ptr::from_ref(stub).cast_mut().cast()) };
+        (buffer, &stub.refs)
+    }
+
+    /// [`buffer_counted`]'s object alone.
+    fn buffer() -> ID3D12Resource {
+        buffer_counted().0
     }
 
     /// How many calls to the test buffers were not `AddRef`/`Release`: 0 when the copies of the
@@ -5702,15 +5718,28 @@ mod test_copies {
         ASKED.load(Ordering::Relaxed)
     }
 
+    /// How many references the test buffers were given back past the last one: 0 when every copy
+    /// released exactly what it took.
+    pub(super) fn over() -> u32 {
+        OVER.load(Ordering::Relaxed)
+    }
+
     /// A copy of `len` bytes of title memory at `start`, holding what `data` holds (memory of the
     /// test's), made as `mirrored` makes one but for the device: its buffer is the stub above.
     /// Counted as that maker counts one, so its drop takes back what it took.
     pub(super) fn copy(start: u64, len: u64, data: *mut u8) -> Shadow {
-        let shadow = Shadow::new(buffer(), data, 0, start, len);
+        copy_counted(start, len, data).0
+    }
+
+    /// [`copy`], and the count of the references its buffer has: 1 while the copy holds it, 0 once
+    /// the copy is dropped.
+    pub(super) fn copy_counted(start: u64, len: u64, data: *mut u8) -> (Shadow, &'static AtomicU32) {
+        let (buffer, refs) = buffer_counted();
+        let shadow = Shadow::new(buffer, data, 0, start, len);
         if len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_add(1, Ordering::Relaxed);
         }
-        shadow
+        (shadow, refs)
     }
 
     /// [`copy`] of a copy in the card's memory: the CPU's side at `data`, `size` the bytes of the
@@ -5803,7 +5832,9 @@ mod store_tests {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::test_copies::{Page, asked, carded, copy};
+    use std::sync::atomic::Ordering;
+
+    use super::test_copies::{Page, asked, carded, copy, copy_counted, over};
 
     /// A relay's reference (the copy's snapshot) takes the card's bytes where the run reached
     /// title memory and keeps its own where it did not: with the title's page unwritable the
@@ -5830,13 +5861,14 @@ mod relay_tests {
     }
 
     /// The other way: a run that reached title memory is taken, into title memory and into the
-    /// snapshot.
+    /// snapshot — and the copy gives its buffer's one reference back exactly once, which is what
+    /// the mock's count and its count of releases past the last one are for.
     #[test]
     fn a_relay_takes_the_runs_that_reached_title_memory() {
         let title = Page::new(0x1000);
         let mut card = vec![0u8; 0x40];
         card[..8].fill(0xAA);
-        let held = copy(title.address(), 0x40, card.as_mut_ptr());
+        let (held, refs) = copy_counted(title.address(), 0x40, card.as_mut_ptr());
         *held.before.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![0u8; 0x40]);
         let (mut now, mut merged) = (Vec::new(), Vec::new());
         assert_eq!(held.relay_merge(0, 0x40, &mut now, &mut merged), 8, "the run landed");
@@ -5845,6 +5877,10 @@ mod relay_tests {
         drop(snapshot);
         assert_eq!(title.bytes(8), &[0xAAu8; 8][..], "and title memory holds it");
         assert_eq!(asked(), 0, "a relay asks the copy's buffer nothing");
+        assert_eq!(refs.load(Ordering::Relaxed), 1, "the copy holds the one reference its buffer has");
+        drop(held);
+        assert_eq!(refs.load(Ordering::Relaxed), 0, "and gives it back when it goes");
+        assert_eq!(over(), 0, "and gives it back once");
     }
 
     /// A card copy's relay takes a part's bytes only where the runs of that part reached title
