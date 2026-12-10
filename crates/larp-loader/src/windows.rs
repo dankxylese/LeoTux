@@ -91,6 +91,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         "image mapped"
     );
     crate::threads::mapped(&loaded);
+    // The null-skip guards skip in a title image and nowhere else; this is where every title image,
+    // the executable and the DLLs it ships, becomes known to them.
+    crate::crash::title_image(loaded.base(), loaded.info.size_of_image as usize);
     Ok(loaded)
 }
 
@@ -513,6 +516,9 @@ impl LoadedImage {
     /// No title code may be running or run later, and no pointer into the
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
+        // No code in the range is the title's once this returns; until it is gone a later mapping
+        // there would count as title code, and the span table would keep spending a slot.
+        crate::crash::title_image_unmapped(self.base());
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };

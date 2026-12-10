@@ -117,6 +117,14 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **To see what stalled:** `set LARP_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set LARP_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
 - **Fix:** Simply relaunch — already-compiled pipeline blobs in `Larp\cache` are kept, so the next start picks up right where it left off.
 
+### An Access Violation in the Title's Own Code (`skipped: …` in the log)
+
+- **What it is:** the title read or wrote through a null pointer in its own code — an object or a table it uses before it has built it, which a console's timing hides and a host's does not. `LARP_SKIP_NULL_VTABLE`, `LARP_SKIP_NULL_CHAIN` and `LARP_SKIP_SMALL_WRITE` (each off by default) answer that shape instead of ending the process.
+- **What a run must show:** one line per skip — `skipped: null chain load at <site>, fault <addr>, count N (family total N)` — and the counters `null skips (at exit): vtable N, chain N, small write N, sites N` when the run ends normally. A run that dies in a crash the layer reports prints the same counters as `null skips (at crash report): …` and never reaches the exit line: `atexit` does not run after an unhandled exception, so the crash report is where a skip in a dying run is counted. A fatal first-chance exception the title handles itself is not the end of the run: it prints the crash-report line at that moment and the run goes on to print the exit line when it ends, and that exit line is the count for the run — so one exit line for a normal run, one crash line for a dying one, both for a run that survived a fatal exception. A site that keeps faulting stops being answered after eight skips in a minute, and the crash is then reported as it always was; the line `… not skipped: too many at this site` says so, at most once a minute per site rather than once a fault.
+- **What they will not do:** skip a fault outside a title image the loader mapped, at an address above 64 KiB, at an instruction whose bytes are not exactly one of the shapes, through a register that is not exactly null, or a write to exactly address 0 (the title's own watchdog kill). A skip that is wrong hides a real fault, so every one of them has to print.
+- **Switch values:** `0`/`1`, also `off`/`false`/`no` and `on`/`true`/`yes` (case and surrounding spaces ignored). Any other value is read as **on**, with a warning — for these three that arms the guard, so leave a variable unset or set it to `0` to keep it off.
+- **Fix:** leave them off unless you are bisecting a crash. With them on, a run that limps through one is not a run that did not falter.
+
 ---
 
 ## 4. Visual, Audio & Input Quirks
