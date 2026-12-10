@@ -491,23 +491,49 @@ pub(crate) fn split_text(frames: f64, frame: u64, split: &Split) -> String {
 /// capped at INFO (`larp_core::logging`), which is what this switch answers.
 ///
 /// Read once per process and cached. In a test build [`SPLIT_OVERRIDE`]
-/// answers first, so the gate can be tested both ways in one process.
+/// answers first — forced on, forced off, or left to the environment — and
+/// off is what a test that says nothing gets, so a test that counts is not
+/// counting beside another test's copies in an environment that has the
+/// switch set.
 pub(crate) fn split_on() -> bool {
     #[cfg(test)]
-    if let Some(on) = SPLIT_OVERRIDE.with(|o| o.get()) {
-        return on;
+    {
+        match SPLIT_OVERRIDE.with(|o| o.get()) {
+            Ask::On => return true,
+            Ask::Off => return false,
+            Ask::Environment => {}
+        }
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_SAFECOPY_SPLIT"))
 }
 
+/// A test's answer to [`split_on`] ([`SPLIT_OVERRIDE`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// On, whatever the environment says.
+    On,
+    /// Off, whatever the environment says.
+    Off,
+    /// `LARP_SAFECOPY_SPLIT`'s own answer.
+    Environment,
+}
+
 #[cfg(test)]
 thread_local! {
-    /// This thread's answer to [`split_on`], where one is set — the switch
-    /// itself is read from the environment once per process and
-    /// `std::env::set_var` is unsafe in edition 2024, so a test of both ways
-    /// needs its own answer.
-    static SPLIT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// This thread's answer to [`split_on`] — the switch itself is read from
+    /// the environment once per process and `std::env::set_var` is unsafe in
+    /// edition 2024, so a test of both ways needs its own answer.
+    ///
+    /// Off until a test says otherwise, and not [`Ask::Environment`]: the
+    /// rows of [`SPLIT`] are the process's, so a test that asserts on them
+    /// must be isolated from every thread that does not count — and with
+    /// `LARP_SAFECOPY_SPLIT` set in the environment a thread that says
+    /// nothing would otherwise count too, which made this module's own
+    /// tests flaky at default parallelism. The one test that needs the
+    /// environment's answer asks for it ([`Ask::Environment`]).
+    static SPLIT_OVERRIDE: std::cell::Cell<Ask> = const { std::cell::Cell::new(Ask::Off) };
 }
 
 /// The rows of [`SPLIT`], in the order of [`Split`]'s figures.
@@ -825,20 +851,30 @@ mod tests {
     /// This thread's answer to [`split_on`], for as long as it lives. The
     /// switch is read from the environment once per process and cached, and
     /// `std::env::set_var` is unsafe in edition 2024: one answer per process
-    /// cannot serve a test of both ways, so the override answers instead.
+    /// cannot serve a test of both ways, so the override answers instead —
+    /// and a test that takes no `Switch` at all answers off, so it counts
+    /// nothing whatever `LARP_SAFECOPY_SPLIT` is set to in the environment
+    /// the suite was started with.
     struct Switch;
 
     impl Switch {
         /// Answers `LARP_SAFECOPY_SPLIT` with `on` on this thread.
         fn new(on: bool) -> Switch {
-            SPLIT_OVERRIDE.with(|o| o.set(Some(on)));
+            SPLIT_OVERRIDE.with(|o| o.set(if on { Ask::On } else { Ask::Off }));
+            Switch
+        }
+
+        /// Leaves the answer to the environment (`LARP_SAFECOPY_SPLIT`), as a
+        /// run of the binary does.
+        fn environment() -> Switch {
+            SPLIT_OVERRIDE.with(|o| o.set(Ask::Environment));
             Switch
         }
     }
 
     impl Drop for Switch {
         fn drop(&mut self) {
-            SPLIT_OVERRIDE.with(|o| o.set(None));
+            SPLIT_OVERRIDE.with(|o| o.set(Ask::Off));
         }
     }
 
@@ -935,14 +971,24 @@ mod tests {
             );
             assert_eq!(take_split(), ZERO, "reading the line is what takes the counts");
         }
-        // With no override, the gate is the environment's: `split_on` answers
-        // `LARP_SAFECOPY_SPLIT` itself and nothing of its own — a build that
-        // counted and printed the split whatever the switch said would put a
-        // line and two clock reads into every run that asked for neither.
-        assert_eq!(
-            split_on(),
-            larp_core::switch::on("LARP_SAFECOPY_SPLIT"),
-            "with no test override, the gate answers the switch, from the environment"
+        // Left to the environment, the gate is the environment's: `split_on`
+        // answers `LARP_SAFECOPY_SPLIT` itself and nothing of its own — a
+        // build that counted and printed the split whatever the switch said
+        // would put a line and two clock reads into every run that asked for
+        // neither. This is the third answer a test can give (on, off, the
+        // environment's); every other test in this module takes the first
+        // two, so none of them counts what the environment says.
+        {
+            let _environment = Switch::environment();
+            assert_eq!(
+                split_on(),
+                larp_core::switch::on("LARP_SAFECOPY_SPLIT"),
+                "left to the environment, the gate answers the switch"
+            );
+        }
+        assert!(
+            !split_on(),
+            "and forced off again, the gate counts nothing: a test that says nothing is not at the environment's mercy"
         );
     }
 
