@@ -101,6 +101,9 @@ pub(crate) struct Ask {
     sized: bool,
 }
 
+#[cfg(not(feature = "diagnostics"))]
+const _: () = assert!(std::mem::size_of::<Ask>() <= 2);
+
 impl Ask {
     #[cfg(feature = "diagnostics")]
     #[inline]
