@@ -75,36 +75,45 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   The launcher keeps `rt=auto`; a layer-side RT-off switch would only drop the layer's RT work
   under a title that still asks for it, which is a diagnostic, not a user option.
 
-## Next — instruments (the old tree's, re-derived against this base)
+## Instruments (the old tree's, re-derived against this base) — done 2026-12-10
 
-- **I1 — safecopy (in the tree; what is left is its test and its split).**
-  `crates/larp-gpu/src/safecopy.rs` is the mechanism itself: one `rep movsb` in place, the source's
-  readability decided before the copy (`read`, `safecopy.rs:312` — a heap the title committed at its
-  reservation, a view the runtime mapped show whole, or the guards' rule), the kernel as the
-  fallback, and a vectored handler on the one copy instruction as the backstop (`safecopy.rs:86`).
-  It is on the read path (`host.rs:12393`) and the known-readable one (`copy_known`,
-  `safecopy.rs:273`, called from `heapfeed.rs:309`/`662`/`1297` and `draw.rs:6409`), with counters
-  for what still went to the kernel (`NOT_IN_PLACE`, `safecopy.rs:123`). Left: nothing tests it —
-  the module has no `#[cfg(test)]`, so a read-only source, an overlap and a fault mid-copy rest on
-  the runs alone — and the per-step split is printed only under the `diagnostics` feature
-  (`host.rs:13007`), which no recorded run builds, so how much of a frame reads in place and how
-  much through the kernel is unmeasured here. The frame line's copies (0.1 ms / 0.2 MB) are not a
-  safecopy figure: the coherence model is what removed the old tree's 26.1 ms, and no run separates
-  the two.
-- **I2 — skip family.** The five fail-closed null guards (vtable, chain, scan, small write, probe)
-  and the per-site loop breaker, with their counters. Port the decision logic, not the old
-  addresses.
-- **I3 — PAGEMAP_SCAN.** The old tree's kernel scan is absent here; the layer's `GetWriteWatch`
-  path costs ~20 ms/GB under Wine. Port it behind a probe, with the same fallback.
-- **I4 — Fault book and epoch verifier.** The old tree's instruments that made a fast frame
-  provably correct: per-page fault accounting, epoch checks and the per-key attribution
-  (copies, refresh asks, protections). Without them a 30 fps layer can be silently wrong.
-- **I5 — CBV rescue/pattern.** Only if a counter shows the per-frame cross-format copies price;
-  the old T047 cut its cost from 20.6 to ~2.3 ms, but this tree's fed heap may not have the term.
+- **I1 — safecopy: done.** `crates/larp-gpu/src/safecopy.rs` has 23 tests (a read-only source, an
+  overlap, a fault mid-copy, the kernel fallback, and each in-place row through the pure `fit`),
+  and the split prints in a **normal** build at INFO behind `LARP_SAFECOPY_SPLIT` — per frame, per
+  row (views, guards, heaps, known, faulted) and the kernel's copies/bytes/ms, with the kernel row
+  counted once where the read is made. The frame line's copies (0.1 ms / 0.2 MB) remain a
+  different figure. Gate: `larp-gpu` suite; a run with the switch answers the in-place/kernel
+  split, which no recorded run has yet.
+- **I2 — null-skip family: done (default off).** `crates/larp-core/src/nullskip.rs` holds the three
+  portable decisions (vtable call, chain load, small write) and the per-site loop breaker as pure,
+  tested logic; `crates/larp-loader/src/crash.rs` answers them inside the vectored handler that
+  already existed. Fail-closed: every skip needs an exact shape, the faulting Rip inside a
+  registered image, and never a write to address 0; counters print per skip and at exit, and on
+  the crash path. `scan` and `probe` are recorded as build-specific and not portable (their old
+  shapes are whole-function compares; the site that needed the scan now declines by design at the
+  8-skip allowance). All three families are OFF by default because this base has taken no null
+  fault; a run that shows one arms them.
+- **I3 — PAGEMAP_SCAN: closed as a measured negative.** The "~20 ms/GB" was the old tree's storm
+  regime, not a rate: the whole host-copy refresh path that reaches `GetWriteWatch` is <= 0.2 ms a
+  frame across 9,410 in-world frame lines in 22 runs. One diagnostics run prices the only residual
+  (`ask_once`'s askings inside `preparing`); its rule is written down before the run: under 0.5 ms
+  close it, at or over it cap/split the asking span first (~20 lines) before any Wine work.
+- **I4 — attribution: replaced by three release-visible instruments.** The dig (`run-dirs/fleet/
+  2026-12-10-i4-instruments-dig.md`) found the old fault book / epoch verifier are diagnostics-only
+  or debug-level here, so none could print in a recorded run, and the refresh epochs died with the
+  model change. What landed instead, each behind its own switch and at INFO in a release build:
+  `LARP_FEED_CHECK` (the fed heap's read oracle, sampled, with `LARP_FEED_DROP` as its negative
+  control and an accounting identity), `LARP_UNDECLARED` (the undeclared-write sweep over whole
+  card copies, declared ranges subtracted) and `LARP_READ_COST` (a frame's copies by key, conserved
+  against the frame line's own copies MB). All three are default off; each needs one run to read.
+- **I5 — CBV rescue/pattern.** Unchanged: only if `LARP_READ_COST`'s run shows the per-frame
+  cross-format copies price.
 
-## Queued — after the 2026-12-10 instrument batch (owner's instruction, 2026-12-10)
+## Queued — the owner's list after the 2026-12-10 batch (2026-12-10)
 
-Full briefs, gates and sequencing: `run-dirs/fleet/queue-2026-12-10-post-batch.md`. No entry here
+The batch this list waited for is merged (master `e50fd858`: I1-I4, eight upstream imports, the
+shadow chain, the Wine guard fix, the slot batching, the alias-share words). Full briefs, gates and
+sequencing: `run-dirs/fleet/queue-2026-12-10-post-batch.md`. No entry here
 is launch approval; the run-gated ones name the run that prices them.
 
 - **Wave A, safe imports (no run to land):** `c9aa30a6` + `bf9ae05f` + `17ee07f4` (bounds/panic
@@ -122,6 +131,19 @@ is launch approval; the run-gated ones name the run that prices them.
   lever; #3635/#3629 merged upstream and not ported — #3629 needs the S3 read-rate number first.
 
 ## Next — the upstream take (larpcity/larp, tag v1.1.8 `33974a0` → main `645cc19`)
+
+**Imported 2026-12-10, the delta scans' first fruit:** `14f5212c` (under Wine, a guarded run leaves
+memory that is no view writable — a crash class on our exact stack; +4 tests), `549b0dfc` +
+`cdaa2a7` + `db1f46b` + `1af474ed` in ancestry order (the shadow refresh chain: cached published
+spans, per-copy `whole_at`, a relay's reference only for what reached title memory, retirement
+outside `BUFFERS.write()`, a carded copy registered before its entry is published; +18 tests, six
+of them ours to kill the actual bug mutations), `0605797f` (batches `slots_showing` per drain,
+dedupes upload retirement; +6 tests), `e0697eb` (the alias-share switch words and the fringe
+workaround row) and `14bd1de` (the RADV compute-ring-timeout row). Reports:
+`run-dirs/../upstream-checks/report-delta-2026-12-10-larp{, -amd}.md`. The 2 s window release is
+untouched by the chain and still live; `7605b88d` (sibling-recorder stall) and `b99238c7`
+(lock-free `card_dirty`) are in the queue, not in this batch.
+
 
 The plan, the conflicts and the contract changes are `2026-12-08-upstream-take.md`; the evidence
 is `upstream-checks/report-larpcity-507.md`. Each item is its own lane and its own run.
