@@ -134,12 +134,15 @@ unsafe extern "C" {
 
 /// Process exit: the null-skip counters, every one by name, zero or not.
 extern "C" fn null_skips_at_exit() {
-    tracing::info!(target: "larp::nullskip", "{}", null_skip().report());
+    // The counters' `Display`, so the line costs no `String` of its own.
+    tracing::info!(target: "larp::nullskip", "{}", null_skip().counts_line());
 }
 
 /// Set once the counters have been printed on a crash path: a fatal exception may be reported
-/// first-chance more than once, and the unhandled filter may follow it, but one line per run is
-/// the contract the docs name.
+/// first-chance more than once, and the unhandled filter may follow it, but one line per crash
+/// report is the shape the docs name. It does **not** suppress the exit line: a run that survives a
+/// fatal first-chance exception prints the crash-report line where it happened and the exit line
+/// when it ends, and that exit line is the count for the run.
 static NULL_SKIPS_AT_CRASH: AtomicBool = AtomicBool::new(false);
 
 /// Prints the counters at the crash report. `atexit` does not run after an unhandled exception (the
@@ -149,10 +152,13 @@ fn null_skips_at_crash() {
     if NULL_SKIPS_AT_CRASH.swap(true, Relaxed) {
         return;
     }
+    // Named as an argument, the same shape as the skip line: this runs inside the exception path
+    // after `report` has allocated, and it adds no `String` of its own before the subscriber formats
+    // the line. (The subscriber takes its lock either way; that is the cost of the line.)
     tracing::error!(
         target: "larp::nullskip",
         "{}",
-        null_skip().report_at("at crash report")
+        null_skip().counts_line_at("at crash report")
     );
 }
 
@@ -237,6 +243,15 @@ unsafe fn skip_null_fault(info: *const EXCEPTION_POINTERS) -> bool {
         _ => return false,
     };
     let rip = context.Rip as usize;
+    // Every guard skips only inside a title image the loader mapped (`NullSkip::answers_in`), so a
+    // `Rip` outside that table is no guard's fault whatever its shape, and the copy below is this
+    // function's one read of a page it does not own. Asking first keeps that read off a page that
+    // may not be data-readable — an execute-only image, or one a concurrent unload has unmapped
+    // since the fault: a second access violation raised here would replace the report of the first,
+    // for a fault no guard would have answered.
+    if !null_skip().answers_in(rip as u64) {
+        return false;
+    }
     // The bytes the CPU refused, and the argument setup before them, cut at the page: the page
     // next to this one may not be mapped.
     const PAGE: usize = 0x1000;
