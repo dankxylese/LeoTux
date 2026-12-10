@@ -2127,6 +2127,24 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// One of the tables [`sweep`] walks: its entries, the ranges of the views
+/// they keep, what letting one go is counted as, and where the last walk
+/// stopped ([`sweep_table_incremental`], which visits a quarter of the
+/// table's pages a call from there).
+struct SweepTarget {
+    table: &'static Table,
+    ranged: &'static Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    cursor: AtomicUsize,
+}
+
+/// The tables [`sweep`] walks, each by its own cursor: no table's walk
+/// depends on another's, and none is left out.
+static SWEEP_TARGETS: [SweepTarget; 2] = [
+    SweepTarget { table: &TABLE, ranged: &RANGED, let_go: N::LetGo, cursor: AtomicUsize::new(0) },
+    SweepTarget { table: &PLACED_TABLE, ranged: &RANGED_ENTRIES, let_go: N::LetGoPlaced, cursor: AtomicUsize::new(0) },
+];
+
 /// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
@@ -2195,10 +2213,13 @@ fn sweep_table_incremental(
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
+///
+/// A call looks at a quarter of each table's made pages from its cursor
+/// ([`sweep_table_incremental`]), so a page is looked at once every four
+/// calls: what becomes idle behind the cursor is let go on its page's next
+/// turn, and nothing is looked at less often than that.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
-    static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
-    static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
@@ -2206,11 +2227,8 @@ pub(crate) fn sweep() {
     }
     let now = frame + 1;
     let mut retired: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go, cursor) in [
-        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
-        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
-    ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+    for target in &SWEEP_TARGETS {
+        sweep_table_incremental(target.table, target.ranged, target.let_go, &target.cursor, now, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2857,6 +2875,89 @@ mod tests {
             "synthetic_ab_stage_sweep ({ROUNDS} rounds, {ALLOC_PAGES} alloc pages x {EXPIRED_PER_PAGE} expired): \
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
+        );
+    }
+
+    /// The walk lets a view go one frame past its idle window and not one
+    /// frame sooner: the window `used + IDLE_FRAMES >= now` is what keeps a
+    /// descriptor slot from being handed out while the list that last named
+    /// it may still run.
+    #[test]
+    fn sweep_holds_an_entry_inside_its_idle_window_and_lets_it_go_after() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+        init_page(&table, 0);
+        put_entry(&table, &ranged, 0, 10, 1, Some((0x1000, 0x1080)));
+        let mut retired = Vec::new();
+
+        // Used at frame 10: at `10 + IDLE_FRAMES` it is still inside the
+        // window, and the walk leaves its key, its view and its range alone.
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 10 + IDLE_FRAMES, &mut retired), 1);
+        assert!(retired.is_empty(), "a view inside its idle window was let go");
+        let e = table.made(0).unwrap();
+        assert_eq!(e.key.load(Acquire), 1);
+        assert!(e.kept.lock().unwrap().is_some());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 1);
+
+        // One frame past it the same walk ends it: key cleared, view let go,
+        // its range removed from the index a change searches.
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 11 + IDLE_FRAMES, &mut retired), 1);
+        assert_eq!(retired.len(), 1, "a view past its idle window was not let go");
+        assert_eq!(e.key.load(Acquire), 0);
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+    }
+
+    /// A page the cursor passed while its view was still inside its idle
+    /// window is walked again a turn later, and not before: the quarter a
+    /// call delays a retirement, it neither loses one nor makes it early.
+    #[test]
+    fn sweep_comes_back_to_a_page_it_passed_before_its_view_was_idle() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+        // Eight pages allocated: a quarter of them is two a call, so a turn
+        // round the table is four walks.
+        for p in 0..8 {
+            init_page(&table, p);
+        }
+        put_entry(&table, &ranged, PAGE as u32, 10, 1, None);
+        let mut retired = Vec::new();
+
+        // The first walk reaches page 1 with the view not yet idle and leaves
+        // it; the cursor is past that page from here on.
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 10 + IDLE_FRAMES, &mut retired), 2);
+        assert!(retired.is_empty(), "a view inside its idle window was let go");
+
+        // Three walks carry the cursor to the end of the turn, past page 1:
+        // the view is idle by now and is still not let go out of turn.
+        for walk in 0..3 {
+            sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 11 + IDLE_FRAMES, &mut retired);
+            assert!(retired.is_empty(), "walk {walk} let a view go on a page it was not at");
+        }
+
+        // The fourth comes round the table and reaches page 1 again.
+        sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 11 + IDLE_FRAMES, &mut retired);
+        assert_eq!(retired.len(), 1, "a page the cursor had passed was never walked again");
+        assert_eq!(table.made(PAGE as u32).unwrap().key.load(Acquire), 0);
+    }
+
+    /// Both tables are in the sweep's list, each with its own cursor and its
+    /// own range index: a table dropped from it keeps its views, their slots
+    /// and their resources for the rest of the run.
+    #[test]
+    fn sweep_walks_both_stage_tables_by_their_own_cursor() {
+        assert_eq!(SWEEP_TARGETS.len(), 2, "a stage table is no longer walked");
+        assert!(std::ptr::eq(SWEEP_TARGETS[0].table, &TABLE), "the stage table is not walked first");
+        assert!(std::ptr::eq(SWEEP_TARGETS[0].ranged, &RANGED));
+        assert!(matches!(SWEEP_TARGETS[0].let_go, N::LetGo));
+        assert!(std::ptr::eq(SWEEP_TARGETS[1].table, &PLACED_TABLE), "the placed table is not walked");
+        assert!(std::ptr::eq(SWEEP_TARGETS[1].ranged, &RANGED_ENTRIES));
+        assert!(matches!(SWEEP_TARGETS[1].let_go, N::LetGoPlaced));
+        assert!(
+            !std::ptr::eq(&SWEEP_TARGETS[0].cursor, &SWEEP_TARGETS[1].cursor),
+            "both tables walk by one cursor"
         );
     }
 }
