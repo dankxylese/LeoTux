@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -43,12 +43,14 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
-    /// Who holds `held` now: the thread (0: free) and when it took it
-    /// (milliseconds since the process clock began, [`crate::stall::now_ms`]).
-    /// A pass over a queue runs a whole prepare with `held` in hand
-    /// ([`drain_held_with`]), so the stall report's *what it holds is locked*
-    /// names this and how long it has held it ([`held_report`]).
-    holder: (AtomicU32, AtomicU64),
+    /// Who holds `held` now, as one word: the thread in the low 32 bits (0:
+    /// free) and when it took it (milliseconds since the process clock began,
+    /// [`crate::stall::held_ms`]) in the high 32 — one store, so a report never
+    /// pairs a thread with another's moment. A pass over a queue runs a whole
+    /// prepare with `held` in hand ([`drain_held_with`]), so the stall report's
+    /// *what it holds is locked* names this and how long it has held it
+    /// ([`held_report`]).
+    holder: AtomicU64,
     /// Unique ID of this title queue so shared host queues can unwind and
     /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
     /// and queue drops.
@@ -268,14 +270,22 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// which is what a stall report at that moment is looking at.
 fn holding(queue: &Queue) -> Holding<'_> {
     let guard = lock(&queue.held);
-    queue.holder.0.store(crate::stall::thread_id(), Ordering::Relaxed);
-    queue.holder.1.store(crate::stall::held_ms(), Ordering::Relaxed);
-    Holding { guard, queue }
+    queue
+        .holder
+        .store(holder_word(crate::stall::thread_id(), crate::stall::held_ms()), Ordering::Relaxed);
+    Holding { guard: Some(guard), queue }
+}
+
+/// A holder note's word: the thread, and the moment it took the lock.
+fn holder_word(thread: u32, at: u64) -> u64 {
+    (at.min(u64::from(u32::MAX)) << 32) | u64::from(thread)
 }
 
 /// A queue's `held`, the queue told who holds it ([`holding`]).
 struct Holding<'a> {
-    guard: std::sync::MutexGuard<'a, Vec<Held>>,
+    /// Taken out on drop, so the note is cleared after the lock is let go and
+    /// never outlives the hold.
+    guard: Option<std::sync::MutexGuard<'a, Vec<Held>>>,
     queue: &'a Queue,
 }
 
@@ -283,23 +293,22 @@ impl std::ops::Deref for Holding<'_> {
     type Target = Vec<Held>;
 
     fn deref(&self) -> &Vec<Held> {
-        &self.guard
+        self.guard.as_ref().expect("a held queue")
     }
 }
 
 impl std::ops::DerefMut for Holding<'_> {
     fn deref_mut(&mut self) -> &mut Vec<Held> {
-        &mut self.guard
+        self.guard.as_mut().expect("a held queue")
     }
 }
 
 impl Drop for Holding<'_> {
     fn drop(&mut self) {
-        // Only the holder clears it: a note this thread did not make is
-        // another thread's.
-        if self.queue.holder.0.load(Ordering::Relaxed) == crate::stall::thread_id() {
-            self.queue.holder.0.store(0, Ordering::Relaxed);
-        }
+        // The lock is let go before the note (as `crate::watch`'s `Held` does):
+        // a reader that finds the lock held finds its holder.
+        drop(self.guard.take());
+        self.queue.holder.store(0, Ordering::Relaxed);
     }
 }
 
@@ -652,10 +661,9 @@ pub(crate) fn held_report() -> Vec<String> {
             // Who is inside it: a thread that took it with [`holding`] noted
             // itself and when, so the line carries a thread and a hold time
             // instead of "someone".
-            let thread = queue.holder.0.load(Ordering::Relaxed);
-            let holder = (thread != 0).then(|| {
-                (thread, crate::stall::name_of(thread), queue.holder.1.load(Ordering::Relaxed))
-            });
+            let word = queue.holder.load(Ordering::Relaxed);
+            let thread = (word & 0xffff_ffff) as u32;
+            let holder = (thread != 0).then(|| (thread, crate::stall::name_of(thread), word >> 32));
             let holder = holder.as_ref().map(|(t, name, since)| (*t, name.as_str(), *since));
             lines.push(held_locked_line(q, queue.kind, holder, crate::stall::held_ms()));
             continue;
@@ -754,7 +762,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
-        holder: (AtomicU32::new(0), AtomicU64::new(0)),
+        holder: AtomicU64::new(0),
         pix_owner: next_pix_owner(),
         pix_active: AtomicBool::new(false),
     });
@@ -1592,7 +1600,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
-            holder: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1601,7 +1609,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
-            holder: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1679,7 +1687,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
-            holder: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1688,7 +1696,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
-            holder: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(false),
         };
@@ -1807,7 +1815,7 @@ mod tests {
             kind: desc.kind,
             desc,
             held: Default::default(),
-            holder: Default::default(),
+            holder: AtomicU64::new(0),
             pix_owner: next_pix_owner(),
             pix_active: AtomicBool::new(true),
         };
