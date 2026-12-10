@@ -357,9 +357,15 @@ impl Images {
     /// length) let a registration that won the freed slot in the window have its own length
     /// overwritten with zero: a live image, silently un-skippable, no counter and no WARN. Clearing
     /// the length first leaves a reader that catches the gap a base with no extent, which declines
-    /// to skip in it — the safe direction — and leaves no store of ours to land after a later
-    /// registration's. The CAS releases, so the length store above is ordered before the slot can
-    /// change hands.
+    /// to skip in it — the safe direction.
+    ///
+    /// That no store of this one lands after a later registration's rests on a caller condition, not
+    /// on the two stores being guarded against each other: one image has one unloader —
+    /// `LoadedImage::unload` takes the image by value, and the system does not map one base twice —
+    /// so no `unmap` runs while a `register` is publishing that same slot. An unload racing a load of
+    /// the *same* base from two threads would let either order win, and this module does not promise
+    /// which. The CAS releases, so the length store above is ordered before the slot can change
+    /// hands.
     pub fn unmap(&self, base: u64) {
         if base == 0 {
             return;
@@ -403,6 +409,21 @@ impl Images {
 /// nothing whatever a length left beside it says.
 fn inside(base: u64, len: u64, at: u64) -> bool {
     base != 0 && at.wrapping_sub(base) < len
+}
+
+/// The invariant every guard keeps, made a check the module makes rather than a convention: a skip
+/// is only ever at a `Rip` inside a title image the loader mapped. `#[cfg(debug_assertions)]` — so
+/// a debug build, which is what the suite runs, panics on a skip outside the table: a guard added
+/// later without its containment test fails here (and fails the whole suite) instead of silently
+/// skipping our code's, the runtime's or the driver's fault. A release build carries no check for
+/// it; the handler's `answers_in` gate is the loader's side of the same rule, and it is what keeps
+/// the fault path from reading a page outside an image at all.
+fn assert_skip_in_image(images: &Images, fault: Fault, outcome: &Outcome) {
+    debug_assert!(
+        !matches!(outcome, Outcome::Skipped(_)) || images.contains(fault.rip),
+        "a skip at {:#x} outside every title image the loader mapped: {outcome:?}",
+        fault.rip
+    );
 }
 
 /// Fault sites the loop breaker tracks: a fixed table, so that the handler allocates nothing and
@@ -594,10 +615,21 @@ impl NullSkip {
 
     /// The decision: what to do about `fault`, if anything, at unix time `now`.
     ///
-    /// The guards run in the old order — vtable, chain, small write — and each has its own switch.
-    /// `now` is passed in rather than read, so the loop breaker's window is testable and the handler
-    /// calls no clock it could block on.
+    /// Every skip is checked against the image table on a debug build ([`assert_skip_in_image`]): a
+    /// guard added without the containment test fails loudly here — and, since the suite runs on
+    /// debug builds, fails the whole suite — instead of resting on the convention that each guard
+    /// tests containment. The check is `#[cfg(debug_assertions)]` only, so a release run pays
+    /// nothing for it on the fault path.
     pub fn decide(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Outcome {
+        let outcome = self.choose(fault, state, code, now);
+        assert_skip_in_image(&self.images, fault, &outcome);
+        outcome
+    }
+
+    /// [`decide`](Self::decide)'s guards, in the old order — vtable, chain, small write — and each
+    /// behind its own switch. `now` is passed in rather than read, so the loop breaker's window is
+    /// testable and the handler calls no clock it could block on.
+    fn choose(&self, fault: Fault, state: &State, code: &Code<'_>, now: u64) -> Outcome {
         if self.switches.vtable
             && let Some(outcome) = self.vtable(fault, state, code, now)
         {
