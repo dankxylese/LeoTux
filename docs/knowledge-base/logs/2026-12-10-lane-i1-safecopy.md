@@ -1,14 +1,22 @@
 # Lane I1 — safecopy tested, and its in-place-vs-kernel split readable in a normal build
 
-Branch `lane/i1-safecopy`, worktree `worktrees/i1-safecopy`, base master `032f0e15`.
-Two commits: the tests first (`4aefd0ca`), then the change they were written for (`ea819287`).
+Branch `lane/i1-safecopy`, worktree `worktrees/i1-safecopy`, base master `87733976` (rebased onto it
+from `032f0e15`; master added `--tests` to the docs gate's allowlist, which clears the red this log
+used to excuse).
+Four commits of the lane, and this record:
 
 | commit | what |
 |---|---|
-| `4aefd0ca` | `test(larp-gpu)`: eleven tests in `safecopy.rs`'s first test module, and the two seams they name — `fit` (the decision, pure) and `Split`/`split_text` (the line's figures) — as `unimplemented!()`. |
-| `ea819287` | `feat(larp-gpu)`: `fit` implemented and `read` rewritten around it (behaviour unchanged), the split's counters, `split_line` as an INFO line behind the frame line, one inserted line in `host.rs`, the kernel's timing hooked in `vmcalls::timed`, and the switch's row in `docs/environment-variables.md`. |
+| `cfdf8d71` (`4aefd0ca` before the rebase) | `test(larp-gpu)`: eleven tests in `safecopy.rs`'s first test module, and the two seams they name — `fit` (the decision, pure) and `Split`/`split_text` (the line's figures) — as `unimplemented!()`. |
+| `1b2b532b` (`ea819287` before the rebase) | `feat(larp-gpu)`: `fit` implemented and `read` rewritten around it (behaviour unchanged), the split's counters, `split_line` as an INFO line behind the frame line, one inserted line in `host.rs`, the kernel's timing hooked in `vmcalls::timed`, and the switch's row in `docs/environment-variables.md`. |
+| `4c92c97f` | `test(larp-gpu)`: five tests the verifier's findings 1, 2, 4 and 5 asked for — `fit`'s heap/hold order, the switch's gate and the row mapping, a faulted copy's row, and a fixture the counters can make. |
+| `8f3ee8bd` | `fix(larp-gpu)`: the line's kernel row counted at the kernel call (finding 3), so one population, and the diagnostics clock read moved inside the gate (finding 7). |
 
-The brief's line numbers were stale by a whole reordering of `host.rs`; the facts were not. `read` is
+`4aefd0ca` and `ea819287` are the names the orchestrator measured under Wine (below); the rebase
+onto `87733976` touched only `tests/test_docs_cli_flags.py`'s allowlist and not the crate, so those
+figures are the crate's on the rebased commits too, plus this session's seven tests.
+
+The brief's line numbers were stale by a whole reordering of `host.rs`; the facts were not. `read` was
 `safecopy.rs:312`, `copy_known` `:273`, `NOT_IN_PLACE` `:123`, the backstop `:86`, all as said; the
 read path is `host.rs:14136` (not 12393) and the per-step diagnostics report `host.rs:14804` (not
 13007). `copy_known`'s callers are `heapfeed.rs:322/812/1447` and `draw.rs:6683`.
@@ -37,17 +45,22 @@ read path is `host.rs:14136` (not 12393) and the per-step diagnostics report `ho
 - **The split's counters**: rows for the copies in place by what made them known readable (the
   runtime's views, the guards' rule, a heap committed at its reservation, `copy_known`'s caller's
   word), the ones that faulted, and the reads through the kernel. A copy that faulted is counted in
-  `in_place` and in `faulted` (its bytes are in both: attempted in place, then read by the kernel).
-  All of it is touched only with the switch on.
+  `in_place` and in `faulted` (its bytes are in both: attempted in place, then read by the kernel),
+  and in no way's row — the fault is what became of it. So `in_place` is the five ways summed, in
+  copies, in bytes and in time alike, and `Split`'s doc now says so: it is the only arithmetic a run
+  can produce. All of it is touched only with the switch on.
 - **The line**: `split_line` prints, as INFO, once a second behind the frame line
   (`host.rs:14833`, the call inserted after `copy_line(frames);` in `Presenter::frame_at`, which is not
   behind any feature): copies, bytes and milliseconds in place, the same by each way one is known
   readable, the faulted count, and copies, bytes and milliseconds through the kernel, "per frame over
   N frames, to frame F" — the frame count the siblings carry and `crate::frame::current()`.
-- **The kernel's time**: taken in `vmcalls::timed`, where the `ReadProcessMemory` call is made (`Vm::Read`
-  is passed at exactly one site, `host.rs:14149`), because the read happens in `host.rs` and not in
-  `safecopy`. In a diagnostics build the same call times it too, so the line reads alike in both; the
-  feature's own report lines are untouched.
+- **The kernel's rows**: all three — copies, bytes and time — counted where the `ReadProcessMemory`
+  call is made (`host.rs:14149`, the one site `Vm::Read` is passed at): `kernel_copy(len)` beside it
+  and `split_kernel(time)` from `vmcalls::timed`, which is the same call. `not_in_place` keeps
+  `NOT_IN_PLACE`'s per-reason counts and counts nothing of the line, because a refusal is not yet a
+  read: a copy in place that faulted is re-read by the kernel with no refusal counted, and counting
+  at the decision would have printed 0 copies beside 12 ms. In a diagnostics build the same call
+  times it too, so the line reads alike in both; the feature's own report lines are untouched.
 - **`copy_known`'s overlap rule** is now written down: the copy runs forward, one byte at a time, so a
   destination *below* the source is exact, and one above it would smear as such a copy does — which
   nothing asks for, the destination being ours and the source title memory.
@@ -61,12 +74,13 @@ beside a copy.
 
 ## Tests
 
-`safecopy.rs` has a test module for the first time. Eleven tests.
+`safecopy.rs` has a test module for the first time. Eighteen tests: eleven written with the change
+(`4aefd0ca`), seven added after a verifier read the two commits (the section at the end of this one).
 
 **Predicted FAIL on `4aefd0ca` (7) — the finding is an absence, so they fail as named panics of the
 `unimplemented!()` seams, not as wrong numbers.** Said plainly rather than dressed up: no RED at
 assertion level exists for "there is no in-place counter and no INFO line", because nothing computes
-the value that would be wrong.
+the value that would be wrong. Measured: 456 passed; 7 failed; 33 ignored, the seven names below.
 
 | test | why it fails on `4aefd0ca` |
 |---|---|
@@ -93,7 +107,8 @@ Windows target only because the crate is one:
   the test's own is refused in place (`NOT_IN_PLACE` row 5 moves), and `host::read_title` then copies
   it whole through the kernel.
 
-**Expected on `ea819287`:** all eleven pass, 0 failed.
+**Measured on `ea819287`:** 463 passed; 0 failed; 33 ignored — all eleven pass, the fault test among
+them (the vectored handler is reached under Wine).
 
 ## Evidence without a Windows test binary
 
@@ -113,7 +128,33 @@ game data.
   - the line's kernel figures taken from the copies in place: **1 failed** (`split_text_names_…`).
 
 The four target tests have no off-target evidence: they were written against the routine's documented
-behaviour and have not been run.
+behaviour. Measured under Wine by the orchestrator: 463 passed, 0 failed, 33 ignored on `ea819287`,
+`a_fault_part_way_through_the_copy_…` among the passes.
+
+**The seven tests of this session's second read** were run the same way — a second harness
+(`~/.hermes/cache/scratch/i1b/build_harness.py`, `harness/`) cuts the module's decision, counters,
+line and test module out of `safecopy.rs` by markers and builds them against the real `tracing`
+crate on the host, replacing only the Windows copy routine (a memcpy that faults where the test says)
+and the tests that need `VirtualAlloc`. **13 passed; 0 failed**, `--test-threads=1`. Ten mutations of
+that copy, each one run, each killed by the test named for it (`mutate.py`):
+
+| mutation | failed |
+|---|---|
+| `fit` consults the hold before the heap | `fit_reads_a_heap_with_no_hold_taken_in_place_…` |
+| `split_on` answers true unconditionally | `the_split_is_counted_and_printed_only_with_the_switch_set` |
+| `counted` loses its gate | `the_split_is_counted_and_printed_only_with_the_switch_set` |
+| `split_line` loses its gate | `the_split_is_counted_and_printed_only_with_the_switch_set` |
+| `take_split` reads guards and views into each other's field | `each_way_a_copy_in_place_…`, `the_split_is_…` |
+| `copy_in_place` counts a faulted copy in its way's row | `a_copy_that_faults_in_place_…` |
+| `copy_in_place` counts every copy in the views' row | `each_way_a_copy_in_place_…` |
+| the fixture's `in_place` is not the five ways summed | `split_text_names_…`, `the_figures_of_the_line_…` |
+| the fixture's rows collide in count | `split_text_names_…`, `the_figures_of_the_line_…` |
+| the kernel's copies counted at the refusal (`not_in_place`) again | `the_kernel_row_is_counted_where_the_kernel_call_is_made_…` |
+
+Two tests have no off-target evidence and are the crate's own read path:
+`a_range_read_through_the_kernel_is_one_kernel_row_copy_…` (`host::read_title`) and
+`a_copy_that_faults_in_place_…`'s Windows half (`VirtualAlloc`, `PAGE_NOACCESS`) — the harness runs
+the same accounting with the fault simulated instead.
 
 ## Gate (the orchestrator's)
 
@@ -124,15 +165,17 @@ CARGO_BUILD_JOBS=2 nice -n 19 rustup run 1.98.1-x86_64-unknown-linux-gnu \
   cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc
 ```
 
-Measured: **clean, no warning**, `Finished dev profile in 5.12s` (after `ea819287`). The same with
-`--features diagnostics`: clean. The same over the package's own test targets: clean.
+Measured: **clean, no warning**, `Finished dev profile in 2.86s` (after `8f3ee8bd`). The same with
+`--features diagnostics`: clean (6.33s). The same over the package's own test targets, with and
+without the feature: clean.
 
 Checks that need no game, run in the worktree: `python3 -I scripts/check_no_game_data.py` exit 0;
-`tests/test_docs_*.py` — nine of ten OK, and `test_docs_cli_flags.py` **fails on master too**
-(`--tests` in `docs/knowledge-base/logs/2026-12-10-imports-and-runs.md:92`, a pre-existing row).
+`tests/test_docs_*.py` — **ten of ten OK** after the rebase onto `87733976` (`--tests` was the last
+foreign flag the CLI flags test did not allow; master added it, so the red this log used to excuse as
+pre-existing is gone and `test_docs_cli_flags.py` passes).
 
-**The RED and GREEN themselves are the orchestrator's** — no test binary of this lane has been run,
-here or under Wine:
+**The RED and GREEN are the orchestrator's** — no test binary of this lane has been run here, and
+none is run under Wine by this lane's owner:
 
 ```sh
 cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/i1-safecopy
@@ -142,17 +185,21 @@ WINEPREFIX=… CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=
   --target x86_64-pc-windows-msvc -- --test-threads=1
 ```
 
-- on `4aefd0ca`: master's totals **+ 11 tests, of them 7 failed** (the panics above) and 4 passed;
-- on `ea819287`: master's totals **+ 11 passed**, 0 failed, the same failures as master for the rest.
-  A `0 filtered out` beside a pass is a filter failure, not green.
+Measured by the orchestrator:
 
-Focused: `… -- safecopy::tests::` should be `11 passed` on `ea819287` and `7 failed; 4 passed` on
+- on `4aefd0ca`: **456 passed; 7 failed; 33 ignored** — the seven panics above, by name;
+- on `ea819287`: **463 passed; 0 failed; 33 ignored**, `a_fault_part_way_through_the_copy_…` among
+  the passes. A `0 filtered out` beside a pass is a filter failure, not green.
+
+Expected on this branch's tip (master's 452 + this lane's 18): **470 passed; 0 failed; 33 ignored**.
+
+Focused: `… -- safecopy::tests::` should be `18 passed` on the tip and `7 failed; 4 passed` on
 `4aefd0ca`.
 
-One risk in the target tests, named: `a_fault_part_way_through_the_copy_…` provokes a real access
-violation on a page of its own. If the vectored handler is not reached under Wine (or the fault's
-`RIP` is not the label's address there), the binary dies at that test instead of failing it — which is
-itself the finding the test exists to make, but it reads as a crash, not as a red test.
+The one risk that was named in the target tests is settled: `a_fault_part_way_through_the_copy_…`
+provokes a real access violation on a page of its own, and the concern was that if the vectored
+handler were not reached under Wine the binary would die there instead of failing. It passes — the
+handler is reached, and the fault becomes the failure return.
 
 ## What a run would answer, and how that was proved without a test
 
@@ -181,18 +228,40 @@ last number has never been readable in a run at all; the split itself has been r
 
 ## Unverified, and what a verifier should look at
 
-- **Nothing ran.** Both commits are read and check-built, not executed: the four target tests'
-  behaviour (byte-for-byte, overlap, the fault and the resume, the kernel fallback) rests on the
-  routine's documented semantics and on `ReadProcessMemory`.
+- **What was run and what was not.** The crate's binary ran under Wine (the orchestrator's gate:
+  463 passed, 0 failed, 33 ignored on `ea819287`, and this session's seven tests off-target at 13
+  passed). No *game* run was made with `LARP_SAFECOPY_SPLIT=1`, so the line's figures in a live run,
+  and the cost below, are still arguments, not measurements.
 - **One `Instant::now` pair per copy and per kernel read with the switch on** is the only cost added to
   a run; with it off, the added work is one cached-`bool` load beside a copy and one per virtual-memory
-  call in `vmcalls::timed`. Not measured: it is small against the calls it sits beside, but the arm
-  below is where a run would show it if it were not.
+  call in `vmcalls::timed`. In a `diagnostics` build the kernel read's clock read is inside the gate
+  now, so a build with the switch off takes no clock read it would not have taken. Not measured: it is
+  small against the calls it sits beside, but the arm below is where a run would show it if it were
+  not.
 - **`rustfmt` was not run**: the file is not clean at the repository's own width (master's lines are
   hand-wrapped past 100 columns), and reformatting it is not this lane's business. The added lines
   follow the file's habit.
-- **The `--features diagnostics` line's kernel time** now comes through the same hook: the feature's
+- **The `--features diagnostics` line's kernel time** comes through the same hook: the feature's
   `CALLS` table is unchanged, and the added `split_kernel` call is a no-op unless the switch is set.
+
+## The verifier's findings, and what closed them
+
+A fresh verifier read `4aefd0ca` and `ea819287` and returned PASS WITH NOTES: two substantive test
+gaps, four cosmetics, one record to correct. What was done, in `4c92c97f` (tests) and `8f3ee8bd`
+(code, plus the two tests that need `kernel_copy` to exist):
+
+| finding | what | closed by |
+|---|---|---|
+| 1 | `fit`'s heap/hold order unpinned: swapping the two checks left all eleven green, and `read` passes `held = false` exactly where `heap` is true, so the reorder would send every committed-heap read through the kernel as row 2 | `fit_reads_a_heap_with_no_hold_taken_in_place_rather_than_as_the_runtime_changing_it`, both inputs (`held` false and true) |
+| 2 | "counters untouched unless the switch is on" had no test; nothing referenced `split_on`, `SPLIT`, `counted`, `take_split`, `split_kernel` or `split_line`, so a swap in `take_split` or a wrong row in `counted` was green | `the_split_is_counted_and_printed_only_with_the_switch_set` (gate both ways, plus the switch's own answer from the environment), `each_way_a_copy_in_place_…`, and a `#[cfg(test)]` thread-local `SPLIT_OVERRIDE` instead of `env::set_var` |
+| 3 | the line's kernel group was two populations — copies and bytes from `not_in_place`, milliseconds from `split_kernel` — so a fault's re-read printed 0 copies beside 12 ms | copies, bytes and time all counted at the kernel call (`kernel_copy` in `host::read_to`); `not_in_place` counts none of the line; pinned by `the_kernel_row_is_counted_where_the_kernel_call_is_made_…` and `a_range_read_through_the_kernel_is_one_kernel_row_copy_…` |
+| 4 | the fixture's row counts collided (guards/heaps/faulted 60, views/kernel 120), so a column mixup survived | every row's count distinct (15/2/3/4/5/1/6 a frame), asserted by `the_figures_of_the_line_are_the_arithmetic_the_counters_make` |
+| 5 | the fixture's arithmetic was one the code cannot make (`in_place` ≠ views+guards+heaps+known+faulted) while 398-401 documents the fault counted in `in_place` and in `faulted` | fixture is what `copy_in_place` produces, `Split`'s doc states the identity, and both are pinned by the same test and by `a_copy_that_faults_in_place_…` |
+| 6 | `docs/environment-variables.md` said in place is "one `rep movsb`, with neither the guards nor the kernel asked" — true of the heap and known rows only | the row now names the four ways and says only that the kernel is not asked |
+| 7 | a diagnostics build evaluated `started.elapsed()` before the gated `split_kernel`, taking a clock read with the switch off | the read is inside the gate (`vmcalls::timed`) |
+| 8 | the knot-9 claim was unevidenced: the log said nothing ran | the measured gate is in this log, and the "not been run" sentences are gone |
+
+The verifier's informational notes and its mutation table needed nothing and were left as they stood.
 
 ## Open questions
 
