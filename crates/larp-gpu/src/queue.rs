@@ -838,6 +838,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
+        // The thread a stall line names as the submitter: the profiler's name
+        // above is compiled out without it, so the description is set here, in
+        // every build (`crate::stall::name_of` reads it).
+        crate::stall::name_this_thread("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -1246,6 +1250,9 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    // A thread that only presents is named too; one that submits as well keeps
+    // the name it got there.
+    crate::stall::name_this_thread("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]

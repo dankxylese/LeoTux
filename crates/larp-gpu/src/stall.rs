@@ -412,6 +412,32 @@ fn stacks(why: &str) {
     dump();
 }
 
+/// Names this thread as the layer runs on it — `title_thread_name`'s word —
+/// unless it has a description already: a name the title gave its own thread
+/// stays. Every build: [`name_of`] and the stall line's `thread N "..."` read
+/// the description, and `larp_tracy::title_thread_name` is compiled out without
+/// the profiler, which is why the submit thread had no name in a release run
+/// (the stutter-hunt dig's thread 740).
+pub(crate) fn name_this_thread(name: &str) {
+    thread_local! {
+        /// Whether this thread has looked at its description (once is enough:
+        /// the first name it is given stays).
+        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if ASKED.with(|a| a.replace(true)) {
+        return;
+    }
+    if !name_of(thread_id()).is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: this thread, and the system copies the string.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+        SetThreadDescription(GetCurrentThread(), wide.as_ptr());
+    }
+}
+
 /// The name a thread was given (`SetThreadDescription`), if any.
 pub(crate) fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
