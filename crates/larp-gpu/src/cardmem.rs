@@ -261,27 +261,82 @@ fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> b
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
+/// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    // The word's, whatever the card; else the budget's, once the system
+    // reports one.
+    let rule = Rule::of(*ASKED);
+    match rule {
+        // The word decides: the figures are not asked.
+        Rule::Word(share) => share,
+        Rule::Budget => match BY_BUDGET.get() {
+            Some(&share) => share,
+            // No figures yet: no, and the next call asks again.
+            None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| rule.decide(Some(f.budget)))),
+        },
+    }
+}
+
+/// The alias pool's rule for the run ([`share_pool`]): the run's own word
+/// for it, or the card's budget where the run gave none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// `LARP_ALIAS_SHARE` said it, whatever the card: `1`/`on`/`true`/`yes`
+    /// share, `0`/`off`/`false`/`no` do not.
+    Word(bool),
+    /// No word: unset, blank, or none of the eight, which warns and gives
+    /// none (`larp_core::switch::word_in`). The budget decides
+    /// ([`share_by_budget`]).
+    Budget,
+}
+
+impl Rule {
+    /// The rule `word` gives; `None`: the automatic one.
+    fn of(word: Option<bool>) -> Self {
+        word.map_or(Rule::Budget, Rule::Word)
+    }
+
+    /// What the rule says with `budget`; `None` (the system reports no
+    /// figures yet) says no — a card is not shared before one is seen.
+    fn decide(self, budget: Option<u64>) -> bool {
+        match self {
+            Rule::Word(share) => share,
+            Rule::Budget => budget.is_some_and(share_by_budget),
+        }
+    }
+}
+
+/// Whether the host copies share at `budget` bytes: strictly under
+/// [`SHARE_UNDER`], so a card whose budget is exactly it keeps a host copy
+/// of its own for each resource. The budget is the system's DXGI local
+/// budget, or a lower `--card-budget`, which is how a large card is run as
+/// a small one.
+fn share_by_budget(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
+
+/// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
+/// surrounding whitespace ignored). Blank or unrecognised values return `None`
+/// so the automatic `< 10 GiB` budget rule applies.
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// ([`share_by_budget`]): as a Series S, with a host copy each, the layer
+/// held 9.4 to 9.7 GB on the card. (The system's budget is under the card's
+/// size — a card of 10 GB has about 9 — and `--card-budget` sets it lower
+/// still, so a large card run as a small one shares too.)
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
@@ -438,5 +493,76 @@ mod placement_budget_tests {
         assert_eq!(taken, 96u64 << 20);
         assert_eq!(placed.load(Relaxed), taken);
         assert!(limit - taken < bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
+        }
+    }
+
+    /// Sharing starts strictly under the ten GiB the docs name, and the
+    /// figure is that absolute one. Kills `<` → `<=` in [`share_by_budget`]
+    /// (the exactly-the-threshold case), `<` → `>`/`>=` (the zero and
+    /// `u64::MAX` cases), and a [`SHARE_UNDER`] drifted off the documented
+    /// ten GiB (the absolute assertion, which no in-term boundary covers).
+    #[test]
+    fn sharing_by_budget_ends_at_ten_gib_and_is_strictly_under_it() {
+        const TEN_GIB: u64 = 10 << 30;
+        assert_eq!(SHARE_UNDER, TEN_GIB, "the ten GiB `environment-variables.md` names");
+        assert!(!share_by_budget(TEN_GIB), "exactly the threshold keeps a copy of its own");
+        assert!(share_by_budget(TEN_GIB - 1));
+        assert!(!share_by_budget(TEN_GIB + 1));
+        assert!(share_by_budget(0), "a budget of nothing shares every copy it can");
+        assert!(!share_by_budget(u64::MAX));
+    }
+
+    /// The run's word is the share, whatever the card: `1` on a 16 EiB
+    /// budget shares, `0` on an empty one does not. Kills [`Rule::of`]
+    /// sending `Some(_)` to `Budget` (both directions), and a
+    /// [`Rule::decide`] that reads the budget before the word.
+    #[test]
+    fn the_runs_word_decides_the_share_whatever_the_card() {
+        assert!(Rule::of(Some(true)).decide(Some(u64::MAX)), "`1` on a huge budget");
+        assert!(Rule::of(Some(true)).decide(None), "`1` before the figures");
+        assert!(!Rule::of(Some(false)).decide(Some(0)), "`0` on a tiny budget");
+        assert!(!Rule::of(Some(false)).decide(None), "`0` before the figures");
+    }
+
+    /// No word: the budget's rule, and no figures yet is "no", not "yes".
+    /// Kills an automatic rule that reads the missing budget as a share
+    /// (`is_some_and` -> `map_or(true, ..)`) and one that inverts the
+    /// budget's answer.
+    #[test]
+    fn the_automatic_rule_follows_the_budget_and_says_no_without_figures() {
+        assert!(!Rule::of(None).decide(None), "no word, no figures: no share");
+        assert!(Rule::of(None).decide(Some(0)));
+        assert!(!Rule::of(None).decide(Some(u64::MAX)));
+    }
+
+    /// `auto` is none of the eight words, so it gives no word (and warns,
+    /// `word_in`) and the rule stays automatic — the docs' "unset or blank
+    /// is the automatic rule", as code. Kills a reader that takes an
+    /// unknown or blank value as `Some(_)`.
+    #[test]
+    fn auto_is_no_word_and_leaves_the_rule_automatic() {
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(Rule::of(parse_alias_share_override(auto.map(OsStr::new))), Rule::Budget, "{auto:?}");
+        }
+        assert!(Rule::of(parse_alias_share_override(Some(OsStr::new("auto")))).decide(Some(0)), "an 8 GiB card shares");
     }
 }
