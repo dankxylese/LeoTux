@@ -1,0 +1,84 @@
+# 2026-12-10 — lane I4.2, the undeclared-write sweep
+
+Branch `lane/i4b-undeclared`, worktree `worktrees/i4b-undeclared`, from master `dc2787de`.
+Findings: `run-dirs/fleet/i4b-undeclared-findings.md`. Queue entry: the I4 instruments dig
+(`run-dirs/fleet/2026-12-10-i4-instruments-dig.md` §4.2), instrument rank 2 of that wave.
+
+## What was built
+
+The measurement `crates/larp-gpu/src/shadow.rs:240-243` states as an assumption, turned into a line:
+
+> "What it assumes: shaders write a copy only in ranges declared as written. A write outside them is
+> seen by later shaders, as before, and goes back to the title the next time a declared range holds its
+> piece (before: never)."
+
+`Host::card_before`'s compare list now, when `LARP_UNDECLARED` takes the submission, hashes the **whole
+span of every copy the submission declares a range in** with the compare shader's `compare = 1`
+(compare, store nothing), into the results area past the declared ranges' dwords. `Host::card_done`
+reads the flags and `crate::undeclared::uncovered` subtracts the pieces the declared ranges hold. The
+rest are pieces that changed where no declared range lay — a shader write the layer never copies back.
+
+The line, at the frame line's cadence, INFO, in a release build:
+
+```
+card copies: pieces changed where no declared range lay per frame: 0 (0 MB) of 1024 MB hashed, expected 0
+```
+
+with a second line naming the piece, the copy and the submission when it is not 0.
+
+New module `crates/larp-gpu/src/undeclared.rs` (the pure logic, the tally, the switch, the line);
+`crates/larp-gpu/src/host.rs` (four hooks: `:9360`, `:9431`, `:9529`, `:15101`); one row in
+`docs/environment-variables.md`.
+
+## Decisions, and what they cost
+
+- **Ahead of the declared compare**, not behind it. A relayed (`flown`) plan's declared compare uses
+  `compare = 2` (compare and store); behind it the sweep would compare a copy with itself and print a
+  permanent 0.
+- **`compare = 1`, never `2`.** Storing would overwrite the baseline the same copy's declared compare
+  reads next: that compare would find nothing, no piece would ever be fetched back, and the instrument
+  would have changed the system it measures.
+- **Dwords from the existing watermark, into the free half only.** `u64::from(at + pieces) * 8 <=
+  work.differs.2` is the same rule `card_results_low` uses, so a sweep can never be why a declared
+  compare is skipped for room. Relay-safe for free: the dwords are reserved until `card_done`, which
+  is where they are read.
+- **Read in `card_done`, not `card_back`.** `relay_card_back` returns early on its inflight path
+  without touching `differs`; `card_done` is the one place every plan passes through after its
+  submission has run.
+- **`=1` means the default cadence (300 submissions), not one submission.** A sweep hashes whole
+  copies (up to the card's 1,024 MB); at one a submission that is a per-frame cost nobody asked for.
+  An unreadable value leaves the instrument off with one WARN.
+- **A zero it cannot justify is not printed.** With nothing hashed (no copy had its bytes from before —
+  the twin is made only when a write is first declared for a copy) the line prints one WARN instead:
+  "0 pieces hashed is not a verdict".
+- **The tally reconciles**: `wanted = covered + undeclared + skipped + untwinned` and
+  `hashed = covered + undeclared`, asserted in `swept()` on every plan's tally, tested as a property of
+  `Swept`.
+
+## Test first
+
+`49fa9e8b` — nine pure tests alone, no production item in the branch. Predicted and measured RED:
+`cargo check -p larp-gpu --tests --target x86_64-pc-windows-msvc` fails to build with **36 errors**
+over seven missing items (8 `takes`, 7 `uncovered`, 7 `cadence_of`, 6 `Swept`, 4 `first_undeclared`,
+2 `EVERY`, 2 `covered`), no test runs.
+
+The production change follows in the next commit. GREEN evidence this lane may produce without running
+a Windows test binary: the pure half of the module plus its tests compiled and run **on the host**
+(`rustc --test`), 9 passed, 0 failed. `cargo check -p larp-gpu` clean with and without
+`--features diagnostics`, and with `--tests` in both shapes.
+
+## What the run must show (pending — the orchestrator launches)
+
+Any five-minute in-world run, release build, `LARP_UNDECLARED=1`. Sixty `card copies:` lines; a verdict
+only if every one is `0` with a non-zero `of N MB hashed` and the first stretch showed the one
+`cannot run` WARN (the negative control: the instrument demonstrably was capable of speaking). One
+non-zero is a defect, named with its piece and submission.
+
+## Open, for the integrator
+
+- Merge order in the dig's §5 puts I4.2 last among the `host.rs` lanes (after i1, I4.3, I4.1). This
+  branch touches `host.rs` in four hunks, none of them in `card_back`/`relay_card_back`, `card_before`'s
+  head, or the frame line's INFO block beyond one call — the cheapest rebase of the four, but still a
+  rebase.
+- The sweep has not been seen to run. Everything above is static + host-side reasoning; the first
+  in-world run is what turns the assumption into a number.

@@ -4694,6 +4694,9 @@ struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
+    /// The undeclared-write sweep, in the compare's list ahead of the declared
+    /// compares (`crate::undeclared`, `LARP_UNDECLARED`).
+    sweep: Option<CardSweep>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -4709,6 +4712,35 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+}
+
+/// One copy the undeclared sweep hashes whole (`crate::undeclared`).
+struct SweepRun {
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+    /// The copy's whole span, as the compare takes it (`Shadow::card_run`).
+    span: crate::shadow::CardSpan,
+    /// Its first piece's dword in the compare's results.
+    at: u32,
+    /// The piece intervals the submission's declared ranges hold, in title
+    /// memory's 64 KiB pieces: what the sweep subtracts.
+    declared: Vec<(u32, u32)>,
+    /// Whether the compare's list dispatched it (the copy still had its bytes
+    /// from before then).
+    dispatched: bool,
+}
+
+/// What a submission's undeclared sweep set out to do: the copies whose whole
+/// span it hashes after the flight, and the pieces it could not (the cap, a
+/// copy with no bytes from before).
+struct CardSweep {
+    /// The submission's number among those started (`submissions`), which the
+    /// line names with the first piece it finds changed.
+    submission: u64,
+    runs: Vec<SweepRun>,
+    /// Pieces the cap left unhashed, and pieces of copies with no bytes from
+    /// before to compare with.
+    skipped: u64,
+    untwinned: u64,
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -9274,6 +9306,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
+            sweep: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(held).collect(),
             lists: used,
             sent_as,
@@ -9312,7 +9345,54 @@ impl Host {
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        // The undeclared-write sweep (`crate::undeclared`, `LARP_UNDECLARED`):
+        // the whole span of every copy this submission declares a range in,
+        // hashed again after the flight with the declared pieces subtracted on
+        // the CPU — a write where no declared range lay shows in the flags.
+        // Its dwords follow the declared ranges' in the results area, and only
+        // into its free half (`card_results_low` lands the flights before it
+        // is half taken): a sweep never takes the room a declared compare
+        // would have had.
+        let submission = crate::host::submissions().0;
+        if crate::undeclared::due(submission) {
+            let mut sweep = CardSweep { submission, runs: Vec::new(), skipped: 0, untwinned: 0 };
+            let mut hashed = 0u64;
+            let mut copies: Vec<usize> = Vec::new();
+            for (shadow, _) in &declared {
+                let copy = std::sync::Arc::as_ptr(shadow) as usize;
+                if copies.contains(&copy) {
+                    continue;
+                }
+                copies.push(copy);
+                let whole = shadow.card_run(0, usize::MAX);
+                let Some((_, before, _)) = shadow.card_sides() else { continue };
+                if before.is_none() {
+                    sweep.untwinned += u64::from(whole.pieces);
+                    continue;
+                }
+                let bytes = u64::from(whole.pieces) * crate::undeclared::PIECE;
+                let room = u64::from(at + whole.pieces) * 8 <= work.differs.2;
+                if hashed + bytes > crate::undeclared::MOST || !room {
+                    sweep.skipped += u64::from(whole.pieces);
+                    continue;
+                }
+                let declared: Vec<(u32, u32)> = declared
+                    .iter()
+                    .filter(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
+                    .flat_map(|(_, ranges)| ranges.iter())
+                    .filter_map(|&(from, to)| shadow.card_span(from, to))
+                    .map(|span| (span.first, span.first + span.pieces))
+                    .collect();
+                sweep.runs.push(SweepRun { shadow: shadow.clone(), span: whole, at, declared, dispatched: false });
+                at += whole.pieces;
+                hashed += bytes;
+            }
+            if !sweep.runs.is_empty() || sweep.skipped > 0 || sweep.untwinned > 0 {
+                plan.sweep = Some(sweep);
+            }
+            work.taken = at;
+        }
+        if plan.ranges.iter().any(|r| r.compared) || plan.sweep.as_ref().is_some_and(|s| !s.runs.is_empty()) {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -9338,6 +9418,27 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // The undeclared sweep, ahead of the declared compares:
+                    // each copy whole, its piece hashes compared and no hash
+                    // stored (`compare = 1`), so its flags are against the
+                    // bytes the copy had before this submission. Ahead,
+                    // because a compare sent ahead (`flown`) stores the
+                    // hashes it makes: behind it, the sweep would compare a
+                    // copy with itself and always find nothing.
+                    if let Some(sweep) = plan.sweep.as_mut() {
+                        for run in &mut sweep.runs {
+                            let Some((_, Some(before), size)) = run.shadow.card_sides() else {
+                                continue;
+                            };
+                            let constants = [run.span.first, run.span.skew, size as u32, run.span.pieces, run.at * 4, 1];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.SetComputeRootShaderResourceView(1, run.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(run.span.pieces, 1, 1);
+                            run.dispatched = true;
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
@@ -9419,6 +9520,58 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        // The undeclared sweep's flags (`crate::undeclared`), read before the
+        // plan's dwords are given back: its dispatch was in the compare's
+        // list, which ran after the submission's lists and has finished.
+        if let Some(sweep) = plan.sweep {
+            // SAFETY: the mapping of the results. The plan's dwords were given
+            // to no other plan while it was out (`taken`), and the compares
+            // wrote them.
+            let differs =
+                unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+            let mut tally = crate::undeclared::Swept::default();
+            for run in &sweep.runs {
+                tally.wanted += u64::from(run.span.pieces);
+                if !run.dispatched {
+                    tally.untwinned += u64::from(run.span.pieces);
+                    continue;
+                }
+                let Some(size) = run.shadow.card_sides().map(|(_, _, size)| size) else {
+                    tally.untwinned += u64::from(run.span.pieces);
+                    continue;
+                };
+                let flagged: Vec<u8> = differs
+                    .get(run.at as usize..run.at as usize + run.span.pieces as usize)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|&d| u8::from(d != 0))
+                    .collect();
+                let (changed, bytes) = crate::undeclared::uncovered(&flagged, &run.declared, run.span.first);
+                let covered = crate::undeclared::covered(run.span.pieces, &run.declared, run.span.first);
+                tally.hashed_pieces += u64::from(run.span.pieces);
+                tally.hashed_bytes += size;
+                tally.covered += covered;
+                tally.undeclared += u64::from(run.span.pieces) - covered;
+                tally.changed += u64::from(changed);
+                if changed > 0
+                    && let Some(piece) = crate::undeclared::first_undeclared(&flagged, &run.declared, run.span.first)
+                {
+                    crate::undeclared::first_defect(
+                        std::sync::Arc::as_ptr(&run.shadow) as usize,
+                        piece,
+                        sweep.submission,
+                        bytes,
+                    );
+                }
+            }
+            tally.skipped = sweep.skipped;
+            tally.untwinned += sweep.untwinned;
+            // The pieces of copies the cap left out and of those with no bytes
+            // from before were never given a run: they are part of what the
+            // sweep set out to hash all the same (`Swept::reconciles`).
+            tally.wanted += sweep.skipped + sweep.untwinned;
+            crate::undeclared::swept(tally);
+        }
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
@@ -14951,6 +15104,10 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            // The undeclared sweep's line, beside the copies it watches
+            // (`crate::undeclared`, `LARP_UNDECLARED`): at INFO, in a release
+            // build too.
+            crate::undeclared::line(line_frames);
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
             {
