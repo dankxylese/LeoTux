@@ -270,10 +270,9 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// which is what a stall report at that moment is looking at.
 fn holding(queue: &Queue) -> Holding<'_> {
     let guard = lock(&queue.held);
-    queue
-        .holder
-        .store(holder_word(crate::stall::thread_id(), crate::stall::held_ms()), Ordering::Relaxed);
-    Holding { guard: Some(guard), queue }
+    let word = holder_word(crate::stall::thread_id(), crate::stall::held_ms());
+    queue.holder.store(word, Ordering::Relaxed);
+    Holding { guard: Some(guard), queue, word }
 }
 
 /// A holder note's word: the thread, and the moment it took the lock.
@@ -287,6 +286,8 @@ struct Holding<'a> {
     /// never outlives the hold.
     guard: Option<std::sync::MutexGuard<'a, Vec<Held>>>,
     queue: &'a Queue,
+    /// The note this hold wrote: the only one it may clear.
+    word: u64,
 }
 
 impl std::ops::Deref for Holding<'_> {
@@ -308,7 +309,13 @@ impl Drop for Holding<'_> {
         // The lock is let go before the note (as `crate::watch`'s `Held` does):
         // a reader that finds the lock held finds its holder.
         drop(self.guard.take());
-        self.queue.holder.store(0, Ordering::Relaxed);
+        // Only the note this hold wrote is cleared: a thread that took the lock
+        // and stamped its own word in this window keeps it, so a live hold is
+        // never reported as "the thread holding it is not noted".
+        let _ = self
+            .queue
+            .holder
+            .compare_exchange(self.word, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
@@ -2045,6 +2052,43 @@ mod tests {
             held_locked_line(0xb940000, 0, Some((740, "title: submits", 1_000)), 4_109),
             "queue 0xb940000 kind 0: what it holds is locked; held by thread 740 \"title: submits\" for 3109 ms"
         );
+    }
+
+    /// The note is cleared only by the hold that wrote it: a thread that took
+    /// the lock while the first was letting go keeps its own word, so a live hold
+    /// is never reported as "the thread holding it is not noted".
+    #[test]
+    fn a_holder_note_is_cleared_only_by_the_hold_that_wrote_it() {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let queue = Queue {
+            object: Object::new(&FUNCTIONS),
+            kind: desc.kind,
+            desc,
+            held: Default::default(),
+            holder: AtomicU64::new(0),
+            pix_owner: next_pix_owner(),
+            pix_active: AtomicBool::new(false),
+        };
+        let mut first = holding(&queue);
+        let first_word = queue.holder.load(Ordering::Relaxed);
+        assert_ne!(first_word, 0, "the first hold stamps its word");
+        // The lock is let go without the note, as the drop does — and a second
+        // hold stamps its own word in that window (a millisecond later, so the
+        // words differ: the note carries the moment to the millisecond).
+        drop(first.guard.take());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = holding(&queue);
+        let second_word = queue.holder.load(Ordering::Relaxed);
+        assert_ne!(second_word, first_word, "the second hold stamps its own word");
+        // The first hold's drop now clears nothing: the note is the second's.
+        drop(first);
+        assert_eq!(
+            queue.holder.load(Ordering::Relaxed),
+            second_word,
+            "the hold still in the lock keeps its note"
+        );
+        drop(second);
+        assert_eq!(queue.holder.load(Ordering::Relaxed), 0, "the last one out clears it");
     }
 
     /// The lock found held with no thread stamped on it: said as it is, never
