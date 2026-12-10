@@ -26,6 +26,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
+use larp_core::nullskip::{Access, Code, Decline, Fault, Outcome, State, Switches};
+
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
@@ -110,8 +112,149 @@ pub fn report_crashes() {
         AddVectoredExceptionHandler(0, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
+    // The null-skip guards: which of them this run armed, and their counters when it ends. A run
+    // that answered a fault must not read like one that never took one.
+    let armed = null_skip().switches().armed();
+    tracing::info!(target: "larp::nullskip", "null skips armed: {armed}");
+    // SAFETY: registers one exit function with the CRT, as `threads::mapped` registers its own.
+    unsafe { atexit(null_skips_at_exit) };
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
+}
+
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> i32;
+}
+
+/// Process exit: the null-skip counters, every one by name, zero or not.
+extern "C" fn null_skips_at_exit() {
+    tracing::info!(target: "larp::nullskip", "{}", null_skip().report());
+}
+
+/// The null-skip guards (`larp_core::nullskip`): the switches read once here, the title images as
+/// the loader maps them, and the loop breaker and counters inside.
+///
+/// All off unless a run arms them (`LARP_SKIP_NULL_VTABLE`, `LARP_SKIP_NULL_CHAIN`,
+/// `LARP_SKIP_SMALL_WRITE`). This base has taken no null fault in the runs recorded, and a skip
+/// that is wrong hides a real fault, so nothing is answered until a run asks it to.
+static NULL_SKIP: std::sync::OnceLock<larp_core::nullskip::NullSkip> = std::sync::OnceLock::new();
+
+fn null_skip() -> &'static larp_core::nullskip::NullSkip {
+    NULL_SKIP.get_or_init(|| larp_core::nullskip::NullSkip::new(Switches::from_env()))
+}
+
+/// Notes the title image the loader just mapped at `base`, `len` bytes long: the guards skip in a
+/// title image and nowhere else, so our code's, the runtime's or the driver's null fault is never
+/// hidden as the title's.
+pub(crate) fn title_image(base: usize, len: usize) {
+    null_skip().images().register(base as u64, len);
+}
+
+/// The sixteen general registers as instructions encode them.
+fn regs_of(context: &CONTEXT) -> [u64; 16] {
+    [
+        context.Rax,
+        context.Rcx,
+        context.Rdx,
+        context.Rbx,
+        context.Rsp,
+        context.Rbp,
+        context.Rsi,
+        context.Rdi,
+        context.R8,
+        context.R9,
+        context.R10,
+        context.R11,
+        context.R12,
+        context.R13,
+        context.R14,
+        context.R15,
+    ]
+}
+
+/// Writes an answered state back into the faulting thread's context. Every register is written,
+/// not only the one the guard emulated: they are the ones read out of it a moment ago.
+fn apply_state(context: &mut CONTEXT, state: &State) {
+    for (n, value) in state.regs.iter().enumerate() {
+        *gpr(context, n as u8) = *value;
+    }
+    context.Rip = state.rip;
+}
+
+/// Answers an access violation of a shape `larp_core::nullskip` decides, if a switch armed the
+/// guard that has it and the guard says yes. Called from the vectored handler on the faulting
+/// thread: no allocation, no lock, and no environment read (the switches were read at install).
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched, and is not null.
+unsafe fn skip_null_fault(info: *const EXCEPTION_POINTERS) -> bool {
+    // SAFETY: forwarded from the caller, which checked that neither pointer is null.
+    let pointers = unsafe { &*info };
+    // SAFETY: the system passes valid, non-null pointers for the exception being dispatched.
+    let record = unsafe { &*pointers.ExceptionRecord };
+    // SAFETY: as above.
+    let context = unsafe { &mut *pointers.ContextRecord };
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
+        return false;
+    }
+    let access = match record.ExceptionInformation[0] {
+        0 => Access::Read,
+        1 => Access::Write,
+        // (`8` is an execute fault: no guard's shape, and not a page of ours.)
+        _ => return false,
+    };
+    let rip = context.Rip as usize;
+    // The bytes the CPU refused, and the argument setup before them, cut at the page: the page
+    // next to this one may not be mapped.
+    const PAGE: usize = 0x1000;
+    let start = rip.saturating_sub(16).max(rip & !(PAGE - 1));
+    let end = (rip + 15).min((rip | (PAGE - 1)) + 1);
+    let len = end.saturating_sub(start);
+    let mut bytes = [0u8; 32];
+    if len > bytes.len() {
+        return false;
+    }
+    // SAFETY: `start..end` lies inside the page `Rip` is in, which the processor fetched the
+    // instruction from, and `bytes` is ours.
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, bytes.as_mut_ptr(), len) };
+    let code = Code::new(start as u64, &bytes[..len]);
+    let mut state = State::new(rip as u64, regs_of(context));
+    let fault = Fault {
+        access,
+        address: record.ExceptionInformation[1] as u64,
+        rip: rip as u64,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match null_skip().decide(fault, &state, &code, now) {
+        Outcome::Skipped(answer) => {
+            answer.apply(&mut state);
+            apply_state(context, &state);
+            tracing::info!(target: "larp::nullskip", "{}", answer.line());
+            true
+        }
+        Outcome::Declined(Decline::LoadUnproven(family)) => {
+            tracing::warn!(
+                target: "larp::nullskip",
+                site = format_args!("{rip:#x}"),
+                "{} not skipped: no load of the call's register between the walk back's reach and \
+                 the call",
+                family.name()
+            );
+            false
+        }
+        Outcome::Declined(Decline::SiteLimit(family)) => {
+            tracing::warn!(
+                target: "larp::nullskip",
+                site = format_args!("{rip:#x}"),
+                "{} not skipped: too many at this site",
+                family.name()
+            );
+            false
+        }
+        Outcome::Ignored => false,
+    }
 }
 
 /// What the vectored handler reports as it happens.
@@ -367,6 +510,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // A null fault of a shape the old tree's guards answered, when this run armed that guard:
+    // counted, printed, and only inside a title image (`larp_core::nullskip`).
+    // SAFETY: as above; neither pointer is null (checked at the top of this function).
+    if unsafe { skip_null_fault(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

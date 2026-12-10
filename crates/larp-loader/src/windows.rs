@@ -91,6 +91,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         "image mapped"
     );
     crate::threads::mapped(&loaded);
+    // The null-skip guards skip in a title image and nowhere else; this is where every title image,
+    // the executable and the DLLs it ships, becomes known to them.
+    crate::crash::title_image(loaded.base(), loaded.info.size_of_image as usize);
     Ok(loaded)
 }
 
