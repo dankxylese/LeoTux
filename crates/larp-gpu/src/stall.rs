@@ -259,9 +259,57 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
+/// When the stall watcher dumps every thread's stack (`LARP_STALL_STACKS`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StackDumps {
+    /// At the second report of a stall, once a run (today's).
+    Once,
+    /// At every report: a 1 s in-world stall gets one too.
+    Each,
+    /// At every report once the stall has lasted this many seconds.
+    After(f64),
+}
+
+impl StackDumps {
+    /// Whether this report dumps: `report` counts from 1, `s` is the seconds
+    /// without a frame, `dumped` what this stall has dumped already.
+    fn wants(self, report: u32, s: u64, dumped: u32) -> bool {
+        match self {
+            StackDumps::Once => report == 2 && dumped == 0,
+            StackDumps::Each => dumped < report,
+            StackDumps::After(after) => dumped < report && s as f64 >= after,
+        }
+    }
+}
+
+/// `LARP_STALL_STACKS`, read once: `once` (unset, today's), `each`, or a
+/// number of seconds to dump from.
+fn stacks_each() -> StackDumps {
+    static S: std::sync::OnceLock<StackDumps> = std::sync::OnceLock::new();
+    *S.get_or_init(|| parse_stall_stacks(std::env::var("LARP_STALL_STACKS").ok().as_deref()))
+}
+
+/// `LARP_STALL_STACKS`'s value. Anything it does not name is `once`, the
+/// behaviour without the switch.
+fn parse_stall_stacks(value: Option<&str>) -> StackDumps {
+    let Some(value) = value.map(str::trim) else {
+        return StackDumps::Once;
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "" | "once" | "0" => StackDumps::Once,
+        "each" | "all" => StackDumps::Each,
+        other => other
+            .parse::<f64>()
+            .ok()
+            .filter(|s| *s > 0.0)
+            .map(StackDumps::After)
+            .unwrap_or(StackDumps::Once),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_stall_s, parse_stall_stacks, stacks_line, StackDumps};
+    use super::{lock_word, parse_stall_s, parse_stall_stacks, stacks_line, StackDumps};
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -365,21 +413,25 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // What this stall has dumped (`LARP_STALL_STACKS`).
+            let mut dumped = 0;
+            let dumps = stacks_each();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said, dumped) = (now, std::time::Instant::now(), 0, 0);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    if dumps.wants(said, s, dumped) {
+                        dumped += 1;
+                        stacks("still no frame", !matches!(dumps, StackDumps::Once));
                     }
                 }
             }
@@ -396,20 +448,31 @@ pub(crate) fn stacks_with(dump: fn()) {
     let _ = STACKS.set(dump);
 }
 
-/// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
-/// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
-/// builds) prints them at set times instead.
-fn stacks(why: &str) {
+/// Every thread's stack, where each thread waits during a stall (at a lock of
+/// ours, the title's, or in the system). At the second report of a stall, three
+/// times `LARP_STALL_S` without a frame, and once per run: a title that has
+/// stopped for good says nothing else, and no debugger attaches from outside
+/// under Proton. `LARP_STALL_STACKS` dumps at every report instead (`each`, or
+/// from a threshold of seconds), so an in-world stall gets one too.
+/// `LARP_STACKS` prints them at set times instead, in every build.
+fn stacks(why: &str, repeat: bool) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(dump) = STACKS.get() else { return };
-    if DONE.swap(true, Relaxed) {
+    if !repeat && DONE.swap(true, Relaxed) {
         return;
     }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
+    tracing::warn!("{}", stacks_line(why, repeat));
     dump();
+}
+
+/// The line before the dump ([`stacks`]): whether it is the run's one.
+fn stacks_line(why: &str, repeat: bool) -> String {
+    let word = if repeat {
+        "LARP_STALL_STACKS: every report"
+    } else {
+        "said once"
+    };
+    format!("stall: {why}; every thread's stack follows ({word})")
 }
 
 /// Names this thread as the layer runs on it — `title_thread_name`'s word —
