@@ -1032,6 +1032,191 @@ mod tests {
         assert_eq!(split.kernel, [0; 3], "and no copy in place is a read through the kernel");
     }
 
+    // `read`'s own choice of row (`fit` says in place, these say which row the
+    // copy goes in): the row is `read`'s to make, not `copy_in_place`'s
+    // caller's, so each case drives `read` and reads the counters — the
+    // copies of `each_way_a_copy_in_place_…` pin the argument, not the
+    // decision that supplies it.
+
+    /// One page of the test's own, committed read-write and filled with a
+    /// pattern: `src`-like memory a row's copy can be read from. The caller
+    /// frees it with `VirtualFree` once nothing reads it.
+    #[cfg(target_arch = "x86_64")]
+    fn own_page(pattern: &[u8]) -> *mut u8 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a reservation of the test's own, of the pattern's length.
+        let src = unsafe { VirtualAlloc(std::ptr::null(), pattern.len(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!src.is_null(), "the host refused a reservation of {} bytes", pattern.len());
+        // SAFETY: the memory just committed, and the pattern's bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), src, pattern.len()) };
+        src
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_books_a_copy_of_a_heap_committed_at_its_reservation_in_the_heaps_row() {
+        const PAGE: usize = 4096;
+        let expected: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
+        // Leaked, not freed: `regions` keeps a heap for the run and has no way
+        // to forget one, and a page given back could be handed to another
+        // test, which `read` would then take for a heap.
+        let src: &'static mut [u8] = expected.clone().leak();
+        crate::regions::committed_at_its_reservation(src.as_ptr() as usize, src.len());
+        let mut dst = vec![0u8; src.len()];
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        assert!(
+            read(src.as_ptr(), dst.as_mut_ptr(), src.len()),
+            "a range in a heap the title committed at its reservation is read in place"
+        );
+        assert_eq!(dst, expected, "the bytes of the heap, copied in place");
+        let split = take_split();
+        assert_eq!(split.heaps[0], 1, "the heap's row: one copy");
+        assert_eq!(split.heaps[1], PAGE as u64, "with its bytes");
+        assert_eq!(split.in_place[0], 1, "in place: the one copy");
+        assert_eq!(split.in_place[1], PAGE as u64, "with its bytes");
+        assert_eq!(split.in_place[2], split.heaps[2], "and its time is the row's");
+        assert_eq!(split.views, [0; 3], "not in the views' row");
+        assert_eq!(split.guards, [0; 3], "not in the guards' row");
+        assert_eq!(split.known, [0; 3], "not in the reader's word's row");
+        assert_eq!(split.faulted, [0; 3], "and nothing faulted");
+        assert_eq!(split.kernel, [0; 3], "and no read through the kernel");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_books_a_copy_of_a_range_the_views_show_in_the_views_row() {
+        const PAGE: usize = 4096;
+        let expected: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
+        let src: &'static mut [u8] = expected.clone().leak();
+        let (at, len) = (src.as_ptr() as usize, src.len());
+        // The runtime mapped the page as a view and told us of it
+        // (`crate::titleviews::title_memory_view`, section and offset 0: only
+        // the bytes are asked about here).
+        crate::titleviews::title_memory_view(at, len, 0, 0);
+        let mut dst = vec![0u8; len];
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        assert!(read(src.as_ptr(), dst.as_mut_ptr(), len), "a range a view shows whole is read in place");
+        assert_eq!(dst, expected, "the bytes of the view, copied in place");
+        let split = take_split();
+        assert_eq!(split.views[0], 1, "the runtime's views' row: one copy");
+        assert_eq!(split.views[1], len as u64, "with its bytes");
+        assert_eq!(split.in_place[0], 1, "in place: the one copy");
+        assert_eq!(split.in_place[2], split.views[2], "and its time is the row's");
+        assert_eq!(split.guards, [0; 3], "not in the guards' row");
+        assert_eq!(split.heaps, [0; 3], "not in the heap's row");
+        assert_eq!(split.known, [0; 3], "not in the reader's word's row");
+        assert_eq!(split.faulted, [0; 3], "and nothing faulted");
+        assert_eq!(split.kernel, [0; 3], "and no read through the kernel");
+        // The view goes (`crate::title_memory_remapped`'s half of it): a view
+        // left in a table the whole process shares would be asked about at
+        // whatever address it named next.
+        crate::watch::title_memory_view_again(at, len);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_books_a_copy_the_guards_hold_read_only_in_the_guards_row() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, PAGE_READWRITE, VirtualFree, VirtualProtect};
+        const PAGE: usize = 4096;
+        let expected: Vec<u8> = (0..PAGE).map(|i| (i % 251) as u8).collect();
+        let src = own_page(&expected);
+        let at = src as usize;
+        // The guards made the page read-only, as they do with a view's blocks
+        // (`crate::watch::read_only_by_our_hand` is their own `protect`).
+        assert!(
+            crate::watch::read_only_by_our_hand(at, PAGE),
+            "the guards do not hold the page read-only, so `read` would not take it in place"
+        );
+        let mut dst = vec![0u8; PAGE];
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        assert!(
+            read(src, dst.as_mut_ptr(), PAGE),
+            "a range the guards hold read-only is read in place, views not showing it"
+        );
+        assert_eq!(dst, expected, "the bytes of the guarded page, copied in place");
+        let split = take_split();
+        assert_eq!(split.guards[0], 1, "the guards' rule's row: one copy");
+        assert_eq!(split.guards[1], PAGE as u64, "with its bytes");
+        assert_eq!(split.in_place[0], 1, "in place: the one copy");
+        assert_eq!(split.in_place[2], split.guards[2], "and its time is the row's");
+        assert_eq!(split.views, [0; 3], "not the views' row: no view shows the page");
+        assert_eq!(split.heaps, [0; 3], "not the heap's row");
+        assert_eq!(split.known, [0; 3], "not the reader's word's row");
+        assert_eq!(split.faulted, [0; 3], "and nothing faulted");
+        assert_eq!(split.kernel, [0; 3], "and no read through the kernel");
+        // The page as it was, its guards' note gone, and the page freed: a
+        // block left read-only in a set the whole process shares would follow
+        // whatever is mapped there next.
+        let mut old = 0u32;
+        assert!(unsafe { VirtualProtect(src as *const _, PAGE, PAGE_READWRITE, &mut old) } != 0);
+        crate::watch::title_memory_view_again(at, PAGE);
+        // SAFETY: the reservation, freed whole.
+        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_copy_that_faults_in_place_is_read_again_through_the_kernel_and_counted_once_in_each() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, PAGE_NOACCESS, PAGE_READWRITE, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        let expected: Vec<u8> = (0..2 * PAGE).map(|i| (i % 251) as u8).collect();
+        let src = own_page(&expected);
+        let at = src as usize;
+        let mut dst = vec![0u8; 2 * PAGE];
+        // The composed case: the guards say the range is readable (so `read`
+        // takes the in-place path), and the second page is then taken away
+        // behind their back — the title changing a view's protection itself,
+        // which the guards' rule assumes it does not and which the vectored
+        // handler's failure return is for. The kernel then reads the range,
+        // and cannot read that page either.
+        assert!(
+            crate::watch::read_only_by_our_hand(at, 2 * PAGE),
+            "the guards do not hold the range read-only, so `read` would not attempt it in place"
+        );
+        let mut old = 0u32;
+        assert!(
+            unsafe { VirtualProtect(src.add(PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old) } != 0,
+            "the host refused to take the second page away"
+        );
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
+        assert!(
+            !crate::host::read_title(src, &mut dst),
+            "a page that is not there cannot be read through the kernel either"
+        );
+        let split = take_split();
+        assert_eq!(split.in_place[0], 1, "the copy attempted in place: one, counted once");
+        assert_eq!(split.in_place[1], 2 * PAGE as u64, "with the bytes it was asked for");
+        assert_eq!(split.faulted[0], 1, "and the fault it made, counted once");
+        assert_eq!(split.faulted[1], 2 * PAGE as u64, "with the same bytes");
+        assert_eq!(split.in_place[2], split.faulted[2], "and the time the attempt took");
+        assert_eq!(split.guards, [0; 3], "not in the way's row: the fault is what became of it");
+        assert_eq!(split.views, [0; 3], "nor the views'");
+        assert_eq!(split.known, [0; 3], "nor the reader's word's");
+        assert_eq!(
+            split.kernel[0], 1,
+            "and the kernel's read of the same range, counted once, where the call is made"
+        );
+        assert_eq!(split.kernel[1], 2 * PAGE as u64, "with the bytes it was asked for");
+        // SAFETY: the page back as it was, the guards' note of the range gone,
+        // and the reservation freed whole.
+        let mut old2 = 0u32;
+        assert!(unsafe { VirtualProtect(src.add(PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old2) } != 0);
+        let mut old3 = 0u32;
+        assert!(unsafe { VirtualProtect(src as *const _, 2 * PAGE, PAGE_READWRITE, &mut old3) } != 0);
+        crate::watch::title_memory_view_again(at, 2 * PAGE);
+        unsafe { VirtualFree(src as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_copy_that_faults_in_place_is_counted_in_place_and_in_faulted_and_in_no_way_row() {
@@ -1093,6 +1278,35 @@ mod tests {
             [1, 4096, 12_000],
             "one kernel read: its copies, its bytes and its time, one row"
         );
+    }
+
+    #[test]
+    fn kernel_copy_and_split_kernel_count_nothing_with_the_switch_off() {
+        // Each half of the kernel row keeps its own gate (`if !split_on() {
+        // return; }`), and `the_kernel_row_is_counted_…` above pins them with
+        // the switch on, where deleting either gate is invisible. This is the
+        // off case: a call with the switch off moves nothing.
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let time = std::time::Duration::from_nanos(12_000);
+        {
+            let _switch = Switch::new(false);
+            let _ = take_split();
+            kernel_copy(4096);
+            split_kernel(time);
+            assert_eq!(
+                take_split(),
+                ZERO,
+                "with the switch off the kernel's copies, bytes and time are not counted"
+            );
+        }
+        // And with it on both move, so the silence above is not two functions
+        // that count nothing at all.
+        {
+            let _switch = Switch::new(true);
+            kernel_copy(4096);
+            split_kernel(time);
+            assert_eq!(take_split().kernel, [1, 4096, 12_000], "with the switch on: both halves of the row");
+        }
     }
 
     #[test]
@@ -1196,6 +1410,9 @@ mod tests {
         use std::sync::atomic::Ordering;
         let src: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
         let mut dst = vec![0u8; src.len()];
+        let _counting = COUNTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _switch = Switch::new(true);
+        let _ = take_split();
         let before = [
             NOT_IN_PLACE[5][0].load(Ordering::Relaxed),
             NOT_IN_PLACE[5][1].load(Ordering::Relaxed),
@@ -1212,7 +1429,20 @@ mod tests {
             after[0] > before[0] && after[1] >= before[1] + src.len() as u64,
             "the read is counted as one the kernel must do, by why 5 (memory the guards do not keep): {before:?} then {after:?}"
         );
+        // The fourth `fit`: a read sent to the kernel books no row of the
+        // split — not the copies in place, and not the kernel's own, which
+        // the call counts (`kernel_copy`).
+        assert_eq!(
+            take_split(),
+            ZERO,
+            "a read the kernel is to make books no row of the split: its copies are counted where the call is made"
+        );
         assert!(crate::host::read_title(src.as_ptr(), &mut dst), "the kernel reads what the guards do not keep");
         assert_eq!(dst, src, "and copies it whole");
+        let split = take_split();
+        assert_eq!(split.kernel[0], 1, "one read through the kernel, counted once");
+        assert_eq!(split.kernel[1], src.len() as u64, "with the bytes it read");
+        assert_eq!(split.in_place, [0; 3], "and nothing in place");
+        assert_eq!(split.faulted, [0; 3], "nothing faulted");
     }
 }

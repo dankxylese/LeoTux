@@ -1166,6 +1166,18 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if (first..last).all(|b| known(&b)) { 2 } else { 3 }
 }
 
+/// Test-only: makes `[at, at + len)`'s blocks read-only by our hand and notes
+/// them guarded, as guarding a view does ([`protect`]) — without asking
+/// Windows whether the range is a view ([`is_view`]), which a test's own
+/// memory is not. True if [`read_only_why`] now answers 0 for the range, so a
+/// test can drive `crate::safecopy::read`'s guards case without a title.
+#[cfg(test)]
+pub(crate) fn read_only_by_our_hand(at: usize, len: usize) -> bool {
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    protect(&mut guards(), first, last);
+    read_only_why(at, len) == 0
+}
+
 /// Sets one block's protection; true if it was set.
 fn set_block(block: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
