@@ -24,8 +24,9 @@
 //! or more is listed, and every copy that asked at all by the kind of
 //! creation at its start. Logged in the frame lines ([`report`]).
 //!
-//! Outside diagnostics builds only [`Who`] and a zero-sized [`Ask`] exist,
-//! so that the callers need no conditions.
+//! Outside diagnostics builds only [`Who`] and a two-byte [`Ask`] exist (who
+//! and whether a size was declared; the fed heap's check names a reader by
+//! the first), so that the callers need no conditions.
 
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
@@ -63,9 +64,7 @@ pub(crate) enum Who {
     RtWhole,
 }
 
-#[cfg(feature = "diagnostics")]
 const WHOS: usize = 17;
-#[cfg(feature = "diagnostics")]
 const WHO_WORDS: [&str; WHOS] = [
     "root SRV with an engine size",
     "root SRV without a size",
@@ -87,15 +86,19 @@ const WHO_WORDS: [&str; WHOS] = [
 ];
 
 /// What a refresh was scheduled for: who, and the bytes from its address
-/// the title's call declares (`None`: no size is known). Zero-sized
-/// outside diagnostics builds.
+/// the title's call declares (`None`: no size is known). Who is carried in
+/// every build — the fed heap's check names a reader by it — and the size in
+/// a diagnostics build's alone: the check's width cap stands in its place in
+/// a release build, where a bind passes this by value.
 #[derive(Clone, Copy)]
 pub(crate) struct Ask {
-    #[cfg(feature = "diagnostics")]
     who: Who,
-    /// `u64::MAX`: unknown.
     #[cfg(feature = "diagnostics")]
+    /// `u64::MAX`: unknown.
     declared: u64,
+    #[cfg(not(feature = "diagnostics"))]
+    /// Whether the title's call declared a size at all.
+    sized: bool,
 }
 
 impl Ask {
@@ -108,8 +111,7 @@ impl Ask {
     #[cfg(not(feature = "diagnostics"))]
     #[inline]
     pub(crate) fn new(who: Who, declared: Option<u64>) -> Ask {
-        let _ = (who, declared);
-        Ask {}
+        Ask { who, sized: declared.is_some() }
     }
 
     /// Declaring `bytes`.
@@ -125,21 +127,28 @@ impl Ask {
     }
 
     /// Who asked, in words.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn who_words(&self) -> &'static str {
         WHO_WORDS[self.who as usize]
     }
 
     /// Who asked.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn who(&self) -> Who {
         self.who
     }
 
-    /// The bytes the title's call declares, if it declares any.
-    #[cfg(feature = "diagnostics")]
+    /// The bytes the title's call declares, if it declares any. A release
+    /// build carries whether it declared one but not how many: `u64::MAX`
+    /// stands for the size there, so a wide ask is cut by the check's width
+    /// cap rather than by the declaration.
     pub(crate) fn declared(&self) -> Option<u64> {
-        (self.declared != u64::MAX).then_some(self.declared)
+        #[cfg(feature = "diagnostics")]
+        {
+            (self.declared != u64::MAX).then_some(self.declared)
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.sized.then_some(u64::MAX)
+        }
     }
 }
 
