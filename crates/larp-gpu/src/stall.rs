@@ -228,21 +228,57 @@ pub(crate) fn notes() -> [u64; 2] {
 /// the journal's), and when ([`COARSE`]).
 pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
+/// Who holds a lock of ours *now* (0 the guards', 1 the journal's): the thread
+/// (0: free) and when it took it, in [`COARSE`]'s milliseconds. Stamped on every
+/// take — 26,239 of them a frame in one run — so no clock is read for it, and
+/// cleared when the guard goes ([`crate::watch::Held`]). Unlike [`TAKER`], a
+/// thread that took the lock and let it go does not stay here, so a lock found
+/// held names the thread inside it.
+static HOLDER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// This thread (`thread`, [`took`]'s answer) holds lock `which` from now,
+/// until [`released`].
+pub(crate) fn holding(which: usize, thread: u32) {
+    let Some(held) = HOLDER.get(which) else { return };
+    held[0].store(u64::from(thread), Relaxed);
+    held[1].store(coarse(), Relaxed);
+}
+
+/// This thread has let lock `which` go. Only the holder clears it: a note this
+/// thread did not make is another thread's.
+pub(crate) fn released(which: usize) {
+    let Some(held) = HOLDER.get(which) else { return };
+    if held[0].load(Relaxed) == u64::from(thread_id()) {
+        held[0].store(0, Relaxed);
+    }
+}
+
+/// Who holds lock `which` now, and since when (`None`: free or not noted).
+pub(crate) fn holder(which: usize) -> Option<(u32, u64)> {
+    let held = HOLDER.get(which)?;
+    match held[0].load(Relaxed) {
+        0 => None,
+        thread => Some((thread as u32, held[1].load(Relaxed))),
+    }
+}
+
 /// This thread took lock `which` of [`TAKER`]. Stored only where it
 /// changes: a thread that takes the lock again and again within the same
 /// tenth of a second reads the line and leaves it shared.
-pub(crate) fn took(which: usize) {
+pub(crate) fn took(which: usize) -> u32 {
     #[cfg(feature = "diagnostics")]
     if let Some(s) = slot() {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
     }
-    let (thread, at) = (u64::from(thread_id()), coarse());
+    let me = thread_id();
+    let (thread, at) = (u64::from(me), coarse());
     if TAKER[which][0].load(Relaxed) != thread {
         TAKER[which][0].store(thread, Relaxed);
     }
     if TAKER[which][1].load(Relaxed) != at {
         TAKER[which][1].store(at, Relaxed);
     }
+    me
 }
 
 /// The seconds without a new frame after which the stall is said
@@ -528,6 +564,25 @@ pub(crate) fn name_of(thread: u32) -> String {
     }
 }
 
+/// The stall head's word for one of the locks the watcher can look at: whether
+/// it is free, who last took it (`taker`: thread, name, when it took it), and —
+/// when it is not free — who holds it now (`holder`: thread, name, since when).
+/// Pure, so the shape can be read without a stall.
+fn lock_word(what: &str, holder: Option<(u32, &str, u64)>, taker: (u32, &str, u64), now: u64) -> String {
+    let (thread, name, at) = taker;
+    let taker = format!(
+        "last taken by thread {thread} \"{name}\" {} ms ago",
+        now.saturating_sub(at)
+    );
+    match holder {
+        Some((thread, name, since)) => format!(
+            "{what} held ({taker}; held by thread {thread} \"{name}\" for {} ms)",
+            now.saturating_sub(since)
+        ),
+        None => format!("{what} free ({taker})"),
+    }
+}
+
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {
@@ -558,18 +613,25 @@ pub(crate) fn say(why: &str) {
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
-    let taker = |w: usize| {
-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
-        format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
+    // One lock of ours: who last took it ([`TAKER`]) and, while it is not free,
+    // who is inside it now ([`HOLDER`]) — the field the "between submissions"
+    // stalls are read from.
+    let word = |w: usize, what: &str, held: bool| {
+        let (thread, at) = (TAKER[w][0].load(Relaxed) as u32, TAKER[w][1].load(Relaxed));
+        let taker_name = name_of(thread);
+        let holder = held.then(|| {
+            let (holder, since) = holder(w).unwrap_or((0, 0));
+            (holder, name_of(holder), since)
+        });
+        let holder = holder.as_ref().map(|(thread, name, since)| (*thread, name.as_str(), *since));
+        lock_word(what, holder, (thread, taker_name.as_str(), at), now)
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); {}; {}; {}",
         crate::host::submitting_now(),
         lines.len(),
-        if locks.0 { "held" } else { "free" },
-        taker(0),
-        if locks.1 { "held" } else { "free" },
-        taker(1),
+        word(0, "guards' lock", locks.0),
+        word(1, "journal's", locks.1),
         locks.2
     );
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
