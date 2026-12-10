@@ -1202,11 +1202,17 @@ enum ReadFault {
 }
 
 /// Whether a wait on an overlapped read ended because it ran out with the read
-/// still pending — `WAIT_TIMEOUT`, `ERROR_TIMEOUT`, `ERROR_IO_INCOMPLETE`.
-/// A pad with nothing to say has not failed a read: the quiet-pad probe answers
-/// that case, and reading these as failures would drop an idle pad.
+/// still pending: `WAIT_TIMEOUT` (258) and nothing else. A pad with nothing to
+/// say has not failed a read — the `QUIET_MS` probe answers it — and reading
+/// one as a failure would drop an idle pad.
+///
+/// `ERROR_IO_INCOMPLETE` (996) needs a zero-millisecond wait or bit 1 of the
+/// handle, and `ERROR_TIMEOUT` (1460) is `STATUS_TIMEOUT`, not an IRP status,
+/// so neither can come from this wait. Taking one for a timeout would re-poll
+/// the same `OVERLAPPED` instead of issuing the read again — a loop that
+/// delivers nothing and cannot drop the pad, worse than leaving it.
 fn read_timed_out(error: u32) -> bool {
-    matches!(error, 258 | 1460 | 996)
+    error == 258
 }
 
 /// The [`ReadFault`] a failed read's error code is — `ERROR_INVALID_HANDLE`,
@@ -1253,8 +1259,10 @@ impl Failures {
         if fault == ReadFault::Gone || self.0 >= READ_ATTEMPTS {
             return AfterRead::GiveUp { attempts: self.0 };
         }
-        // 50, 100, 200 ms, then 400 for every failure after that.
-        let wait = (READ_BACKOFF * (1 << (self.0 - 1).min(3))).min(READ_BACKOFF_CAP);
+        // Doubled per failure and capped: 50, 100, 200, 400, 400 ms.
+        let wait = READ_BACKOFF
+            .saturating_mul(2u32.saturating_pow(self.0 - 1))
+            .min(READ_BACKOFF_CAP);
         AfterRead::Retry(wait)
     }
 
@@ -1849,14 +1857,28 @@ mod host {
         let failed = |failures: &mut Failures, error: u32, why: &'static str| {
             match failures.failed(read_fault(error)) {
                 AfterRead::Retry(wait) => {
-                    tracing::debug!(
-                        attempt = failures.count(),
-                        of = READ_ATTEMPTS,
-                        error,
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad read did not go through; reading again"
-                    );
+                    let attempt = failures.count();
+                    if attempt == 1 {
+                        // The first failure of a run is a read lost on a pad
+                        // that is still here: at INFO, so a run that recovers
+                        // is visible in a recorded run, where the rest of the
+                        // retries are DEBUG.
+                        tracing::info!(
+                            error,
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad read did not go through; retrying it"
+                        );
+                    } else {
+                        tracing::debug!(
+                            attempt,
+                            of = READ_ATTEMPTS,
+                            error,
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad read did not go through again; retrying it"
+                        );
+                    }
                     pause(wait);
                     None
                 }
@@ -1974,8 +1996,12 @@ mod host {
                     if RELEASING.load(Ordering::Acquire) {
                         break 'pad "exiting";
                     }
-                    // Anything but a timeout means the wait ended with this
-                    // read finished, so the buffer is free for another.
+                    // Only a wait that ran out leaves the read pending. Any
+                    // other code is taken as the read being over — completed
+                    // or failed — so a fresh `ReadFile` may be issued, which
+                    // is also the honest answer for a code this wait should
+                    // not return (1460, 996): re-polling here would spin on
+                    // an `OVERLAPPED` that may never finish.
                     if let Some(why) = failed(&mut failures, error, "read failed") {
                         break 'pad why;
                     }
