@@ -411,6 +411,18 @@ design (the store's ceiling, `LARP_KEPT_MIPS_MB`) with the store's own writes me
 moves are not enough, the next probe is `/proc/diskstats` beside the thread probe, to split the `D` time
 between the title's reads, ours and the store's writes — no build needed.
 
+**2026-12-11, the dump on a second SSD: the move is worth +78 % and the class is unchanged.**
+`stutter-sda` (same binary and switches, the title's data copied to `sda` and the launcher pointed at it;
+`logs/2026-12-11-run-stutter-sda.md`): in-world **median 27.9 fps against 15.7**, worst **14.5 against
+7.7**, p10 16.8 against 9.0, **3,002 against 3,765 µs a read** — and at quiet seconds a read costs
+110–142 µs, so the read path is fast when the disk is quiet. The bursts are still I/O-bound (occupancy
+0.29, worker CPU 4 %), because the title and the layer now share the *other* SSD: both read the same
+archives, and this box has no NVMe. Levers left are about **read volume**, not speed: the store's ceiling
+and `LARP_KEPT_MIPS_MB` (the store was at 512 MiB evicting 28–41 a frame), or more RAM. Next measurement:
+the `/proc/diskstats` sampler must start **at launch** (this run's started two minutes late and missed
+every burst) — `sda` at ~100 % busy with a queue during a burst means only fewer reads can help, a
+partly idle device with 2.4 ms reads means the cost is elsewhere.
+
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18
   one-second samples and 10 print intervals over 60 ms, 22 intervals with a frame over 600 ms, and
