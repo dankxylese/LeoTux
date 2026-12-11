@@ -17,6 +17,7 @@
 
 mod submitzones;
 mod texsend;
+mod mipstore;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
