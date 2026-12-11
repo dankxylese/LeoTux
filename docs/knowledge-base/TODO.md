@@ -333,11 +333,22 @@ car burst's stage is **`small_send` (905.6 ms of a 1,092 ms prepare)** — it ha
 was **`preludes / copyback` 332 ms**, so `copyback::behind` is a live cost. The four host calls tested
 clean in every second sampled (0 slow of ~20,000; longest 8.1 ms). The mip store sits **at its 512 MiB
 ceiling dropping ~10 a frame** on the owner's save, so the trim does run there and
-`LARP_KEPT_MIPS_MB=1024` is a live A/B (it was not reachable in the dig's scene). Next, in order:
-`LARP_DSTORAGE_WORKERS` 10 vs 16 on the same route; then `LARP_KEPT_MIPS_MB=1024`; then parts for
-`small_send`; and the verifiers' findings on the four merged lanes (the `on_second` guard held across
-the reports, `cardcalls`' total double-counting `list.Reset` and naming `allocators::open` for a
-sub-microsecond longest, `mipstore`'s "0 MiB ceiling" reading rule) as a code lane.
+`LARP_KEPT_MIPS_MB=1024` is a live A/B (it was not reachable in the dig's scene).
+
+**2026-12-11, the pool arm is in and it is negative.** `stutter-workers16` (same binary, same route,
+`LARP_DSTORAGE_WORKERS=16` against the launcher's 10; `logs/2026-12-11-run-stutter-workers16.md`): the
+burst on arrival reads **1,715 MB over 22 s against 1,989 MB over 23 s — 71 against 83 MB/s** — while
+per worker halves (4.4 against 8.1 MB/s) and the busy count rises (12.0/16 against 5.1/10). The pool is
+not the cap. The device is not the bandwidth wall either: `dd ... iflag=direct` on `levels.rpf` reads
+**520 MB/s** against the ~75 MB/s the layer uses, so the cost is per read — its size, its decompression,
+or something serialised — not the disk's width. The store is now churning harder with more reads
+arriving: 3,405–4,095 kept of the 512 MiB ceiling, **28–41 dropped a frame** against 10.5. Next, in
+order: `LARP_DSTORAGE_STAGING_MB` 32 vs 128 on the same route (does a bigger read per call raise the
+rate); `LARP_KEPT_MIPS_MB=1024` (the store is full and evicting); parts for `small_send` (905 ms
+un-attributed in the car burst); and the verifiers' findings on the four merged lanes (the `on_second`
+guard held across the reports, `cardcalls`' total double-counting `list.Reset` and naming
+`allocators::open` for a sub-microsecond longest, `mipstore`'s "0 MiB ceiling" reading rule) as a code
+lane.
 
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18
