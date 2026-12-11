@@ -203,18 +203,23 @@ dstorage `Scheduler`.
 ## Gate — exact commands and results
 
 From the worktree root, the AGENTS.md `xwin` environment, `CARGO_BUILD_JOBS=1 nice -n 19`,
-`rustup run 1.98.1-x86_64-unknown-linux-gnu`, at `7667b5fc`:
+`rustup run 1.98.1-x86_64-unknown-linux-gnu`, at `561cbb95`:
 
 | command | result |
 |---|---|
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc` | exit 0, no warnings, `Finished dev profile in 12.57s` |
-| the same `--features diagnostics` | exit 0, no warnings, `18.56s` |
-| the same `--tests` | exit 0, no warnings, `4.49s` |
-| the same `--tests --features diagnostics` | exit 0, no warnings, `20.97s` |
-| `cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc` | exit 0, no warnings, `7.09s` |
-| the same `--features diagnostics` | exit 0, no warnings, `21.03s` |
-| the same `--tests` | exit 0, no warnings, `1.88s` |
-| the same `--tests --features diagnostics` | exit 0, no warnings, `4.95s` |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc` | exit 0, no warnings, `Finished dev profile in 2.43s` |
+| the same `--features diagnostics` | exit 0, no warnings, `3.06s` |
+| the same `--tests` | exit 0, no warnings, `2.89s` |
+| the same `--tests --features diagnostics` | exit 0, no warnings, `3.88s` |
+| `cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc` | exit 0, no warnings, `3.25s` |
+| the same `--features diagnostics` | exit 0, no warnings, `4.13s` |
+| the same `--tests` | exit 0, no warnings, `1.18s` |
+| the same `--tests --features diagnostics` | exit 0, no warnings, `1.14s` |
+
+The same eight were first run clean at `7667b5fc`, before the target directory had the
+artifacts above: 12.57 / 18.56 / 4.49 / 20.97 s and 7.09 / 21.03 / 1.88 / 4.95 s. Between
+`7667b5fc` and `561cbb95` the only touch to a crate is `f5b767b9`, a doc comment in
+`cardcalls.rs`.
 
 Docs and backstops, from the worktree: `python3 -I scripts/check_no_game_data.py` exit 0; the
 nine `tests/test_docs_*.py` and `tests/test_check_no_game_data.py` all pass, these three
