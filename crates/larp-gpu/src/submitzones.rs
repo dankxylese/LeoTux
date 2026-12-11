@@ -406,9 +406,10 @@ fn leave_for(next: Option<Place>) {
                 // The moment before the stage, so a reader that sees the stage
                 // sees a time no later than now.
                 PUBLISHED[1].store(now, Relaxed);
-                // A part is published with the send it belongs to, so the
-                // stall line can carry the whole send beside the part.
-                if next.part_of() == Some(Place::TextureSend) {
+                // The send is published with its own start and with every part,
+                // so the stall line carries the whole send from the first
+                // instant of it to the last.
+                if next == Place::TextureSend || next.part_of() == Some(Place::TextureSend) {
                     PUBLISHED_SEND.store(SEND_SINCE.with(|s| s.get()), Relaxed);
                 }
                 PUBLISHED[0].store(published_word(tid, next), Release);
@@ -451,12 +452,13 @@ pub(crate) fn stage_now() -> Option<(Place, u64)> {
     Place::from_id(word as u32).map(|place| (place, PUBLISHED[1].load(Relaxed)))
 }
 
-/// The moment the `texture_send` whose part `place` is began (microseconds,
-/// [`crate::host::now_us`]): the stall line's whole-send figure. `None` for any
-/// stage that is no part of the send, so a part's figure is never read as its
-/// parent's.
+/// The moment the `texture_send` `place` is began (microseconds,
+/// [`crate::host::now_us`]): `place` itself or any of its parts. The stall
+/// line's whole-send figure, so a stall inside a part — where the part's own
+/// `for` has just restarted — still carries the seconds of the send. `None` for
+/// any other stage, so nothing else reads the send's moment.
 pub(crate) fn send_since(place: Place) -> Option<u64> {
-    if place.part_of() != Some(Place::TextureSend) {
+    if place != Place::TextureSend && place.part_of() != Some(Place::TextureSend) {
         return None;
     }
     let since = PUBLISHED_SEND.load(Relaxed);
@@ -552,10 +554,12 @@ impl Drop for Opened {
 /// part's own row stops here (the part's elapsed time is charged to its parent
 /// whole on the drop, so no part of it is lost from the parent).
 pub(crate) fn to(place: Place) {
-    leave_for(Some(place));
     if place == Place::TextureSend {
-        SEND_SINCE.with(|s| s.set(SINCE.with(|since| since.get())));
+        // Before `leave_for` publishes it, so a reader that sees the send sees
+        // a start no later than the stage's.
+        SEND_SINCE.with(|s| s.set(crate::host::now_us()));
     }
+    leave_for(Some(place));
     // Its zone ends before the next one begins: zones end in the order they
     // began.
     drop(STAGE.with(|s| s.take()));
@@ -843,7 +847,7 @@ mod tests {
             assert!(send_since(Place::TextureTake).is_some(), "the send it belongs to is published with it");
         }
         assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureSend), "back to the parent");
-        assert_eq!(send_since(Place::TextureSend), None, "the parent is no part");
+        assert!(send_since(Place::TextureSend).is_some(), "the parent still carries the send");
         prepared();
         drop(sub);
     }

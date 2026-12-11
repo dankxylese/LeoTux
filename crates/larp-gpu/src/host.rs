@@ -20044,6 +20044,18 @@ mod submitting_line_tests {
         );
     }
 
+    /// The whole send is carried with the parent's row as well as a part's:
+    /// between parts the parent's own `for` has just restarted, so its figure
+    /// alone would read as innocent too.
+    #[test]
+    fn submitting_line_carries_the_whole_send_with_the_parent_too() {
+        assert_eq!(
+            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send", 0.2)), Some(4_431.8)),
+            "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
+             in 'submit: texture_send' for 0.2 ms, texture_send 4431.8 ms in all of it"
+        );
+    }
+
     /// A stage is a prepare's: between submissions (and while the card runs one)
     /// the last stage a submission ended in would be a lie, so it is left out.
     #[test]

@@ -64,8 +64,9 @@ the line carries the whole send beside the part:
 texture_send 4431.9 ms in all of it
 ```
 
-A stall between parts (the glue, normally microseconds) still reads `in 'submit: texture_send'`,
-and no whole-send suffix is printed because the current stage is the parent itself.
+A stall between parts also reads `in 'submit: texture_send'` — with the same
+`texture_send … in all of it` suffix, because the send's start is published with the parent as
+well: the parent's own `for` restarts at every boundary just as a part's does.
 
 ### The stage line (`LARP_CARD_TIMES`)
 
