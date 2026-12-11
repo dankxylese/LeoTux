@@ -37,7 +37,7 @@
 //! figure that separates them, once a second, and it costs the read path
 //! nothing at all.
 
-use super::StagingFrom;
+use super::{StagingFrom, WorkerPriority};
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -701,19 +701,30 @@ pub(super) fn store_line(
 }
 
 /// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
-/// not): the staging buffer it runs with and where that size came from, and
-/// the workers it started and whether the arm set them.
+/// not): the staging buffer it runs with and where that size came from, the
+/// workers it started and whether the arm set them, and the priority the
+/// workers run at — the switch's applied arm, which is the one thing about the
+/// pool's scheduling a release log can carry (`SetThreadPriority` has no line
+/// of its own).
 ///
-/// The two arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
+/// The two staging arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
 /// was applied and logged at **debug** only — and logged as what the title
 /// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
 /// line at all, so a release A/B could not say whether either took.
-pub(super) fn start_line(staging: u64, from: StagingFrom, workers: u64, workers_from_env: bool) -> String {
+pub(super) fn start_line(
+    staging: u64,
+    from: StagingFrom,
+    workers: u64,
+    workers_from_env: bool,
+    priority: WorkerPriority,
+) -> String {
     let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
     format!(
-        "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from {workers_from}",
+        "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from \
+         {workers_from}; priority {} (LARP_DSTORAGE_PRIORITY)",
         staging as f64 / 1_048_576.0,
-        staging_source(from)
+        staging_source(from),
+        priority.word()
     )
 }
 
@@ -754,9 +765,10 @@ pub(super) fn start_line_for(
     from: StagingFrom,
     workers: u64,
     workers_from_env: bool,
+    priority: WorkerPriority,
 ) -> Option<String> {
     match printed {
-        None => Some(start_line(staging, from, workers, workers_from_env)),
+        None => Some(start_line(staging, from, workers, workers_from_env, priority)),
         Some(printed) if printed == generation => None,
         Some(_) => Some(staging_line(staging, from)),
     }
