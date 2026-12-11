@@ -74,6 +74,11 @@ fn both_inflaters_agree_on_every_size() {
 /// A stream cut short — at its first byte, halfway, all but its last byte and
 /// all but its Adler-32 — is an error from libdeflate, and an error is all it
 /// is: no panic, no partial success reported as one.
+///
+/// Not always the same error: a cut before the stream's end can come back
+/// `INSUFFICIENT_SPACE` (measured: one byte short does), because from inside
+/// the decompressor a stream that has not ended looks like one that wants more
+/// room. Either code is a read that fails, which is the thing asserted.
 #[test]
 fn a_truncated_stream_is_an_error_never_a_panic() {
     let mut d = decompressor();
@@ -84,7 +89,7 @@ fn a_truncated_stream_is_an_error_never_a_panic() {
         let mut out = vec![0u8; original.len()];
         let result = d.zlib(&stream[..cut], &mut out);
         assert!(
-            matches!(result, Err(Error::BAD_DATA)),
+            matches!(result, Err(Error::BAD_DATA) | Err(Error::INSUFFICIENT_SPACE)),
             "a stream cut at {cut} of {} bytes read as {result:?}",
             stream.len()
         );
