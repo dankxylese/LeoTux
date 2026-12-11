@@ -397,6 +397,20 @@ dominating phase picks the arm. Round-2 verifier follow-ups (I, J, K: the start 
 `each_report`'s call site unpinned, `Level`'s kept/bytes still swappable) are queued in
 `run-dirs/fleet/queue-2026-12-11-instrument-followups.md`.
 
+**2026-12-11, the CPU arm answers the question the phases raised: the read path is I/O-blocked.**
+`stutter-cpu2` (master `cdfc16b0`; `logs/2026-12-11-run-stutter-cpu2.md`, per-thread probe beside it):
+1,054 reads/s, 30.4 KB a read; the workers are inside the timed phases for **40 % of their wall** and use
+**4 % of that wall as CPU** (user 48 / system 47); the process averages **4.2 of 16 cores**; **26 % of
+the worker samples are in kernel `D`**, 67 % `S`, 7 % `R`, with involuntary switches ~0. So it is neither
+work nor preemption: nine tenths of the phases' microseconds is waiting on I/O, and the machine has cores
+to spare. Everything hot is on one device — the 209 GB dump, **13–17 GB of swap** (same `sdd`), and the
+store's writes — while an idle-box probe of the same archive does 15,079 reads/s at 66 µs. That closes
+CPU, priority, affinity, pool width (10 vs 16) and read size as levers, and opens **I/O contention**:
+(1) swap off the game disk onto `sda` (429 GB free, idle), (2) the dump onto `sda`, (3) less I/O by
+design (the store's ceiling, `LARP_KEPT_MIPS_MB`) with the store's own writes measured first. If the
+moves are not enough, the next probe is `/proc/diskstats` beside the thread probe, to split the `D` time
+between the title's reads, ours and the store's writes — no build needed.
+
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18
   one-second samples and 10 print intervals over 60 ms, 22 intervals with a frame over 600 ms, and

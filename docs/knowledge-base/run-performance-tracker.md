@@ -96,6 +96,7 @@ the instrument runs are not the game's experience. The stutter itself: see
 | stutter-workers16 | 2026-12-11 16:09 | `5aaf8f83` | the A/B arm: `LARP_DSTORAGE_WORKERS=16`, same switches | 30.4 | 32.8 | 3,117 | 6/6 | — | — | valid-world-run — the pool is not the cap: aggregate 71 vs 83 MB/s, per worker 4.4 vs 8.1; the device does 520 MB/s |
 | stutter-staging128 | 2026-12-11 16:25 | `5aaf8f83` | the read-shape arm: `LARP_DSTORAGE_STAGING_MB=128`, 10 workers | 36.1 | 27.8 | 5,312 | 7/7 | — | — | **void** — the launcher already defaults that switch to 128, so both arms ran 128; read size untested |
 | stutter-phases | 2026-12-11 18:27 | `7a54a25f` | the phase split: `LARP_STORE_STATS=1 LARP_STALL_S=1 LARP_CARD_TIMES=1` | 42.1 | 23.7 | 2,752 | 6/6 | — | — | valid-world-run — one read is 33 KB and 4.36 ms timed (read 61 %, inflate 17 %, land 16 %); the pool saturates (occupancy 1.0) and the disk does 15,079 reads/s at 66 µs |
+| stutter-cpu2 | 2026-12-11 20:49 | `cdfc16b0` | the CPU arm: `LARP_STORE_STATS=1 LARP_STALL_S=1 LARP_CARD_TIMES=1` | 64.0 | 15.7 | 2,240 | 10/10 | — | — | valid-world-run — **I/O-blocked**: worker CPU 4 % of wall, occupancy 0.40, 26 % of thread samples in `D`, process 4.2 of 16 cores |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
