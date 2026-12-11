@@ -229,7 +229,9 @@ fn in_the_totals(call: usize) -> bool {
 /// its totals, and one driver-blocked reset reads as one slow call, not two.
 /// Every call is in the totals, so a window with nothing slow says `0 slow of
 /// N` — a measurement, not a missing one — and every kind that was called has
-/// a row, with the count of its own calls that crossed the bar. The longest
+/// a row, with the count of its own calls that crossed the bar. (A window that
+/// holds only a nested reset — a take between an open's two charges — prints
+/// that row with the totals at zero, which is what it holds.) The longest
 /// call is named with its kind, or is `none` where no call of the window was
 /// timed: one call that took the second is the figure a stall line and this
 /// line have to agree on.
