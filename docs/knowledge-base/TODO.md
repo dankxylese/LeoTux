@@ -363,6 +363,21 @@ phases), then one drive on it. `LARP_KEPT_MIPS_MB=1024` stays queued (the store 
 Caveat recorded with the arm: `LARP_DSTORAGE_STAGING_MB`'s effective value is logged at debug only, so a
 release log cannot prove the switch took; the fix is one field on the pool's start line.
 
+**2026-12-11, the phase split is in (master `7a54a25f`).** `lane/phase-split` puts the read path's
+per-phase cost on a release line under `LARP_STORE_STATS`: reads, source MB, `us in all` and `us a read`,
+then per phase (`read`, `inflate`, `unpack`, `write`, `store`, `land`) the microseconds, the per-read
+figure and the count of reads that entered it. The phases were already timed at their call sites; in a
+release build `stats::timed` was a no-op, which is why three arms could hold the pool and the read size
+constant without saying where the time went. Also in: verifier finding H — the pool's start line now
+re-issues when the title changes the staging size, so it can no longer assert "the title set none" while
+running with the title's own. Gate: `larp-hle` 342 / 0 / 8, `larp-gpu` 635 / 0 / 34. Candidate
+`813205c1…`, conditions `run-dirs/leotux-645cc19/conditions-stutter-phases.txt`. The reading rule: `us a
+read` first (tens of thousands -> the read's own work, and the dominating phase names it; a few thousand
+with a deep queue -> the cost is before execute, i.e. the queue/lock/wake, not the read), then the
+dominating phase picks the arm. Round-2 verifier follow-ups (I, J, K: the start line's wiring untested,
+`each_report`'s call site unpinned, `Level`'s kept/bytes still swappable) are queued in
+`run-dirs/fleet/queue-2026-12-11-instrument-followups.md`.
+
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18
   one-second samples and 10 print intervals over 60 ms, 22 intervals with a frame over 600 ms, and
