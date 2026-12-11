@@ -102,17 +102,60 @@ so the scene is part of it; the A/B's band table is the arbiter and is not yet c
 `larp-hle` **318 / 0 / 8**; `cargo check -p larp` clean; all nine `tests/test_docs_*.py`, the no-game-data
 check, `scripts/tests/test_larp_run.py` and `./play.sh --self-test` OK.
 
+## Night — the instrument runs, the stutter hunt, and the pad (master `3f6495ed`)
+
+After the batch merged, the owner's queue of run arms was executed, and the runs exposed one real bug in
+each of two places the instruments were built to watch.
+
+- **Instruments live.** `run-instruments-live` (release, feed check + undeclared + read cost): the feed
+  oracle's identity reconciled on all 49 reports and the read-cost line held `within 1%`. The oracle's
+  146-474 differing ranges per report were **benign** (the dig's verdict): the expectation lags the CPU
+  until the title's own cache write-back, which is the only announcement class for "elsewhere in the
+  heap" and which the host does not model as a cache; the console GPU is behind the same flush. The
+  instrument's own held/late falsifier cannot see a not-yet-made announcement. The undeclared sweep
+  never had a subject in that scene (no carded copy received a declared write). `run-feed-control`
+  (flip) kept 0 announcements — a void control; `run-feed-control-writeback` fired (kept 2) and the
+  differing count jumped to 20,485-21,922, proving the oracle's sensitivity. `run-askonce-diag` settled
+  I3: `submission: one asking: 0.0 ms; none` — the ask-once path made zero calls, so I3 is closed at
+  zero. The diag table also showed the host VM path at 13,269 calls / 23.9 ms per frame in that scene.
+- **The stutter.** A/B at the same save (`stutter-hunt-2` pre-coalesce vs `ab-coalesce-on`): copies per
+  frame fell from a median **4,901** to **1** (p90 7,038 -> 148) at the same peak MB, and the worst
+  stalls from 3 s to 1 s — the coalescing works, the class remains. The stall notes then named the
+  stages: `between submissions (of 0 lists)` for ~1 s with `dstorage` workers holding guards (the
+  title waiting on its reads), and, in the plain release build with only `LARP_STALL_S=1`
+  (`stutter-still`), **4,431.9 ms inside `submit: texture_send`** at the moment the owner entered a
+  car, GPU idle, no pipeline waits. Wine's memory-map lock is out: `500 calls, 0.84 ms a frame; 0 took
+  10 ms or more`.
+- **The pad.** The title showed "Controller Disconnected" while the pad stayed lit and the kernel saw
+  no USB event: the reader's quiet path (500 ms without a report) set the pad's state to `None`, and
+  `fill_states_at` omits silent pads, so the gameinput slot went `connected = false`. Fixed: a quiet
+  pad now reports `PadState::neutral()` under the same id, the empty DS4 adapter still reports `None`
+  (no phantom pad), and a rumble asked during the silence is carried. Two DSHid fixes came with it: one
+  failed read retries six times over 1.15 s before dropping (the owner's three drops in a minute were
+  transient reads; the device path reopened 1.1/5.3/3.3 s later), and `read_timed_out` accepts only 258.
+  Confirmed by the owner on the pad.
+
+Gates at this close: `larp-gpu` **586/0/34**, `larp-hle` **328/0/8**, `larp-core` 79, `cargo check -p
+larp` clean, docs/no-game-data/self-test green. Master `3f6495ed` (eleven merges + the docs fixes).
+
 ## Pending
 
-1. **A/B arm B** — needs one key press (or the desktop's input-injection permission) to load the save;
-   the harness and both binaries are ready (`run-dirs/leotux-645cc19/bin/`).
-2. **Six run arms**, each needing the owner's green light: feed check + its drop control (release);
-   read cost, A/B (release); undeclared sweep (release, 5 min in world); dstorage workers 10 vs 24
-   (diagnostics); `ask_once` pricing (diagnostics); slot-walk re-run to price the batch.
-3. **Queue waves A-C** from `queue-2026-12-10-post-batch.md`.
+1. **`texture_send` split** (`lane/texsend-split`): mips / drain / flips / linger with texture counts and
+   MB, and the stall line naming the sub-part — the one more car entry that says which path ate 4.4 s.
+2. **S3 on a playable binary**: promote queue depth, workers busy and read MB/s to a release line, then
+   the workers 10-vs-24 arm (the diagnostics build is unusable as a play experience: 64 MB of log and
+   multi-second frames at the menu).
+3. **Six run arms** still queued, each needing the owner's green light: read cost A/B, undeclared sweep
+   in a scene with declared writes, the two dstorage arms, the slot-walk re-run.
+4. **Queue waves A-C** from `queue-2026-12-10-post-batch.md`.
 
-## Lane HEADs
+## Lane HEADs (the batch)
 
 `up-slotsbatch 64a184b5 · up-wineprotect fda51293 · s3-counters f62e8c90 · i3-pagemap 3bf524f3 ·
 up-shadowchain d0e5ad46 · up-tail 477b308f · i2-nullskip 55988583 · i1-safecopy 067472fa ·
 i4f-feedcheck 59958633 · i4b-undeclared dca3b71f · i4c-readcost 640ed8cb`
+
+## Lane HEADs (the night)
+
+`up-heapcoalesce 18f9b75e · pad-reconnect-retry 80197f58 · stutter-holders 8faf57f4 ·
+pad-silent-neutral db3e49ed`
