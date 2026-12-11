@@ -391,6 +391,9 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// With `LARP_STORE_STATS`: the pool's figures since the last line
+    /// ([`stats::Store`]), written only here, under this lock.
+    store: stats::Store,
 }
 
 /// A queue's requests in the scheduler.
@@ -496,6 +499,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    store: Default::default(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -521,6 +525,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
         stats::workers(started);
+        // The pool's streaming figures, once a second, in every build
+        // (`LARP_STORE_STATS`): beside the frame line's own lines.
+        larp_gpu::on_second(store_report);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -550,6 +557,29 @@ fn depth_now() -> (usize, usize) {
         .lanes
         .values()
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+}
+
+/// The pool's streaming line, once a second in every build
+/// (`LARP_STORE_STATS`, [`stats::Store`]): what the queue held, the workers
+/// busy and the source read's rate per worker. It is called from the frame
+/// line's own per-second lines (`larp_gpu::on_second`), so it sits beside
+/// them and shares their clock.
+fn store_report() {
+    if !stats::store_stats() {
+        return;
+    }
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let text = {
+        let mut lanes = scheduler.lock();
+        let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
+        lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers())
+    };
+    // Out of the lock: the log's own work is not the pool's.
+    if !text.is_empty() {
+        tracing::info!("{text}");
+    }
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -591,7 +621,7 @@ fn work(scheduler: &'static Scheduler) {
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+        lanes.finish(&job, result);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -686,6 +716,8 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        // With `LARP_STORE_STATS`: one worker more of the pool is running.
+        self.store.started();
         Some(Job {
             lane: id,
             seq,
@@ -700,8 +732,16 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish(&mut self, job: &Job, result: Result<Served, HRESULT>) {
         self.staged -= job.staging;
+        // With `LARP_STORE_STATS`: this worker is done, and a read that came
+        // from the store or copied memory read no file. With the switch off
+        // nothing of this is worked out: one test of the pool's field.
+        if self.store.on() {
+            let stored = matches!(&result, Ok(Served::Stored));
+            let memory = job.request.options & MEMORY_SOURCE != 0;
+            self.store.finished(u64::from(job.request.source_size), !stored && !memory);
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
@@ -1527,6 +1567,7 @@ mod queue_tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
+            store: Default::default(),
         }
     }
 
@@ -1614,7 +1655,7 @@ mod queue_tests {
             lanes.finish(&second, Err(E_INVALIDARG));
             assert_eq!(status_result(array, 0), E_PENDING);
             assert_eq!(status_result(array, 1), E_PENDING);
-            lanes.finish(&first, Ok(()));
+            lanes.finish(&first, Ok(Served::Plain));
             assert_eq!(status_result(array, 0), S_OK);
             assert_eq!(status_result(array, 1), E_INVALIDARG);
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
@@ -1663,7 +1704,7 @@ mod queue_tests {
         lanes.release_staging(&mut large);
         assert_eq!(lanes.staged, 0);
         assert_eq!(large.staging, 0);
-        lanes.finish(&large, Ok(()));
+        lanes.finish(&large, Ok(Served::Plain));
         assert_eq!(lanes.staged, 0);
 
         // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
@@ -1684,12 +1725,12 @@ mod queue_tests {
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
 
-        lanes.finish(&hold, Ok(()));
-        lanes.finish(&small, Ok(()));
+        lanes.finish(&hold, Ok(Served::Plain));
+        lanes.finish(&small, Ok(Served::Plain));
         assert_eq!(lanes.staged, 0);
         let now_fits = lanes.start().expect("lane 1 fits once staging freed");
         assert_eq!(now_fits.lane, 1);
-        lanes.finish(&now_fits, Ok(()));
+        lanes.finish(&now_fits, Ok(Served::Plain));
     }
 
     #[test]
@@ -1713,7 +1754,7 @@ mod queue_tests {
             if let Some(job) = lanes.start() {
                 assert_eq!(job.lane, 2, "only small fitting requests may bypass hold");
                 bypasses += 1;
-                lanes.finish(&job, Ok(()));
+                lanes.finish(&job, Ok(Served::Plain));
                 push_read(&mut lanes, 2, 2 << 20);
             } else {
                 assert!(lanes.starved);
@@ -1722,14 +1763,14 @@ mod queue_tests {
         }
         assert_eq!(bypasses, MAX_HOL_BYPASS);
 
-        lanes.finish(&hold, Ok(()));
+        lanes.finish(&hold, Ok(Served::Plain));
         assert_eq!(lanes.staged, 0);
         let large = lanes
             .start()
             .expect("blocked large winner starts immediately after drain");
         assert_eq!(large.lane, 1);
         assert_eq!(large.staging, 12 << 20);
-        lanes.finish(&large, Ok(()));
+        lanes.finish(&large, Ok(Served::Plain));
 
         // 2. Partial drain where hold finishes while a 6 MiB bypass stays in flight:
         //    subsequent 6 MiB requests cannot keep staged >= 6 MiB forever.
@@ -1745,7 +1786,7 @@ mod queue_tests {
 
         let mut in_flight = lanes.start().expect("first 6 MiB bypasses hold");
         assert_eq!(in_flight.lane, 2);
-        lanes.finish(&hold, Ok(()));
+        lanes.finish(&hold, Ok(Served::Plain));
         assert_eq!(lanes.staged, 6 << 20);
 
         let mut total_bypasses = 1usize;
@@ -1754,7 +1795,7 @@ mod queue_tests {
             if let Some(next) = lanes.start() {
                 assert_eq!(next.lane, 2);
                 total_bypasses += 1;
-                lanes.finish(&in_flight, Ok(()));
+                lanes.finish(&in_flight, Ok(Served::Plain));
                 in_flight = next;
             } else {
                 assert!(lanes.starved);
@@ -1765,13 +1806,13 @@ mod queue_tests {
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
 
-        lanes.finish(&in_flight, Ok(()));
+        lanes.finish(&in_flight, Ok(Served::Plain));
         assert_eq!(lanes.staged, 0);
         let large = lanes
             .start()
             .expect("12 MiB winner starts once remaining bypass drains");
         assert_eq!(large.lane, 1);
-        lanes.finish(&large, Ok(()));
+        lanes.finish(&large, Ok(Served::Plain));
 
         // 3. Oversized winner (> staging) still starts at staged == 0 even with small stream.
         let mut lanes = test_lanes(16 << 20);
@@ -1788,26 +1829,26 @@ mod queue_tests {
         for _ in 0..MAX_HOL_BYPASS {
             let job = lanes.start().expect("bypass within budget");
             assert_eq!(job.lane, 2);
-            lanes.finish(&job, Ok(()));
+            lanes.finish(&job, Ok(Served::Plain));
             push_read(&mut lanes, 2, 2 << 20);
         }
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
 
-        lanes.finish(&hold, Ok(()));
+        lanes.finish(&hold, Ok(Served::Plain));
         assert_eq!(lanes.staged, 0);
         let oversized = lanes
             .start()
             .expect("oversized request starts when staged == 0");
         assert_eq!(oversized.lane, 1);
         assert_eq!(lanes.staged, 20 << 20);
-        lanes.finish(&oversized, Ok(()));
+        lanes.finish(&oversized, Ok(Served::Plain));
 
         let resumed = lanes
             .start()
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
-        lanes.finish(&resumed, Ok(()));
+        lanes.finish(&resumed, Ok(Served::Plain));
     }
 
     fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {

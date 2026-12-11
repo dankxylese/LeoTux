@@ -10,6 +10,13 @@
 //! staging refusals, the bytes read and the rate they came at per worker,
 //! and the decoded-result store's counts. A release build keeps the same
 //! calls, which do nothing.
+//!
+//! Every build, release included, also keeps [`Store`]: the queue's depth,
+//! the workers busy and the source read's rate, printed as one INFO line a
+//! second under `LARP_STORE_STATS` (`larp_gpu::on_second`) so a playable run
+//! — which the diagnostics build is not — can price the streaming it slows
+//! down in. It is fed under the pool's own lock and times nothing: the
+//! switch off costs the read path one predictable test of a field.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -41,6 +48,10 @@ pub(super) enum Served {
     Stored,
     Failed,
 }
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
@@ -74,12 +85,84 @@ mod off {
     pub(crate) fn refused() {}
     /// Bytes a read asked its source for.
     pub(crate) fn read_bytes(_: u64) {}
-    /// How many workers the pool started.
-    pub(crate) fn workers(_: usize) {}
+}
+
+/// Whether the pool's streaming figures are printed (`LARP_STORE_STATS`),
+/// read once — the switch of the release line ([`store_line`]). A test build
+/// may force it either way ([`set_on_for_test`]), as `texsend`'s counts do,
+/// so a wiring test reads its own figures and nobody else's.
+pub(super) fn store_stats() -> bool {
+    #[cfg(test)]
+    match ON_TEST.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STORE_STATS").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// 0: the environment's, 1: on, 2: off (tests only).
+#[cfg(test)]
+static ON_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn set_on_for_test(on: Option<bool>) {
+    ON_TEST.store(
+        match on {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        Relaxed,
+    );
+}
+
+/// A clean slate for a test of the module's globals: the switch. Nothing else
+/// here outlives a test.
+#[cfg(test)]
+fn reset_for_test() {
+    ON_TEST.store(0, Relaxed);
+}
+
+/// The module's globals, clean for one test and clean again after it —
+/// panics included — so no test's figures depend on the order the harness ran
+/// them in. One test at a time on them.
+#[cfg(test)]
+struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Clean {
+    fn take() -> Clean {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        Clean(one)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Clean {
+    fn drop(&mut self) {
+        reset_for_test();
+    }
+}
+
+/// How many workers the pool started: what "per worker" divides by. Written
+/// once, where the pool starts, in every build.
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+
+/// How many workers the pool started.
+pub(super) fn workers(n: usize) {
+    WORKERS.store(n as u64, Relaxed);
+}
+
+/// [`workers`] as the lines read it.
+pub(super) fn started_workers() -> u64 {
+    WORKERS.load(Relaxed)
 }
 
 /// Bytes as the lines print them: MB, decimal.
-#[cfg(any(feature = "diagnostics", test))]
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1e6
 }
@@ -87,7 +170,6 @@ fn mb(bytes: u64) -> f64 {
 /// MB/s per worker: `bytes` read over `seconds` by `workers` workers. Zero
 /// for no bytes, no workers or no elapsed time — a report with nothing to
 /// divide by must not print `NaN` or `inf` MB/s.
-#[cfg(any(feature = "diagnostics", test))]
 fn read_rate(bytes: u64, seconds: f64, workers: u64) -> f64 {
     if bytes == 0 || workers == 0 || seconds <= 0.0 || seconds.is_nan() {
         return 0.0;
@@ -108,6 +190,100 @@ fn phase_line(busy: f64, bytes: u64, seconds: f64, workers: u64, served: &str) -
         mb(bytes),
         read_rate(bytes, seconds, workers)
     )
+}
+
+/// The release line (`LARP_STORE_STATS`): the queue's depth, the workers busy
+/// and the source read's rate per worker over `seconds` — the three figures
+/// the diagnostics report's per-phase line carries, where a playable run can
+/// read them.
+///
+/// `running` is the pool's count at the reading, not the time-weighted
+/// average the diagnostics line computes: that average needs a clock in
+/// every read's start and end, and this line will not put one on the read
+/// path. Taken every second it says what the average would — whether the
+/// pool is saturated — and `waiting` beside it says the same from the
+/// queue's side.
+pub(super) fn store_line(
+    seconds: f64,
+    waiting: usize,
+    running: usize,
+    workers: u64,
+    bytes: u64,
+) -> String {
+    format!(
+        "dstorage streaming (LARP_STORE_STATS), last {seconds:.1} s: queue {waiting} waiting, \
+         {running} running; {running} of {workers} workers busy now; source read {:.0} MB at \
+         {:.0} MB/s per worker (a read's file source, store hits excluded)",
+        mb(bytes),
+        read_rate(bytes, seconds, workers)
+    )
+}
+
+/// What the release line reads: the reads running and the source bytes they
+/// read since the last line. Kept in the pool's own struct (`Lanes`), so
+/// every figure here is a plain field written under a lock the scheduler
+/// already holds — no clock, no atomic, nothing per byte. With the switch off
+/// the fields are never written and the read path pays one test of the
+/// `on` field.
+pub(super) struct Store {
+    /// The switch, read once when the pool is made.
+    on: bool,
+    /// Reads running: a worker takes one until it has run it.
+    running: usize,
+    /// Source bytes the reads that finished in the interval read: a file
+    /// source each, counted whole as `read_into` asks for it (a read that
+    /// failed part-way counted).
+    bytes: u64,
+    /// When a line last took the interval: its start.
+    at: Option<Instant>,
+}
+
+impl Default for Store {
+    fn default() -> Store {
+        Store { on: store_stats(), running: 0, bytes: 0, at: None }
+    }
+}
+
+impl Store {
+    /// Whether the figures are kept: the switch as the pool took it.
+    pub(super) fn on(&self) -> bool {
+        self.on
+    }
+
+    /// A worker takes a read.
+    pub(super) fn started(&mut self) {
+        if self.on {
+            self.running += 1;
+        }
+    }
+
+    /// A worker has run a read of `source` bytes: `read` is whether it read
+    /// its file — a store hit and a memory source read nothing.
+    pub(super) fn finished(&mut self, source: u64, read: bool) {
+        if self.on {
+            self.running = self.running.saturating_sub(1);
+            if read {
+                self.bytes = self.bytes.saturating_add(source);
+            }
+        }
+    }
+
+    /// The line for the interval ending at `now`, or nothing where there is
+    /// none: the first print has no interval behind it, and a second that
+    /// read nothing and waits for nothing is no finding.
+    pub(super) fn line(&mut self, now: Instant, waiting: usize, workers: u64) -> String {
+        if !self.on {
+            return String::new();
+        }
+        let Some(seconds) = self.at.replace(now).map(|before| now.duration_since(before)) else {
+            return String::new();
+        };
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes == 0 && waiting == 0 && self.running == 0 {
+            return String::new();
+        }
+        store_line(seconds.as_secs_f64(), waiting, self.running, workers, bytes)
+    }
 }
 
 #[cfg(feature = "diagnostics")]
@@ -159,8 +335,6 @@ mod on {
     /// counts its whole source (the requests line's `failed` says whether
     /// any did). Destination bytes and the store's hits are not in it.
     static READ_BYTES: AtomicU64 = AtomicU64::new(0);
-    /// How many workers the pool started: what "per worker" divides by.
-    static WORKERS: AtomicU64 = AtomicU64::new(0);
     /// Microseconds: each request's wait in the queue, each status entry's
     /// from its Submit.
     static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -215,11 +389,6 @@ mod on {
     /// Bytes a read asked its source for (`read_into`), before it runs.
     pub(crate) fn read_bytes(n: u64) {
         READ_BYTES.fetch_add(n, Relaxed);
-    }
-
-    /// How many workers the pool started.
-    pub(crate) fn workers(n: usize) {
-        WORKERS.store(n as u64, Relaxed);
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
@@ -369,7 +538,7 @@ mod on {
                 busy as f64 / 1e9 / seconds,
                 take(&READ_BYTES),
                 seconds,
-                WORKERS.load(Relaxed),
+                super::started_workers(),
                 &served.join("; ")
             )
         );
@@ -451,12 +620,13 @@ mod line_tests {
              8 of 10 workers busy now; source read 400 MB at 40 MB/s per worker (a read's file \
              source, store hits excluded)"
         );
-        // Five seconds at one worker: the same bytes came at a fifth of the
-        // rate — the bytes are the interval's, the rate is the workers'.
+        // Five seconds at one worker: the same bytes come at a fifth of the
+        // rate over the interval, and all of it to the one worker (400 MB at
+        // 80 MB/s, not at 40).
         assert_eq!(
             store_line(5.0, 0, 1, 1, 400_000_000),
             "dstorage streaming (LARP_STORE_STATS), last 5.0 s: queue 0 waiting, 1 running; \
-             1 of 1 workers busy now; source read 400 MB at 8 MB/s per worker (a read's file \
+             1 of 1 workers busy now; source read 400 MB at 80 MB/s per worker (a read's file \
              source, store hits excluded)"
         );
     }

@@ -2397,6 +2397,17 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
+/// What the runtime prints with each second's line in every build, release
+/// too, in the order they were added (`larp-hle`'s storage figures). The
+/// lines that divide by the last second's frames call this; the ones that
+/// divide by a whole report's frames are [`on_every_report`]'s.
+static ON_SECOND: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Adds to what the runtime prints with each second's line, in every build.
+pub fn on_second(report: fn()) {
+    ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+}
+
 /// What each of the layer's threads that does a frame's work beside the
 /// title's threads calls first (`larp-hle`'s placement: binds it where
 /// the title's threads run).
@@ -15166,6 +15177,12 @@ impl Meter {
         // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
         // upload buffers, megabytes copied, slots shown (`crate::texsend`).
         crate::texsend::line(frames);
+        // What the layer's own modules print with each second's line, in
+        // every build (`larp-hle`'s storage figures, `LARP_STORE_STATS`):
+        // beside the lines above, and over the same second.
+        for report in ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            report();
+        }
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());
