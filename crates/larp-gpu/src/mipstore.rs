@@ -161,16 +161,16 @@ mod tests {
     #[test]
     fn store_text_tells_a_computed_zero_ceiling_from_one_never_computed() {
         let computed_none = Figures { kept: 0, bytes: 0, limit: Some(0), dropped: 0, dropped_bytes: 0 };
-        let text = text(1.0, 5, &computed_none);
-        assert!(text.contains("0 kept at the frame (0 MiB of a 0 MiB ceiling)"), "{text}");
-        assert!(text.contains("0.00 dropped a frame (0.00 MiB a frame)"), "{text}");
+        let at_zero = text(1.0, 5, &computed_none);
+        assert!(at_zero.contains("0 kept at the frame (0 MiB of a 0 MiB ceiling)"), "{at_zero}");
+        assert!(at_zero.contains("0.00 dropped a frame (0.00 MiB a frame)"), "{at_zero}");
 
         let never = Figures { kept: 0, bytes: 0, limit: None, dropped: 0, dropped_bytes: 0 };
-        let text = text(1.0, 5, &never);
-        assert!(text.contains("0 kept at the frame (0 MiB, no ceiling yet)"), "{text}");
+        let untrimmed = text(1.0, 5, &never);
+        assert!(untrimmed.contains("0 kept at the frame (0 MiB, no ceiling yet)"), "{untrimmed}");
         assert!(
-            !text.contains("of a 0 MiB ceiling"),
-            "a ceiling never computed is not a ceiling of zero: {text}"
+            !untrimmed.contains("of a 0 MiB ceiling"),
+            "a ceiling never computed is not a ceiling of zero: {untrimmed}"
         );
     }
 
