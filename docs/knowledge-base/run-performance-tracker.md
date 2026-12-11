@@ -94,6 +94,7 @@ the instrument runs are not the game's experience. The stutter itself: see
 | texsplit-car | 2026-12-11 02:45 | `ac69dbf4` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1` | 32.5 | 30.8 | 3,510 | 7/7 | — | — | valid-world-run — the car burst is `mips`/`preludes` (see the handoff) |
 | stutter-instr-1 | 2026-12-11 13:26 | `5aaf8f83` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1 LARP_STORE_STATS=1` | 27.8 | 36.0 | 6,310 | 4/4 | — | — | valid-world-run — the four instruments engaged; the travel class is the dstorage queue (1,354 deep, 10/10 workers, ~86 MB/s), the submit path 5–17 ms of the frame |
 | stutter-workers16 | 2026-12-11 16:09 | `5aaf8f83` | the A/B arm: `LARP_DSTORAGE_WORKERS=16`, same switches | 30.4 | 32.8 | 3,117 | 6/6 | — | — | valid-world-run — the pool is not the cap: aggregate 71 vs 83 MB/s, per worker 4.4 vs 8.1; the device does 520 MB/s |
+| stutter-staging128 | 2026-12-11 16:25 | `5aaf8f83` | the read-shape arm: `LARP_DSTORAGE_STAGING_MB=128`, 10 workers | 36.1 | 27.8 | 5,312 | 7/7 | — | — | valid-world-run — read size is not the cap either: 53 vs 50 MB/s while all workers are busy; the switch's application is unconfirmed in a release log |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the

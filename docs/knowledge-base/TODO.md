@@ -350,6 +350,19 @@ guard held across the reports, `cardcalls`' total double-counting `list.Reset` a
 `allocators::open` for a sub-microsecond longest, `mipstore`'s "0 MiB ceiling" reading rule) as a code
 lane.
 
+**2026-12-11, the read-shape arm is in and it is negative too.** `stutter-staging128` (`LARP_DSTORAGE_STAGING_MB=128`
+against the title's 32, 10 workers; `logs/2026-12-11-run-stutter-staging128.md`): measured only in the
+seconds where every worker is busy — 46 s, 2,753 MB, **53 MB/s**, against the baseline's 50 MB/s over
+51 s — so four times the staging buffer moves the rate by 6%, inside the noise. With the pool arm
+(10 vs 16, flat at ~50 MB/s, per worker halved) that is two controls held constant: **the layer reads
+~50 MB/s of source whatever the pool's width and whatever the read's size, on a device that does
+520 MB/s.** The cost is per call and independent of both, i.e. decompression, a serialisation in the
+read path, or the title's own submission pattern — the release line cannot separate those three. Next
+instrument: the phase split (the diagnostics build's dstorage report, or a release line carrying its
+phases), then one drive on it. `LARP_KEPT_MIPS_MB=1024` stays queued (the store evicts 28–41 a frame).
+Caveat recorded with the arm: `LARP_DSTORAGE_STAGING_MB`'s effective value is logged at debug only, so a
+release log cannot prove the switch took; the fix is one field on the pool's start line.
+
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18
   one-second samples and 10 print intervals over 60 ms, 22 intervals with a frame over 600 ms, and
