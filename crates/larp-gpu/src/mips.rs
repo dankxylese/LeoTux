@@ -1773,7 +1773,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{Store, kept_limit, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1802,6 +1802,30 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    /// The ceiling is the trim's, and a trim with nothing kept returns before
+    /// it computes one: an untouched store has no ceiling at all, which is not
+    /// a ceiling of zero (that one means the card's budget allows nothing to be
+    /// kept). The line prints the two differently (`crate::mipstore`).
+    #[test]
+    fn a_store_that_has_kept_nothing_has_no_ceiling_yet() {
+        let mut store = Store::default();
+        store.trim();
+        assert_eq!(store.limit, None, "the trim returns at an empty store, before the ceiling");
+    }
+
+    /// A drop is counted when a texture actually left: the counter's hook sits
+    /// after the texture is out of the store, so an attempt on an empty store
+    /// counts nothing (a drop counted on the attempt would say the store was
+    /// trimming when it had nothing to trim).
+    #[test]
+    fn a_drop_is_counted_only_when_a_texture_was_dropped() {
+        let _clean = crate::mipstore::Clean::take();
+        crate::mipstore::set_on_for_test(Some(true));
+        let mut store = Store::default();
+        assert_eq!(store.drop_oldest(1), None, "an empty store has nothing to drop");
+        assert_eq!(crate::mipstore::take_dropped(), (0, 0), "an attempt on an empty store counts no drop");
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn store_text_gives_kept_dropped_and_the_ceiling_over_its_frames() {
         let figures =
-            Figures { kept: 4610, bytes: 474 << 20, limit: 512 << 20, dropped: 12, dropped_bytes: 40 << 20 };
+            Figures { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20), dropped: 12, dropped_bytes: 40 << 20 };
         let text = text(40.0, 3536, &figures);
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
         assert!(text.contains("0.30 dropped a frame (1.00 MiB a frame)"), "{text}");
@@ -153,14 +153,35 @@ mod tests {
         assert!(text.contains("LARP_CARD_TIMES"), "the line says the switch it needs: {text}");
     }
 
-    /// A store that holds nothing and drops nothing says so: with no budget
-    /// the ceiling is zero and nothing may be kept, and that is the answer a
-    /// run needs (not an empty line, which would read as "not measured").
+    /// A ceiling the store computed as zero and one it never computed are two
+    /// facts, and the line tells them apart. `Store::limit` is assigned by a
+    /// trim that had a texture to keep, so an untouched store prints `0 MiB of
+    /// a 0 MiB ceiling` for a limit that was never computed — which reads as
+    /// "the card reported no budget" and is not that.
     #[test]
-    fn store_text_says_an_empty_store_and_a_zero_ceiling_plainly() {
-        let text = text(1.0, 5, &Figures { kept: 0, bytes: 0, limit: 0, dropped: 0, dropped_bytes: 0 });
+    fn store_text_tells_a_computed_zero_ceiling_from_one_never_computed() {
+        let computed_none = Figures { kept: 0, bytes: 0, limit: Some(0), dropped: 0, dropped_bytes: 0 };
+        let text = text(1.0, 5, &computed_none);
         assert!(text.contains("0 kept at the frame (0 MiB of a 0 MiB ceiling)"), "{text}");
         assert!(text.contains("0.00 dropped a frame (0.00 MiB a frame)"), "{text}");
+
+        let never = Figures { kept: 0, bytes: 0, limit: None, dropped: 0, dropped_bytes: 0 };
+        let text = text(1.0, 5, &never);
+        assert!(text.contains("0 kept at the frame (0 MiB, no ceiling yet)"), "{text}");
+        assert!(
+            !text.contains("of a 0 MiB ceiling"),
+            "a ceiling never computed is not a ceiling of zero: {text}"
+        );
+    }
+
+    /// The store is read into a named [`Level`], so its three figures cannot be
+    /// passed in the wrong order (a bytes/limit swap used to compile and print
+    /// "512 MiB of a 474 MiB ceiling"); the line puts each where it says.
+    #[test]
+    fn the_level_carries_the_stores_three_figures_by_name() {
+        let level = || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) };
+        let text = line(40.0, level);
+        assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
     }
 
     /// The line is the switch's (`LARP_CARD_TIMES`, forced either way here):
@@ -174,14 +195,14 @@ mod tests {
         assert!(!on(), "the test override is off; a latch here would make the phase below a lie");
         dropped(1 << 20);
         assert_eq!(take_dropped(), (0, 0), "no drop is counted with the switch off");
-        let unread = || -> (u64, u64, u64) { panic!("the store is not read with the switch off") };
+        let unread = || -> Level { panic!("the store is not read with the switch off") };
         assert_eq!(line(40.0, unread), "", "the switch off is no line");
 
         set_on_for_test(Some(true));
         assert!(on(), "the test override is on");
         dropped(1 << 20);
         dropped(3 << 20);
-        let text = line(40.0, || (4610, 474 << 20, 512 << 20));
+        let text = line(40.0, || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) });
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
         assert!(text.contains("0.05 dropped a frame (0.10 MiB a frame)"), "{text}");
         assert_eq!(take_dropped(), (0, 0), "a line takes the drops it printed, so the next counts its own");

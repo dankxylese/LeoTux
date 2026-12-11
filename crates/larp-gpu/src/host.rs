@@ -20130,3 +20130,48 @@ mod submitting_line_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod second_report_tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    use super::*;
+
+    /// A per-second list of this module's shape, and whether a report of it
+    /// could take its lock while it ran. The reports are `fn()` pointers, so
+    /// the list and the flags they read are the module's statics.
+    static LIST: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+    fn takes_the_list() {
+        // `try_lock`, not `lock`: a guard held over the loop would make a
+        // report that reaches back into the list (`larp-hle`'s `store_report`
+        // → `scheduler()` → the pool's start → `on_second(store_report)`)
+        // block forever, and this test would hang instead of failing.
+        UNLOCKED.store(LIST.try_lock().is_ok(), Relaxed);
+        RAN.fetch_add(1, Relaxed);
+    }
+
+    /// No report runs with its list's lock held. A `for` head's temporary
+    /// (`for report in LIST.lock()…clone()`) keeps the `MutexGuard` alive over
+    /// the whole body, so a report that registers another report — the storage
+    /// pool's start does exactly that — deadlocks on a lock the printing thread
+    /// already holds.
+    #[test]
+    fn no_report_runs_with_its_lists_lock_held() {
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).push(takes_the_list);
+        RAN.store(0, Relaxed);
+        UNLOCKED.store(false, Relaxed);
+
+        each_report(&LIST);
+
+        assert_eq!(RAN.load(Relaxed), 1, "the report ran");
+        assert!(
+            UNLOCKED.load(Relaxed),
+            "a report that takes its own list's lock must not block on the printing thread"
+        );
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
