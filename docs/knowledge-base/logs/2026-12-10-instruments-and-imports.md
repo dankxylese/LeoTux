@@ -140,8 +140,13 @@ larp` clean, docs/no-game-data/self-test green. Master `3f6495ed` (eleven merges
 
 ## Pending
 
-1. **`texture_send` split** (`lane/texsend-split`): mips / drain / flips / linger with texture counts and
-   MB, and the stall line naming the sub-part — the one more car entry that says which path ate 4.4 s.
+1. **`texture_send` split: merged** (`lane/texsend-split`, master `7a72b7a3`, `larp-gpu` 602/0/34).
+   The send's six parts (`mips`, `take`, `drain`, `due`, `flips`, `linger`) plus the computed `/ other`
+   glue are printed per frame under `LARP_CARD_TIMES`, and with only `LARP_STALL_S=1` the stall line
+   names the part and the whole send: `in 'submit: texture_send / drain' for 4400.0 ms, texture_send
+   4431.9 ms in all of it`. The counts line says what that send made (textures, upload buffers,
+   driver-padded MB, slots). Next: the car entry of frame 3496 on `larp-2026-12-11-texsplit.exe`
+   (`a9f24744`) with both switches — the run that names where the 4.4 s is.
 2. **S3 on a playable binary**: promote queue depth, workers busy and read MB/s to a release line, then
    the workers 10-vs-24 arm (the diagnostics build is unusable as a play experience: 64 MB of log and
    multi-second frames at the menu).
