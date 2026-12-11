@@ -127,3 +127,22 @@ owner's save: spawn, car, travel. 4. If the allocator counter names it, fix the 
 (the claim at `allocators.rs:219-231` vs the doc at :19-21 is the first thing to read). 5. L3/L4 land
 on their own. 6. The doc audit's fixes (`run-dirs/fleet/2026-12-11-stale-docs-audit.md`) and the tracker
 page are part of this close.
+
+## The docs audit (2026-12-11), what was applied and what is proposed
+
+The audit (`run-dirs/fleet/2026-12-11-stale-docs-audit.md`, 22 ranked edits) found real errors in this
+close's own first draft. Applied in `c7bfae48` / `5f358eac`: the README status row now carries the
+long run's true figures (0 samples over 60 ms, worst 436 ms, split 5.0 · 0.1 · 0.3 MB) instead of the
+v1.1.8 run's; the opening paragraph says "cherry-picks on top of the base" rather than "a small delta";
+the tracker's 2026-12-11 table gained the worst-frame figures and the zero-over-60 statement; TODO's
+F11/F12 entry records `n2-keys`; TODO's I4 entry records the runs that read the instruments; the stale
+`LARP_RT` mentions in TODO and the tracker are gone; `LARP_EVEN_PACING` says it was measured and the
+gate closed; `docs/linux.md`'s pre-warm paragraph now says what S2 measured (88,527 queued, 2,687
+loaded, 86,027 skipped, 23.6 s) instead of "~60,000 + ~23,500 compiled".
+
+**Proposed but not applied (AGENTS.md is a protected instruction file; the edit needs the owner's
+explicit approval):** `/resume` step 4 should read `run-dirs/fleet/queue-*.md` (the live queues) and
+not `run-dirs/review-queue/queue.md`, which is the pre-rebase VICTORY queue; the caches line should say
+`~/.cache/larp` (this harness) rather than `AppData/Local/larp` in the prefix; and the "five of our
+patches" phrasing should name the cherry-pick policy. The audit's remaining line-drift rows in
+`claude/` and `docs/releases.md`'s AMD switch list (upstream's own release notes) are left as found.
