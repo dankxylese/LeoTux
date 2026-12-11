@@ -3,9 +3,11 @@
 Running the Xbox Series build of a game on Linux and AMD through **larp**, the Xbox → D3D12
 compatibility layer, on Proton and vkd3d-proton. The tree is larp `645cc19` (GPL-3.0, a fork of
 VIctory by Marvisak) with our delta: the keys and window caption, the `half_sum` translator fix, the
-`0aa793…` replacement shader, this repository's launcher, run harness and docs, and upstream
-cherry-picks on top of the base (the policy is cherry-picks, never a base move — the imports are
-listed in [docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md)).
+`0aa793…` replacement shader, this repository's launcher, run harness and docs, and ~25 upstream
+cherry-picks on top of the base — nine of them in the 2026-12-10/11 batch alone. The policy is
+cherry-picks, never a base move; the imports are listed in
+[docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md) and the batch's own record is
+[docs/knowledge-base/logs/2026-12-11-stutter-handoff.md](docs/knowledge-base/logs/2026-12-11-stutter-handoff.md).
 
 No game files are in this repository and none are accepted into it; you need your own copy of the
 game.
@@ -20,14 +22,14 @@ samples:
 | | |
 |---|---|
 | Frame | **28.2 ms / 35.5 fps** (median); p90 35.2 ms |
-| Frames over 60 ms | **none** — no sample and no interval; worst 436 ms |
+| Frames over 60 ms | **none** — no sample and no interval; worst 435.5 ms |
 | Draws | 5,375 a frame (median) |
 | Layer split | preparing 5.0 ms · copies **0.1 ms / 0.3 MB** · GPU 0.4 ms · copy-back 0.0 ms |
 | VRAM | 13.15 GB of 15.15 GB, flat for the run |
 
 The owner's save sits at the top of that band (30–35 fps, about 32 ms). Two stutter classes are the
-current work: a burst inside the submit path at a car entry (`texture_send`'s parts and a mip-store
-trim, 0.1–0.5 s each), and a load-period slowdown where the title waits on its own streaming. The
+current work: a burst inside the submit path at a car entry (`texture_send`'s parts, 0.1–0.5 s each,
+with one 4.4 s burst), and a load-period slowdown where the title waits on its own streaming. The
 instruments that measure them are `LARP_STALL_S`, `LARP_CARD_TIMES` and `LARP_STALL_STACKS`; the
 layer's test suites are 602 (`larp-gpu`) and 328 (`larp-hle`). Every run, with its conditions,
 statistics and verdict, is in
