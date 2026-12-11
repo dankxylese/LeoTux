@@ -18,6 +18,8 @@
 //! down in. It is fed under the pool's own lock and times nothing: the
 //! switch off costs the read path one predictable test of a field.
 
+use super::StagingFrom;
+
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
@@ -216,6 +218,28 @@ pub(super) fn store_line(
          {:.0} MB/s per worker (a read's file source, store hits excluded)",
         mb(bytes),
         read_rate(bytes, seconds, workers)
+    )
+}
+
+/// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
+/// not): the staging buffer it runs with and where that size came from, and
+/// the workers it started and whether the arm set them.
+///
+/// The two arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
+/// was applied and logged at **debug** only — and logged as what the title
+/// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
+/// line at all, so a release A/B could not say whether either took.
+pub(super) fn start_line(staging: u64, from: StagingFrom, workers: u64, workers_from_env: bool) -> String {
+    let staging_from = match from {
+        StagingFrom::Environment => "LARP_DSTORAGE_STAGING_MB",
+        StagingFrom::Title => "the title's request",
+        StagingFrom::Default => "the console's default (the title set none)",
+    };
+    let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
+    format!(
+        "dstorage pool start (once a run): staging {:.1} MiB from {staging_from}; \
+         {workers} workers from {workers_from}",
+        staging as f64 / 1_048_576.0
     )
 }
 
