@@ -418,17 +418,57 @@ pub(super) fn store_line(
 /// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
 /// line at all, so a release A/B could not say whether either took.
 pub(super) fn start_line(staging: u64, from: StagingFrom, workers: u64, workers_from_env: bool) -> String {
-    let staging_from = match from {
+    let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
+    format!(
+        "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from {workers_from}",
+        staging as f64 / 1_048_576.0,
+        staging_source(from)
+    )
+}
+
+/// Where a staging size came from, as the lines name it.
+fn staging_source(from: StagingFrom) -> &'static str {
+    match from {
         StagingFrom::Environment => "LARP_DSTORAGE_STAGING_MB",
         StagingFrom::Title => "the title's request",
         StagingFrom::Default => "the console's default (the title set none)",
-    };
-    let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
+    }
+}
+
+/// The start line's later printing: the staging the pool now runs with and
+/// where it came from, after a title changed its request once the pool was
+/// running. The first line says the pool's start and the workers; a change is
+/// not the start, and this line does not claim it is.
+fn staging_line(staging: u64, from: StagingFrom) -> String {
     format!(
-        "dstorage pool start (once a run): staging {:.1} MiB from {staging_from}; \
-         {workers} workers from {workers_from}",
-        staging as f64 / 1_048_576.0
+        "dstorage staging changed after the pool started: {:.1} MiB from {}",
+        staging as f64 / 1_048_576.0,
+        staging_source(from)
     )
+}
+
+/// What a per-second tick prints of the pool's start: the start line on the
+/// first tick (`printed` is `None`), a line naming the new staging when the
+/// description's `generation` has moved past the one last printed, and
+/// nothing when neither. `printed` is the generation the last line named.
+///
+/// The line is printed once and asserted by every arm, so it must not go on
+/// asserting a source the pool has left: a title's `SetStagingBufferSize`
+/// after the first tick made "the title set none" false while the pool ran
+/// with the title's size.
+pub(super) fn start_line_for(
+    printed: Option<u64>,
+    generation: u64,
+    staging: u64,
+    from: StagingFrom,
+    workers: u64,
+    workers_from_env: bool,
+) -> Option<String> {
+    match printed {
+        None => Some(start_line(staging, from, workers, workers_from_env)),
+        Some(printed) if printed == generation => None,
+        Some(_) => Some(staging_line(staging, from)),
+    }
 }
 
 /// A tick's lines, both from one window taken once: the streaming line

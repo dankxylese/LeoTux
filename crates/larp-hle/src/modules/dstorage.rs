@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -247,11 +247,19 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         let mut lanes = scheduler.lock();
-        lanes.staging = effective;
         // The environment wins over the title wherever it is set, so the
         // title's request is only the size in force when it is not.
-        if staging_override().is_none() {
-            lanes.staging_from = StagingFrom::Title;
+        let from = match staging_override() {
+            Some(_) => StagingFrom::Environment,
+            None => StagingFrom::Title,
+        };
+        // A generation bumped only where the description actually moves: the
+        // per-second tick reads it to print the line again (`stats::
+        // start_line_for`), and a title re-asking the same size prints none.
+        if lanes.staging != effective || lanes.staging_from != from {
+            lanes.staging = effective;
+            lanes.staging_from = from;
+            STAGING_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
     }
     S_OK
@@ -592,6 +600,14 @@ fn depth_now() -> (usize, usize) {
 /// its switch took (`stats::start_line`).
 static WORKERS_FROM_ENV: AtomicBool = AtomicBool::new(false);
 
+/// How many times the staging description has changed since the pool was
+/// made: bumped where the size in force or its source moves, under the pool's
+/// lock, so a tick reads it with the description it describes. The per-second
+/// line prints the start again when it is not the generation it last printed
+/// (`stats::start_line_for`), because the title can call
+/// `SetStagingBufferSize` after a line said "the title set none".
+static STAGING_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// The pool's streaming line, once a second in every build
 /// (`LARP_STORE_STATS`, [`stats::Store`]): what the queue held, the workers
 /// busy and the source read's rate per worker, and beside it the phases' line
@@ -604,32 +620,43 @@ static WORKERS_FROM_ENV: AtomicBool = AtomicBool::new(false);
 /// the switch says: the staging buffer in force and where its size came from,
 /// and the workers started and whether the arm set them. Both arms were
 /// unprovable from a release log before it — the staging size was a DEBUG
-/// line, and the worker count was on none.
+/// line, and the worker count was on none. A staging description that changes
+/// after it is printed again, naming the new source: the title's
+/// `SetStagingBufferSize` can come after the first tick, and a line that went
+/// on saying "the title set none" is the negative read as a fact.
 fn store_report() {
-    static STARTED_LINE: AtomicBool = AtomicBool::new(false);
-    let first = !STARTED_LINE.swap(true, Ordering::Relaxed);
-    if !first && !stats::store_stats() {
+    /// The staging generation the last start line named (`u64::MAX`: none yet).
+    static PRINTED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let printed = PRINTED.load(Ordering::Relaxed);
+    // With the switch off this is the tick's whole cost when nothing moved —
+    // two relaxed loads — and no lock: the start line is not the switch's,
+    // but it is only re-issued when the staging actually changes.
+    if printed != u64::MAX && !stats::store_stats() && STAGING_GENERATION.load(Ordering::Relaxed) == printed {
         return;
     }
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let (start, lines) = {
+    let (start, lines, generation) = {
         let mut lanes = scheduler.lock();
-        let start = first.then(|| {
-            stats::start_line(
-                lanes.staging,
-                lanes.staging_from,
-                stats::started_workers(),
-                WORKERS_FROM_ENV.load(Ordering::Relaxed),
-            )
-        });
+        // Read under the lock the bump takes: the generation and the staging
+        // it describes are one pair.
+        let generation = STAGING_GENERATION.load(Ordering::Relaxed);
+        let start = stats::start_line_for(
+            (printed != u64::MAX).then_some(printed),
+            generation,
+            lanes.staging,
+            lanes.staging_from,
+            stats::started_workers(),
+            WORKERS_FROM_ENV.load(Ordering::Relaxed),
+        );
         let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
         let lines = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
-        (start, lines)
+        (start, lines, generation)
     };
     // Out of the lock: the log's own work is not the pool's.
     if let Some(start) = start {
+        PRINTED.store(generation, Ordering::Relaxed);
         tracing::info!("{start}");
     }
     if !lines.store.is_empty() {
