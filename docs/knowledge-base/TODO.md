@@ -26,16 +26,17 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   `run-performance-tracker.md`; `scripts/tests/test_larp_run.py` covers the harness. There is no
   separate journal file: a record names its run's log and conditions file. The old
   `track_run.py`/`frame_budget.py` parsers expect the victory trace and do not apply as written.
-- **N2 — Toggles (in the tree; F7 seen in a run, the rest not).** F8 shows the performance overlay
-  (F9 also, `gameinput.rs:336`), F7 cycles frame generation through what the run's generator offers
-  (`gameinput.rs:351`, `settings.rs:871`). F11 moved to first-person and F12 to vehicle camera
-  auto-center (`menu.rs:27`, `vehicle.rs:130`); diagnostics capture/passrec moved to F4/F3
-  (`gameinput.rs:368`). The key handler test passes under Wine (`larp-hle key_tests`). One of the
-  four has been seen live: run8's log carries the whole F7 cycle, off -> 2x -> 3x -> 4x -> off, each
-  step printed by the row and written to `settings.ini` (`run8.log:244-291`). F11 and F12 have since been seen: run `n2-keys` (2026-12-08) records `F11 printed first_person
-  off -> on` and `F12 printed five cycles` (`menu.rs:741`, `vehicle.rs:151` are the print sites).
-  Only F8's panel prints nothing at all, so no log can settle it: F8's visual check still needs a
-  run.
+- **N2 — Toggles (in the tree; F7, F11 and F12 seen in runs, F8's panel not).** F8 shows the
+  performance overlay (F9 also, `gameinput.rs:451-459`), F7 cycles frame generation through what the
+  run's generator offers (`gameinput.rs:466`, `settings.rs:993`). F11 moved to first-person and F12
+  to vehicle camera auto-center (`menu.rs:27`, `vehicle.rs:139`); diagnostics capture/passrec moved
+  to F4/F3 (`gameinput.rs:480-481`). The key handler test passes under Wine (`larp-hle key_tests`,
+  `gameinput.rs:2091`). Three of the four have been seen live: run8's log carries the whole F7 cycle,
+  off -> 2x -> 3x -> 4x -> off, each step printed by the row and written to `settings.ini`
+  (`run8.log:244-291`). F11 and F12 have since been seen too: run `n2-keys` (2026-12-08) records
+  `F11 printed first_person off -> on` and `F12 printed five cycles` (`settings/menu.rs:484-491` is
+  F11's live path, `vehicle.rs:159` F12's log line). Only F8's panel prints nothing at all, so no log can settle
+  it: F8's visual check still needs a run.
 - **N3 — Controlled reference measurement (done 2026-12-06).** Run `run5-n3-reference` at the
   prologue standing spot, series-x, RT on, no FG, cap 60: 50 in-world samples, sample median
   **27.4 ms / 36.6 fps**, sample mean 27.2, interval median 27.0 ms, frame-weighted mean **26.0 ms**,
@@ -44,19 +45,19 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   against.
 - **N5 — upscaler-scale words (closed).** `settings.rs` `env()` takes the option's own texts beside
   the float — a choice matched by its text, case-insensitively, else a number in 0.33–1.0
-  (`settings.rs:195-215`) — with a test per word: `native 1.0`, `ultra quality 0.77`, `quality 2/3`,
-  `balanced 0.58`, `performance 0.5`, `ultra performance 1/3` (`settings.rs:495-530`). So
+  (`settings.rs:201-221`, `env()` at `:225`) — with a test per word: `native 1.0`, `ultra quality 0.77`,
+  `quality 2/3`, `balanced 0.58`, `performance 0.5`, `ultra performance 1/3` (`settings.rs:591-623`). So
   `linux/run.sh`'s default `LARP_UPSCALER_SCALE=balanced` (`run.sh:226`, `run.sh:250`) now means
   0.58 on a direct launch, not a value the layer drops. The launcher keeps sending numbers.
 - **N6 — F7's state and the stale key texts (closed).** The count starts at one generated frame
-  (`next_frame_generation`, `settings.rs:871`: off, then 2x; no `LAST`), and the key goes through
-  the menu's own change (`frame_generation_key`, `settings.rs:888`), so the row and its status line
-  follow it, with the ask made when the row was already at that count (`settings.rs:925`). The key
-  test holds the key down and asserts one press (`gameinput.rs:1864-1877`). The key texts are
-  current: `menu.rs` carries F10, F11 and F12 (`menu.rs:27`, `menu.rs:901`, `menu.rs:1047`), the
-  frame-generation line says F7 (`settings.rs:939`), and the six playable banners in
+  (`next_frame_generation`, `settings.rs:993`: off, then 2x; no `LAST`), and the key goes through
+  the menu's own change (`frame_generation_key`, `settings.rs:1011`), so the row and its status line
+  follow it, with the ask made when the row was already at that count (`settings.rs:1045-1049`). The key
+  test holds the key down and asserts one press (`gameinput.rs:2120-2183`). The key texts are
+  current: `menu.rs` carries F10, F11 and F12 (`menu.rs:27`, `menu.rs:1077`, `menu.rs:1223`), the
+  frame-generation line says F7 (`settings.rs:1062`), and the six playable banners in
   `docs/launchers/` read F10 = Settings, F8/F9 = Overlay, F7 = Frame gen, F11 = 1st-Person,
-  F12 = Camera (`3-Play-SeriesX-KBM.bat:51` and its five siblings). The old `settings/menu.rs:870`,
+  F12 = Camera (`3-Play-SeriesX-KBM.bat:56` and its five siblings). The old `settings/menu.rs:870`,
   `larp-game/settings.rs:422` and `*.bat` references pointed at the frozen tree and are dropped. The
   live check is N2's.
 - **N7 — the mouth (closed 2026-12-06).** Two causes, both fixed: the release's `0aa793`
@@ -91,11 +92,12 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   shapes are whole-function compares; the site that needed the scan now declines by design at the
   8-skip allowance). All three families are OFF by default because this base has taken no null
   fault; a run that shows one arms them.
-- **I3 — PAGEMAP_SCAN: closed as a measured negative.** The "~20 ms/GB" was the old tree's storm
-  regime, not a rate: the whole host-copy refresh path that reaches `GetWriteWatch` is <= 0.2 ms a
-  frame across 9,410 in-world frame lines in 22 runs. One diagnostics run prices the only residual
-  (`ask_once`'s askings inside `preparing`); its rule is written down before the run: under 0.5 ms
-  close it, at or over it cap/split the asking span first (~20 lines) before any Wine work.
+- **I3 — PAGEMAP_SCAN: closed at zero (a measured negative).** The "~20 ms/GB" was the old tree's
+  storm regime, not a rate: the whole host-copy refresh path that reaches `GetWriteWatch` is <= 0.2 ms
+  a frame across 9,410 in-world frame lines in 22 runs. The only residual — `ask_once`'s askings
+  inside `preparing` — was priced by `run-askonce-diag` (2026-12-10 21:41, diagnostics build, worst
+  frame 3.59 s) at **0 calls**: under the rule's 0.5 ms, so it closed at zero (the tracker's row and
+  the 12-11 handoff, §"The evidence").
 - **I4 — attribution: replaced by three release-visible instruments.** The dig (`run-dirs/fleet/
   2026-12-10-i4-instruments-dig.md`) found the old fault book / epoch verifier are diagnostics-only
   or debug-level here, so none could print in a recorded run, and the refresh epochs died with the
@@ -103,10 +105,12 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   `LARP_FEED_CHECK` (the fed heap's read oracle, sampled, with `LARP_FEED_DROP` as its negative
   control and an accounting identity), `LARP_UNDECLARED` (the undeclared-write sweep over whole
   card copies, declared ranges subtracted) and `LARP_READ_COST` (a frame's copies by key, conserved
-  against the frame line's own copies MB). All three are default off. The first runs (2026-12-10/11) read the feed check (its differing
-  ranges benign; the `write-back` control proved it sensitive) and the read cost (within 1%), and
-  the undeclared sweep had no subject in that scene; a run in a scene that exercises each is still
-  owed.
+  against the frame line's own copies MB). All three are default off. Their first reading is
+  `run-instruments-live` (2026-12-10 21:29): the feed check's differing ranges benign, the read cost
+  within 1%, and the undeclared sweep with no subject in that scene; the negative control
+  (`run-feed-control-writeback`) is what proved the oracle sensitive — 2 announcements kept,
+  20,485–21,922 differing. The undeclared sweep has no reading yet: a run in a scene that exercises
+  it is still owed.
 - **I5 — CBV rescue/pattern.** Unchanged: only if `LARP_READ_COST`'s run shows the per-frame
   cross-format copies price.
 
@@ -293,7 +297,9 @@ a base would drop everything after the fork. Detail and porting hazards:
 - **A7 — dstorage read cap (do-not-port, 2026-12-08).** `40a2ad9` adds `LARP_DSTORAGE_FILE_READS`
   (a global semaphore on simultaneous archive reads, 1..=64, off by default). This tree already
   bounds the same thing at the same scope: one worker runs read → decode → write end to end, so
-  concurrent archive reads cannot exceed `LARP_DSTORAGE_WORKERS` (1..=64, 12 here). The port would
+  concurrent archive reads cannot exceed `LARP_DSTORAGE_WORKERS` (1..=64, **10 here** —
+  `linux/run.sh:179-181,209` exports `nproc*2/3` clamped to 4..16, and `environment-variables.md`
+  records the same 10 on this 16-thread box). The port would
   duplicate `WORKERS` and, because the permit would sit below the warm-store hit path, it would
   throttle only the minority of cold reads and miss the store's own reads. `streaming-limit.md`
   already assigns that arm to `LARP_DSTORAGE_WORKERS`, and the diagnostics print per-phase ms finer
@@ -335,9 +341,11 @@ started (`run-dirs/fleet/queue-2026-12-11-stutter.md`): `texsend-parts2`, `alloc
   records and every creation appears (`without_a_stored_shader=0`, `created_without_blob=0` in runs
   3-7). The menu "precompile" is a blob scan, not a compile: run5 queued 88,527, **loaded 2,687
   (the compute set, kept) and skipped 86,027** after one `stat()` each, in 23.6 s
-  (`make.rs:154-191`; the graphics host pipelines are released by design, 11.7 GB otherwise). So
+  (`pipeline/blobs.rs:180-190` is that one `stat`, `pipeline/make.rs:204-240` the skip it feeds; the
+  graphics host pipelines are released by design, 11.7 GB otherwise). So
   every graphics pipeline is created from its blob **on the title's thread at its first draw**
-  (`make.rs:331-363`), and each run's largest in-world frame is its first in-world interval
+  (`pipeline/make.rs:145`, and the `host()` arm of `warm_or_make` at `:492-505`), and each run's
+  largest in-world frame is its first in-world interval
   (6,109.9 / 978.3 / 738.9 / 367.2 / 1,107.7 ms in runs 3-7). Only a few keys are genuinely new per
   run: quad variants (+1..+6, 196 now) and +1..+3 unlisted creations. Report:
   `docs/knowledge-base/2026-12-06-s2-pipeline-coverage.md`. The next lever is a policy, not a
