@@ -19961,6 +19961,19 @@ mod submitting_line_tests {
         );
     }
 
+    /// A stall inside `texture_send` names the part it landed in
+    /// (`crate::submitzones`'s `TextureDrain` and its siblings): the whole-send
+    /// line of the 4,431.8 ms stall could not say which of the four parts ate
+    /// the time.
+    #[test]
+    fn submitting_line_names_the_part_of_texture_send_a_stall_is_in() {
+        assert_eq!(
+            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send / drain", 4_400.0))),
+            "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
+             in 'submit: texture_send / drain' for 4400.0 ms"
+        );
+    }
+
     /// A stage is a prepare's: between submissions (and while the card runs one)
     /// the last stage a submission ended in would be a lie, so it is left out.
     #[test]

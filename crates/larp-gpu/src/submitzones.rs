@@ -630,6 +630,87 @@ mod tests {
         drop(sub);
     }
 
+    /// A part of `texture_send` is named with its parent, so the stall line can
+    /// say which of the send's four parts a stall landed in, and knows the
+    /// parent it belongs to (whose row its time is in too).
+    #[test]
+    fn a_part_of_texture_send_is_named_with_its_parent() {
+        assert_eq!(Place::TextureMips.name(), "submit: texture_send / mips");
+        assert_eq!(Place::TextureDrain.name(), "submit: texture_send / drain");
+        assert_eq!(Place::TextureFlips.name(), "submit: texture_send / flips");
+        assert_eq!(Place::TextureLinger.name(), "submit: texture_send / linger");
+        for part in [Place::TextureMips, Place::TextureDrain, Place::TextureFlips, Place::TextureLinger] {
+            assert_eq!(part.part_of(), Some(Place::TextureSend), "{part:?}");
+        }
+        assert_eq!(Place::TextureSend.part_of(), None, "the send is no part of another stage");
+        assert_eq!(Place::PiecesSend.part_of(), None, "a top-level stage has no parent");
+    }
+
+    /// A part opened inside `texture_send` is charged to its own row and to the
+    /// send's: the send's time is what a stall line for the whole send says, and
+    /// the part's is what the finer line says. The parent therefore never shows
+    /// less than the part.
+    #[test]
+    fn a_part_is_its_own_row_and_part_of_its_parent() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        preparing();
+        to(Place::TextureSend);
+        {
+            let _part = part(Place::TextureDrain);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        to(Place::CardBefore);
+        let spent = take_spent();
+        let part = Place::TextureDrain.id() as usize;
+        let parent = Place::TextureSend.id() as usize;
+        assert!(spent[part] >= 2_000, "the part is its own row: {spent:?}");
+        assert!(spent[parent] >= spent[part], "the part's time is the parent's too: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
+    /// A send that opens no part shows the parent alone: the four parts are
+    /// opened only where they have work, so an empty send does not print four
+    /// zero rows and a reader is not sent looking in a part that never ran.
+    #[test]
+    fn a_send_that_opens_no_part_shows_the_parent_alone() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        preparing();
+        to(Place::TextureSend);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        to(Place::CardBefore);
+        let spent = take_spent();
+        assert!(spent[Place::TextureSend.id() as usize] >= 1_000, "the send carries its 2 ms: {spent:?}");
+        for part in [Place::TextureMips, Place::TextureDrain, Place::TextureFlips, Place::TextureLinger] {
+            assert_eq!(spent[part.id() as usize], 0, "no part was opened, so none has a row: {spent:?}");
+        }
+        prepared();
+        drop(sub);
+    }
+
+    /// The stage line names a part under its parent and counts the parent once:
+    /// a part's time is already in its parent's, so adding both to the total
+    /// would make the line's sum larger than the time it describes.
+    #[test]
+    fn stage_text_names_a_part_under_its_parent_and_counts_the_parent_once() {
+        let frames = 2000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::TextureSend.id() as usize] = 100_000; // 0.05 ms a frame
+        spent[Place::TextureDrain.id() as usize] = 60_000; // 0.03 ms
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: texture_send 0.05 ms"), "{text}");
+        assert!(text.contains("submit: texture_send / drain 0.03 ms"), "{text}");
+        assert!(text.contains("0.05 ms in all of them"), "the part is not counted twice: {text}");
+    }
+
     /// The sums are a switch's (`LARP_CARD_TIMES`): off, a stage costs nothing to
     /// keep, and the published stage is still there for the stall line.
     #[test]
