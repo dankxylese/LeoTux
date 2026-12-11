@@ -239,6 +239,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "zlib-rs",
+]
+
+[[package]]
 name = "larp-formats"
 version = "0.1.0"
 
