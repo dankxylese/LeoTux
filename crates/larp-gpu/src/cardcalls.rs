@@ -1,6 +1,242 @@
-//! Tests first: the host calls a submission makes, counted and printed
-//! (`STANDARDS` §1 — this commit is the tests alone, and the module they drive
-//! is the next one).
+//! The host calls a submission makes — an allocator claimed and a list
+//! `Reset` onto it, the list `Close`d, and the `ExecuteCommandLists` on a host
+//! queue — timed and counted, in every build, printed behind the frame line
+//! with `LARP_CARD_TIMES` (`crate::cardcalls`'s [`line`]).
+//!
+//! Why these calls. The 958 ms `mips` and 872 ms `preludes` stalls of the
+//! 2026-12-11 dig are in one submission each, unnoted, with the card idle to
+//! 34 % and no thread waiting on a lock: what is left is a call into the
+//! driver that blocked. Wine's own memory-map lock was ruled out by
+//! `crate::vmcalls`; these four are the host calls both stages share, and one
+//! of them — an allocator handed to a list while an earlier list recorded from
+//! it is still on the card (`crate::allocators`, `claim`) — has a
+//! fence-shaped reason to block. A stage row says *where* the second was; this
+//! says *which call* it was, which is what a run can be spent on.
+//!
+//! Not a stage. The stage rows (`crate::submitzones`) are the submission
+//! lock holder's and are summed only inside a submission; these calls are made
+//! by the sends that run *ahead* of one, by a drain under a held part, and by
+//! the title's threads, and every one of them is counted wherever it is made.
+//! The line is printed beside the stage rows, at the same switch and once a
+//! second, so a reader has both at once.
+//!
+//! What the rows mean together. `allocators::open` is the whole call — the
+//! claim of one of the thread's allocators, a taking from the reset pool or a
+//! making, and the `Reset` of the list onto it — and `list.Reset` is that
+//! `Reset` alone, inside its open. So the two rows are not added: an open that
+//! costs 900 ms with a 5 ms reset is the claim, the pool and the locks, not the
+//! call into the driver.
+//!
+//! With the switch off a call costs one atomic load (`crate::cardzones::times`
+//! reads its `OnceLock`) and nothing else: no clock read, no counter touched —
+//! every `timed` returns into `f` before it reaches one. With it on, a call
+//! costs two clock reads and four relaxed adds, and the line's formatter runs
+//! once a second.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The host calls timed here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Call {
+    /// `crate::allocators::open`: the claim of an allocator for a list, a
+    /// taking from the reset pool or a making, and the `Reset` of the list
+    /// onto it ([`Call::Reset`] is that part alone).
+    Open,
+    /// The `ID3D12GraphicsCommandList::Reset` inside an [`Call::Open`].
+    Reset,
+    /// A host list's `Close`.
+    Close,
+    /// `ExecuteCommandLists` of a submission's lists on a host queue.
+    Execute,
+}
+
+/// How many calls are counted: one row each in the line.
+pub(crate) const KINDS: usize = 4;
+
+/// What the line calls them.
+const NAMES: [&str; KINDS] = [
+    "allocators::open",
+    "list.Reset (inside an open)",
+    "list.Close",
+    "ExecuteCommandLists",
+];
+
+/// A call this long is not the call: it is a wait inside the driver — the
+/// one allocator a list is reset onto still being read by the card, a queue
+/// with no room, a fence's worth of work not yet done. Ten milliseconds, as
+/// `crate::vmcalls` takes it: a frame is 16, and a stall is 900.
+const SLOW_US: u64 = 10_000;
+
+/// Per call: calls, microseconds, calls of [`SLOW_US`] or more, and their
+/// microseconds.
+const FIELDS: usize = 4;
+static CALLS: [[AtomicU64; FIELDS]; KINDS] = [const { [const { AtomicU64::new(0) }; FIELDS] }; KINDS];
+
+/// The longest call since the last line, microseconds, and its [`Call`] kind.
+/// Two words, as `crate::vmcalls` keeps it: a race between them can leave a
+/// shorter call's kind beside a longer figure, and the figure is the figure.
+static LONGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the calls are timed and counted: the card's own switch
+/// (`LARP_CARD_TIMES`), which is also when the line prints. A test build may
+/// force it either way ([`set_on_for_test`]), as `crate::texsend` does, so a
+/// test counts its own calls and nobody else's.
+fn on() -> bool {
+    #[cfg(test)]
+    match ON_TEST.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::cardzones::times()
+}
+
+/// 0: the environment's, 1: on, 2: off (tests only).
+#[cfg(test)]
+static ON_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn set_on_for_test(on: Option<bool>) {
+    ON_TEST.store(
+        match on {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        Relaxed,
+    );
+}
+
+/// A clean slate for a test of the module's globals — the counters zeroed and
+/// the switch back to the environment's. They outlive a test (a static
+/// outlives every thread), so a test that does not do this sees the last one's.
+#[cfg(test)]
+fn reset_for_test() {
+    for call in CALLS.iter() {
+        for field in call {
+            field.store(0, Relaxed);
+        }
+    }
+    for word in LONGEST.iter() {
+        word.store(0, Relaxed);
+    }
+    ON_TEST.store(0, Relaxed);
+}
+
+/// `f`, the host call `call`, timed and counted. A call is charged whether it
+/// succeeds or fails: what is timed is the call, not its `Ok`.
+///
+/// Takes a closure rather than a list so that the layer's lists of several
+/// interfaces (`ID3D12GraphicsCommandList` and its numbered ones) are one call
+/// here, and so that a `?` inside the call stays where it was.
+#[inline]
+pub(crate) fn timed<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    if !on() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let r = f();
+    counted(call, started.elapsed().as_micros() as u64);
+    r
+}
+
+/// A host list's `Close`, timed and counted ([`timed`]).
+#[inline]
+pub(crate) fn close<T>(f: impl FnOnce() -> T) -> T {
+    timed(Call::Close, f)
+}
+
+/// `ExecuteCommandLists` of `lists` on the host `queue`, timed and counted
+/// ([`timed`]).
+#[inline]
+pub(crate) fn execute(
+    queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    lists: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>],
+) {
+    timed(Call::Execute, || {
+        // SAFETY: closed lists and one of our own host queues.
+        unsafe { queue.ExecuteCommandLists(lists) }
+    });
+}
+
+/// One call of kind `call`, `us` long, counted: every call in its kind's calls
+/// and microseconds, a call of [`SLOW_US`] or more in its slow ones too, and
+/// the longest of all of them with its kind.
+fn counted(call: Call, us: u64) {
+    let c = &CALLS[call as usize];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(us, Relaxed);
+    if us >= SLOW_US {
+        c[2].fetch_add(1, Relaxed);
+        c[3].fetch_add(us, Relaxed);
+    }
+    if LONGEST[0].fetch_max(us, Relaxed) < us {
+        LONGEST[1].store(call as u64, Relaxed);
+    }
+}
+
+/// The window's counters, zeroed.
+fn take_calls() -> [[u64; FIELDS]; KINDS] {
+    std::array::from_fn(|call| std::array::from_fn(|field| CALLS[call][field].swap(0, Relaxed)))
+}
+
+/// The longest call of the window and its kind, zeroed.
+fn take_longest() -> [u64; 2] {
+    [LONGEST[0].swap(0, Relaxed), LONGEST[1].swap(0, Relaxed)]
+}
+
+/// With `LARP_CARD_TIMES`, beside the stage rows: the host calls of this
+/// second, per frame. Nothing prints when no call was made.
+pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
+    let text = text(frames, crate::frame::current(), &take_calls(), take_longest());
+    if !text.is_empty() {
+        tracing::info!("{text}");
+    }
+}
+
+/// The line [`line`] prints, or nothing when no call was made. Pure, so the
+/// figures can be read without a run.
+///
+/// Every call is in the total, so a window with nothing slow says `0 slow of
+/// N` — a measurement, not a missing one — and every kind that was called has
+/// a row, with the count of its own calls that crossed the bar. The longest
+/// call is named with its kind: one call that took the second is the figure a
+/// stall line and this line have to agree on.
+pub(crate) fn text(frames: f64, frame: u64, calls: &[[u64; FIELDS]; KINDS], longest: [u64; 2]) -> String {
+    let total: u64 = calls.iter().map(|c| c[0]).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let slow: u64 = calls.iter().map(|c| c[2]).sum();
+    let micros: u64 = calls.iter().map(|c| c[1]).sum();
+    let slow_micros: u64 = calls.iter().map(|c| c[3]).sum();
+    let per = |n: u64| n as f64 / frames;
+    let ms = |n: u64| n as f64 / 1e3 / frames;
+    let kind = NAMES.get(longest[1] as usize).copied().unwrap_or("?");
+    let rows: Vec<String> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c[0] > 0)
+        .map(|(call, c)| {
+            let slow = if c[2] > 0 { format!(", {} slow", c[2]) } else { String::new() };
+            format!("{} {:.1} calls {:.2} ms{slow}", NAMES[call], per(c[0]), ms(c[1]))
+        })
+        .collect();
+    format!(
+        "the host calls on our lists and queues (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
+         {:.1} calls, {:.2} ms a frame; {slow} slow of {total} calls at {} ms or more ({:.2} ms a frame), \
+         the longest {:.1} ms ({kind}); {}",
+        per(total),
+        ms(micros),
+        SLOW_US / 1000,
+        ms(slow_micros),
+        longest[0] as f64 / 1e3,
+        rows.join(", ")
+    )
+}
 
 #[cfg(test)]
 mod tests {
