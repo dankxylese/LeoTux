@@ -1275,6 +1275,25 @@ impl Failures {
     }
 }
 
+// ---- A silent pad is not a missing pad ------------------------------------
+//
+// The reader's quiet path — the `QUIET_MS` wait that ran out with the read
+// still pending — used to write `None`, which is the state a pad that is gone
+// has, and `fill_states_at` lists a pad only when it has a state. So a
+// connected, lit pad whose reports paused was read by the title as a
+// disconnected controller, until one button press produced one report and
+// brought it back for a few seconds. It reports holding nothing instead,
+// under the same connection id; only the pads that are really gone leave.
+
+/// What a pad reports once a wait for its next report runs out: nothing held,
+/// and still the same connection. `None` for the DualShock 4 adapter: its
+/// reports are the only place that says whether a pad is paired on it, and a
+/// pad that may not be there is worse than one that is not listed. A pad
+/// paired on the adapter is unlisted by a silence, as it was before.
+fn quiet_state(dongle: bool) -> Option<PadState> {
+    (!dongle).then(PadState::neutral)
+}
+
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1307,7 +1326,7 @@ mod host {
     use super::{
         AfterRead, CONNECTED_NOW, DONGLE, Failures, PadState, READ_ATTEMPTS, RELEASING, SONY,
         Sony, Triggers, apply_split_click, clear_effects, dongle_empty, effect_off, enabled,
-        lightbar, mac, parse, raw_clicks, read_fault, read_timed_out, release_report,
+        lightbar, mac, parse, quiet_state, raw_clicks, read_fault, read_timed_out, release_report,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
         triggers,
     };
@@ -2075,9 +2094,13 @@ mod host {
                 // stays listed with a neutral state under the same connection
                 // id — a reading that is gone is a pad that is gone, which the
                 // title shows as 'Controller Disconnected' — and only a pad
-                // that does not answer below leaves.
+                // that does not answer below leaves. The adapter is the
+                // exception: nothing says which pad is on it. The speeds the
+                // title asked for meanwhile go out with the next read.
                 touchpad.reset();
-                set(Some(PadState::neutral()), Some(None));
+                if let Some(asked) = set(quiet_state(dongle), Some(None)) {
+                    wanted = asked;
+                }
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
