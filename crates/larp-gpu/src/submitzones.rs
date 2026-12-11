@@ -612,7 +612,7 @@ const SHOWN_MS: f64 = 0.005;
 /// The stages [`text`] names and counts, with their milliseconds a frame: the
 /// one list both the names and the total are made from, so the total cannot
 /// come out as a sum of other stages than those printed. A part of a named
-/// stage is named too, at 0.00 ms where it cost nothing: the four parts of a
+/// stage is named too, at 0.00 ms where it cost nothing: the six parts of a
 /// slow `texture_send` are the split a reader came for.
 fn shown(spent: &[u64; STAGES], frames: f64) -> impl Iterator<Item = (Place, f64)> + use<'_> {
     let over = move |ms: f64| ms >= SHOWN_MS;

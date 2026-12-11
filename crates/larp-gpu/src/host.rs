@@ -20031,7 +20031,7 @@ mod submitting_line_tests {
 
     /// A stall inside `texture_send` names the part it landed in
     /// (`crate::submitzones`'s `TextureDrain` and its siblings): the whole-send
-    /// line of the 4,431.8 ms stall could not say which of the four parts ate
+    /// line of the 4,431.8 ms stall could not say which part ate
     /// the time. The part's `for` restarts at every boundary, so the whole send
     /// is carried beside it — without it a reader compares 4,400 ms with the
     /// prepare's 4,431.9 ms and concludes the send is innocent.

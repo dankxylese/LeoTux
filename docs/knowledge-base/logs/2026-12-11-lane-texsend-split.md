@@ -15,11 +15,12 @@ commit (`scripts/check_no_game_data.py` clean).
 |---|---|
 | `e589d4a2` | `test(gpu/texture_send)`: six tests, no production change (the measured RED) |
 | `4c243202` | the four parts in `submitzones`, the `texsend` counts, the call sites, the four-row shape |
-| `738765cc` | the lane's first record (superseded by this one) |
+| `738765cc` | the lane's first record |
 | `08ddceeb` | the three gathers get parts (`/ take`, `/ due`, `/ linger`), the send's whole on the stall line, `part_since` |
 | `be7725b8` | the line's total counts a stray part on its own, and the send's glue is named `/ other` |
-| this commit | the record, with the corrected cost claims and line shapes |
-| the tests commit after it | the crown decisions' tests (publish, every part, charge under a stage, counters' switch) |
+| `e6037799` | the record with the corrected cost claims and line shapes |
+| `2d722717` | the crown decisions' tests (publish, every part, charge under a stage, counters' switch) |
+| `e30a228b` | the whole send is published with the parent too, from its first instant |
 
 ## The intentional RED (first round)
 
@@ -135,8 +136,9 @@ Docs/backstops, from the worktree: `python3 -I scripts/check_no_game_data.py`, t
   plus the first round's name, row, parent-only and total tests, updated to the six.
 - `texsend`: `the_counts_are_off_with_the_switch_off_and_on_with_it` (a test-only override, a
   serial clean slate), beside the two formatter tests.
-- `host`: `submitting_line_names_the_part_of_texture_send_a_stall_is_in` now asserts the
-  whole-send suffix; `submitting_line_names_the_stage_a_prepare_is_in_and_its_ms` and
+- `host`: `submitting_line_names_the_part_of_texture_send_a_stall_is_in` asserts the
+  whole-send suffix; `submitting_line_carries_the_whole_send_with_the_parent_too` pins it for
+  the parent's row; `submitting_line_names_the_stage_a_prepare_is_in_and_its_ms` and
   `submitting_line_leaves_the_stage_out_between_submissions` carry the fifth argument.
 
 The work sites in `host.rs` still open their parts by hand; a mutant that deletes one line there
