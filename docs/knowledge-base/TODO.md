@@ -35,8 +35,8 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   off -> 2x -> 3x -> 4x -> off, each step printed by the row and written to `settings.ini`
   (`run8.log:244-291`). F11 and F12 have since been seen too: run `n2-keys` (2026-12-08) records
   `F11 printed first_person off -> on` and `F12 printed five cycles` (`settings/menu.rs:484-491` is
-  F11's live path, `vehicle.rs:159` F12's log line). Only F8's panel prints nothing at all, so no log can settle
-  it: F8's visual check still needs a run.
+  F11's live path, `vehicle.rs:159` F12's log line). Only F8's panel prints nothing at all, so no log
+  can settle it: F8's visual check still needs a run.
 - **N3 — Controlled reference measurement (done 2026-12-06).** Run `run5-n3-reference` at the
   prologue standing spot, series-x, RT on, no FG, cap 60: 50 in-world samples, sample median
   **27.4 ms / 36.6 fps**, sample mean 27.2, interval median 27.0 ms, frame-weighted mean **26.0 ms**,
@@ -45,15 +45,16 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   against.
 - **N5 — upscaler-scale words (closed).** `settings.rs` `env()` takes the option's own texts beside
   the float — a choice matched by its text, case-insensitively, else a number in 0.33–1.0
-  (`settings.rs:201-221`, `env()` at `:225`) — with a test per word: `native 1.0`, `ultra quality 0.77`,
-  `quality 2/3`, `balanced 0.58`, `performance 0.5`, `ultra performance 1/3` (`settings.rs:591-623`). So
+  (`settings.rs:201-221`, `env()` at `:225`) — with a test per word: `native 1.0`,
+  `ultra quality 0.77`, `quality 2/3`, `balanced 0.58`, `performance 0.5`,
+  `ultra performance 1/3` (`settings.rs:591-623`). So
   `linux/run.sh`'s default `LARP_UPSCALER_SCALE=balanced` (`run.sh:226`, `run.sh:250`) now means
   0.58 on a direct launch, not a value the layer drops. The launcher keeps sending numbers.
 - **N6 — F7's state and the stale key texts (closed).** The count starts at one generated frame
   (`next_frame_generation`, `settings.rs:993`: off, then 2x; no `LAST`), and the key goes through
   the menu's own change (`frame_generation_key`, `settings.rs:1011`), so the row and its status line
-  follow it, with the ask made when the row was already at that count (`settings.rs:1045-1049`). The key
-  test holds the key down and asserts one press (`gameinput.rs:2120-2183`). The key texts are
+  follow it, with the ask made when the row was already at that count (`settings.rs:1045-1049`).
+  The key test holds the key down and asserts one press (`gameinput.rs:2120-2183`). The key texts are
   current: `menu.rs` carries F10, F11 and F12 (`menu.rs:27`, `menu.rs:1077`, `menu.rs:1223`), the
   frame-generation line says F7 (`settings.rs:1062`), and the six playable banners in
   `docs/launchers/` read F10 = Settings, F8/F9 = Overlay, F7 = Frame gen, F11 = 1st-Person,
