@@ -98,6 +98,7 @@ the instrument runs are not the game's experience. The stutter itself: see
 | stutter-phases | 2026-12-11 18:27 | `7a54a25f` | the phase split: `LARP_STORE_STATS=1 LARP_STALL_S=1 LARP_CARD_TIMES=1` | 42.1 | 23.7 | 2,752 | 6/6 | — | — | valid-world-run — one read is 33 KB and 4.36 ms timed (read 61 %, inflate 17 %, land 16 %); the pool saturates (occupancy 1.0) and the disk does 15,079 reads/s at 66 µs |
 | stutter-cpu2 | 2026-12-11 20:49 | `cdfc16b0` | the CPU arm: `LARP_STORE_STATS=1 LARP_STALL_S=1 LARP_CARD_TIMES=1` | 64.0 | 15.7 | 2,240 | 10/10 | — | — | valid-world-run — **I/O-blocked**: worker CPU 4 % of wall, occupancy 0.40, 26 % of thread samples in `D`, process 4.2 of 16 cores |
 | stutter-sda | 2026-12-11 21:26 | `cdfc16b0` | the dump on a second SSD (`sda`), same switches | 36.0 | 27.9 | 2,338 | — | — | — | valid-world-run — **the move helps**: median 27.9 vs 15.7 fps, worst 14.5 vs 7.7, 3,002 vs 3,765 µs a read; the bursts are still I/O-bound (4 % worker CPU) |
+| stutter-prio | 2026-12-11 21:54 | `baaec588` | the pool at `NORMAL` priority (default), same switches | 40.4 | 24.8 | 2,955 | — | — | — | valid-world-run — read path **better** (1,718 vs 3,002 µs a read, `D` 17 % vs 26 %, 1,488 vs 977 reads/s), frames not better; two stall classes (saturated pool vs idle pool) |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
