@@ -124,7 +124,15 @@ mod split {
         static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
         /// Reads that entered each phase of the read it is running.
         static ENTERED: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+        /// The phases the read it is running has entered, one bit each: one
+        /// request enters `Store` twice (the lookup that misses, then the
+        /// keep), and the line's count is the reads that entered a phase, not
+        /// the entries, so it can never read higher than the reads.
+        static SEEN: Cell<u8> = const { Cell::new(0) };
     }
+
+    /// One bit a phase in [`SEEN`].
+    const _: () = assert!(PHASES <= 8);
 
     /// Charges the stretch since the last boundary to the phase it was in,
     /// counts the entry of `next`, and makes `next` the phase from now.
@@ -137,9 +145,13 @@ mod split {
             SPENT.set(spent);
         }
         if let Some(next) = next {
-            let mut entered = ENTERED.get();
-            entered[next as usize] += 1;
-            ENTERED.set(entered);
+            let bit: u8 = 1 << next as u8;
+            if SEEN.get() & bit == 0 {
+                SEEN.set(SEEN.get() | bit);
+                let mut entered = ENTERED.get();
+                entered[next as usize] += 1;
+                ENTERED.set(entered);
+            }
         }
         NOW.set((next, Some(now)));
         phase
@@ -152,6 +164,7 @@ mod split {
     pub(super) fn take() -> Split {
         let ns = SPENT.replace([0; PHASES]);
         let entered = ENTERED.replace([0; PHASES]);
+        SEEN.set(0);
         let reads = u64::from(entered.iter().any(|&n| n > 0));
         Split { ns, entered, reads }
     }
@@ -162,6 +175,7 @@ mod split {
         NOW.set((None, None));
         SPENT.set([0; PHASES]);
         ENTERED.set([0; PHASES]);
+        SEEN.set(0);
     }
 
     /// Whether the read path times its phases (`LARP_STORE_STATS`), as the
