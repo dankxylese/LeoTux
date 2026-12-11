@@ -1836,24 +1836,27 @@ pub(crate) fn set_submitting_tid(tid: u32) {
 /// What the submitting thread is doing now and for how long (the stall
 /// observer's report, `crate::stall::say`).
 pub(crate) fn submitting_now() -> String {
+    let now = now_us();
+    let at = crate::submitzones::stage_now();
     submitting_line(
         SUBMITTING[0].load(Ordering::Relaxed),
         SUBMITTING[1].load(Ordering::Relaxed),
-        now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
-        crate::submitzones::stage_now().map(|(place, since)| {
-            (
-                place.name(),
-                now_us().saturating_sub(since) as f64 / 1000.0,
-            )
-        }),
+        now.saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
+        at.map(|(place, since)| (place.name(), now.saturating_sub(since) as f64 / 1000.0)),
+        // A stall in one of the send's parts still carries the whole send:
+        // the part's `for` restarts at every boundary, the send's does not.
+        at.and_then(|(place, _)| crate::submitzones::send_since(place))
+            .map(|since| now.saturating_sub(since) as f64 / 1000.0),
     )
 }
 
 /// [`submitting_now`]'s line: what the submitting thread is doing and for how
 /// long, and — while it prepares a submission — the stage it is in (`at`: the
-/// stage's name and the milliseconds it has been there). Pure, so the line can
-/// be read without a stall.
-fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str, f64)>) -> String {
+/// stage's name and the milliseconds it has been there), with the whole
+/// `texture_send` beside it (`send`: the milliseconds since the send began)
+/// where `at` is one of the send's parts. Pure, so the line can be read without
+/// a stall.
+fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str, f64)>, send: Option<f64>) -> String {
     let preparing = phase == 1;
     let phase = match phase {
         0 => "between submissions",
@@ -1867,7 +1870,11 @@ fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str
         .filter(|_| preparing)
         .map(|(name, ms)| format!(", in '{name}' for {ms:.1} ms"))
         .unwrap_or_default();
-    format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}")
+    let send = send
+        .filter(|_| preparing && !stage.is_empty())
+        .map(|ms| format!(", texture_send {ms:.1} ms in all of it"))
+        .unwrap_or_default();
+    format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}{send}")
 }
 
 /// What was going on when the host device went: whether a submission was
@@ -8591,24 +8598,45 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        // What the parts below make goes to this frame's line (`crate::texsend`):
+        // the textures made between here and the end are this send's.
+        let made_before = crate::texsend::made();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
-        if let Some(drained) = crate::texevents::take() {
+        // Its gather is the queue's lock held and a read of every waiting
+        // upload; it has its own part so a stall there is not the drain's.
+        let drained = {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureTake);
+            crate::texevents::take()
+        };
+        if let Some(drained) = drained {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureDrain);
             self.texture_drain(number, drained);
         }
-        let due = crate::texevents::due();
+        // The held slots' lock held, and a walk of them; the flips below are
+        // the work it finds.
+        let due = {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureDue);
+            crate::texevents::due()
+        };
         if !due.is_empty() {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureFlips);
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+            for handle in &due {
+                crate::descriptor::mirror_now(*handle);
+                crate::texevents::tried(*handle);
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+            crate::texsend::shown(due.len() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
+        // The gather reads title memory (the wine mmap lock) and the linger
+        // list, so it is part of the linger, not glue outside every part.
+        let _linger = crate::submitzones::part(crate::submitzones::Place::TextureLinger);
+        let lingered = crate::texevents::lingered(finished());
+        for (handle, hosted) in lingered {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
                 && crate::descriptor::unmake_shown(handle, texture)
@@ -8622,6 +8650,8 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        drop(_linger);
+        crate::texsend::submission(made_before);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -8707,6 +8737,24 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
+        // The upload buffers and the bytes they copy, for the frame line behind
+        // `LARP_CARD_TIMES` (`crate::texsend`), before the drain is taken apart.
+        if crate::cardzones::times() {
+            let mut distinct = FastSet::default();
+            let mut copied = 0u64;
+            for upload in &drained.uploads {
+                if let Some(buffer) = upload.buffer() {
+                    distinct.insert(buffer.as_raw() as usize);
+                }
+                if let Some((_, copies)) = upload.copies() {
+                    for (_, footprint) in copies {
+                        copied = copied.saturating_add(crate::texsend::footprint_bytes(&footprint));
+                    }
+                }
+            }
+            crate::texsend::uploads(distinct.len() as u64, copied);
+        }
+        crate::texsend::shown(drained.mirrors.len() as u64);
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
@@ -8732,6 +8780,7 @@ impl Host {
     fn mips_send(&self, number: u64) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let _part = crate::submitzones::part(crate::submitzones::Place::TextureMips);
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take();
@@ -8862,6 +8911,21 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
+        // The uploads this send made and the bytes they copy, for the frame
+        // line behind `LARP_CARD_TIMES` (`crate::texsend`).
+        if crate::cardzones::times() {
+            let mut distinct = FastSet::default();
+            let mut copied = 0u64;
+            for op in &ops {
+                if let Op::Upload { buffer, copies, .. } = op {
+                    distinct.insert(buffer.as_raw() as usize);
+                    for (_, footprint) in copies {
+                        copied = copied.saturating_add(crate::texsend::footprint_bytes(footprint));
+                    }
+                }
+            }
+            crate::texsend::uploads(distinct.len() as u64, copied);
+        }
         drop(seen);
         drop(ops);
         // Every handle the drain showed, in the order it showed them: their
@@ -8871,6 +8935,7 @@ impl Host {
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
+        crate::texsend::shown(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
@@ -15098,6 +15163,9 @@ impl Meter {
         // With `LARP_CARD_TIMES`: the submitting thread's time in each stage of
         // preparing a submission (the sends, the allocation behind them).
         crate::submitzones::line(frames);
+        // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
+        // upload buffers, megabytes copied, slots shown (`crate::texsend`).
+        crate::texsend::line(frames);
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());
@@ -19955,9 +20023,36 @@ mod submitting_line_tests {
     #[test]
     fn submitting_line_names_the_stage_a_prepare_is_in_and_its_ms() {
         assert_eq!(
-            submitting_line(1, 1, 3_097.9, Some(("submit: pieces_send", 12.3))),
+            submitting_line(1, 1, 3_097.9, Some(("submit: pieces_send", 12.3)), None),
             "the submitting thread is preparing a submission (of 1 lists) for 3097.9 ms, \
              in 'submit: pieces_send' for 12.3 ms"
+        );
+    }
+
+    /// A stall inside `texture_send` names the part it landed in
+    /// (`crate::submitzones`'s `TextureDrain` and its siblings): the whole-send
+    /// line of the 4,431.8 ms stall could not say which part ate
+    /// the time. The part's `for` restarts at every boundary, so the whole send
+    /// is carried beside it — without it a reader compares 4,400 ms with the
+    /// prepare's 4,431.9 ms and concludes the send is innocent.
+    #[test]
+    fn submitting_line_names_the_part_of_texture_send_a_stall_is_in() {
+        assert_eq!(
+            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send / drain", 4_400.0)), Some(4_431.9)),
+            "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
+             in 'submit: texture_send / drain' for 4400.0 ms, texture_send 4431.9 ms in all of it"
+        );
+    }
+
+    /// The whole send is carried with the parent's row as well as a part's:
+    /// between parts the parent's own `for` has just restarted, so its figure
+    /// alone would read as innocent too.
+    #[test]
+    fn submitting_line_carries_the_whole_send_with_the_parent_too() {
+        assert_eq!(
+            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send", 0.2)), Some(4_431.8)),
+            "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
+             in 'submit: texture_send' for 0.2 ms, texture_send 4431.8 ms in all of it"
         );
     }
 
@@ -19966,16 +20061,16 @@ mod submitting_line_tests {
     #[test]
     fn submitting_line_leaves_the_stage_out_between_submissions() {
         assert_eq!(
-            submitting_line(0, 0, 4.0, Some(("submit: pieces_send", 12.3))),
+            submitting_line(0, 0, 4.0, Some(("submit: pieces_send", 12.3)), None),
             "the submitting thread is between submissions (of 0 lists) for 4.0 ms"
         );
         assert_eq!(
-            submitting_line(2, 4, 12.0, Some(("submit: execute and signal", 1.0))),
+            submitting_line(2, 4, 12.0, Some(("submit: execute and signal", 1.0)), None),
             "the submitting thread is waiting for the card to run a submission (of 4 lists) for 12.0 ms"
         );
         // Preparing with nothing published (a submission before its first stage).
         assert_eq!(
-            submitting_line(1, 2, 0.5, None),
+            submitting_line(1, 2, 0.5, None, None),
             "the submitting thread is preparing a submission (of 2 lists) for 0.5 ms"
         );
     }
