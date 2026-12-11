@@ -363,6 +363,25 @@ phases), then one drive on it. `LARP_KEPT_MIPS_MB=1024` stays queued (the store 
 Caveat recorded with the arm: `LARP_DSTORAGE_STAGING_MB`'s effective value is logged at debug only, so a
 release log cannot prove the switch took; the fix is one field on the pool's start line.
 
+**2026-12-11 18:40 — that arm was void, and the start line is what said so.** `linux/run.sh:210` has
+exported `LARP_DSTORAGE_STAGING_MB=128` since the import, so the baseline and the "128" arm were the same
+configuration; the identical figures were a tautology. **Read size is untested**, and the row in the
+tracker is marked void. The same is true of any doc row that says the layer's `32` is what a launcher run
+gets — it is not.
+
+**2026-12-11, the phases run (master `7a54a25f`).** `stutter-phases`
+(`logs/2026-12-11-run-stutter-phases.md`) read the split at the floor (75 s, 3.6–31 fps, median 23.7): one
+read is **33.4 KB** and costs **4.36 ms** of timed work — **`read` 60.8 % (2,649 µs)**, `inflate` 17.4 %
+(760), `land` 15.9 % (692), `store` 5.7 % (247), `write` 0.3 %. The pool is **fully occupied** in the
+bursts (occupancy 1.0–1.24 of 10 workers) at 1,224 reads/s and 41 MB/s of source. The device, probed the
+same way (O_DIRECT, 32 KiB, random offsets in `levels.rpf`), does **15,079 reads/s at 66 µs each, 494
+MB/s at ten threads** — so the read phase's 2.6 ms for the same read is ~40x the device and cannot be the
+disk. Two candidates remain and the line cannot separate them: real CPU in the read path (a 33 KB read
+through `File::seek_read` under Wine plus its buffer handling), or the workers being descheduled by the
+title on 16 shared cores. **Next instrument: process CPU (user+system, and if cheap the workers' share)
+per window**, printed with the same line — worker CPU ≈ occupancy means the read path burns CPU, worker
+CPU far below occupancy means preemption, and the lever is priority/cores rather than the read.
+
 **2026-12-11, the phase split is in (master `7a54a25f`).** `lane/phase-split` puts the read path's
 per-phase cost on a release line under `LARP_STORE_STATS`: reads, source MB, `us in all` and `us a read`,
 then per phase (`read`, `inflate`, `unpack`, `write`, `store`, `land`) the microseconds, the per-read

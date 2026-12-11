@@ -1,5 +1,13 @@
 # Run `stutter-staging128` — the read-shape arm (2026-12-11)
 
+> **VOID — corrected 2026-12-11 18:40.** This arm did not move the switch. `linux/run.sh:210` exports
+> `LARP_DSTORAGE_STAGING_MB=128` as the launcher's default, so the baseline and this arm both ran at
+> 128 MiB and the identical figures below are a tautology, not a measurement. The layer's own default is
+> the title's 32; the launcher has been overriding it since the import. **Read size is untested**, and
+> the conclusion "read size is not the cap" is withdrawn. Found by the pool start line added the same
+> day, which printed `staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB` in `stutter-phases`
+> (`logs/2026-12-11-run-stutter-phases.md`).
+
 Same binary as the two before it (master `5aaf8f83`, `larp.exe` SHA-256 `350d615d…`), same save, same
 switches, **one change: `LARP_DSTORAGE_STAGING_MB=128`** (the title asks for 32), workers left at the
 launcher's 10. Conditions: `conditions-stutter-staging128.txt`; full log
