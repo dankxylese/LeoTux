@@ -66,10 +66,10 @@ either version.
 ## The fixes, one per finding
 
 **A — `on_second` held the list's lock across every report (a hang).**
-`crates/larp-gpu/src/host.rs:2420` `fn each_report(list: &Mutex<Vec<fn()>>)` binds the clone
+`crates/larp-gpu/src/host.rs:2460` `fn each_report(list: &Mutex<Vec<fn()>>)` binds the clone
 to a local before the loop and says why in its doc: a `for` head's temporary lives to the end
 of the statement, and the statement is the loop, so the guard would be held over every body.
-The per-second loop now calls it (`host.rs:15226`), with a note at the call. The report that
+The per-second loop now calls it (`host.rs:15316`), with a note at the call. The report that
 reaches back into the list is `larp-hle`'s: `store_report` → `scheduler()` → the pool's start
 → `larp_gpu::on_second(store_report)`. `ON_REPORT`'s loop already had the local form; it is
 unchanged.
@@ -82,8 +82,8 @@ test rather than hanging the suite.
 `Call::Reset`, and `text` (`:236`) sums calls, microseconds, slow calls and slow microseconds
 over it, for all four totals. The line says the rule in its own words: `… calls, … ms a frame,
 list.Reset left out of both (an open's figures contain it)`. `docs` for the module and for
-`text` state it. Every other row is in the totals, so **the rows of a line now add up to its
-totals**.
+`text` state it. Every other row is in the totals, so **the rows of a line add up to its
+totals plus the reset row it left out**.
 *Tests:* `the_totals_leave_out_the_reset_an_open_already_contains` (one 960 ms open with a
 958.3 ms reset inside prints `36.0 calls, 960.70 ms`, `1 slow of 36`, and not `2 slow of 2` or
 `1918`) and the corrected `text_names_every_call_…` (`37.0 calls, 1.70 ms` where the sum of
@@ -228,9 +228,10 @@ records included. No `cargo build`, no release build, no game unit running.
 
 ## What I could not verify
 
-- **The ten new tests' GREEN under Wine** — `cargo test -p larp-gpu --lib` (+9 tests: 5 in
-  `cardcalls`, 1 in `mipstore`, 2 in `mips`, 1 in a new `host.rs` module) and
-  `cargo test -p larp-hle --lib` (+1 in `stats`). The absolute counts are the orchestrator's to
+- **The ten new tests' GREEN under Wine** — nine in `larp-gpu` (`cargo test -p larp-gpu --lib`:
+  5 in `cardcalls`, 1 in `mipstore`, 2 in `mips`, 1 in a new `host.rs` module) and one in
+  `larp-hle` (`cargo test -p larp-hle --lib`: `stats`). Ten `#[test]` functions were added over
+  the lane's two test commits — `3c754ed7` 9, `d5e2f39d` 1 — measured by counting them. The absolute counts are the orchestrator's to
   read; the mips-store-line record expected 605 in the gpu suite before this lane and the
   other lanes' additions.
 - **The `mips.rs` and `host.rs` tests cannot be run from this lane at all**: no host build of
