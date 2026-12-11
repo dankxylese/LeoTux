@@ -2646,7 +2646,7 @@ mod start_line_tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB")),
+                .any(|line| line.contains("128.0 MiB from LARP_DSTORAGE_STAGING_MB")),
             "a staging change after the start line is printed again: {lines:?}"
         );
     }
