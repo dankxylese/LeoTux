@@ -193,6 +193,20 @@ saturates to 0), so a 958 ms stall showing there would mean the trim's inputs ch
 
 - The tests' GREEN under Wine is the orchestrator's measurement (`cargo test -p larp-gpu --lib`, expected 602 +
   the eight added: seven in `submitzones`, one in `host`).
+
+## The Wine gate (orchestrator, 2026-12-11)
+
+`619 passed; 0 failed; 34 ignored` at the merge, but not at the branch: the first run read **618 passed; 1
+failed**, `submitzones::tests::a_part_of_a_part_is_charged_up_the_whole_chain`, `send >= mips` by one
+microsecond (send 3,091, mips 3,092). It passed when run alone, which is the tell: the accounting, not the
+test, could invert.
+
+The cause: a part's parent charge ended at its own `now_us()` read while its own row's charge ended at
+`leave_for`'s later read, so each nested level could carry a microsecond the level above it did not. Fixed in
+the merge commit `fix(gpu/submitzones): a part's row and its parent's charge end at one clock read`: `drop`
+hands the parent and the part's start to `leave_for_charging`, and both rows are charged from the same `now`.
+The chain is monotone by construction now — and a boundary costs one clock read instead of two.
+
 - Inside the parts: `mips / send` still wraps the `Close` + raw-queue `ExecuteCommandLists` with the op loop;
   splitting those two is L2's counters, not this lane's.
 - `mips / other` is expected to be ~0.00 ms (three opens, no glue work); if a run shows it large, a cost is

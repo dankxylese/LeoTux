@@ -464,6 +464,15 @@ fn add_spent(place: Place, spent: u64) {
 /// submission lock, the stage it enters is published as from now
 /// ([`stage_now`]).
 fn leave_for(next: Option<Place>) {
+    leave_for_charging(next, None);
+}
+
+/// [`leave_for`], and the same instant charged to a part's parent as well
+/// (`parent` with the part's own start): the part's row and its parent's
+/// charge end at one clock read, so a chain of parts cannot invert by a
+/// microsecond — `mips / send`'s row, `mips`'s and `texture_send`'s are then
+/// monotone by construction, which is what the chain test asserts.
+fn leave_for_charging(next: Option<Place>, parent: Option<(Place, u64)>) {
     let now = crate::host::now_us();
     if INSIDE.with(|i| i.get())
         && HOLDING.with(|h| h.get())
@@ -475,6 +484,17 @@ fn leave_for(next: Option<Place>) {
         if sums_on() {
             let spent = now.saturating_sub(SINCE.with(|s| s.get()));
             add_spent(before, spent);
+            if let Some((parent, part_since)) = parent {
+                // The part's whole time, charged to its parent from the part's
+                // own start — and ending at this same `now`, so the two rows
+                // cannot disagree by a microsecond. A `to` inside the part
+                // stops the parent's charge at that `to`, so the time after it
+                // is not in the parent and its new stage both (which the line's
+                // total would add twice).
+                let since = SINCE.with(|s| s.get());
+                let end = if since > part_since { since } else { now };
+                add_spent(parent, end.saturating_sub(part_since));
+            }
         }
         match next {
             Some(next) => {
@@ -625,23 +645,17 @@ impl Drop for Opened {
             leave_for(None);
             INSIDE.with(|i| i.set(false));
         } else {
-            // A part's time is its parent's too: charged before the part
-            // itself is left, so both rows carry it. Its own start, not
-            // `SINCE`, so a `to` inside the part cannot cut the parent's charge
-            // — and the charge stops at that `to`, so the time after it is not
-            // in the parent and its new stage both (which the line's total
-            // would add twice).
-            if let Some(parent) = self.part_of
-                && INSIDE.with(|i| i.get())
-                && HOLDING.with(|h| h.get())
-                && sums_on()
-            {
-                let since = SINCE.with(|s| s.get());
-                let end = if since > self.part_since { since } else { crate::host::now_us() };
-                let spent = end.saturating_sub(self.part_since);
-                add_spent(parent, spent);
-            }
-            leave_for(self.outer.as_ref().map(|(place, _)| *place));
+            // A part's time is its parent's too: charged as the part is left,
+            // from the part's own start and at the same clock read as its own
+            // row, so the chain (`send` >= `mips` >= `mips / send`) cannot
+            // invert by a microsecond. A `to` inside the part stops the
+            // parent's charge there (see `leave_for_charging`).
+            let parent = if INSIDE.with(|i| i.get()) && HOLDING.with(|h| h.get()) && sums_on() {
+                self.part_of.map(|place| (place, self.part_since))
+            } else {
+                None
+            };
+            leave_for_charging(self.outer.as_ref().map(|(place, _)| *place), parent);
         }
         // The last stage's zone, then this place's own (the `_zone` field, on
         // a submission), then the stage it interrupted goes on: zones end in
