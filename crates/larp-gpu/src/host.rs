@@ -1843,20 +1843,27 @@ pub(crate) fn submitting_now() -> String {
         SUBMITTING[1].load(Ordering::Relaxed),
         now.saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
         at.map(|(place, since)| (place.name(), now.saturating_sub(since) as f64 / 1000.0)),
-        // A stall in one of the send's parts still carries the whole send:
-        // the part's `for` restarts at every boundary, the send's does not.
-        at.and_then(|(place, _)| crate::submitzones::send_since(place))
-            .map(|since| now.saturating_sub(since) as f64 / 1000.0),
+        // A stall in one of a stage's parts still carries the whole stage: the
+        // part's `for` restarts at every boundary, the stage's does not.
+        at.and_then(|(place, _)| crate::submitzones::whole_since(place))
+            .map(|(stage, since)| (stage.short_name(), now.saturating_sub(since) as f64 / 1000.0)),
     )
 }
 
 /// [`submitting_now`]'s line: what the submitting thread is doing and for how
 /// long, and — while it prepares a submission — the stage it is in (`at`: the
-/// stage's name and the milliseconds it has been there), with the whole
-/// `texture_send` beside it (`send`: the milliseconds since the send began)
-/// where `at` is one of the send's parts. Pure, so the line can be read without
-/// a stall.
-fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str, f64)>, send: Option<f64>) -> String {
+/// stage's name and the milliseconds it has been there), with the whole of the
+/// stage that one belongs to beside it (`whole`: that stage's own word — the
+/// `texture_send` of `texture_send / mips / send`, the `small_send` of
+/// `small_send / copies` — and the milliseconds since it began) where `at` is
+/// one of that stage's parts. Pure, so the line can be read without a stall.
+fn submitting_line(
+    phase: u64,
+    lists: u64,
+    for_ms: f64,
+    at: Option<(&'static str, f64)>,
+    whole: Option<(&'static str, f64)>,
+) -> String {
     let preparing = phase == 1;
     let phase = match phase {
         0 => "between submissions",
@@ -1870,11 +1877,11 @@ fn submitting_line(phase: u64, lists: u64, for_ms: f64, at: Option<(&'static str
         .filter(|_| preparing)
         .map(|(name, ms)| format!(", in '{name}' for {ms:.1} ms"))
         .unwrap_or_default();
-    let send = send
+    let carried = whole
         .filter(|_| preparing && !stage.is_empty())
-        .map(|ms| format!(", texture_send {ms:.1} ms in all of it"))
+        .map(|(name, ms)| format!(", {name} {ms:.1} ms in all of it"))
         .unwrap_or_default();
-    format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}{send}")
+    format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}{carried}")
 }
 
 /// What was going on when the host device went: whether a submission was
@@ -8138,92 +8145,117 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let pieces = crate::pieces::take();
-        let owned_all = if crate::shadow::owned_sends_waiting() {
-            crate::shadow::owned_sends(number)
-        } else {
-            Vec::new()
-        };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
-        let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
-        } else {
-            None
+        // What waits is gathered and split into the readback objects and the
+        // rest (`/ take`): the pieces, the buffer objects' and taken buffers'
+        // bytes, and the fed heap — three queues' locks, each taken once.
+        let (pieces, owned, up, heap) = {
+            let _take = crate::submitzones::part(crate::submitzones::Place::SmallTake);
+            let pieces = crate::pieces::take();
+            let owned_all = if crate::shadow::owned_sends_waiting() {
+                crate::shadow::owned_sends(number)
+            } else {
+                Vec::new()
+            };
+            let (owned, up): (Vec<_>, Vec<_>) = owned_all
+                .into_iter()
+                .partition(|send| send.copy.readback().is_some());
+            let heap = if crate::heapfeed::queued() {
+                crate::heapfeed::take_for_send(number)
+            } else {
+                None
+            };
+            (pieces, owned, up, heap)
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
+                // The pieces' chunks mapped first (`/ tiles`): the copy queue
+                // goes behind their mappings, so no copy reads a chunk that is
+                // not on the card yet.
+                let _tiles = crate::submitzones::part(crate::submitzones::Place::SmallTiles);
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
+            // The copy queue's list (`/ copies`): the runs planned, every copy
+            // recorded, the list claimed, closed and run.
+            {
+                let _copies = crate::submitzones::part(crate::submitzones::Place::SmallCopies);
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                for c in &pieces {
                     copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
                     });
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
-                crate::pieces::sent(&pieces);
-            }
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
-                Vec::with_capacity(up.len());
-            for send in up {
-                if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.push(send.upload);
+                for send in &up {
+                    copies.push(CopyRef {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    });
                 }
-                retired_shadows.push(send.copy);
-            }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
                     }
                 }
+                self.copy_send_refs(number, &copies);
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+            // What the list carried let go behind it (`/ retire`): the upload
+            // memory of its own and the destinations, kept until this
+            // submission has finished.
+            {
+                let _retire = crate::submitzones::part(crate::submitzones::Place::SmallRetire);
+                if !pieces.is_empty() {
+                    crate::pieces::sent(&pieces);
+                }
+                let mut retired_bytes: usize = pieces
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+                let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+                let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+                    Vec::with_capacity(up.len());
+                for send in up {
+                    if send.own_buffer() {
+                        retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                        retired_up.push(send.upload);
+                    }
+                    retired_shadows.push(send.copy);
+                }
+                if let Some((queued, _buffer)) = heap {
+                    for q in queued {
+                        if q.arena.is_none() {
+                            retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                            retired_up.push(q.buffer);
+                        }
+                    }
+                }
+                if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                    retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+                }
             }
         }
         if owned.is_empty() {
             return;
         }
+        // The readback objects' own list, behind the flights that wrote them
+        // (`/ readback`): a list claimed, the barrier and the copies recorded,
+        // the list closed and run, and kept with them.
+        let _readback = crate::submitzones::part(crate::submitzones::Place::SmallReadback);
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8275,28 +8307,40 @@ impl Host {
 
     fn small_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_send");
-        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() {
-            return;
-        }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // What waits is gathered and split into the readback objects and the
+        // rest (`/ take`).
+        let (owned, up) = {
+            let _take = crate::submitzones::part(crate::submitzones::Place::SmallTake);
+            let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+            if owned.is_empty() {
+                return;
+            }
+            let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+            (owned, up)
+        };
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
-            self.copy_send(number, &copies);
+            // The copy queue's list (`/ copies`): the copies recorded, the list
+            // claimed, closed and run.
+            {
+                let _copies = crate::submitzones::part(crate::submitzones::Place::SmallCopies);
+                let copies: Vec<CopyUp> = up
+                    .iter()
+                    .map(|send| CopyUp {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    })
+                    .collect();
+                self.copy_send(number, &copies);
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
-            // by its arena until then).
+            // by its arena until then). `/ retire`.
+            let _retire = crate::submitzones::part(crate::submitzones::Place::SmallRetire);
             for send in up {
                 if send.own_buffer() {
                     retire(send.upload);
@@ -8307,6 +8351,10 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        // The readback objects' own list, behind the flights that wrote them
+        // (`/ readback`): a list claimed, the barrier and the copies recorded,
+        // the list closed and run, and kept with them.
+        let _readback = crate::submitzones::part(crate::submitzones::Place::SmallReadback);
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
@@ -11546,21 +11594,28 @@ impl Host {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
             }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
+            // The fed heap's copies (`crate::heapfeed`, `/ heap`), whichever
+            // threads queued them: to the copy queue, and this submission's
+            // lists behind them where they are sent ([`Host::behind_copies`]).
             if crate::heapfeed::queued() {
+                let _heap = crate::submitzones::part(crate::submitzones::Place::SmallHeap);
                 crate::heapfeed::send(self, this_submission);
             }
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
-        self.signal_copies();
-        // Tile mappings of reserved buffers (`crate::sparse`): the memory of
-        // what the lists of this submission and later ones use, on the
-        // graphics queue ahead of them.
-        crate::sparse::send(self);
+        // concurrently with sparse/card_before/Touch::of prep work (`/ signal`).
+        {
+            let _signal = crate::submitzones::part(crate::submitzones::Place::SmallSignal);
+            self.signal_copies();
+        }
+        // Tile mappings of reserved buffers (`crate::sparse`, `/ tiles`): the
+        // memory of what the lists of this submission and later ones use, on
+        // the graphics queue ahead of them.
+        {
+            let _tiles = crate::submitzones::part(crate::submitzones::Place::SmallTiles);
+            crate::sparse::send(self);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
