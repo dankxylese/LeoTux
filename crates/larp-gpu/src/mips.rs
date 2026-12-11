@@ -1735,6 +1735,8 @@ impl Store {
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
+        // The same drop in every build with `LARP_CARD_TIMES` (`crate::mipstore`).
+        crate::mipstore::dropped(s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
@@ -1806,6 +1808,21 @@ mod kept_cap_tests {
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// With `LARP_CARD_TIMES`, beside the send's counts line (`crate::host`): what
+/// the store held at this frame (kept textures and their MiB, against its own
+/// ceiling) and what it dropped for that ceiling since the last line. The four
+/// figures a run needs to say whether the store was full when a send stalled;
+/// the store is read only once the switch says a line is wanted
+/// (`crate::mipstore::line`).
+pub(crate) fn store_line(frames: f64) {
+    let text = crate::mipstore::line(frames, || {
+        with_mips(|m| (m.store.kept.len() as u64, m.store.kept_bytes, m.store.limit))
+    });
+    if !text.is_empty() {
+        tracing::info!("{text}");
+    }
 }
 
 /// The store's look at the card's memory once a submission
