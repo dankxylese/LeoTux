@@ -8781,8 +8781,15 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         let _part = crate::submitzones::part(crate::submitzones::Place::TextureMips);
-        // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
+        // The kept textures' look at the card's memory, once a submission: the
+        // store's trim and the card's use it is measured against (`/ trim`).
+        {
+            let _trim = crate::submitzones::part(crate::submitzones::Place::MipsTrim);
+            crate::mips::submission();
+        }
+        // The handles' copies (`/ send`): the queue taken, one list recorded,
+        // closed and run on the host queue, the buffers retired behind it.
+        let send = crate::submitzones::part(crate::submitzones::Place::MipsSend);
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
@@ -8928,10 +8935,14 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        // The send is over: the slot work below is `mips`' own glue (`/ slots`),
+        // not part of what was sent.
+        drop(send);
         // Every handle the drain showed, in the order it showed them: their
         // slots are made again in one pass, and the registry is asked once
         // for all of them (`crate::texevents::slots_showing_batch`), which
         // `crate::mips::remade` counts makes for.
+        let _slots = crate::submitzones::part(crate::submitzones::Place::MipsSlots);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
@@ -11378,18 +11389,23 @@ impl Host {
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
-            let repeat = list.repeat();
-            if repeat.again
-                && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
+            // Each list's tail made (`/ lists`): its own prelude list when it
+            // repeats, the fills' list, and the layer's pass before it.
             {
-                lists.push(Some(sync));
+                let _lists = crate::submitzones::part(crate::submitzones::Place::PreludeLists);
+                firsts.push(lists.len());
+                let repeat = list.repeat();
+                if repeat.again
+                    && repeat.syncs
+                    && let Some(sync) = self.sync_list(this_submission)
+                {
+                    lists.push(Some(sync));
+                }
+                if let Some(prelude) = list.prelude(&mut noted) {
+                    lists.push(Some(prelude));
+                }
+                crate::cardzones::layers_before(i, queue);
             }
-            if let Some(prelude) = list.prelude(&mut noted) {
-                lists.push(Some(prelude));
-            }
-            crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
@@ -11412,8 +11428,11 @@ impl Host {
                 crate::hudless::submitted(list.take_hudless());
             } else {
                 // Its title barriers run, in this order: the layouts they
-                // leave are the textures' from here.
-                list.layouts_submitted();
+                // leave are the textures' from here (`/ layouts`).
+                {
+                    let _layouts = crate::submitzones::part(crate::submitzones::Place::PreludeLayouts);
+                    list.layouts_submitted();
+                }
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -11431,6 +11450,10 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            // The readbacks' copies (`/ copyback`), behind the lists that wrote
+            // them: the one cost of this row that is the submission's, not a
+            // list's.
+            let _copyback = crate::submitzones::part(crate::submitzones::Place::PreludeCopyback);
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
@@ -20041,6 +20064,19 @@ mod submitting_line_tests {
             submitting_line(1, 1, 4_431.9, Some(("submit: texture_send / drain", 4_400.0)), Some(4_431.9)),
             "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
              in 'submit: texture_send / drain' for 4400.0 ms, texture_send 4431.9 ms in all of it"
+        );
+    }
+
+    /// A part of a part of the send names its whole path and still carries the
+    /// send: `mips / send` is 0.4 ms old when a 958 ms stall lands in it, and
+    /// the figure a reader compares with the prepare is the send's — the part's
+    /// own `for` has just restarted, so on its own it reads as innocent.
+    #[test]
+    fn submitting_line_names_the_part_of_a_part_of_texture_send() {
+        assert_eq!(
+            submitting_line(1, 1, 958.3, Some((crate::submitzones::Place::MipsSend.name(), 0.4)), Some(958.3)),
+            "the submitting thread is preparing a submission (of 1 lists) for 958.3 ms, \
+             in 'submit: texture_send / mips / send' for 0.4 ms, texture_send 958.3 ms in all of it"
         );
     }
 
