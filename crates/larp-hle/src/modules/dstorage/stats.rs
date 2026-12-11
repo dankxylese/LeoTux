@@ -842,6 +842,7 @@ mod line_tests {
         Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
         split_line, start_line, start_line_for, store_line, store_stats, timed,
     };
+    use super::{Cpu, CpuWindow, cpu_line};
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
     /// no worker reads nothing at any rate (never a NaN or an infinity in
@@ -1298,5 +1299,185 @@ mod line_tests {
         let text = store.line(now + Duration::from_secs(1), 0, 10).phases;
         assert!(text.contains("store ") && text.contains("(1)"), "{text}");
         assert!(text.contains("reads 1,"), "{text}");
+    }
+
+    /// The CPU line: what the OS charged the pool's ten workers over the
+    /// window against the ten worker-seconds they could have used, each
+    /// thread's own figure capped at its own core, and the whole process
+    /// against one core. Asserted whole, so a swap of the workers' figure for
+    /// the process's, of the seconds for the share, or of one count for the
+    /// other is a different string.
+    #[test]
+    fn the_cpu_line_charges_the_workers_against_the_wall_and_the_process_against_one_core() {
+        // The floor's window: ten workers charging 7.1 s of user and 2.6 s of
+        // system in one second, every thread of the process 3.2 s of it.
+        let window = CpuWindow {
+            threads: Cpu { user: 71_000_000, kernel: 26_000_000 },
+            measured: 10,
+            started: 10,
+            process: Some(Cpu { user: 19_000_000, kernel: 13_000_000 }),
+            seconds: 1.0,
+            cores: 16.0,
+        };
+        assert_eq!(
+            cpu_line(&window),
+            "dstorage cpu (LARP_STORE_STATS), last 1.0 s: workers 9.7 s of 10.0 worker-seconds (97% \
+             busy, 10 of 10 threads; user 73%, system 27%); process 3.2 s (320% of one core)"
+        );
+        // Two seconds at four workers: the same CPU over a wall four times as
+        // long is a quarter of it, and the process's 0.3 s over the window's
+        // two is 15% of one core — the seconds, not the share, are what the
+        // wall divides.
+        let window = CpuWindow {
+            threads: Cpu { user: 2_000_000, kernel: 1_000_000 },
+            measured: 4,
+            started: 4,
+            process: Some(Cpu { user: 2_000_000, kernel: 1_000_000 }),
+            seconds: 2.0,
+            cores: 4.0,
+        };
+        assert_eq!(
+            cpu_line(&window),
+            "dstorage cpu (LARP_STORE_STATS), last 2.0 s: workers 0.3 s of 8.0 worker-seconds (4% \
+             busy, 4 of 4 threads; user 67%, system 33%); process 0.3 s (15% of one core)"
+        );
+    }
+
+    /// The three states a window can print that are not a share of a busy
+    /// pool: nothing charged (every thread measured — a zero, not a missing
+    /// figure), a worker whose handle the pool could not take, and no worker
+    /// figure at all. The second and third are where a share would have to be
+    /// invented: the line divides by the threads it measured, says how many of
+    /// the pool's that was, and leaves the rest out of both sides.
+    #[test]
+    fn a_window_that_charged_nothing_prints_zeros_and_a_missing_thread_handle_says_so() {
+        let idle = CpuWindow {
+            threads: Cpu::default(),
+            measured: 10,
+            started: 10,
+            process: Some(Cpu::default()),
+            seconds: 1.0,
+            cores: 16.0,
+        };
+        assert_eq!(
+            cpu_line(&idle),
+            "dstorage cpu (LARP_STORE_STATS), last 1.0 s: workers 0.0 s of 10.0 worker-seconds (0% \
+             busy, 10 of 10 threads; user 0%, system 0%); process 0.0 s (0% of one core)"
+        );
+
+        // One worker's handle was not taken: nine threads, 8.6 s of the nine
+        // worker-seconds they could have used, and the line says nine of ten.
+        // Against the pool's ten the same 8.6 s would read 86% for a pool that
+        // was 96% busy on the threads it could see.
+        let missing = CpuWindow {
+            threads: Cpu { user: 61_000_000, kernel: 25_000_000 },
+            measured: 9,
+            started: 10,
+            process: Some(Cpu { user: 19_000_000, kernel: 13_000_000 }),
+            seconds: 1.0,
+            cores: 16.0,
+        };
+        assert_eq!(
+            cpu_line(&missing),
+            "dstorage cpu (LARP_STORE_STATS), last 1.0 s: workers 8.6 s of 9.0 worker-seconds (96% \
+             busy, 9 of 10 threads; user 71%, system 29%); process 3.2 s (320% of one core)"
+        );
+
+        // No worker's handle at all — the platform answering nothing, not an
+        // idle pool: no wall but the zero the line divides by, and the
+        // process's figure is what is left to read.
+        let none = CpuWindow {
+            threads: Cpu::default(),
+            measured: 0,
+            started: 10,
+            process: Some(Cpu { user: 19_000_000, kernel: 13_000_000 }),
+            seconds: 1.0,
+            cores: 16.0,
+        };
+        assert_eq!(
+            cpu_line(&none),
+            "dstorage cpu (LARP_STORE_STATS), last 1.0 s: workers 0.0 s of 0.0 worker-seconds (0% \
+             busy, 0 of 10 threads; user 0%, system 0%); process 3.2 s (320% of one core)"
+        );
+        // And where the process's own times could not be read, the line says
+        // so rather than a zero that reads as an idle process.
+        let no_process = CpuWindow {
+            threads: Cpu::default(),
+            measured: 10,
+            started: 10,
+            process: None,
+            seconds: 1.0,
+            cores: 16.0,
+        };
+        assert!(
+            cpu_line(&no_process).ends_with("process cpu not measured"),
+            "{}",
+            cpu_line(&no_process)
+        );
+    }
+
+    /// No figure prints above the wall it was measured against. A thread's
+    /// time moves in steps of the system's clock tick, so a sample can charge
+    /// more CPU than the window holds: the line prints the wall, 100% and the
+    /// process capped at the machine's cores, and its user/system split stays
+    /// a split of what was charged. A window of no length prints zeros, never
+    /// a NaN.
+    #[test]
+    fn no_cpu_figure_prints_above_the_wall_it_was_measured_against() {
+        // Twelve seconds of worker CPU over one second of ten threads — a
+        // sample two seconds past a wall of ten; and twenty seconds of the
+        // process over a second of sixteen cores.
+        let over = CpuWindow {
+            threads: Cpu { user: 80_000_000, kernel: 40_000_000 },
+            measured: 10,
+            started: 10,
+            process: Some(Cpu { user: 120_000_000, kernel: 80_000_000 }),
+            seconds: 1.0,
+            cores: 16.0,
+        };
+        assert_eq!(
+            cpu_line(&over),
+            "dstorage cpu (LARP_STORE_STATS), last 1.0 s: workers 10.0 s of 10.0 worker-seconds \
+             (100% busy, 10 of 10 threads; user 67%, system 33%); process 16.0 s (1600% of one core)"
+        );
+        // Two ticks in the same instant: no wall, so no figure that divides by
+        // it, and nothing charged to a window that has not happened.
+        let still = CpuWindow {
+            threads: Cpu { user: 10_000_000, kernel: 0 },
+            measured: 10,
+            started: 10,
+            process: Some(Cpu { user: 5_000_000, kernel: 0 }),
+            seconds: 0.0,
+            cores: 16.0,
+        };
+        assert_eq!(
+            cpu_line(&still),
+            "dstorage cpu (LARP_STORE_STATS), last 0.0 s: workers 0.0 s of 0.0 worker-seconds (0% \
+             busy, 10 of 10 threads; user 0%, system 0%); process 0.0 s (0% of one core)"
+        );
+    }
+
+    /// A window is a difference of the OS's own counters: each thread's figure
+    /// less the last sample's, and a counter that went backwards — a handle
+    /// reused, a platform that reset its clock — charges nothing rather than a
+    /// figure that wrapped to the end of a u64's 100 ns units.
+    #[test]
+    fn a_threads_window_is_the_difference_of_its_counters_and_never_a_negative() {
+        let before = Cpu { user: 1_000, kernel: 500 };
+        assert_eq!(
+            Cpu { user: 3_000, kernel: 1_500 }.since(before),
+            Cpu { user: 2_000, kernel: 1_000 },
+            "the window is each counter's own difference"
+        );
+        assert_eq!(
+            Cpu { user: 900, kernel: 400 }.since(before),
+            Cpu::default(),
+            "a counter that went back charges nothing"
+        );
+        assert_eq!(
+            Cpu { user: 3_000, kernel: 1_500 }.total(),
+            4_500,
+            "the line's figure is user and system together"
+        );
     }
 }
