@@ -19,6 +19,10 @@ re-verified here rather than assumed; what was still wrong is what this lane fix
 | `5b1d47f5` | `docs(knowledge-base)`: TODO — closed instruments, the seen keys, every re-grepped line |
 | `79ec6d67` | `docs`: the stall watcher's row, the map mouse family, the switches our launcher sets |
 | `8f538711` | `docs(releases)`: name only the switches this tree has |
+| `02b4cc44` | `docs(knowledge-base)`: three over-long TODO lines re-wrapped (cosmetic) |
+
+`TODO.md` is the orchestrator's file; this lane's brief delegates its entries for this pass, which is
+why the TODO edits are here and not in an integration commit.
 
 ## Edits, and the evidence each was verified against
 
