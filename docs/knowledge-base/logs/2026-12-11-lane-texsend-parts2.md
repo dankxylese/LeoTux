@@ -192,7 +192,7 @@ saturates to 0), so a 958 ms stall showing there would mean the trim's inputs ch
 ## Pending
 
 - The tests' GREEN under Wine is the orchestrator's measurement (`cargo test -p larp-gpu --lib`, expected 602 +
-  the seven added).
+  the eight added: seven in `submitzones`, one in `host`).
 - Inside the parts: `mips / send` still wraps the `Close` + raw-queue `ExecuteCommandLists` with the op loop;
   splitting those two is L2's counters, not this lane's.
 - `mips / other` is expected to be ~0.00 ms (three opens, no glue work); if a run shows it large, a cost is
