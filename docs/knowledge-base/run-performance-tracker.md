@@ -102,6 +102,8 @@ the instrument runs are not the game's experience. The stutter itself: see
 | stutter-allin | 2026-12-11 22:34 | `586c6024` | every shipped fix: four-class scheduler, store guard, allocator affinity, mimalloc, libdeflate | 39.1 | 25.7 | 1,847 | — | — | — | valid-world-run — best ceiling (49.2 fps), **floor unchanged** (p10 9.5, worst 9.0); route-confounded, the two VODKA leads need same-binary A/Bs |
 | ab-inflate-zlib | 2026-12-11 22:44 | `586c6024` | `LARP_INFLATE=zlib`, same binary | 42.6 | 23.4 | 3,337 | — | — | — | valid-world-run — the zlib-rs arm of the inflate A/B |
 | ab-inflate-deflate | 2026-12-11 22:48 | `586c6024` | libdeflate (then the default), same binary | 48.2 | 20.8 | 5,093 | — | — | — | valid-world-run — libdeflate is 34 % cheaper per inflated read and the run was **worse in every percentile**; default moved to zlib-rs |
+| ab-mimalloc-on | 2026-12-11 23:15 | `5b3148f8` | mimalloc allocator, same route, back to back | 48.8 | 21.4 | 2,538 | — | — | — | valid-world-run — mimalloc leg; RSS 3.1 GB, swap peak 17.7 GB |
+| ab-mimalloc-off | 2026-12-11 23:19 | `5b3148f8` | system heap (`--no-default-features`) | 40.7 | 24.6 | 1,436 | — | — | — | valid-world-run — **the system heap reads better at every percentile below the max**; mimalloc is now opt-in |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
