@@ -15188,6 +15188,9 @@ impl Meter {
         // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
         // upload buffers, megabytes copied, slots shown (`crate::texsend`).
         crate::texsend::line(frames);
+        // …and what the mip store held and dropped, so a stalled send can be
+        // read against a full store (`crate::mipstore`).
+        crate::mips::store_line(frames);
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());

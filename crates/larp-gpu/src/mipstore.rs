@@ -1,0 +1,211 @@
+//! What the mip store held, per frame, in every build with the card's time
+//! summed (`LARP_CARD_TIMES`): the textures it kept and their MiB against its
+//! own ceiling, and what it dropped for that ceiling and their MiB a frame.
+//!
+//! The store (`crate::mips`, "Kept textures") is where a stalled send's
+//! question is answered — *was the store full?* — and its four figures already
+//! exist: `Store::kept` and `Store::kept_bytes` are the level, and every drop
+//! is `Store::drop_oldest`. This module carries the drops to the once-a-second
+//! line; the level is read in `crate::mips::store_line`, under the handles'
+//! lock, once a line. The line sits beside the send's counts line
+//! (`crate::texsend`), with that line's shape: "per frame over N frames, to
+//! frame F".
+//!
+//! Two words are looser than they look. "Kept" is a **level at the frame the
+//! line is written**, not a rate — the header's "per frame" is the drops' — so
+//! the clause says "at the frame" and the kept bytes are printed against the
+//! ceiling the store last computed (`Store::limit`): a reader need not redo the
+//! budget arithmetic to see whether the store was full. "Dropped" is a rate:
+//! the drops since the last line, per frame.
+//!
+//! MiB (`>> 20`), not the counts line's decimal MB: the ceiling is set and
+//! reported in MiB (`LARP_KEPT_MIPS_MB`, `kept_limit`'s bounds, `kept_cap`'s
+//! line), the kept bytes must compare with it on the line, and the card's own
+//! figures in the release log (the budget, the target, the use) are MiB too.
+//!
+//! With the switch off a drop pays one compare (`cardzones::times`, a
+//! `OnceLock` load) and nothing else; a second that draws no line builds no
+//! string and does not read the store. Nothing here reads a clock: the store's
+//! figures are its own, already computed on the keep path.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// A kept texture left the store for its ceiling: counted, and its bytes.
+static DROPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// MiB, as the line's figures are printed.
+const MIB: f64 = 1_048_576.0;
+
+/// The store's figures for one line: what it held at the frame and what it
+/// dropped since the last line ([`line`]).
+pub(crate) struct Figures {
+    /// Kept textures, and their bytes: the level at the frame.
+    pub(crate) kept: u64,
+    pub(crate) bytes: u64,
+    /// The kept-side ceiling the store last computed: zero when nothing may
+    /// be kept (no budget, no `LARP_KEPT_MIPS_MB`).
+    pub(crate) limit: u64,
+    /// The drops since the last line, and their bytes.
+    pub(crate) dropped: u64,
+    pub(crate) dropped_bytes: u64,
+}
+
+/// Whether the figures are kept: the same switch as the card's time. A test
+/// build may force it either way ([`set_on_for_test`]), as `texsend` does, so
+/// a wiring test counts its own figures and nobody else's.
+fn on() -> bool {
+    #[cfg(test)]
+    match ON_TEST.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::cardzones::times()
+}
+
+/// 0: the environment's, 1: on, 2: off (tests only).
+#[cfg(test)]
+static ON_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn set_on_for_test(on: Option<bool>) {
+    ON_TEST.store(
+        match on {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        Relaxed,
+    );
+}
+
+/// A clean slate for a test of the module's globals: the drops since the last
+/// line and the switch. They outlive a test, so a test that does not do this
+/// sees the last one's.
+#[cfg(test)]
+fn reset_for_test() {
+    for slot in DROPS.each_ref() {
+        slot.store(0, Relaxed);
+    }
+    ON_TEST.store(0, Relaxed);
+}
+
+/// A kept texture left the store for its ceiling, `bytes` of it
+/// (`crate::mips`'s `Store::drop_oldest`): with the switch off, one compare.
+pub(crate) fn dropped(bytes: u64) {
+    if on() {
+        DROPS[0].fetch_add(1, Relaxed);
+        DROPS[1].fetch_add(bytes, Relaxed);
+    }
+}
+
+/// The drops since the last line — their count, their bytes — zeroed, so each
+/// line counts its own. The two swaps are not one: a drop landing between them
+/// skews one line by one drop, which the next line corrects (the counts line's
+/// per-slot swaps have the same shape).
+pub(crate) fn take_dropped() -> (u64, u64) {
+    (DROPS[0].swap(0, Relaxed), DROPS[1].swap(0, Relaxed))
+}
+
+/// The line, behind `LARP_CARD_TIMES`; nothing at all when the switch is off —
+/// `level` is what reads the store (it answers `kept`, `bytes`, `limit`), so it
+/// does not run.
+pub(crate) fn line(frames: f64, level: impl FnOnce() -> (u64, u64, u64)) -> String {
+    if !on() {
+        return String::new();
+    }
+    let (kept, bytes, limit) = level();
+    let (dropped, dropped_bytes) = take_dropped();
+    text(frames, crate::frame::current(), &Figures { kept, bytes, limit, dropped, dropped_bytes })
+}
+
+/// The line [`line`] prints: pure, so the figures can be read without a run.
+pub(crate) fn text(frames: f64, frame: u64, f: &Figures) -> String {
+    let mib = |bytes: u64| bytes >> 20;
+    let dropped_a_frame = f.dropped as f64 / frames;
+    let dropped_mib_a_frame = f.dropped_bytes as f64 / frames / MIB;
+    format!(
+        "what the mip store held (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
+         {} kept at the frame ({} MiB of a {} MiB ceiling), {dropped_a_frame:.2} dropped a frame \
+         ({dropped_mib_a_frame:.2} MiB a frame)",
+        f.kept,
+        mib(f.bytes),
+        mib(f.limit),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The line names all four figures a reader needs to tell a full store from
+    /// an empty one, over the frames it covers, with the units it means: kept
+    /// against its ceiling so "full?" is readable off the line, and the drops
+    /// per frame so a trim that ran is visible.
+    #[test]
+    fn store_text_gives_kept_dropped_and_the_ceiling_over_its_frames() {
+        let figures =
+            Figures { kept: 4610, bytes: 474 << 20, limit: 512 << 20, dropped: 12, dropped_bytes: 40 << 20 };
+        let text = text(40.0, 3536, &figures);
+        assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
+        assert!(text.contains("0.30 dropped a frame (1.00 MiB a frame)"), "{text}");
+        assert!(text.contains("per frame over 40 frames, to frame 3536"), "{text}");
+        assert!(text.contains("LARP_CARD_TIMES"), "the line says the switch it needs: {text}");
+    }
+
+    /// A store that holds nothing and drops nothing says so: with no budget
+    /// the ceiling is zero and nothing may be kept, and that is the answer a
+    /// run needs (not an empty line, which would read as "not measured").
+    #[test]
+    fn store_text_says_an_empty_store_and_a_zero_ceiling_plainly() {
+        let text = text(1.0, 5, &Figures { kept: 0, bytes: 0, limit: 0, dropped: 0, dropped_bytes: 0 });
+        assert!(text.contains("0 kept at the frame (0 MiB of a 0 MiB ceiling)"), "{text}");
+        assert!(text.contains("0.00 dropped a frame (0.00 MiB a frame)"), "{text}");
+    }
+
+    /// The line is the switch's (`LARP_CARD_TIMES`, forced either way here):
+    /// off, a drop is not counted and the store is not even read — the switch
+    /// costs a compare a drop and a second, nothing else; on, the same calls
+    /// are on the line.
+    #[test]
+    fn the_store_line_is_empty_with_the_switch_off_and_the_figures_with_it() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(false));
+        assert!(!on(), "the test override is off; a latch here would make the phase below a lie");
+        dropped(1 << 20);
+        assert_eq!(take_dropped(), (0, 0), "no drop is counted with the switch off");
+        let unread = || -> (u64, u64, u64) { panic!("the store is not read with the switch off") };
+        assert_eq!(line(40.0, unread), "", "the switch off is no line");
+
+        set_on_for_test(Some(true));
+        assert!(on(), "the test override is on");
+        dropped(1 << 20);
+        dropped(3 << 20);
+        let text = line(40.0, || (4610, 474 << 20, 512 << 20));
+        assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
+        assert!(text.contains("0.05 dropped a frame (0.10 MiB a frame)"), "{text}");
+        assert_eq!(take_dropped(), (0, 0), "a line takes the drops it printed, so the next counts its own");
+        dropped(2 << 20);
+        assert_eq!(take_dropped(), (1, 2 << 20), "the drops are counted with the switch on");
+    }
+
+    /// The module's globals, clean for one test and clean again after it —
+    /// panics included — so no test's figures depend on the order the harness
+    /// ran them in. One test at a time on them.
+    struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Clean {
+        fn take() -> Clean {
+            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            reset_for_test();
+            Clean(one)
+        }
+    }
+
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            reset_for_test();
+        }
+    }
+}

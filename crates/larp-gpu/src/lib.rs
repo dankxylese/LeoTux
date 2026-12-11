@@ -21,6 +21,7 @@ mod texsend;
 /// `Reset`, its `Close` and the `ExecuteCommandLists` on a host queue — timed
 /// and counted, printed behind the frame line (`LARP_CARD_TIMES`).
 mod cardcalls;
+mod mipstore;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
