@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -38,7 +38,7 @@ mod destinations;
 mod stats;
 mod store;
 
-use stats::{Phase, Served, Stamp};
+use stats::{Phase, Served, Split, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -247,11 +247,19 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         let mut lanes = scheduler.lock();
-        lanes.staging = effective;
         // The environment wins over the title wherever it is set, so the
         // title's request is only the size in force when it is not.
-        if staging_override().is_none() {
-            lanes.staging_from = StagingFrom::Title;
+        let from = match staging_override() {
+            Some(_) => StagingFrom::Environment,
+            None => StagingFrom::Title,
+        };
+        // A generation bumped only where the description actually moves: the
+        // per-second tick reads it to print the line again (`stats::
+        // start_line_for`), and a title re-asking the same size prints none.
+        if lanes.staging != effective || lanes.staging_from != from {
+            lanes.staging = effective;
+            lanes.staging_from = from;
+            STAGING_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
     }
     S_OK
@@ -414,7 +422,8 @@ struct Lanes {
     now: u64,
     lane_now: [u64; 3],
     /// With `LARP_STORE_STATS`: the pool's figures since the last line
-    /// ([`stats::Store`]), written only here, under this lock.
+    /// ([`stats::Store`]) — the queue's depth, the bytes and the phases'
+    /// charges with them — written only here, under this lock.
     store: stats::Store,
 }
 
@@ -591,9 +600,19 @@ fn depth_now() -> (usize, usize) {
 /// its switch took (`stats::start_line`).
 static WORKERS_FROM_ENV: AtomicBool = AtomicBool::new(false);
 
+/// How many times the staging description has changed since the pool was
+/// made: bumped where the size in force or its source moves, under the pool's
+/// lock, so a tick reads it with the description it describes. The per-second
+/// line prints the start again when it is not the generation it last printed
+/// (`stats::start_line_for`), because the title can call
+/// `SetStagingBufferSize` after a line said "the title set none".
+static STAGING_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// The pool's streaming line, once a second in every build
 /// (`LARP_STORE_STATS`, [`stats::Store`]): what the queue held, the workers
-/// busy and the source read's rate per worker. It is called from the frame
+/// busy and the source read's rate per worker, and beside it the phases' line
+/// from the same window — what each phase of the read path cost, the reads
+/// that entered it and the microseconds a read. It is called from the frame
 /// line's own per-second lines (`larp_gpu::on_second`), so it sits beside
 /// them and shares their clock.
 ///
@@ -601,36 +620,50 @@ static WORKERS_FROM_ENV: AtomicBool = AtomicBool::new(false);
 /// the switch says: the staging buffer in force and where its size came from,
 /// and the workers started and whether the arm set them. Both arms were
 /// unprovable from a release log before it — the staging size was a DEBUG
-/// line, and the worker count was on none.
+/// line, and the worker count was on none. A staging description that changes
+/// after it is printed again, naming the new source: the title's
+/// `SetStagingBufferSize` can come after the first tick, and a line that went
+/// on saying "the title set none" is the negative read as a fact.
 fn store_report() {
-    static STARTED_LINE: AtomicBool = AtomicBool::new(false);
-    let first = !STARTED_LINE.swap(true, Ordering::Relaxed);
-    if !first && !stats::store_stats() {
+    /// The staging generation the last start line named (`u64::MAX`: none yet).
+    static PRINTED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let printed = PRINTED.load(Ordering::Relaxed);
+    // With the switch off this is the tick's whole cost when nothing moved —
+    // two relaxed loads — and no lock: the start line is not the switch's,
+    // but it is only re-issued when the staging actually changes.
+    if printed != u64::MAX && !stats::store_stats() && STAGING_GENERATION.load(Ordering::Relaxed) == printed {
         return;
     }
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let (start, line) = {
+    let (start, lines, generation) = {
         let mut lanes = scheduler.lock();
-        let start = first.then(|| {
-            stats::start_line(
-                lanes.staging,
-                lanes.staging_from,
-                stats::started_workers(),
-                WORKERS_FROM_ENV.load(Ordering::Relaxed),
-            )
-        });
+        // Read under the lock the bump takes: the generation and the staging
+        // it describes are one pair.
+        let generation = STAGING_GENERATION.load(Ordering::Relaxed);
+        let start = stats::start_line_for(
+            (printed != u64::MAX).then_some(printed),
+            generation,
+            lanes.staging,
+            lanes.staging_from,
+            stats::started_workers(),
+            WORKERS_FROM_ENV.load(Ordering::Relaxed),
+        );
         let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
-        let line = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
-        (start, line)
+        let lines = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
+        (start, lines, generation)
     };
     // Out of the lock: the log's own work is not the pool's.
     if let Some(start) = start {
+        PRINTED.store(generation, Ordering::Relaxed);
         tracing::info!("{start}");
     }
-    if !line.is_empty() {
-        tracing::info!("{line}");
+    if !lines.store.is_empty() {
+        tracing::info!("{}", lines.store);
+    }
+    if !lines.phases.is_empty() {
+        tracing::info!("{}", lines.phases);
     }
 }
 
@@ -671,9 +704,11 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             stats::timed(Phase::Land, || larp_gpu::mips::landed(into, result.is_ok()));
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // The phases this read ran, taken as it ends (with the window's
+        // bytes, under the pool's lock, when it is handed over below).
+        let phases = stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
-        lanes.finish(&job, result);
+        lanes.finish(&job, result, phases);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -784,7 +819,7 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
-    fn finish(&mut self, job: &Job, result: Result<Served, HRESULT>) {
+    fn finish(&mut self, job: &Job, result: Result<Served, HRESULT>, phases: Split) {
         self.staged -= job.staging;
         // With `LARP_STORE_STATS`: this worker is done, and a read that came
         // from the store or copied memory read no file. With the switch off
@@ -792,7 +827,9 @@ impl Lanes {
         if self.store.on() {
             let stored = matches!(&result, Ok(Served::Stored));
             let memory = job.request.options & MEMORY_SOURCE != 0;
-            self.store.finished(u64::from(job.request.source_size), !stored && !memory);
+            // The window's bytes and its phases' microseconds land in this
+            // one call, under this lock: a line takes them together.
+            self.store.finished(u64::from(job.request.source_size), !stored && !memory, phases);
         }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
@@ -1580,7 +1617,7 @@ mod queue_tests {
         close(b);
         assert!(!destination_in_flight(at + 64, 32));
         assert!(destination_in_flight(at + 31, 1));
-        scheduler.lock().finish(&job, Err(E_INVALIDARG));
+        scheduler.lock().finish(&job, Err(E_INVALIDARG), Split::default());
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
@@ -1705,10 +1742,10 @@ mod queue_tests {
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
             let first = lanes.start().unwrap();
             let second = lanes.start().unwrap();
-            lanes.finish(&second, Err(E_INVALIDARG));
+            lanes.finish(&second, Err(E_INVALIDARG), Split::default());
             assert_eq!(status_result(array, 0), E_PENDING);
             assert_eq!(status_result(array, 1), E_PENDING);
-            lanes.finish(&first, Ok(Served::Plain));
+            lanes.finish(&first, Ok(Served::Plain), Split::default());
             assert_eq!(status_result(array, 0), S_OK);
             assert_eq!(status_result(array, 1), E_INVALIDARG);
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
@@ -1757,7 +1794,7 @@ mod queue_tests {
         lanes.release_staging(&mut large);
         assert_eq!(lanes.staged, 0);
         assert_eq!(large.staging, 0);
-        lanes.finish(&large, Ok(Served::Plain));
+        lanes.finish(&large, Ok(Served::Plain), Split::default());
         assert_eq!(lanes.staged, 0);
 
         // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (doesn't fit),
@@ -1778,12 +1815,12 @@ mod queue_tests {
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
 
-        lanes.finish(&hold, Ok(Served::Plain));
-        lanes.finish(&small, Ok(Served::Plain));
+        lanes.finish(&hold, Ok(Served::Plain), Split::default());
+        lanes.finish(&small, Ok(Served::Plain), Split::default());
         assert_eq!(lanes.staged, 0);
         let now_fits = lanes.start().expect("lane 1 fits once staging freed");
         assert_eq!(now_fits.lane, 1);
-        lanes.finish(&now_fits, Ok(Served::Plain));
+        lanes.finish(&now_fits, Ok(Served::Plain), Split::default());
     }
 
     #[test]
@@ -1807,7 +1844,7 @@ mod queue_tests {
             if let Some(job) = lanes.start() {
                 assert_eq!(job.lane, 2, "only small fitting requests may bypass hold");
                 bypasses += 1;
-                lanes.finish(&job, Ok(Served::Plain));
+                lanes.finish(&job, Ok(Served::Plain), Split::default());
                 push_read(&mut lanes, 2, 2 << 20);
             } else {
                 assert!(lanes.starved);
@@ -1816,14 +1853,14 @@ mod queue_tests {
         }
         assert_eq!(bypasses, MAX_HOL_BYPASS);
 
-        lanes.finish(&hold, Ok(Served::Plain));
+        lanes.finish(&hold, Ok(Served::Plain), Split::default());
         assert_eq!(lanes.staged, 0);
         let large = lanes
             .start()
             .expect("blocked large winner starts immediately after drain");
         assert_eq!(large.lane, 1);
         assert_eq!(large.staging, 12 << 20);
-        lanes.finish(&large, Ok(Served::Plain));
+        lanes.finish(&large, Ok(Served::Plain), Split::default());
 
         // 2. Partial drain where hold finishes while a 6 MiB bypass stays in flight:
         //    subsequent 6 MiB requests cannot keep staged >= 6 MiB forever.
@@ -1839,7 +1876,7 @@ mod queue_tests {
 
         let mut in_flight = lanes.start().expect("first 6 MiB bypasses hold");
         assert_eq!(in_flight.lane, 2);
-        lanes.finish(&hold, Ok(Served::Plain));
+        lanes.finish(&hold, Ok(Served::Plain), Split::default());
         assert_eq!(lanes.staged, 6 << 20);
 
         let mut total_bypasses = 1usize;
@@ -1848,7 +1885,7 @@ mod queue_tests {
             if let Some(next) = lanes.start() {
                 assert_eq!(next.lane, 2);
                 total_bypasses += 1;
-                lanes.finish(&in_flight, Ok(Served::Plain));
+                lanes.finish(&in_flight, Ok(Served::Plain), Split::default());
                 in_flight = next;
             } else {
                 assert!(lanes.starved);
@@ -1859,13 +1896,13 @@ mod queue_tests {
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
 
-        lanes.finish(&in_flight, Ok(Served::Plain));
+        lanes.finish(&in_flight, Ok(Served::Plain), Split::default());
         assert_eq!(lanes.staged, 0);
         let large = lanes
             .start()
             .expect("12 MiB winner starts once remaining bypass drains");
         assert_eq!(large.lane, 1);
-        lanes.finish(&large, Ok(Served::Plain));
+        lanes.finish(&large, Ok(Served::Plain), Split::default());
 
         // 3. Oversized winner (> staging) still starts at staged == 0 even with small stream.
         let mut lanes = test_lanes(16 << 20);
@@ -1882,26 +1919,26 @@ mod queue_tests {
         for _ in 0..MAX_HOL_BYPASS {
             let job = lanes.start().expect("bypass within budget");
             assert_eq!(job.lane, 2);
-            lanes.finish(&job, Ok(Served::Plain));
+            lanes.finish(&job, Ok(Served::Plain), Split::default());
             push_read(&mut lanes, 2, 2 << 20);
         }
         assert!(lanes.start().is_none());
         assert!(lanes.starved);
 
-        lanes.finish(&hold, Ok(Served::Plain));
+        lanes.finish(&hold, Ok(Served::Plain), Split::default());
         assert_eq!(lanes.staged, 0);
         let oversized = lanes
             .start()
             .expect("oversized request starts when staged == 0");
         assert_eq!(oversized.lane, 1);
         assert_eq!(lanes.staged, 20 << 20);
-        lanes.finish(&oversized, Ok(Served::Plain));
+        lanes.finish(&oversized, Ok(Served::Plain), Split::default());
 
         let resumed = lanes
             .start()
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
-        lanes.finish(&resumed, Ok(Served::Plain));
+        lanes.finish(&resumed, Ok(Served::Plain), Split::default());
     }
 
     fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {

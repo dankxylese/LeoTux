@@ -17,6 +17,16 @@
 //! — which the diagnostics build is not — can price the streaming it slows
 //! down in. It is fed under the pool's own lock and times nothing: the
 //! switch off costs the read path one predictable test of a field.
+//!
+//! Beside it, under the same switch and from the same window, the phases'
+//! line ([`split_line`]): what each phase of the read path cost over that
+//! second, the reads that entered it, and the microseconds a read — with the
+//! read's source bytes carried from the streaming line. Read, decompression
+//! and landing are the three the arms left standing and a release build could
+//! not separate; this is the diagnostics report's accounting (exclusive: a
+//! phase inside another takes its own stretch and the outer resumes when it
+//! ends) in the units a playable run can afford, and the read path pays it
+//! only under the switch.
 
 use super::StagingFrom;
 
@@ -55,6 +65,143 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+/// The phases, in [`Phase`]'s order.
+const PHASES: usize = 6;
+
+/// The phases as the release line names them ([`split_line`]), in
+/// [`Phase`]'s order — the order the diagnostics report prints the same six
+/// words in, so a reader comparing a release line with that report has one
+/// order to hold.
+const PHASE_NAMES: [&str; PHASES] = ["read", "inflate", "unpack", "write", "store", "land"];
+
+/// A window's phase figures: the nanoseconds each phase held a worker, the
+/// reads that entered it, and the reads that ran.
+///
+/// The release line ([`split_line`]) and the diagnostics report's per-class
+/// figures are the same accounting — exclusive, the phase a stretch ends in
+/// charged it alone — so a release run's phases and a diagnostics run's are
+/// comparable numbers in different units.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Split {
+    /// Nanoseconds charged to each phase.
+    ns: [u64; PHASES],
+    /// Reads that entered each phase.
+    entered: [u64; PHASES],
+    /// Reads that finished in the window. A request refused before it ran
+    /// (a page destination, an unsupported option) entered no phase and is
+    /// not a read here.
+    reads: u64,
+}
+
+impl Split {
+    /// Adds a read's charges to the window's.
+    fn add(&mut self, other: Split) {
+        for (sum, n) in self.ns.iter_mut().zip(other.ns) {
+            *sum = sum.saturating_add(n);
+        }
+        for (sum, n) in self.entered.iter_mut().zip(other.entered) {
+            *sum = sum.saturating_add(n);
+        }
+        self.reads = self.reads.saturating_add(other.reads);
+    }
+}
+
+/// The phases' clock, one stretch per worker thread: the release line's
+/// window ([`Split`]) and the diagnostics report's per-request figures are
+/// read from it. Nothing here runs with the switch off — a release build's
+/// `timed` tests the gate first, and the gate is one word — and nothing here
+/// allocates.
+mod split {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    use super::{PHASES, Phase, Split};
+
+    thread_local! {
+        /// The phase this worker is in, and since when.
+        static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
+        /// Nanoseconds charged to each phase of the read it is running.
+        static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+        /// Reads that entered each phase of the read it is running.
+        static ENTERED: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
+        /// The phases the read it is running has entered, one bit each: one
+        /// request enters `Store` twice (the lookup that misses, then the
+        /// keep), and the line's count is the reads that entered a phase, not
+        /// the entries, so it can never read higher than the reads.
+        static SEEN: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// One bit a phase in [`SEEN`].
+    const _: () = assert!(PHASES <= 8);
+
+    /// Charges the stretch since the last boundary to the phase it was in,
+    /// counts the entry of `next`, and makes `next` the phase from now.
+    pub(super) fn boundary(next: Option<Phase>) -> Option<Phase> {
+        let now = Instant::now();
+        let (phase, since) = NOW.get();
+        if let (Some(phase), Some(since)) = (phase, since) {
+            let mut spent = SPENT.get();
+            spent[phase as usize] += now.duration_since(since).as_nanos() as u64;
+            SPENT.set(spent);
+        }
+        if let Some(next) = next {
+            let bit: u8 = 1 << next as u8;
+            if SEEN.get() & bit == 0 {
+                SEEN.set(SEEN.get() | bit);
+                let mut entered = ENTERED.get();
+                entered[next as usize] += 1;
+                ENTERED.set(entered);
+            }
+        }
+        NOW.set((next, Some(now)));
+        phase
+    }
+
+    /// The read's charges, taken whole: both arrays in one go, so the
+    /// microseconds of a read and the entry that earned them cannot land on
+    /// opposite sides of a line — a window's figures are one population
+    /// ([`Store::line`](super::Store::line) takes its bytes the same way).
+    pub(super) fn take() -> Split {
+        let ns = SPENT.replace([0; PHASES]);
+        let entered = ENTERED.replace([0; PHASES]);
+        SEEN.set(0);
+        let reads = u64::from(entered.iter().any(|&n| n > 0));
+        Split { ns, entered, reads }
+    }
+
+    /// Nothing charged and no phase open: a clean thread for a test.
+    #[cfg(test)]
+    pub(super) fn clear() {
+        NOW.set((None, None));
+        SPENT.set([0; PHASES]);
+        ENTERED.set([0; PHASES]);
+        SEEN.set(0);
+    }
+
+    /// Whether the read path times its phases (`LARP_STORE_STATS`), as the
+    /// pool's store took the switch: one relaxed load, which with the switch
+    /// off is the whole of what a `timed` call costs. A diagnostics build
+    /// times every phase already and has no gate.
+    #[cfg(not(feature = "diagnostics"))]
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn on() -> bool {
+        ON.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the gate from the switch the pool's store took, when it is made.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn gate(on: bool) {
+        ON.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A diagnostics build times every phase already: the gate is the pool
+    /// store's own (`Store::on`) and the read path has none.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn gate(_: bool) {}
+}
+
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
@@ -63,7 +210,7 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
-    use super::{Phase, Served};
+    use super::{Phase, Served, Split, split};
 
     /// When a request or status entry was submitted (nothing kept).
     #[derive(Clone, Copy)]
@@ -75,13 +222,33 @@ mod off {
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    /// Runs `f` in `phase`, timed only under the switch (`LARP_STORE_STATS`):
+    /// off, this is `f` and one relaxed load of the gate — no clock read, no
+    /// wait, nothing allocated; on, two clock reads and two thread-local
+    /// updates, and the entry counted.
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !split::on() {
+            return f();
+        }
+        let outer = split::boundary(Some(phase));
+        let result = f();
+        split::boundary(outer);
+        result
     }
     pub(crate) fn started(_: Stamp) {}
     /// The longest a request waited in a queue before a worker took it.
     pub(crate) fn oldest(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
+    /// The phases this read ran and the reads that entered each, taken at its
+    /// end: the window's charge, handed to the pool's store under the lock
+    /// that store is written and read under. With the switch off nothing was
+    /// timed and there is nothing to take.
+    pub(crate) fn finished(_: &super::super::Request, _: Served) -> Split {
+        if !split::on() {
+            return Split::default();
+        }
+        split::boundary(None);
+        split::take()
+    }
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
@@ -120,11 +287,14 @@ fn set_on_for_test(on: Option<bool>) {
     );
 }
 
-/// A clean slate for a test of the module's globals: the switch. Nothing else
-/// here outlives a test.
+/// A clean slate for a test of the module's globals: the switch, and the
+/// phases' gate and this thread's charges with it. Nothing else here outlives
+/// a test.
 #[cfg(test)]
 fn reset_for_test() {
     ON_TEST.store(0, Relaxed);
+    split::gate(false);
+    split::clear();
 }
 
 /// The module's globals, clean for one test and clean again after it —
@@ -179,6 +349,38 @@ fn read_rate(bytes: u64, seconds: f64, workers: u64) -> f64 {
     bytes as f64 / 1e6 / seconds / workers as f64
 }
 
+/// The phases' line (`LARP_STORE_STATS`), printed beside the streaming line
+/// under the same switch and from the same window: the reads that ran and
+/// their source bytes, the microseconds in all and the microseconds a read,
+/// then each phase's own — its microseconds in the window, the same divided
+/// by the window's reads (so the six add up to what one read cost) and the
+/// reads that entered it.
+///
+/// `bytes` is the streaming line's own figure (a read's file source, store
+/// hits excluded); a read that read no file still enters phases and is still
+/// a read here, so a window of store hits prints its phases and no streaming
+/// line. Nanoseconds are printed as whole microseconds, truncated.
+fn split_line(seconds: f64, bytes: u64, split: &Split) -> String {
+    let us = |ns: u64| ns / 1_000;
+    let per_read = |ns: u64| match split.reads {
+        0 => 0.0,
+        reads => ns as f64 / 1_000.0 / reads as f64,
+    };
+    let phases: Vec<String> = (0..PHASES)
+        .map(|p| format!("{} {}, {:.0} ({})", PHASE_NAMES[p], us(split.ns[p]), per_read(split.ns[p]), split.entered[p]))
+        .collect();
+    let in_all: u64 = split.ns.iter().sum();
+    format!(
+        "dstorage phases (LARP_STORE_STATS), last {seconds:.1} s: reads {}, source read {:.0} MB, \
+         {} us in all ({:.0} us a read); by phase, us in all and us a read (reads entering): {}",
+        split.reads,
+        mb(bytes),
+        us(in_all),
+        per_read(in_all),
+        phases.join("; ")
+    )
+}
+
 /// The per-phase line: what each class of request cost, and the read's rate
 /// per worker beside the workers' occupancy. `bytes` is what `read_into`
 /// was asked to fill (source bytes), not the destination bytes the classes
@@ -230,25 +432,73 @@ pub(super) fn store_line(
 /// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
 /// line at all, so a release A/B could not say whether either took.
 pub(super) fn start_line(staging: u64, from: StagingFrom, workers: u64, workers_from_env: bool) -> String {
-    let staging_from = match from {
-        StagingFrom::Environment => "LARP_DSTORAGE_STAGING_MB",
-        StagingFrom::Title => "the title's request",
-        StagingFrom::Default => "the console's default (the title set none)",
-    };
     let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
     format!(
-        "dstorage pool start (once a run): staging {:.1} MiB from {staging_from}; \
-         {workers} workers from {workers_from}",
-        staging as f64 / 1_048_576.0
+        "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from {workers_from}",
+        staging as f64 / 1_048_576.0,
+        staging_source(from)
     )
 }
 
-/// What the release line reads: the reads running and the source bytes they
-/// read since the last line. Kept in the pool's own struct (`Lanes`), so
-/// every figure here is a plain field written under a lock the scheduler
-/// already holds — no clock, no atomic, nothing per byte. With the switch off
-/// the fields are never written and the read path pays one test of the
-/// `on` field.
+/// Where a staging size came from, as the lines name it.
+fn staging_source(from: StagingFrom) -> &'static str {
+    match from {
+        StagingFrom::Environment => "LARP_DSTORAGE_STAGING_MB",
+        StagingFrom::Title => "the title's request",
+        StagingFrom::Default => "the console's default (the title set none)",
+    }
+}
+
+/// The start line's later printing: the staging the pool now runs with and
+/// where it came from, after a title changed its request once the pool was
+/// running. The first line says the pool's start and the workers; a change is
+/// not the start, and this line does not claim it is.
+fn staging_line(staging: u64, from: StagingFrom) -> String {
+    format!(
+        "dstorage staging changed after the pool started: {:.1} MiB from {}",
+        staging as f64 / 1_048_576.0,
+        staging_source(from)
+    )
+}
+
+/// What a per-second tick prints of the pool's start: the start line on the
+/// first tick (`printed` is `None`), a line naming the new staging when the
+/// description's `generation` has moved past the one last printed, and
+/// nothing when neither. `printed` is the generation the last line named.
+///
+/// The line is printed once and asserted by every arm, so it must not go on
+/// asserting a source the pool has left: a title's `SetStagingBufferSize`
+/// after the first tick made "the title set none" false while the pool ran
+/// with the title's size.
+pub(super) fn start_line_for(
+    printed: Option<u64>,
+    generation: u64,
+    staging: u64,
+    from: StagingFrom,
+    workers: u64,
+    workers_from_env: bool,
+) -> Option<String> {
+    match printed {
+        None => Some(start_line(staging, from, workers, workers_from_env)),
+        Some(printed) if printed == generation => None,
+        Some(_) => Some(staging_line(staging, from)),
+    }
+}
+
+/// A tick's lines, both from one window taken once: the streaming line
+/// ([`store_line`]) and the phases' beside it ([`split_line`]). Either can be
+/// empty — a window with nothing to say says nothing.
+pub(super) struct Lines {
+    pub(super) store: String,
+    pub(super) phases: String,
+}
+
+/// What the release line reads: the reads running, the source bytes they read
+/// since the last line and what their phases cost. Kept in the pool's own
+/// struct (`Lanes`), so every figure but the phases is a plain field written
+/// under a lock the scheduler already holds — no clock, no atomic, nothing
+/// per byte. With the switch off the fields are never written and the read
+/// path pays one test of the `on` field, which is also the phases' gate.
 pub(super) struct Store {
     /// The switch, read once when the pool is made.
     on: bool,
@@ -258,13 +508,20 @@ pub(super) struct Store {
     /// source each, counted whole as `read_into` asks for it (a read that
     /// failed part-way counted).
     bytes: u64,
+    /// This window's phase charges: written with `bytes`, under the same
+    /// lock, and taken with them ([`Store::line`]).
+    split: Split,
     /// When a line last took the interval: its start.
     at: Option<Instant>,
 }
 
 impl Default for Store {
     fn default() -> Store {
-        Store { on: store_stats(), running: 0, bytes: 0, at: None }
+        let on = store_stats();
+        // The read path's own gate, from the same switch the store keeps, so
+        // a `timed` call with it off is the call and one load.
+        split::gate(on);
+        Store { on, running: 0, bytes: 0, split: Split::default(), at: None }
     }
 }
 
@@ -282,43 +539,56 @@ impl Store {
     }
 
     /// A worker has run a read of `source` bytes: `read` is whether it read
-    /// its file — a store hit and a memory source read nothing.
-    pub(super) fn finished(&mut self, source: u64, read: bool) {
+    /// its file — a store hit and a memory source read nothing. `split` is
+    /// what its phases cost, from `stats::finished`, and it lands here under
+    /// the same lock, so no line can take the bytes without the microseconds
+    /// that were spent reading them.
+    pub(super) fn finished(&mut self, source: u64, read: bool, split: Split) {
         if self.on {
             self.running = self.running.saturating_sub(1);
             if read {
                 self.bytes = self.bytes.saturating_add(source);
             }
+            self.split.add(split);
         }
     }
 
-    /// The line for the interval ending at `now`, or nothing where there is
-    /// none: the first print has no interval behind it, and a second that
-    /// read nothing and waits for nothing is no finding.
-    pub(super) fn line(&mut self, now: Instant, waiting: usize, workers: u64) -> String {
+    /// The lines for the interval ending at `now`, each empty where there is
+    /// none: the first print has no interval behind it, a second that read
+    /// nothing and waits for nothing is no finding, and a second in which no
+    /// read ran has no phases.
+    pub(super) fn line(&mut self, now: Instant, waiting: usize, workers: u64) -> Lines {
+        let mut lines = Lines { store: String::new(), phases: String::new() };
         if !self.on {
-            return String::new();
+            return lines;
         }
-        let Some(seconds) = self.at.replace(now).map(|before| now.duration_since(before)) else {
-            return String::new();
+        let Some(elapsed) = self.at.replace(now).map(|before| now.duration_since(before)) else {
+            return lines;
         };
+        // The window, taken whole: the bytes and the phases leave the store
+        // together, so the microseconds of a read are divided by the reads of
+        // the window they were spent in.
         let bytes = std::mem::take(&mut self.bytes);
-        if bytes == 0 && waiting == 0 && self.running == 0 {
-            return String::new();
+        let split = std::mem::take(&mut self.split);
+        let seconds = elapsed.as_secs_f64();
+        if bytes > 0 || waiting > 0 || self.running > 0 {
+            lines.store = store_line(seconds, waiting, self.running, workers, bytes);
         }
-        store_line(seconds.as_secs_f64(), waiting, self.running, workers, bytes)
+        if split.reads > 0 {
+            lines.phases = split_line(seconds, bytes, &split);
+        }
+        lines
     }
 }
 
 #[cfg(feature = "diagnostics")]
 mod on {
-    use std::cell::Cell;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::{Phase, Served, mb, phase_line};
+    use super::{PHASES, Phase, Served, Split, mb, phase_line, split};
 
     /// When a request or status entry was submitted.
     #[derive(Clone, Copy)]
@@ -330,7 +600,6 @@ mod on {
         }
     }
 
-    const PHASES: usize = 6;
     /// Plain, decoded, stored (failed requests are counted, not timed).
     const SERVED: usize = 3;
     /// Kinds: plain, zlib, BCPack by BC format (2 + format), zlib then
@@ -365,32 +634,13 @@ mod on {
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
-    thread_local! {
-        /// The phase this worker is in and since when, and the nanoseconds
-        /// charged to each phase of its request so far.
-        static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
-        static SPENT: Cell<[u64; PHASES]> = const { Cell::new([0; PHASES]) };
-    }
-
-    /// Charges the stretch since the last boundary to the phase it was in;
-    /// `next` is the phase from now.
-    fn boundary(next: Option<Phase>) -> Option<Phase> {
-        let now = Instant::now();
-        let (phase, since) = NOW.get();
-        if let (Some(phase), Some(since)) = (phase, since) {
-            let mut spent = SPENT.get();
-            spent[phase as usize] += now.duration_since(since).as_nanos() as u64;
-            SPENT.set(spent);
-        }
-        NOW.set((next, Some(now)));
-        phase
-    }
-
-    /// Runs `f` in `phase`; a phase inside it takes its own stretch.
+    /// Runs `f` in `phase`; a phase inside it takes its own stretch. The
+    /// clock and the charges are the shared module's ([`split`]) — the
+    /// release line reads the same ones.
     pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
-        let outer = boundary(Some(phase));
+        let outer = split::boundary(Some(phase));
         let result = f();
-        boundary(outer);
+        split::boundary(outer);
         result
     }
 
@@ -421,10 +671,12 @@ mod on {
             .push(us.min(u128::from(u32::MAX)) as u32);
     }
 
-    /// A worker has run `request`.
-    pub(crate) fn finished(request: &Request, served: Served) {
-        boundary(None);
-        let spent = SPENT.replace([0; PHASES]);
+    /// A worker has run `request`; the phases it ran, for the release line's
+    /// window as for this report's own totals.
+    pub(crate) fn finished(request: &Request, served: Served) -> Split {
+        split::boundary(None);
+        let took = split::take();
+        let spent = took.ns;
         let options = request.options;
         let bc = ((options & BCPACK) >> 1) as usize;
         let kind = match (options & ZLIB != 0, bc) {
@@ -445,7 +697,7 @@ mod on {
             Served::Stored => 2,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
-                return;
+                return took;
             }
         };
         SERVED_N[served].fetch_add(1, Relaxed);
@@ -453,6 +705,7 @@ mod on {
         for (sum, ns) in PHASE_NS[served].iter().zip(spent) {
             sum.fetch_add(ns, Relaxed);
         }
+        took
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
@@ -584,8 +837,11 @@ mod on {
 mod line_tests {
     use std::time::{Duration, Instant};
 
-    use super::super::StagingFrom;
-    use super::{Clean, Store, phase_line, read_rate, set_on_for_test, start_line, store_line, store_stats};
+    use super::super::{Request, StagingFrom};
+    use super::{
+        Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
+        split_line, start_line, start_line_for, store_line, store_stats, timed,
+    };
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
     /// no worker reads nothing at any rate (never a NaN or an infinity in
@@ -674,10 +930,10 @@ mod line_tests {
         let mut store = Store::default();
         assert!(!store.on, "the store took the switch that was off");
         store.started();
-        store.finished(1_000_000, true);
-        assert_eq!(store.line(now, 0, 10), "", "the first print has no interval");
+        store.finished(1_000_000, true, Split::default());
+        assert_eq!(store.line(now, 0, 10).store, "", "the first print has no interval");
         assert_eq!(
-            store.line(now + Duration::from_secs(1), 0, 10),
+            store.line(now + Duration::from_secs(1), 0, 10).store,
             "",
             "nothing is counted with the switch off"
         );
@@ -691,12 +947,12 @@ mod line_tests {
         store.started();
         store.started();
         store.started();
-        store.finished(400_000_000, true);
-        store.finished(500_000_000, false);
+        store.finished(400_000_000, true, Split::default());
+        store.finished(500_000_000, false, Split::default());
         assert_eq!(store.running, 1, "the read still in flight is the pool's");
         assert_eq!(store.bytes, 400_000_000, "only the read that read adds bytes");
-        assert_eq!(store.line(now, 3, 10), "", "the first print has no interval");
-        let text = store.line(now + Duration::from_secs(1), 3, 10);
+        assert_eq!(store.line(now, 3, 10).store, "", "the first print has no interval");
+        let text = store.line(now + Duration::from_secs(1), 3, 10).store;
         assert!(
             text.starts_with("dstorage streaming (LARP_STORE_STATS), last 1.0 s: "),
             "the line names its switch and its interval: {text}"
@@ -716,9 +972,9 @@ mod line_tests {
         set_on_for_test(Some(true));
         let mut store = Store::default();
         let now = Instant::now();
-        assert_eq!(store.line(now, 0, 10), "");
-        assert_eq!(store.line(now + Duration::from_secs(1), 0, 10), "");
-        let text = store.line(now + Duration::from_secs(2), 4, 10);
+        assert_eq!(store.line(now, 0, 10).store, "");
+        assert_eq!(store.line(now + Duration::from_secs(1), 0, 10).store, "");
+        let text = store.line(now + Duration::from_secs(2), 4, 10).store;
         assert!(text.contains("queue 4 waiting, 0 running;"), "{text}");
         assert!(text.contains("source read 0 MB at 0 MB/s per worker"), "{text}");
     }
@@ -750,5 +1006,297 @@ mod line_tests {
         // The override wins wherever the title asks: the title's 32 MiB is not
         // what the pool runs with, and the line says which did.
         assert!(start_line(16 << 20, StagingFrom::Environment, 1, false).contains("16.0 MiB from LARP_DSTORAGE_STAGING_MB"));
+    }
+
+    /// A request for the calls that take one. Nothing these counters keep
+    /// reads it — the release path ignores it, the diagnostics report counts
+    /// its kind and size — and these tests are about which phase was charged.
+    fn request() -> Request {
+        Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 4096,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 1024,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// Every phase the read path times is on the line, in `Phase`'s own
+    /// order, with three figures each: the microseconds it held a worker over
+    /// the window, the same divided by the window's reads, and the reads that
+    /// entered it. Asserted whole, so a swap of two phases, of a phase's two
+    /// figures, or of its entry count for its time, is a different string.
+    #[test]
+    fn the_split_line_names_every_phase_with_its_time_and_the_reads_that_entered_it() {
+        // The names are the enum's, in its order: a variant added to `Phase`
+        // and not named here, or named out of order, is a line that lies.
+        assert_eq!(PHASE_NAMES[Phase::Read as usize], "read");
+        assert_eq!(PHASE_NAMES[Phase::Inflate as usize], "inflate");
+        assert_eq!(PHASE_NAMES[Phase::Unpack as usize], "unpack");
+        assert_eq!(PHASE_NAMES[Phase::Write as usize], "write");
+        assert_eq!(PHASE_NAMES[Phase::Store as usize], "store");
+        assert_eq!(PHASE_NAMES[Phase::Land as usize], "land");
+        assert_eq!(PHASE_NAMES.len(), PHASES, "one name a phase");
+
+        let window = Split {
+            ns: [8_100_000_000, 3_200_000_000, 0, 1_900_000_000, 600_000_000, 500_000_000],
+            entered: [480, 300, 0, 480, 120, 470],
+            reads: 500,
+        };
+        assert_eq!(
+            split_line(1.0, 512_000_000, &window),
+            "dstorage phases (LARP_STORE_STATS), last 1.0 s: reads 500, source read 512 MB, \
+             14300000 us in all (28600 us a read); by phase, us in all and us a read (reads \
+             entering): read 8100000, 16200 (480); inflate 3200000, 6400 (300); unpack 0, 0 (0); \
+             write 1900000, 3800 (480); store 600000, 1200 (120); land 500000, 1000 (470)"
+        );
+    }
+
+    /// A phase no read entered keeps its clause, with a zero and an empty
+    /// count: the six phases are the line's grammar, not the window's luck, so
+    /// a reader comparing two windows can see which phase stopped running. The
+    /// window here is the one the switch exists for — reads the store served,
+    /// which read no file — and it still prints a bytes figure of 0.
+    #[test]
+    fn a_phase_that_ran_in_no_read_prints_its_own_zero() {
+        let window = Split {
+            ns: [0, 0, 0, 0, 1_000_000, 0],
+            entered: [0, 0, 0, 0, 1, 0],
+            reads: 1,
+        };
+        assert_eq!(
+            split_line(1.0, 0, &window),
+            "dstorage phases (LARP_STORE_STATS), last 1.0 s: reads 1, source read 0 MB, 1000 us in \
+             all (1000 us a read); by phase, us in all and us a read (reads entering): read 0, 0 \
+             (0); inflate 0, 0 (0); unpack 0, 0 (0); write 0, 0 (0); store 1000, 1000 (1); land 0, 0 (0)"
+        );
+    }
+
+    /// The per-read figure divides every phase by the reads that finished in
+    /// the window, not by that phase's own entries: a phase entered once over
+    /// two reads carries the read's share of it, so the six figures add up to
+    /// what one read cost and the entries say how often each ran.
+    #[test]
+    fn the_split_line_divides_every_phase_by_the_windows_reads() {
+        let window = Split {
+            ns: [2_000_000, 0, 0, 0, 0, 1_000_000],
+            entered: [2, 0, 0, 0, 0, 1],
+            reads: 2,
+        };
+        let text = split_line(2.0, 2_000_000, &window);
+        assert!(text.contains("last 2.0 s: reads 2, source read 2 MB, 3000 us in all (1500 us a read)"), "{text}");
+        assert!(text.contains("read 2000, 1000 (2)"), "two reads, 2 ms in the read: {text}");
+        assert!(text.contains("land 1000, 500 (1)"), "one entry, both reads' share: {text}");
+    }
+
+    /// An empty window: the formatter is total (a zeroed window prints zeros,
+    /// never a NaN from a division by no reads), and the pool prints no phases
+    /// line for it — a second with no read is not a finding, and neither is a
+    /// per-read figure with no reads behind it.
+    #[test]
+    fn an_empty_window_prints_no_phases_line() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        assert_eq!(
+            split_line(1.0, 0, &Split::default()),
+            "dstorage phases (LARP_STORE_STATS), last 1.0 s: reads 0, source read 0 MB, 0 us in all \
+             (0 us a read); by phase, us in all and us a read (reads entering): read 0, 0 (0); \
+             inflate 0, 0 (0); unpack 0, 0 (0); write 0, 0 (0); store 0, 0 (0); land 0, 0 (0)"
+        );
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10).phases, "", "the first print has no interval");
+        assert_eq!(store.line(now + Duration::from_secs(1), 0, 10).phases, "", "an idle second has no line");
+    }
+
+    /// The counters follow `timed`: a phase's own call charges its phase and
+    /// no other, its microseconds are the stretch's, the phases it did not run
+    /// keep their zeros, and the read is one read however many phases it
+    /// entered. A line takes the window whole, so the next one starts at zero.
+    #[test]
+    fn a_counter_is_charged_when_its_phase_runs_and_not_otherwise() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10).phases, "", "the first print has no interval");
+
+        timed(Phase::Inflate, || std::thread::sleep(Duration::from_millis(2)));
+        let split = finished(&request(), Served::Decoded);
+        store.finished(1024, true, split);
+        let text = store.line(now + Duration::from_secs(1), 0, 10).phases;
+        // The inflate clause is "2057, 2058 (1)": the sleep is the phase's
+        // microseconds, the same stretch over one read, and one entry.
+        let clause = text
+            .split("inflate ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or_else(|| panic!("no inflate clause in {text}"));
+        let (figures, entries) = clause.rsplit_once(" (").unwrap_or_else(|| panic!("no entry count in {text}"));
+        assert_eq!(entries, "1)", "one read, one entry: {text}");
+        let mut figures = figures.split(", ");
+        let total: u64 = figures
+            .next()
+            .and_then(|us| us.parse().ok())
+            .unwrap_or_else(|| panic!("no inflate figure in {text}"));
+        let per: u64 = figures
+            .next()
+            .and_then(|us| us.parse().ok())
+            .unwrap_or_else(|| panic!("no inflate per-read figure in {text}"));
+        assert!(total >= 2000, "the sleep is the phase's time: {total} us in {text}");
+        assert!(per.abs_diff(total) <= 1, "the same stretch over one read: {per} against {total} in {text}");
+        assert!(text.contains("read 0, 0 (0)"), "the read phase did not run: {text}");
+        assert!(text.contains("unpack 0, 0 (0)"), "unpack did not run: {text}");
+        assert!(text.contains("land 0, 0 (0)"), "land did not run: {text}");
+        assert!(text.contains("reads 1, source read 0 MB"), "one read, 1 KiB of source: {text}");
+
+        timed(Phase::Land, || ());
+        let split = finished(&request(), Served::Plain);
+        store.finished(1024, true, split);
+        let next = store.line(now + Duration::from_secs(2), 0, 10).phases;
+        assert!(next.contains("land ") && next.contains("(1)"), "land ran once: {next}");
+        assert!(next.contains("inflate 0, 0 (0)"), "the inflate was the window before: {next}");
+    }
+
+    /// With the switch off nothing is charged: the phases' calls run and the
+    /// pool's store keeps none of them, so no phases line comes of the window.
+    /// (A diagnostics build times every phase whatever the switch says — its
+    /// report is the thing that build is for — which is why the counters'
+    /// emptiness is the release path's claim and is asserted there alone.)
+    #[test]
+    fn the_counters_are_silent_with_the_switch_off() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(false));
+        let mut store = Store::default();
+        let now = Instant::now();
+        timed(Phase::Read, || ());
+        // The counters themselves, not only what reaches the store: with the
+        // switch off the call times nothing, so there is nothing to take.
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(super::split::take(), Split::default(), "nothing is timed with the switch off");
+        let split = finished(&request(), Served::Plain);
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(split, Split::default(), "nothing is timed with the switch off");
+        store.finished(1024, true, split);
+        assert_eq!(store.split, Split::default(), "the store kept nothing");
+        let lines = store.line(now + Duration::from_secs(1), 1, 10);
+        assert_eq!(lines.phases, "", "no phases line with the switch off");
+        assert_eq!(lines.store, "", "and the streaming line is the switch's too");
+    }
+
+    /// The phases' line is the streaming line's sibling, from the same window
+    /// and never inside it: the streaming line's grammar is unchanged (the
+    /// whole string, as its own test has it), and the phases follow it.
+    #[test]
+    fn the_phases_line_is_the_store_lines_sibling_and_not_part_of_it() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10).store, "", "the first print has no interval");
+        timed(Phase::Read, || ());
+        let split = finished(&request(), Served::Plain);
+        store.finished(400_000_000, true, split);
+        let lines = store.line(now + Duration::from_secs(1), 3, 10);
+        assert_eq!(
+            lines.store,
+            store_line(1.0, 3, 0, 10, 400_000_000),
+            "the streaming line's grammar is unchanged"
+        );
+        assert!(
+            lines.phases.starts_with("dstorage phases (LARP_STORE_STATS), last 1.0 s: reads 1, source read 400 MB, "),
+            "the phases' line reads the same window and bytes: {}",
+            lines.phases
+        );
+    }
+
+    /// A window in which every read came from the store reads no bytes and
+    /// waits for nothing, so the streaming line stays silent — the rule it
+    /// had — and its sibling prints anyway: a phase the switch exists for, and
+    /// a window where it is most of the cost, is exactly the finding.
+    #[test]
+    fn a_store_hit_window_prints_its_phases_and_no_streaming_line() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10).store, "");
+        timed(Phase::Store, || ());
+        let split = finished(&request(), Served::Stored);
+        store.finished(1024, false, split);
+        let lines = store.line(now + Duration::from_secs(1), 0, 10);
+        assert_eq!(lines.store, "", "nothing was read and nothing waits");
+        assert!(lines.phases.contains("store ") && lines.phases.contains("(1)"), "the store phase ran: {}", lines.phases);
+        assert!(lines.phases.contains("reads 1, source read 0 MB"), "a hit read no file: {}", lines.phases);
+    }
+
+    /// The start line is the pool's first tick, and it is printed again
+    /// whenever the staging description changes after it: a title that calls
+    /// `SetStagingBufferSize` once the pool is running makes "the title set
+    /// none" false, and that negative is what a reader decides with. A tick
+    /// whose staging has not changed prints nothing, and a title that asks
+    /// twice gets two lines.
+    #[test]
+    fn the_start_line_is_printed_again_only_when_the_staging_changes() {
+        assert_eq!(
+            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false),
+            Some(
+                "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the title set \
+                 none); 10 workers from this machine's default"
+                    .to_string()
+            ),
+            "the first tick prints the start, and the pool's own description"
+        );
+        assert_eq!(
+            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false),
+            None,
+            "nothing changed: no second line"
+        );
+        assert_eq!(
+            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false),
+            Some("dstorage staging changed after the pool started: 64.0 MiB from the title's request".to_string()),
+            "the title's request after the first tick is a second line, naming the new source"
+        );
+        assert_eq!(
+            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false),
+            None,
+            "the same request again is no change"
+        );
+        assert_eq!(
+            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false),
+            Some("dstorage staging changed after the pool started: 128.0 MiB from the title's request".to_string()),
+            "a title that asks twice gets two lines"
+        );
+        // The environment arm does not move: its size is read once at the
+        // pool's construction, so a title's request under an override is the
+        // same description as before and prints nothing.
+        assert_eq!(start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true), None);
+    }
+
+    /// A read that enters one phase twice — the store's lookup that misses and
+    /// then its keep, in one request — counts once in that phase: the count is
+    /// the reads that entered it, so it never reads higher than the window's
+    /// reads, and both stretches are the phase's time.
+    #[test]
+    fn a_read_counts_once_in_a_phase_it_enters_twice() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10).phases, "", "the first print has no interval");
+        timed(Phase::Store, || timed(Phase::Store, || ()));
+        let split = finished(&request(), Served::Decoded);
+        assert_eq!(split.entered[Phase::Store as usize], 1, "one read, though it entered twice");
+        assert_eq!(split.reads, 1, "and it is one read");
+        assert!(split.entered.iter().all(|&n| n <= split.reads), "no phase reads more entries than reads");
+        store.finished(1024, true, split);
+        let text = store.line(now + Duration::from_secs(1), 0, 10).phases;
+        assert!(text.contains("store ") && text.contains("(1)"), "{text}");
+        assert!(text.contains("reads 1,"), "{text}");
     }
 }
