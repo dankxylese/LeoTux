@@ -250,7 +250,13 @@ static PUBLISHED: [AtomicU64; 2] = [AtomicU64::new(NOTHING), AtomicU64::new(0)];
 /// The moment the `texture_send` whose part the publisher is in began
 /// (`SEND_SINCE`, published with the part): the stall line's whole-send
 /// figure, so a stall inside a part still carries the seconds of the send.
-static PUBLISHED_SEND: AtomicU64 = AtomicU64::new(0);
+/// `SEND_NOTHING` until a send is published — not 0, which is a real moment
+/// (`crate::host::now_us` is 0 for the first microsecond of the process).
+static PUBLISHED_SEND: AtomicU64 = AtomicU64::new(SEND_NOTHING);
+
+/// [`PUBLISHED_SEND`]'s "no send": the clock's 0 is a moment, so 0 cannot be
+/// the sentinel.
+const SEND_NOTHING: u64 = u64::MAX;
 
 /// Per place, the microseconds the submission-lock holder spent in it since the
 /// last frame line ([`line`]).
@@ -294,7 +300,7 @@ fn reset_for_test() {
     }
     PUBLISHED[1].store(0, Relaxed);
     PUBLISHED[0].store(NOTHING, Release);
-    PUBLISHED_SEND.store(0, Relaxed);
+    PUBLISHED_SEND.store(SEND_NOTHING, Relaxed);
     SEND_SINCE.with(|s| s.set(0));
     SUMS_TEST.store(0, Relaxed);
     STAGE.with(|s| s.take());
@@ -462,7 +468,14 @@ pub(crate) fn send_since(place: Place) -> Option<u64> {
         return None;
     }
     let since = PUBLISHED_SEND.load(Relaxed);
-    (since != 0).then_some(since)
+    (since != SEND_NOTHING).then_some(since)
+}
+
+/// Tests: the send moment published without a clock to drive it, so the
+/// clock's 0 (`crate::host::now_us`'s first microsecond) can be tried.
+#[cfg(test)]
+fn set_published_send_for_test(since: u64) {
+    PUBLISHED_SEND.store(since, Relaxed);
 }
 
 /// A place's zone and the stage it interrupts, until the guard goes.
@@ -528,13 +541,18 @@ impl Drop for Opened {
         } else {
             // A part's time is its parent's too: charged before the part
             // itself is left, so both rows carry it. Its own start, not
-            // `SINCE`, so a `to` inside the part cannot cut the parent's charge.
+            // `SINCE`, so a `to` inside the part cannot cut the parent's charge
+            // — and the charge stops at that `to`, so the time after it is not
+            // in the parent and its new stage both (which the line's total
+            // would add twice).
             if let Some(parent) = self.part_of
                 && INSIDE.with(|i| i.get())
                 && HOLDING.with(|h| h.get())
                 && sums_on()
             {
-                let spent = crate::host::now_us().saturating_sub(self.part_since);
+                let since = SINCE.with(|s| s.get());
+                let end = if since > self.part_since { since } else { crate::host::now_us() };
+                let spent = end.saturating_sub(self.part_since);
                 add_spent(parent, spent);
             }
             leave_for(self.outer.as_ref().map(|(place, _)| *place));
@@ -637,13 +655,13 @@ pub(crate) fn text(frames: f64, frame: u64, spent: &[u64; STAGES]) -> String {
     }
     let mut named: Vec<String> = stages.iter().map(|(place, ms)| format!("{} {ms:.2} ms", place.name())).collect();
     // The send's own row against its parts: the glue between them (entering
-    // and leaving each, the made/counts ends) is named rather than left as a
-    // silent difference a reader has to work out.
-    if stages.iter().any(|(place, _)| *place == Place::TextureSend) {
+    // and leaving each, the made/counts ends) is named at the parent's row,
+    // not after every later stage, so a reader finds it with its parent.
+    if let Some(at) = stages.iter().position(|(place, _)| *place == Place::TextureSend) {
         let parent = spent[Place::TextureSend.id() as usize];
         let parts: u64 = SEND_PARTS.iter().map(|part| spent[part.id() as usize]).sum();
         let glue = parent.saturating_sub(parts) as f64 / 1e3 / frames;
-        named.push(format!("{} / other {glue:.2} ms", Place::TextureSend.name()));
+        named.insert(at + 1, format!("{} / other {glue:.2} ms", Place::TextureSend.name()));
     }
     // The total is of the stages named that are no part of another: a part's
     // time is its parent's too, and adding both would count it twice. A part
