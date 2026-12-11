@@ -2408,6 +2408,22 @@ pub fn on_second(report: fn()) {
     ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
+/// Runs every report `list` holds, with `list`'s lock **released** first.
+///
+/// The clone must be bound to a local before the loop. A `for` head's
+/// temporary (`for report in LIST.lock()…clone()`) lives to the end of the
+/// statement, and the statement is the loop: the guard would be held over
+/// every body. A report that reaches back into the list then deadlocks on a
+/// lock this thread already holds — `larp-hle`'s `store_report` calls
+/// `scheduler()`, whose start registers itself with `on_second`, and a tick
+/// inside that window hung the present thread.
+fn each_report(list: &Mutex<Vec<fn()>>) {
+    let reports = list.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for report in reports {
+        report();
+    }
+}
+
 /// What each of the layer's threads that does a frame's work beside the
 /// title's threads calls first (`larp-hle`'s placement: binds it where
 /// the title's threads run).
@@ -15204,10 +15220,10 @@ impl Meter {
         crate::mips::store_line(frames);
         // What the layer's own modules print with each second's line, in
         // every build (`larp-hle`'s storage figures, `LARP_STORE_STATS`):
-        // beside the lines above, and over the same second.
-        for report in ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            report();
-        }
+        // beside the lines above, and over the same second. `each_report`
+        // releases the list's lock before the first one runs: a report that
+        // registers another must not wait on this thread's own guard.
+        each_report(&ON_SECOND);
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());

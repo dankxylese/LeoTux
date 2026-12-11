@@ -23,16 +23,22 @@
 //! What the rows mean together. `allocators::open` is the whole call — the
 //! claim of one of the thread's allocators, a taking from the reset pool or a
 //! making, and the `Reset` of the list onto it — and `list.Reset` is that
-//! `Reset` alone, inside its open. So the two rows are not added: an open that
-//! costs 900 ms with a 5 ms reset is the claim, the pool and the locks, not the
-//! call into the driver.
+//! `Reset` alone, inside its open. The line's totals therefore leave the reset
+//! out: an open that costs 900 ms with a 5 ms reset is the claim, the pool and
+//! the locks, not the call into the driver, and adding the two charged one
+//! driver-blocked reset twice (a 960 ms stall printed as 1,918 ms, one blocked
+//! open as "2 slow"). Every other row is in the totals, so the rows of a line
+//! add up to them, and the line says which row it left out.
 //!
 //! With the switch off a call costs one atomic load (`crate::cardzones::times`
 //! reads its `OnceLock`) and nothing else: no clock read, no counter touched —
 //! every `timed` returns into `f` before it reaches one. With it on, a call
-//! costs two clock reads and four relaxed adds, and the line's formatter runs
-//! once a second.
+//! costs two clock reads and one turn of the window's lock ([`WINDOW`]: a call's
+//! figures are charged and taken whole, so no call can be printed in halves),
+//! and the line's formatter runs once a second.
 
+use std::sync::Mutex;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The host calls timed here.
@@ -70,12 +76,34 @@ const SLOW_US: u64 = 10_000;
 /// Per call: calls, microseconds, calls of [`SLOW_US`] or more, and their
 /// microseconds.
 const FIELDS: usize = 4;
-static CALLS: [[AtomicU64; FIELDS]; KINDS] = [const { [const { AtomicU64::new(0) }; FIELDS] }; KINDS];
 
-/// The longest call since the last line, microseconds, and its [`Call`] kind.
-/// Two words, as `crate::vmcalls` keeps it: a race between them can leave a
-/// shorter call's kind beside a longer figure, and the figure is the figure.
-static LONGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// One line's counts: every kind's four figures, and the window's longest call
+/// with the kind it was.
+///
+/// Charged whole ([`counted`]) and taken whole ([`take_window`]), both under
+/// [`WINDOW`]'s lock. Taken word by word instead, one call's count could be
+/// printed in one line and its microseconds in the next, and a window whose
+/// only content was such a half printed nothing *after* the counters had been
+/// drained — a slow call in the window it stalled, in no line at all. The
+/// longest is `None` until a call of the window is timed, so a window whose
+/// calls are all under 1 µs keeps the kind of the call it holds (a zero
+/// microsecond word beside a sentinel kind named `allocators::open` for a
+/// window that made no open).
+#[derive(Default)]
+pub(crate) struct Window {
+    calls: [[u64; FIELDS]; KINDS],
+    longest: Option<(u64, Call)>,
+}
+
+/// The window being filled: written by each timed call, taken by the line.
+/// A charge holds it for four adds and no host call, so no measured span
+/// contains a wait for it; the line holds it once a second, for one move.
+static WINDOW: Mutex<Window> = Mutex::new(Window { calls: [[0; FIELDS]; KINDS], longest: None });
+
+/// The window, at a panic's poison or not.
+fn lock() -> std::sync::MutexGuard<'static, Window> {
+    WINDOW.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Whether the calls are timed and counted: the card's own switch
 /// (`LARP_CARD_TIMES`), which is also when the line prints. A test build may
@@ -107,19 +135,12 @@ fn set_on_for_test(on: Option<bool>) {
     );
 }
 
-/// A clean slate for a test of the module's globals — the counters zeroed and
+/// A clean slate for a test of the module's globals — the window emptied and
 /// the switch back to the environment's. They outlive a test (a static
 /// outlives every thread), so a test that does not do this sees the last one's.
 #[cfg(test)]
 fn reset_for_test() {
-    for call in CALLS.iter() {
-        for field in call {
-            field.store(0, Relaxed);
-        }
-    }
-    for word in LONGEST.iter() {
-        word.store(0, Relaxed);
-    }
+    *lock() = Window::default();
     ON_TEST.store(0, Relaxed);
 }
 
@@ -159,30 +180,27 @@ pub(crate) fn execute(
     });
 }
 
-/// One call of kind `call`, `us` long, counted: every call in its kind's calls
-/// and microseconds, a call of [`SLOW_US`] or more in its slow ones too, and
-/// the longest of all of them with its kind.
+/// One call of kind `call`, `us` long, charged to the window: every call in
+/// its kind's calls and microseconds, a call of [`SLOW_US`] or more in its
+/// slow ones too, and the longest of all of them with its kind.
 fn counted(call: Call, us: u64) {
-    let c = &CALLS[call as usize];
-    c[0].fetch_add(1, Relaxed);
-    c[1].fetch_add(us, Relaxed);
+    let mut window = lock();
+    let c = &mut window.calls[call as usize];
+    c[0] += 1;
+    c[1] += us;
     if us >= SLOW_US {
-        c[2].fetch_add(1, Relaxed);
-        c[3].fetch_add(us, Relaxed);
+        c[2] += 1;
+        c[3] += us;
     }
-    if LONGEST[0].fetch_max(us, Relaxed) < us {
-        LONGEST[1].store(call as u64, Relaxed);
+    if window.longest.is_none_or(|(longest, _)| us > longest) {
+        window.longest = Some((us, call));
     }
 }
 
-/// The window's counters, zeroed.
-fn take_calls() -> [[u64; FIELDS]; KINDS] {
-    std::array::from_fn(|call| std::array::from_fn(|field| CALLS[call][field].swap(0, Relaxed)))
-}
-
-/// The longest call of the window and its kind, zeroed.
-fn take_longest() -> [u64; 2] {
-    [LONGEST[0].swap(0, Relaxed), LONGEST[1].swap(0, Relaxed)]
+/// The window's figures, emptied for the next line: one move, so a call lands
+/// wholly in one window or wholly in the next.
+fn take_window() -> Window {
+    std::mem::take(&mut *lock())
 }
 
 /// With `LARP_CARD_TIMES`, beside the stage rows: the host calls of this
@@ -191,31 +209,46 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let text = text(frames, crate::frame::current(), &take_calls(), take_longest());
+    let text = text(frames, crate::frame::current(), &take_window());
     if !text.is_empty() {
         tracing::info!("{text}");
     }
 }
 
+/// Whether a kind is in the line's totals: every one but the `list.Reset` an
+/// open contains.
+fn in_the_totals(call: usize) -> bool {
+    call != Call::Reset as usize
+}
+
 /// The line [`line`] prints, or nothing when no call was made. Pure, so the
 /// figures can be read without a run.
 ///
-/// Every call is in the total, so a window with nothing slow says `0 slow of
+/// The totals leave `list.Reset` out, because its microseconds are already in
+/// the `allocators::open` row that contains it: the rows of a line add up to
+/// its totals, and one driver-blocked reset reads as one slow call, not two.
+/// Every call is in the totals, so a window with nothing slow says `0 slow of
 /// N` — a measurement, not a missing one — and every kind that was called has
 /// a row, with the count of its own calls that crossed the bar. The longest
-/// call is named with its kind: one call that took the second is the figure a
-/// stall line and this line have to agree on.
-pub(crate) fn text(frames: f64, frame: u64, calls: &[[u64; FIELDS]; KINDS], longest: [u64; 2]) -> String {
-    let total: u64 = calls.iter().map(|c| c[0]).sum();
-    if total == 0 {
+/// call is named with its kind, or is `none` where no call of the window was
+/// timed: one call that took the second is the figure a stall line and this
+/// line have to agree on.
+pub(crate) fn text(frames: f64, frame: u64, window: &Window) -> String {
+    let calls = &window.calls;
+    if calls.iter().all(|c| c[0] == 0) {
         return String::new();
     }
-    let slow: u64 = calls.iter().map(|c| c[2]).sum();
-    let micros: u64 = calls.iter().map(|c| c[1]).sum();
-    let slow_micros: u64 = calls.iter().map(|c| c[3]).sum();
+    let total: u64 = calls.iter().enumerate().filter(|(call, _)| in_the_totals(*call)).map(|(_, c)| c[0]).sum();
+    let slow: u64 = calls.iter().enumerate().filter(|(call, _)| in_the_totals(*call)).map(|(_, c)| c[2]).sum();
+    let micros: u64 = calls.iter().enumerate().filter(|(call, _)| in_the_totals(*call)).map(|(_, c)| c[1]).sum();
+    let slow_micros: u64 =
+        calls.iter().enumerate().filter(|(call, _)| in_the_totals(*call)).map(|(_, c)| c[3]).sum();
     let per = |n: u64| n as f64 / frames;
     let ms = |n: u64| n as f64 / 1e3 / frames;
-    let kind = NAMES.get(longest[1] as usize).copied().unwrap_or("?");
+    let longest = match window.longest {
+        Some((us, call)) => format!("the longest {:.1} ms ({})", us as f64 / 1e3, NAMES[call as usize]),
+        None => "the longest none".to_owned(),
+    };
     let rows: Vec<String> = calls
         .iter()
         .enumerate()
@@ -227,13 +260,12 @@ pub(crate) fn text(frames: f64, frame: u64, calls: &[[u64; FIELDS]; KINDS], long
         .collect();
     format!(
         "the host calls on our lists and queues (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
-         {:.1} calls, {:.2} ms a frame; {slow} slow of {total} calls at {} ms or more ({:.2} ms a frame), \
-         the longest {:.1} ms ({kind}); {}",
+         {:.1} calls, {:.2} ms a frame, list.Reset left out of both (an open's figures contain it); \
+         {slow} slow of {total} calls at {} ms or more ({:.2} ms a frame), {longest}; {}",
         per(total),
         ms(micros),
         SLOW_US / 1000,
         ms(slow_micros),
-        longest[0] as f64 / 1e3,
         rows.join(", ")
     )
 }
@@ -324,7 +356,10 @@ mod tests {
         assert!(text.contains("1 slow of 36 calls at 10 ms or more"), "{text}");
         assert!(text.contains("the longest 958.3 ms (allocators::open)"), "{text}");
         assert!(!text.contains("ExecuteCommandLists"), "a call not made has no row: {text}");
-        assert!(!text.contains("list.Reset"), "nor does a reset not made: {text}");
+        assert!(
+            !text.contains("list.Reset (inside an open) 1.0 calls"),
+            "nor does a reset not made: {text}"
+        );
     }
 
     /// A window in which nothing was called has no line: an empty figure is not
@@ -425,6 +460,9 @@ mod tests {
                 windows.push(take_window());
             }
         });
+        // The producers have joined; what they charged after the last take is
+        // the window the next line would print.
+        windows.push(take_window());
         let calls: u64 = windows.iter().map(|w| w.calls[Call::Close as usize][0]).sum();
         let micros: u64 = windows.iter().map(|w| w.calls[Call::Close as usize][1]).sum();
         assert_eq!(calls, (THREADS * EACH) as u64, "no call is lost and none is counted twice");
