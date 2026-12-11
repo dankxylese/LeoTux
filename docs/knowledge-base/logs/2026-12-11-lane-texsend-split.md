@@ -21,6 +21,8 @@ commit (`scripts/check_no_game_data.py` clean).
 | `e6037799` | the record with the corrected cost claims and line shapes |
 | `2d722717` | the crown decisions' tests (publish, every part, charge under a stage, counters' switch) |
 | `e30a228b` | the whole send is published with the parent too, from its first instant |
+| `88f8f498` | the record: commit table and the parent's whole-send test |
+| `52471313` | the counts test's figures are decimal MB (the Wine gate's one failure) |
 
 ## The intentional RED (first round)
 
@@ -124,6 +126,30 @@ nice -n 19`, the `xwin` env of AGENTS.md: clean, no warnings, in four shapes —
 
 Docs/backstops, from the worktree: `python3 -I scripts/check_no_game_data.py`, the nine
 `tests/test_docs_*.py` and `tests/test_check_no_game_data.py` all pass. No game unit was running.
+
+## The Wine gate
+
+`88f8f498`: 600 passed / 1 failed / 34 ignored. The failure was
+`texsend::tests::the_counts_are_off_with_the_switch_off_and_on_with_it` at
+`texsend.rs:232`, and it was the test, not the switch:
+
+- the off-phase asserts at `:217` and `:218` passed (counts `[0;5]`, line `""`);
+- the line printed by the failure carried `1.05 MB` and `3.15 MB`, which is the
+  test's own `1 << 20` / `3 << 20` through `text()`'s `bytes / 1e6` — the
+  expectation said `1.00` / `3.00`.
+
+So the switch override is read live on every `on()` call (`ON_TEST`), and
+`Clean::take`/`reset_for_test` wipe `FRAME`, `MADE_ALL` and the override; no test
+latched it. Fixed in `52471313` by handing the counters decimal MB, asserting
+`on()` false/true around the phases, and naming each figure.
+
+Proved off the Wine gate with a host harness of the module's switch, counters and
+`text`, run twice in one process — clean, then after a "previous test" left the
+switch on and both counters dirty: off -> counts `[0,0,0,0,0]`, line `""`; on ->
+counts `[1,1000000,2,3000000,4]`, line `what texture_send made (LARP_CARD_TIMES),
+per frame over 1 frames, to frame 7: 1.0 textures (1.00 MB), 2.0 upload buffers,
+3.00 MB copied, 4.0 slots shown`. The polluted run behaved identically, so the
+module's tests are order-independent and pass under `--test-threads=1`.
 
 ## Tests (the verifier's round)
 
