@@ -628,10 +628,28 @@ pub(crate) fn text(frames: f64, frame: u64, spent: &[u64; STAGES]) -> String {
     if stages.is_empty() {
         return String::new();
     }
-    let named: Vec<String> = stages.iter().map(|(place, ms)| format!("{} {ms:.2} ms", place.name())).collect();
+    let mut named: Vec<String> = stages.iter().map(|(place, ms)| format!("{} {ms:.2} ms", place.name())).collect();
+    // The send's own row against its parts: the glue between them (entering
+    // and leaving each, the made/counts ends) is named rather than left as a
+    // silent difference a reader has to work out.
+    if stages.iter().any(|(place, _)| *place == Place::TextureSend) {
+        let parent = spent[Place::TextureSend.id() as usize];
+        let parts: u64 = SEND_PARTS.iter().map(|part| spent[part.id() as usize]).sum();
+        let glue = parent.saturating_sub(parts) as f64 / 1e3 / frames;
+        named.push(format!("{} / other {glue:.2} ms", Place::TextureSend.name()));
+    }
     // The total is of the stages named that are no part of another: a part's
-    // time is its parent's too, and adding both would count it twice.
-    let all: f64 = stages.iter().filter(|(place, _)| place.part_of().is_none()).map(|(_, ms)| ms).sum();
+    // time is its parent's too, and adding both would count it twice. A part
+    // whose parent shows less than it (a stray part, charged while its parent
+    // was no stage) is not its parent's, and counts on its own.
+    let all: f64 = stages
+        .iter()
+        .filter(|(place, _)| match place.part_of() {
+            Some(parent) => spent[parent.id() as usize] < spent[place.id() as usize],
+            None => true,
+        })
+        .map(|(_, ms)| ms)
+        .sum();
     format!(
         "the submitting thread's stages of a submission (LARP_CARD_TIMES), per frame over {frames:.0} frames, \
          to frame {frame}: {}; {all:.2} ms in all of them",
