@@ -389,7 +389,9 @@ mod on {
 
 #[cfg(test)]
 mod line_tests {
-    use super::{phase_line, read_rate};
+    use std::time::{Duration, Instant};
+
+    use super::{Clean, Store, phase_line, read_rate, set_on_for_test, store_line, store_stats};
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
     /// no worker reads nothing at any rate (never a NaN or an infinity in
@@ -433,5 +435,96 @@ mod line_tests {
              40 MB at 20 MB/s per worker of 1; read_into only, store hits excluded): decoded 3 \
              (0.1 MB): read 1.48"
         );
+    }
+
+    /// The release line says the pool's three figures in their own places,
+    /// each with the unit it is measured in: the queue's depth (waiting and
+    /// running), the workers busy of the pool they run on, and the source
+    /// read's rate per worker over the interval. Asserted whole, so a swap
+    /// of waiting↔running, of the rate↔the bytes, or of one pool's count for
+    /// another's is a different string.
+    #[test]
+    fn the_store_line_puts_the_queue_the_busy_workers_and_the_rate_in_their_places() {
+        assert_eq!(
+            store_line(1.0, 3, 8, 10, 400_000_000),
+            "dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 3 waiting, 8 running; \
+             8 of 10 workers busy now; source read 400 MB at 40 MB/s per worker (a read's file \
+             source, store hits excluded)"
+        );
+        // Five seconds at one worker: the same bytes came at a fifth of the
+        // rate — the bytes are the interval's, the rate is the workers'.
+        assert_eq!(
+            store_line(5.0, 0, 1, 1, 400_000_000),
+            "dstorage streaming (LARP_STORE_STATS), last 5.0 s: queue 0 waiting, 1 running; \
+             1 of 1 workers busy now; source read 400 MB at 8 MB/s per worker (a read's file \
+             source, store hits excluded)"
+        );
+    }
+
+    /// The figures are a switch's (`LARP_STORE_STATS`), forced either way
+    /// here, as `texsend`'s counts test does: off, a read taken and finished
+    /// adds nothing and no line comes of it; on, the same calls are the
+    /// interval's figures, and a read that read nothing (a store hit, a
+    /// memory source) adds no bytes. The first print has no interval behind
+    /// it and says nothing either way.
+    #[test]
+    fn the_store_line_is_off_with_the_switch_off_and_on_with_it() {
+        let _clean = Clean::take();
+        let now = Instant::now();
+        set_on_for_test(Some(false));
+        assert!(
+            !store_stats(),
+            "the override is off; a latch here would make the next phase a lie"
+        );
+        let mut store = Store::default();
+        assert!(!store.on, "the store took the switch that was off");
+        store.started();
+        store.finished(1_000_000, true);
+        assert_eq!(store.line(now, 0, 10), "", "the first print has no interval");
+        assert_eq!(
+            store.line(now + Duration::from_secs(1), 0, 10),
+            "",
+            "nothing is counted with the switch off"
+        );
+        assert_eq!(store.bytes, 0, "no byte lands with the switch off");
+        assert_eq!(store.running, 0, "no read is counted with the switch off");
+
+        set_on_for_test(Some(true));
+        assert!(store_stats(), "the override is on");
+        let mut store = Store::default();
+        assert!(store.on, "the store took the switch that was on");
+        store.started();
+        store.started();
+        store.started();
+        store.finished(400_000_000, true);
+        store.finished(500_000_000, false);
+        assert_eq!(store.running, 1, "the read still in flight is the pool's");
+        assert_eq!(store.bytes, 400_000_000, "only the read that read adds bytes");
+        assert_eq!(store.line(now, 3, 10), "", "the first print has no interval");
+        let text = store.line(now + Duration::from_secs(1), 3, 10);
+        assert!(
+            text.starts_with("dstorage streaming (LARP_STORE_STATS), last 1.0 s: "),
+            "the line names its switch and its interval: {text}"
+        );
+        assert!(text.contains("queue 3 waiting, 1 running;"), "{text}");
+        assert!(text.contains("1 of 10 workers busy now"), "{text}");
+        assert!(text.contains("source read 400 MB at 40 MB/s per worker"), "{text}");
+        assert_eq!(store.bytes, 0, "the line takes the interval's bytes");
+    }
+
+    /// A second in which nothing was read and nothing waits has no line: an
+    /// empty figure is not a finding, and the frame line already carries the
+    /// frame rate. A queue that is waiting is a finding on its own.
+    #[test]
+    fn a_second_that_read_nothing_and_waits_for_nothing_has_no_line() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10), "");
+        assert_eq!(store.line(now + Duration::from_secs(1), 0, 10), "");
+        let text = store.line(now + Duration::from_secs(2), 4, 10);
+        assert!(text.contains("queue 4 waiting, 0 running;"), "{text}");
+        assert!(text.contains("source read 0 MB at 0 MB/s per worker"), "{text}");
     }
 }
