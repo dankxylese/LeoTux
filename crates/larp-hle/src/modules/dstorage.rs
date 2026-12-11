@@ -1470,17 +1470,19 @@ enum Inflater {
     Zlib,
 }
 
-/// `LARP_INFLATE`'s grammar: `zlib`, `zlib-rs` and `0` (surrounding space
-/// ignored) are zlib-rs; an unset value, an empty one and every other word are
-/// libdeflate, the default — a typo cannot take the new inflater away from a
-/// run that meant to leave the switch alone.
+/// `LARP_INFLATE`'s grammar: `libdeflate` (surrounding space ignored, any
+/// case) is libdeflate; an unset value, an empty one and every other word are
+/// zlib-rs, the default — the arm with a matched run behind it (2026-12-12:
+/// the libdeflate run read worse at the floor, and the host benchmark puts
+/// libdeflate only 19 % ahead on the same corpus, so the switch is opt-in
+/// until a matched A/B says otherwise). A typo lands on the safer arm.
 ///
 /// Pure, so the grammar is tested off the device; the `OnceLock` that reads the
 /// environment is [`applied_inflater`].
 fn inflater(word: Option<&str>) -> Inflater {
     match word.map(str::trim) {
-        Some("zlib" | "zlib-rs" | "0") => Inflater::Zlib,
-        _ => Inflater::Libdeflate,
+        Some(w) if w.eq_ignore_ascii_case("libdeflate") => Inflater::Libdeflate,
+        _ => Inflater::Zlib,
     }
 }
 
@@ -1494,11 +1496,11 @@ fn applied_inflater() -> Inflater {
         let arm = inflater(word.as_deref());
         match arm {
             Inflater::Libdeflate => tracing::info!(
-                "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE=zlib for zlib-rs)"
+                "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE=libdeflate)"
             ),
-            Inflater::Zlib => {
-                tracing::info!("dstorage: zlib streams inflated with zlib-rs (LARP_INFLATE)")
-            }
+            Inflater::Zlib => tracing::info!(
+                "dstorage: zlib streams inflated with zlib-rs, the default (LARP_INFLATE=libdeflate for libdeflate 1.27)"
+            ),
         }
         arm
     })
@@ -1796,25 +1798,19 @@ mod inflate_tests {
         (0..size).map(|i| if i % 4 == 0 { b'G' } else { (i.wrapping_mul(37) >> 3) as u8 }).collect()
     }
 
-    /// The switch's grammar: exactly `zlib`, `zlib-rs` and `0` (space
-    /// ignored) hand the streams to zlib-rs; an unset or empty value and every
-    /// other word — a typo included — keep libdeflate, the default.
+    /// The switch's grammar: exactly `libdeflate` (any case, space ignored)
+    /// opts into libdeflate; an unset or empty value and every other word —
+    /// `zlib`, `zlib-rs`, `0`, a typo — take zlib-rs, the default.
     #[test]
-    fn the_inflate_switch_reads_zlib_zlib_rs_and_zero_as_the_zlib_arm() {
-        for word in ["zlib", "zlib-rs", "0"] {
-            assert_eq!(inflater(Some(word)), Inflater::Zlib, "{word:?} turns libdeflate off");
-            let spaced = format!(" {word} ");
-            assert_eq!(
-                inflater(Some(spaced.as_str())),
-                Inflater::Zlib,
-                "{word:?} with surrounding space is the same word"
-            );
+    fn the_inflate_switch_opts_into_libdeflate_and_defaults_to_zlib_rs() {
+        for word in ["libdeflate", "LIBDEFLATE", " libdeflate "] {
+            assert_eq!(inflater(Some(word)), Inflater::Libdeflate, "{word:?} is the libdeflate arm");
         }
-        for word in [None, Some(""), Some("   "), Some("libdeflate"), Some("Zlib"), Some("no"), Some("1")] {
+        for word in [None, Some(""), Some("   "), Some("zlib"), Some("zlib-rs"), Some("0"), Some("no"), Some("1")] {
             assert_eq!(
                 inflater(word),
-                Inflater::Libdeflate,
-                "{word:?} is not an arm of the switch: the default stays"
+                Inflater::Zlib,
+                "{word:?} is not the libdeflate arm: zlib-rs is the default and a typo's arm"
             );
         }
     }

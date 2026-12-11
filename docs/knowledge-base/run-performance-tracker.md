@@ -100,6 +100,8 @@ the instrument runs are not the game's experience. The stutter itself: see
 | stutter-sda | 2026-12-11 21:26 | `cdfc16b0` | the dump on a second SSD (`sda`), same switches | 36.0 | 27.9 | 2,338 | — | — | — | valid-world-run — **the move helps**: median 27.9 vs 15.7 fps, worst 14.5 vs 7.7, 3,002 vs 3,765 µs a read; the bursts are still I/O-bound (4 % worker CPU) |
 | stutter-prio | 2026-12-11 21:54 | `baaec588` | the pool at `NORMAL` priority (default), same switches | 40.4 | 24.8 | 2,955 | — | — | — | valid-world-run — read path **better** (1,718 vs 3,002 µs a read, `D` 17 % vs 26 %, 1,488 vs 977 reads/s), frames not better; two stall classes (saturated pool vs idle pool) |
 | stutter-allin | 2026-12-11 22:34 | `586c6024` | every shipped fix: four-class scheduler, store guard, allocator affinity, mimalloc, libdeflate | 39.1 | 25.7 | 1,847 | — | — | — | valid-world-run — best ceiling (49.2 fps), **floor unchanged** (p10 9.5, worst 9.0); route-confounded, the two VODKA leads need same-binary A/Bs |
+| ab-inflate-zlib | 2026-12-11 22:44 | `586c6024` | `LARP_INFLATE=zlib`, same binary | 42.6 | 23.4 | 3,337 | — | — | — | valid-world-run — the zlib-rs arm of the inflate A/B |
+| ab-inflate-deflate | 2026-12-11 22:48 | `586c6024` | libdeflate (then the default), same binary | 48.2 | 20.8 | 5,093 | — | — | — | valid-world-run — libdeflate is 34 % cheaper per inflated read and the run was **worse in every percentile**; default moved to zlib-rs |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
