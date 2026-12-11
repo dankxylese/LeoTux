@@ -29,8 +29,13 @@ NOT_YET = ("docs/knowledge-base/performance.jsonl",)
 
 def tracked_files():
     try:
-        out = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-        return [p for p in out.splitlines() if p]
+        tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        # …and files the tree has but a commit does not yet: a page that names a page written in the
+        # same change is not pointing at nothing, and testing only `ls-files` made this check depend on
+        # whether the author had staged yet (it failed twice on 2026-12-12 for exactly that reason).
+        other = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], cwd=ROOT,
+                               capture_output=True, text=True, check=True).stdout
+        return [p for p in (tracked + other).splitlines() if p]
     except (OSError, subprocess.CalledProcessError):
         found = []
         for root, dirs, files in os.walk(ROOT):
