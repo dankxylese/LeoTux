@@ -1452,12 +1452,101 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
+///
+/// The `inflate` phase's charge stays outside both arms, so the phases' line
+/// prices whichever inflater `LARP_INFLATE` picked without knowing which one
+/// ran.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// Which inflater the pool's zlib streams go through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Inflater {
+    /// libdeflate 1.27 (`crates/larp-deflate`), the default.
+    Libdeflate,
+    /// `zlib-rs`, the arm from the import.
+    Zlib,
+}
+
+/// `LARP_INFLATE`'s grammar: `zlib`, `zlib-rs` and `0` (surrounding space
+/// ignored) are zlib-rs; an unset value, an empty one and every other word are
+/// libdeflate, the default — a typo cannot take the new inflater away from a
+/// run that meant to leave the switch alone.
+///
+/// Pure, so the grammar is tested off the device; the `OnceLock` that reads the
+/// environment is [`applied_inflater`].
+fn inflater(word: Option<&str>) -> Inflater {
+    match word.map(str::trim) {
+        Some("zlib" | "zlib-rs" | "0") => Inflater::Zlib,
+        _ => Inflater::Libdeflate,
+    }
+}
+
+/// The inflater this process's reads take: the switch read once, with one INFO
+/// line naming the arm. The phases' line prints microseconds either way, so
+/// this line is how a run's log says which inflater produced them.
+fn applied_inflater() -> Inflater {
+    static APPLIED: OnceLock<Inflater> = OnceLock::new();
+    *APPLIED.get_or_init(|| {
+        let word = std::env::var("LARP_INFLATE").ok();
+        let arm = inflater(word.as_deref());
+        match arm {
+            Inflater::Libdeflate => tracing::info!(
+                "dstorage: zlib streams inflated with libdeflate 1.27 (LARP_INFLATE=zlib for zlib-rs)"
+            ),
+            Inflater::Zlib => {
+                tracing::info!("dstorage: zlib streams inflated with zlib-rs (LARP_INFLATE)")
+            }
+        }
+        arm
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if applied_inflater() == Inflater::Zlib {
+        return inflate_zlib(source, out);
+    }
+    thread_local! {
+        static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+            std::cell::RefCell::new(larp_deflate::Decompressor::new());
+    }
+    DECOMP.with_borrow_mut(|slot| inflate_through(slot.as_mut(), source, out, inflate_zlib))
+}
+
+/// Inflates `source` through `d`, or through `fallback` when no decompressor
+/// could be made for this thread (`None`: `libdeflate_alloc_decompressor`
+/// failed) — a read never fails for want of the faster inflater.
+fn inflate_through<F>(
+    d: Option<&mut larp_deflate::Decompressor>,
+    source: &[u8],
+    out: &mut [u8],
+    fallback: F,
+) -> Result<usize, HRESULT>
+where
+    F: FnOnce(&[u8], &mut [u8]) -> Result<usize, HRESULT>,
+{
+    let Some(d) = d else {
+        tracing::debug!("dstorage: no libdeflate decompressor on this thread; zlib-rs takes the stream");
+        return fallback(source, out);
+    };
+    // libdeflate cannot be handed an empty destination either; like the zlib
+    // arm, a 1-byte scratch lets a valid empty stream read as `0` rather than
+    // as a full buffer.
+    let out_len = out.len();
+    let mut scratch = [0u8; 1];
+    let dest = if out_len == 0 { &mut scratch[..] } else { out };
+    match d.zlib(source, dest) {
+        Ok(written) if written <= out_len => Ok(written),
+        other => {
+            tracing::debug!(?other, "dstorage: libdeflate zlib stream");
+            Err(INVALID_DATA)
+        }
+    }
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1686,6 +1775,93 @@ mod priority_tests {
             assert_eq!(worker_priority(Some(word)).word(), word);
         }
         assert_eq!(worker_priority(None).word(), "normal", "unset prints the default it applied");
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::{Inflater, inflate_through, inflate_zlib, inflater};
+
+    /// A zlib stream of `bytes`, made with zlib-rs — the fallback arm's own
+    /// deflater, so the comparison is against the inflater a run falls back to.
+    fn compressed(bytes: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(bytes.len())];
+        let (stream, rc) = zlib_rs::compress_slice(&mut buf, bytes, zlib_rs::DeflateConfig::default());
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok, "compressing {} bytes: {rc:?}", bytes.len());
+        stream.to_vec()
+    }
+
+    /// The bytes the tests inflate: a pattern with matches and literals.
+    fn payload(size: usize) -> Vec<u8> {
+        (0..size).map(|i| if i % 4 == 0 { b'G' } else { (i.wrapping_mul(37) >> 3) as u8 }).collect()
+    }
+
+    /// The switch's grammar: exactly `zlib`, `zlib-rs` and `0` (space
+    /// ignored) hand the streams to zlib-rs; an unset or empty value and every
+    /// other word — a typo included — keep libdeflate, the default.
+    #[test]
+    fn the_inflate_switch_reads_zlib_zlib_rs_and_zero_as_the_zlib_arm() {
+        for word in ["zlib", "zlib-rs", "0"] {
+            assert_eq!(inflater(Some(word)), Inflater::Zlib, "{word:?} turns libdeflate off");
+            let spaced = format!(" {word} ");
+            assert_eq!(
+                inflater(Some(spaced.as_str())),
+                Inflater::Zlib,
+                "{word:?} with surrounding space is the same word"
+            );
+        }
+        for word in [None, Some(""), Some("   "), Some("libdeflate"), Some("Zlib"), Some("no"), Some("1")] {
+            assert_eq!(
+                inflater(word),
+                Inflater::Libdeflate,
+                "{word:?} is not an arm of the switch: the default stays"
+            );
+        }
+    }
+
+    /// A decompressor that could not be made — injected as `None`, because out
+    /// of memory is not a test's lever — does not fail the read: the fallback
+    /// is what took the stream, and it produced the bytes that went in.
+    #[test]
+    fn a_decompressor_that_could_not_be_made_falls_back_to_zlib_rs() {
+        let original = payload(4096);
+        let stream = compressed(&original);
+        let mut out = vec![0u8; original.len()];
+
+        let took_it = std::cell::Cell::new(false);
+        let result = inflate_through(None, &stream, &mut out, |source, dest| {
+            took_it.set(true);
+            inflate_zlib(source, dest)
+        });
+
+        assert!(took_it.get(), "with no decompressor the fallback must read the stream");
+        assert_eq!(result, Ok(original.len()), "the read still succeeds");
+        assert_eq!(out, original, "and to the bytes that went in");
+    }
+
+    /// A decompressor that was made reads the same stream to the same bytes as
+    /// the zlib arm, and the fallback is not consulted — so `None` is a
+    /// fallback and not a different answer.
+    #[test]
+    fn a_decompressor_that_was_made_agrees_with_the_zlib_arm() {
+        let original = payload(64 << 10);
+        let stream = compressed(&original);
+        let mut through_libdeflate = vec![0u8; original.len()];
+        let mut d = larp_deflate::Decompressor::new().expect("a decompressor");
+
+        let fell_back = std::cell::Cell::new(false);
+        let result = inflate_through(Some(&mut d), &stream, &mut through_libdeflate, |source, dest| {
+            fell_back.set(true);
+            inflate_zlib(source, dest)
+        });
+
+        assert_eq!(result, Ok(original.len()));
+        assert!(!fell_back.get(), "a decompressor that was made must be the one that ran");
+        assert_eq!(through_libdeflate, original, "libdeflate's bytes");
+
+        let mut through_zlib = vec![0u8; original.len()];
+        assert_eq!(inflate_zlib(&stream, &mut through_zlib), Ok(original.len()));
+        assert_eq!(through_libdeflate, through_zlib, "the two arms must agree byte for byte");
     }
 }
 
