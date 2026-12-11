@@ -2349,6 +2349,20 @@ mod tests {
 
     use super::*;
 
+    /// The quiet path's decision, which the reader calls: a pad that stops
+    /// reporting still reports nothing held, under the same connection, so the
+    /// title does not read the silence as a pad that is gone. The DualShock 4
+    /// adapter is the exception — without a report there is nothing that says
+    /// whether a pad is paired on it, so it stays unlisted rather than being
+    /// listed as a pad that may not be there.
+    #[test]
+    fn a_quiet_pad_reports_a_neutral_state_and_a_quiet_adapter_does_not() {
+        let quiet = quiet_state(false).expect("a real pad is still listed");
+        assert_eq!(quiet, PadState::neutral());
+        assert!(!quiet.pressed());
+        assert_eq!(quiet_state(true), None, "the adapter, with no report to read");
+    }
+
     #[test]
     fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
         let physical = PadState {
