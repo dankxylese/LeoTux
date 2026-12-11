@@ -12,8 +12,11 @@
 //! began.
 //! A stage that is a part of another ([`Place::part_of`], entered by [`part`])
 //! is a zone and a row of its own, and its time is its parent's too: the stall
-//! line names the part while it lasts, and the line behind the frame line
-//! prints both rows without counting the part twice in the total.
+//! line names the part while it lasts, carries the parent's whole time beside
+//! it ([`send_since`], for the send), and the line behind the frame line
+//! prints both rows without counting the part twice in the total. The send's
+//! gathers are parts too (`TextureTake`, `TextureDue`, and the linger's own
+//! gather), so no second of it falls between parts unnamed.
 //! A reader of the trace finds the frames by "the title's present".
 //!
 //! The stages are also kept outside the profiler, in every build: the stage

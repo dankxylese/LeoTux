@@ -2,11 +2,22 @@
 //! time summed (`LARP_CARD_TIMES`): the textures and their megabytes, the
 //! upload buffers, the megabytes copied into them, and the slots shown.
 //!
-//! The stall line says which of the send's four parts a stall was in
-//! (`crate::submitzones`); these figures say whether that part was slow
-//! because of a few big textures or thousands of small ones. Nothing is
-//! counted with the switch off, and the line prints only when a send made
-//! something worth naming.
+//! The stall line says which part of the send a stall was in
+//! (`crate::submitzones`); these figures say whether the send was slow because
+//! of a few big textures or thousands of small ones. They are the **send's**,
+//! not a part's: the stage rows split the time, this says what the split did.
+//!
+//! Two words are looser than they look. "MB copied" is what the driver lays
+//! out for the copies — the footprint's `RowPitch`, padding included — not the
+//! textures' tight bytes. "Slots shown" counts the drain's mirror handles
+//! (each may make several descriptor slots), the slots the mip path remakes,
+//! and the flips; it is a count of show work, not of descriptor slots written.
+//!
+//! With the switch off nothing is incremented: the counters return before
+//! touching an atomic. `made()` is the exception — it is still read twice per
+//! send (two relaxed loads) so a send can report its texture delta when the
+//! switch is on without a second code path. The line prints only when a send
+//! made something worth naming.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -81,7 +92,8 @@ pub(crate) fn shown(n: u64) {
     add(SLOTS_SHOWN, n);
 }
 
-/// The bytes one copy of a footprint moves.
+/// The bytes one copy of a footprint moves, as the driver lays it out: the
+/// `RowPitch` padding is in it.
 pub(crate) fn footprint_bytes(footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> u64 {
     let f = footprint.Footprint;
     u64::from(f.RowPitch) * u64::from(f.Height) * u64::from(f.Depth)
