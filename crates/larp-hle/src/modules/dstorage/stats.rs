@@ -37,7 +37,7 @@
 //! figure that separates them, once a second, and it costs the read path
 //! nothing at all.
 
-use super::StagingFrom;
+use super::{StagingFrom, WorkerPriority};
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -701,19 +701,30 @@ pub(super) fn store_line(
 }
 
 /// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
-/// not): the staging buffer it runs with and where that size came from, and
-/// the workers it started and whether the arm set them.
+/// not): the staging buffer it runs with and where that size came from, the
+/// workers it started and whether the arm set them, and the priority the
+/// workers run at — the switch's applied arm, which is the one thing about the
+/// pool's scheduling a release log can carry (`SetThreadPriority` has no line
+/// of its own).
 ///
-/// The two arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
+/// The two staging arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
 /// was applied and logged at **debug** only — and logged as what the title
 /// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
 /// line at all, so a release A/B could not say whether either took.
-pub(super) fn start_line(staging: u64, from: StagingFrom, workers: u64, workers_from_env: bool) -> String {
+pub(super) fn start_line(
+    staging: u64,
+    from: StagingFrom,
+    workers: u64,
+    workers_from_env: bool,
+    priority: WorkerPriority,
+) -> String {
     let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
     format!(
-        "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from {workers_from}",
+        "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from \
+         {workers_from}; priority {} (LARP_DSTORAGE_PRIORITY)",
         staging as f64 / 1_048_576.0,
-        staging_source(from)
+        staging_source(from),
+        priority.word()
     )
 }
 
@@ -754,9 +765,10 @@ pub(super) fn start_line_for(
     from: StagingFrom,
     workers: u64,
     workers_from_env: bool,
+    priority: WorkerPriority,
 ) -> Option<String> {
     match printed {
-        None => Some(start_line(staging, from, workers, workers_from_env)),
+        None => Some(start_line(staging, from, workers, workers_from_env, priority)),
         Some(printed) if printed == generation => None,
         Some(_) => Some(staging_line(staging, from)),
     }
@@ -1114,7 +1126,7 @@ mod on {
 mod line_tests {
     use std::time::{Duration, Instant};
 
-    use super::super::{Request, StagingFrom};
+    use super::super::{Request, StagingFrom, WorkerPriority};
     use super::{
         Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
         split_line, start_line, start_line_for, store_line, store_stats, timed,
@@ -1258,32 +1270,53 @@ mod line_tests {
     }
 
     /// The pool's start, once a run and in every build: the staging buffer it
-    /// runs with and where that size came from, and the workers it started and
-    /// whether the arm set them. Both arms were unprovable from a release log
-    /// before this line — the staging size was a DEBUG line (and the wrong one
-    /// when the title's request won), and no line carried the worker count. The
-    /// three states of each are different strings, so a reader cannot mistake
-    /// the environment's value for the title's.
+    /// runs with and where that size came from, the workers it started and
+    /// whether the arm set them, and the priority they run at. Both staging
+    /// arms were unprovable from a release log before this line — the staging
+    /// size was a DEBUG line (and the wrong one when the title's request won),
+    /// and no line carried the worker count. The three states of each are
+    /// different strings, so a reader cannot mistake the environment's value
+    /// for the title's.
     #[test]
     fn the_start_line_names_the_staging_its_source_and_the_workers() {
         assert_eq!(
-            start_line(128 << 20, StagingFrom::Environment, 16, true),
+            start_line(128 << 20, StagingFrom::Environment, 16, true, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB; \
-             16 workers from LARP_DSTORAGE_WORKERS"
+             16 workers from LARP_DSTORAGE_WORKERS; priority normal (LARP_DSTORAGE_PRIORITY)"
         );
         assert_eq!(
-            start_line(32 << 20, StagingFrom::Title, 12, false),
+            start_line(32 << 20, StagingFrom::Title, 12, false, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 32.0 MiB from the title's request; \
-             12 workers from this machine's default"
+             12 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY)"
         );
         assert_eq!(
-            start_line(32 << 20, StagingFrom::Default, 8, false),
+            start_line(32 << 20, StagingFrom::Default, 8, false, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the \
-             title set none); 8 workers from this machine's default"
+             title set none); 8 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY)"
         );
         // The override wins wherever the title asks: the title's 32 MiB is not
         // what the pool runs with, and the line says which did.
-        assert!(start_line(16 << 20, StagingFrom::Environment, 1, false).contains("16.0 MiB from LARP_DSTORAGE_STAGING_MB"));
+        assert!(
+            start_line(16 << 20, StagingFrom::Environment, 1, false, WorkerPriority::Normal)
+                .contains("16.0 MiB from LARP_DSTORAGE_STAGING_MB")
+        );
+    }
+
+    /// The start line names the priority the pool applied, and the two arms
+    /// are that word and nothing else: the old arm (`below`) reads as itself
+    /// and the default reads `normal`, so an A/B can prove from the log which
+    /// one a run's workers were started at — the one figure of this change a
+    /// release log can carry, since `SetThreadPriority` has none.
+    #[test]
+    fn the_start_line_names_the_priority_the_pool_applied() {
+        let normal = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal);
+        let below = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Below);
+        assert!(normal.contains("; priority normal (LARP_DSTORAGE_PRIORITY)"), "{normal}");
+        assert!(below.contains("; priority below (LARP_DSTORAGE_PRIORITY)"), "{below}");
+        // One line, and the priority is the only difference: a second line,
+        // or a word that moved with something else, is a different finding.
+        assert_eq!(normal.lines().count(), 1, "{normal}");
+        assert_eq!(normal.replace("priority normal", "priority below"), below);
     }
 
     /// A request for the calls that take one. Nothing these counters keep
@@ -1522,38 +1555,41 @@ mod line_tests {
     #[test]
     fn the_start_line_is_printed_again_only_when_the_staging_changes() {
         assert_eq!(
-            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false),
+            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
             Some(
                 "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the title set \
-                 none); 10 workers from this machine's default"
+                 none); 10 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY)"
                     .to_string()
             ),
             "the first tick prints the start, and the pool's own description"
         );
         assert_eq!(
-            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false),
+            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
             None,
             "nothing changed: no second line"
         );
         assert_eq!(
-            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false),
+            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
             Some("dstorage staging changed after the pool started: 64.0 MiB from the title's request".to_string()),
             "the title's request after the first tick is a second line, naming the new source"
         );
         assert_eq!(
-            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false),
+            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
             None,
             "the same request again is no change"
         );
         assert_eq!(
-            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false),
+            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
             Some("dstorage staging changed after the pool started: 128.0 MiB from the title's request".to_string()),
             "a title that asks twice gets two lines"
         );
         // The environment arm does not move: its size is read once at the
         // pool's construction, so a title's request under an override is the
         // same description as before and prints nothing.
-        assert_eq!(start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true), None);
+        assert_eq!(
+            start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true, WorkerPriority::Normal),
+            None
+        );
     }
 
     /// A read that enters one phase twice — the store's lookup that misses and

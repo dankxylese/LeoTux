@@ -241,6 +241,64 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// The pool's worker priority: `LARP_DSTORAGE_PRIORITY`'s arm.
+///
+/// The pool ran its workers at `THREAD_PRIORITY_BELOW_NORMAL` from the import,
+/// on the theory that a pool below the title cannot take the frame's CPU. Under
+/// Wine a Windows priority becomes a Linux nice value and therefore an I/O
+/// scheduling weight: a below-normal pool loses the disk to the title's own
+/// normal-priority threads, which is not what that theory assumed. The runs of
+/// 2026-12-11 measured the pool inside its timed phases for 29–40 % of the wall
+/// at 4 % of that wall as CPU, 26 % of thread samples in kernel `D`, ten cores
+/// idle (`logs/2026-12-11-run-stutter-cpu2.md`, `-run-stutter-sda.md`). A
+/// sibling project forked from the same base (`skuza-oss/vodka`) changed this
+/// one line to `THREAD_PRIORITY_NORMAL` and its changelog records
+/// "DirectStorage audio/streaming slowdown on busy CPUs (#185)" as fixed by it.
+///
+/// So `normal` is the default and `below` keeps the old arm for an A/B; the
+/// pool's start line names the one applied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorkerPriority {
+    Below,
+    Normal,
+}
+
+impl WorkerPriority {
+    /// The switch's word for it: what the pool's start line prints.
+    const fn word(self) -> &'static str {
+        match self {
+            WorkerPriority::Below => "below",
+            WorkerPriority::Normal => "normal",
+        }
+    }
+}
+
+/// `LARP_DSTORAGE_PRIORITY`'s word to the pool's priority: `below` (any case,
+/// trimmed) is the old arm; `normal`, an unset or empty value and every word
+/// the switch does not know are `normal`, the default — a typo cannot move the
+/// pool on a run that meant to leave it alone.
+///
+/// Pure, so the switch's grammar is tested off the device; the
+/// `SetThreadPriority` call that applies it is in a worker and is not (`work`).
+fn worker_priority(word: Option<&str>) -> WorkerPriority {
+    match word.map(str::trim) {
+        Some(word) if word.eq_ignore_ascii_case("below") => WorkerPriority::Below,
+        _ => WorkerPriority::Normal,
+    }
+}
+
+/// The priority the pool's workers were started at: the switch read once, where
+/// the pool is made, and handed to every worker. The value the start line names
+/// (`stats::start_line_for`) is this one, so the line cannot state an arm the
+/// workers were not started at, and nothing on a read's path reads it.
+fn applied_priority() -> WorkerPriority {
+    static APPLIED: OnceLock<WorkerPriority> = OnceLock::new();
+    *APPLIED.get_or_init(|| {
+        let word = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+        worker_priority(word.as_deref())
+    })
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
@@ -492,9 +550,10 @@ fn total_ram_gib() -> Option<u64> {
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// on high-core-count, 16–32 GiB PCs. Explicit `LARP_DSTORAGE_WORKERS` /
+/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`). The
+/// workers' priority is its own switch ([`worker_priority`]): below normal
+/// until 2026-12-11, normal since.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -551,11 +610,14 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok());
         let workers = asked.map(|n| n.clamp(1, 64)).unwrap_or(default_workers);
         WORKERS_FROM_ENV.store(asked.is_some(), Ordering::Relaxed);
+        // The priority switch's one read, here: the workers are handed the
+        // value and nothing on a read's path ever reads it.
+        let priority = applied_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, priority))
                     .is_ok()
             })
             .count();
@@ -622,7 +684,8 @@ static STAGING_GENERATION: AtomicU64 = AtomicU64::new(0);
 ///
 /// Its first call also prints the pool's start line, once a run and whatever
 /// the switch says: the staging buffer in force and where its size came from,
-/// and the workers started and whether the arm set them. Both arms were
+/// the workers started and whether the arm set them, and the priority they
+/// were started at. Both staging arms were
 /// unprovable from a release log before it — the staging size was a DEBUG
 /// line, and the worker count was on none. A staging description that changes
 /// after it is printed again, naming the new source: the title's
@@ -646,6 +709,9 @@ fn store_report() {
     // second, and none of them on a read's path (`stats::cpu::sample`). With
     // the switch off there is none at all.
     let cpu = stats::store_stats().then(stats::cpu::sample).flatten();
+    // The arm the workers were started at, from the same read they were handed
+    // (`applied_priority` — the pool started above, so this is set).
+    let priority = applied_priority();
     let (start, lines, generation) = {
         let mut lanes = scheduler.lock();
         // Read under the lock the bump takes: the generation and the staging
@@ -658,6 +724,7 @@ fn store_report() {
             lanes.staging_from,
             stats::started_workers(),
             WORKERS_FROM_ENV.load(Ordering::Relaxed),
+            priority,
         );
         let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
         let lines = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
@@ -683,20 +750,34 @@ fn store_report() {
     }
 }
 
+/// Sets the calling worker's own priority to the pool's ([`applied_priority`]).
+/// Untested off the device: the call has no observable answer a host test can
+/// read, so the start line's word is the only proof a run leaves that it took.
+#[cfg(windows)]
+fn set_own_priority(priority: WorkerPriority) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let native = match priority {
+        WorkerPriority::Below => THREAD_PRIORITY_BELOW_NORMAL,
+        WorkerPriority::Normal => THREAD_PRIORITY_NORMAL,
+    };
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), native);
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, priority: WorkerPriority) {
     // The CPU line's handle on this thread, taken once and only with
     // `LARP_STORE_STATS` set (`stats::cpu::started`): the OS's own account of
     // what CPU the pool was charged is the figure the phases cannot give.
     stats::cpu::started();
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
+    set_own_priority(priority);
+    #[cfg(not(windows))]
+    let _ = priority;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1566,6 +1647,44 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{WorkerPriority, worker_priority};
+
+    /// The switch's grammar: `below` is the pool's old arm; `normal`, an
+    /// unset or empty value and every word the switch does not know are
+    /// `normal`, so the default is what a typo gets and cannot move the pool
+    /// by accident on a run whose whole point was to leave it alone.
+    #[test]
+    fn the_priority_switch_reads_below_and_everything_else_is_normal() {
+        assert_eq!(worker_priority(Some("below")), WorkerPriority::Below);
+        assert_eq!(worker_priority(Some("BELOW")), WorkerPriority::Below, "the word's case is not the switch's");
+        assert_eq!(worker_priority(Some(" below\n")), WorkerPriority::Below, "nor is its space");
+        assert_eq!(worker_priority(Some("normal")), WorkerPriority::Normal);
+        assert_eq!(worker_priority(Some("1")), WorkerPriority::Normal, "a number is no arm");
+        for word in [None, Some(""), Some("   "), Some("Normal"), Some("high"), Some("below1")] {
+            assert_eq!(
+                worker_priority(word),
+                WorkerPriority::Normal,
+                "{word:?} is not the old arm: the default"
+            );
+        }
+    }
+
+    /// The start line's word is the parse's own: a value that parses to an
+    /// arm prints as that arm, so the line cannot name one priority while the
+    /// workers run at the other, and the unset switch says what it applied.
+    #[test]
+    fn each_priority_prints_the_word_it_parsed_from() {
+        assert_eq!(WorkerPriority::Below.word(), "below");
+        assert_eq!(WorkerPriority::Normal.word(), "normal");
+        for word in ["below", "normal"] {
+            assert_eq!(worker_priority(Some(word)).word(), word);
+        }
+        assert_eq!(worker_priority(None).word(), "normal", "unset prints the default it applied");
     }
 }
 
