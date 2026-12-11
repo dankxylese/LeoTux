@@ -28,23 +28,28 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
-/// translation workers and the recording threads from queueing on the
-/// system heap's locks. It replaces no `malloc`: only what goes through
-/// Rust's global allocator comes from mimalloc (ours, and the blocks
-/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
-/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
-/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
-/// allocator other than its own. Its memory comes from `VirtualAlloc` with
-/// no fixed address, only a hint from 2 TiB up that falls back to an
-/// address the OS picks when that range is taken, so its blocks normally
-/// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
-#[cfg(not(feature = "diagnostics"))]
+/// The process's allocator: mimalloc v3 (3.3.2, the C library the `mimalloc`
+/// 0.1.52 crate builds with no default features, as `skuza-oss/vodka` ships
+/// it), whose per-thread heaps keep the translation workers and the
+/// recording threads from queueing on the system heap's locks. It replaces
+/// no `malloc`: only what goes through Rust's global allocator comes from
+/// mimalloc (ours, and the blocks `XMemAllocDefault` takes with
+/// `std::alloc::alloc`), while the title's CRT `malloc`, `XMemVirtualAlloc`,
+/// the graphics runtime and the driver keep the system's heaps and
+/// `VirtualAlloc`, and no block is freed by an allocator other than its own.
+/// Its memory comes from `VirtualAlloc` with no fixed address, only a hint
+/// from 2 TiB up that falls back to an address the OS picks when that range
+/// is taken, so its blocks normally lie above 2^40 as the system heap's do:
+/// the same exposure, not a guarantee. Freed pages are scheduled for
+/// decommit once `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and
+/// that expiry is checked while the allocator runs or collects, so idle time
+/// alone does not promise the memory back.
+///
+/// This is the **default arm**: the `mimalloc` feature is on unless a build
+/// says otherwise. A build with it off (`--no-default-features`) declares no
+/// global allocator at all, so the process keeps the system heap — the other
+/// arm of an A/B, and the arm that costs a rebuild to measure.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -53,9 +58,17 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "mimalloc", feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+/// The counting allocator with the `mimalloc` feature off: same counters over
+/// the system heap, so a diagnostics A/B still reads its memory lines instead
+/// of losing them with the allocator that is being compared. Without
+/// `diagnostics` as well, no allocator is declared here at all.
+#[cfg(all(not(feature = "mimalloc"), feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<std::alloc::System> = larp_gpu::Counting(std::alloc::System);
 
 #[derive(Parser)]
 #[command(
