@@ -4,7 +4,10 @@
 //! Input, DS4Windows) XInput never lists them. Reports can be USB or
 //! Bluetooth. A scan thread looks for new pads every [`SCAN`]; each pad has a
 //! reader thread that keeps its latest state until the pad goes away, and
-//! sends the pad the motor speeds the title last asked for. A read that fails
+//! sends the pad the motor speeds the title last asked for. A pad that stops
+//! reporting reports a neutral state under the same connection until it goes
+//! away: silence is not a removal, and a reading that is gone is what the
+//! title reads as a disconnected controller. A read that fails
 //! is retried on the same handle before the pad is given up on: one failed
 //! read is not the pad going away, and only a removed device or a run of
 //! failures leaves it to the scan thread. By default XInput has priority over
@@ -1272,6 +1275,25 @@ impl Failures {
     }
 }
 
+// ---- A silent pad is not a missing pad ------------------------------------
+//
+// The reader's quiet path — the `QUIET_MS` wait that ran out with the read
+// still pending — used to write `None`, which is the state a pad that is gone
+// has, and `fill_states_at` lists a pad only when it has a state. So a
+// connected, lit pad whose reports paused was read by the title as a
+// disconnected controller, until one button press produced one report and
+// brought it back for a few seconds. It reports holding nothing instead,
+// under the same connection id; only the pads that are really gone leave.
+
+/// What a pad reports once a wait for its next report runs out: nothing held,
+/// and still the same connection. `None` for the DualShock 4 adapter: its
+/// reports are the only place that says whether a pad is paired on it, and a
+/// pad that may not be there is worse than one that is not listed. A pad
+/// paired on the adapter is unlisted by a silence, as it was before.
+fn quiet_state(dongle: bool) -> Option<PadState> {
+    (!dongle).then(PadState::neutral)
+}
+
 #[cfg(windows)]
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1304,7 +1326,7 @@ mod host {
     use super::{
         AfterRead, CONNECTED_NOW, DONGLE, Failures, PadState, READ_ATTEMPTS, RELEASING, SONY,
         Sony, Triggers, apply_split_click, clear_effects, dongle_empty, effect_off, enabled,
-        lightbar, mac, parse, raw_clicks, read_fault, read_timed_out, release_report,
+        lightbar, mac, parse, quiet_state, raw_clicks, read_fault, read_timed_out, release_report,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
         triggers,
     };
@@ -1313,9 +1335,10 @@ mod host {
     const SCAN: Duration = Duration::from_secs(2);
 
     /// A pad in full-report mode sends reports all the time (hundreds a
-    /// second); this long without one and we ask it whether it is still
-    /// there. Over Bluetooth Windows can keep the device after the pad is
-    /// switched off or out of range, and a read then waits for ever.
+    /// second); this long without one and we report it holding nothing and
+    /// ask it whether it is still there. Over Bluetooth Windows can keep the
+    /// device after the pad is switched off or out of range, and a read then
+    /// waits for ever.
     const QUIET_MS: u32 = 500;
 
     /// The longest a reader waits for a rumble report to go out before it
@@ -1346,7 +1369,8 @@ mod host {
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
-        /// `None` until the first report, and while the pad is silent.
+        /// `None` until the first report; [`PadState::neutral`] once the pad
+        /// has gone quiet, so silence is not reported as a pad that is gone.
         state: Option<PadState>,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
         /// on poll until its expiration so it never sticks if HID reports pause.
@@ -1391,8 +1415,9 @@ mod host {
     }
 
     /// Fills `out` with the open pads' latest states and connection ids, oldest
-    /// connection first, without the pads that are silent or yet to report;
-    /// the first call starts looking for them.
+    /// connection first, without the pads that have not reported yet; a pad
+    /// that has gone quiet is listed holding nothing, since silence is not a
+    /// removal. The first call starts looking for them.
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
@@ -1496,13 +1521,8 @@ mod host {
     }
 
     #[cfg(test)]
-    #[test]
-    fn fill_states_reuses_capacity_and_skips_silent_pads() {
-        let state = PadState {
-            buttons: 0x4,
-            ..Default::default()
-        };
-        let pad = |id, state, touch_pulse| Pad {
+    fn test_pad(id: u64, state: Option<PadState>, touch_pulse: Option<(u32, Instant)>) -> Pad {
+        Pad {
             id,
             handle: 0,
             path: Vec::new(),
@@ -1511,11 +1531,20 @@ mod host {
             touch_pulse,
             rumble: (0, 0),
             releasing: false,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fill_states_reuses_capacity_and_skips_pads_that_have_not_reported() {
+        let state = PadState {
+            buttons: 0x4,
+            ..Default::default()
         };
         let t0 = Instant::now();
         let pads = [
-            pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
-            pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
+            test_pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
+            test_pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
         ];
         let mut out = Vec::with_capacity(2);
         out.push((99, PadState::default()));
@@ -1539,6 +1568,52 @@ mod host {
         // Once expired, the swipe pulse stops merging automatically even without new HID reports.
         fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
         assert_eq!(out, [(1, state)]);
+    }
+
+    /// A pad whose reports stop is still there. The quiet path reports a
+    /// neutral state with the same connection id, so the pad stays listed: a
+    /// list without it is what the title reads as a disconnected controller.
+    #[cfg(test)]
+    #[test]
+    fn a_quiet_pad_stays_listed_with_its_id_and_a_neutral_state() {
+        let t0 = Instant::now();
+        let silent = test_pad(7, Some(PadState::neutral()), None);
+        let mut out = Vec::new();
+        fill_states_at(&[silent], t0, &mut out);
+        assert_eq!(out, [(7, PadState::neutral())]);
+    }
+
+    /// The clearing the quiet path does is still done: a button or stick held
+    /// when the reports stop is not held afterwards. A pad that keeps its
+    /// listing must not keep its input.
+    #[cfg(test)]
+    #[test]
+    fn a_button_held_before_the_silence_is_not_held_after_it() {
+        let held = PadState {
+            buttons: super::A | super::LEFT,
+            left_trigger: 1.0,
+            left_x: 1.0,
+            ..Default::default()
+        };
+        assert!(held.pressed());
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        // A report with the button and stick held ...
+        fill_states_at(&[test_pad(3, Some(held), None)], t0, &mut out);
+        assert_eq!(out, [(3, held)]);
+        // ... then a wait the length of `QUIET_MS` with no report, which is
+        // the reader's quiet path.
+        let quiet = test_pad(3, Some(PadState::neutral()), None);
+        fill_states_at(&[quiet], t0 + Duration::from_millis(500), &mut out);
+        assert_eq!(out, [(3, PadState::neutral())]);
+        let after = out[0].1;
+        assert!(!after.pressed());
+        assert_eq!(after.buttons, 0);
+        assert_eq!((after.left_trigger, after.right_trigger), (0.0, 0.0));
+        assert_eq!(
+            (after.left_x, after.left_y, after.right_x, after.right_y),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 
     #[cfg(test)]
@@ -2015,10 +2090,17 @@ mod host {
                     }
                     break 'pad "exiting";
                 }
-                // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
+                // Silent: whatever was held is not held any more. The pad
+                // stays listed with a neutral state under the same connection
+                // id — a reading that is gone is a pad that is gone, which the
+                // title shows as 'Controller Disconnected' — and only a pad
+                // that does not answer below leaves. The adapter is the
+                // exception: nothing says which pad is on it. The speeds the
+                // title asked for meanwhile go out with the next read.
                 touchpad.reset();
-                set(None, Some(None));
+                if let Some(asked) = set(quiet_state(dongle), Some(None)) {
+                    wanted = asked;
+                }
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2289,6 +2371,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// The quiet path's decision, which the reader calls: a pad that stops
+    /// reporting still reports nothing held, under the same connection, so the
+    /// title does not read the silence as a pad that is gone. The DualShock 4
+    /// adapter is the exception — without a report there is nothing that says
+    /// whether a pad is paired on it, so it stays unlisted rather than being
+    /// listed as a pad that may not be there.
+    #[test]
+    fn a_quiet_pad_reports_a_neutral_state_and_a_quiet_adapter_does_not() {
+        let quiet = quiet_state(false).expect("a real pad is still listed");
+        assert_eq!(quiet, PadState::neutral());
+        assert!(!quiet.pressed());
+        assert_eq!(quiet_state(true), None, "the adapter, with no report to read");
+    }
 
     #[test]
     fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {

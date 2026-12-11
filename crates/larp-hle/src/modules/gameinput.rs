@@ -242,6 +242,25 @@ struct PadState {
 }
 
 impl PadState {
+    /// A pad that is there and holding nothing: every button released, both
+    /// sticks centred, both triggers at rest. What a pad reports once its
+    /// reports stop — a pad whose reading is gone is a disconnected controller
+    /// to the title, and one whose reading is stale keeps its input held.
+    ///
+    /// Written out rather than `default()`, so a field added to this type has
+    /// to say what a released pad holds.
+    fn neutral() -> Self {
+        Self {
+            buttons: 0,
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            left_x: 0.0,
+            left_y: 0.0,
+            right_x: 0.0,
+            right_y: 0.0,
+        }
+    }
+
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
         self.buttons != 0
@@ -1097,6 +1116,62 @@ impl State {
             );
         }
     }
+}
+
+/// The state a pad that has gone quiet reports: every button released, both
+/// sticks centred, both triggers at rest. A pad that is listed with it is
+/// still a pad; `None` in its place is what [`State::update`] reads as a
+/// disconnected controller.
+#[cfg(test)]
+#[test]
+fn a_neutral_pad_holds_nothing() {
+    let neutral = PadState::neutral();
+    assert_eq!(neutral, PadState::default());
+    assert_eq!(neutral.buttons, 0);
+    assert_eq!((neutral.left_trigger, neutral.right_trigger), (0.0, 0.0));
+    assert_eq!(
+        (neutral.left_x, neutral.left_y, neutral.right_x, neutral.right_y),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    assert!(!neutral.pressed());
+}
+
+/// A pad that has stopped reporting is still connected: `connected` here is
+/// whether a reading is there at all, so the quiet path has to report a
+/// neutral state with the same pad rather than nothing. Nothing at all is the
+/// title's "Controller Disconnected" screen.
+#[cfg(test)]
+#[test]
+fn a_quiet_pad_keeps_its_slot_connected() {
+    let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+    let mut state = State {
+        mapped: true,
+        taps: Default::default(),
+        slots: Default::default(),
+        callbacks: Vec::new(),
+        pending: Vec::new(),
+        running: Vec::new(),
+    };
+    let mut events = Vec::new();
+    let held = PadState {
+        buttons: A,
+        ..Default::default()
+    };
+    state.update(&devices, 0, Some(Value::Pad(held)), 1, &mut events);
+    assert!(state.slots[0].connected);
+
+    // A 500 ms wait with no report from the pad: the reader's quiet path.
+    state.update(&devices, 0, Some(Value::Pad(PadState::neutral())), 2, &mut events);
+    assert!(state.slots[0].connected);
+    assert_eq!(state.slots[0].history.back().map(|r| r.sequence), Some(2));
+    assert!(state.slots[0]
+        .history
+        .back()
+        .is_some_and(|r| matches!(&r.value, Value::Pad(pad) if *pad == PadState::neutral())));
+
+    // What the pad leaving looks like: no state, and the slot is gone.
+    state.update(&devices, 0, None, 3, &mut events);
+    assert!(!state.slots[0].connected);
 }
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
