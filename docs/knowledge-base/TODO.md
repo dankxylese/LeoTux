@@ -324,6 +324,21 @@ copies from 4,901 to 1 a frame and the worst stalls from 3 s to ~1 s. Four lanes
 started (`run-dirs/fleet/queue-2026-12-11-stutter.md`): `texsend-parts2`, `alloc-timing`,
 `mips-store-line`, `s3-release`.
 
+**2026-12-11, after the run: the four lanes are merged and the capture has answered S3's question.**
+Run `stutter-instr-1` (master `5aaf8f83`, `LARP_STALL_S=1 LARP_CARD_TIMES=1 LARP_STORE_STATS=1`,
+`logs/2026-12-11-run-stutter-instr-1.md`): travel class = **the dstorage read path saturated** — queue
+226 and once 1,354 deep, 10/10 workers busy, 1,989 MB over 23 s (~86 MB/s), the frame at 13.3 fps with
+only 5–17 ms in all submit stages; per worker 5–19 MB/s, i.e. per-read cost, not disk bandwidth. The
+car burst's stage is **`small_send` (905.6 ms of a 1,092 ms prepare)** — it has no parts yet; one stall
+was **`preludes / copyback` 332 ms**, so `copyback::behind` is a live cost. The four host calls tested
+clean in every second sampled (0 slow of ~20,000; longest 8.1 ms). The mip store sits **at its 512 MiB
+ceiling dropping ~10 a frame** on the owner's save, so the trim does run there and
+`LARP_KEPT_MIPS_MB=1024` is a live A/B (it was not reachable in the dig's scene). Next, in order:
+`LARP_DSTORAGE_WORKERS` 10 vs 16 on the same route; then `LARP_KEPT_MIPS_MB=1024`; then parts for
+`small_send`; and the verifiers' findings on the four merged lanes (the `on_second` guard held across
+the reports, `cardcalls`' total double-counting `list.Reset` and naming `allocators::open` for a
+sub-microsecond longest, `mipstore`'s "0 MiB ceiling" reading rule) as a code lane.
+
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18
   one-second samples and 10 print intervals over 60 ms, 22 intervals with a frame over 600 ms, and

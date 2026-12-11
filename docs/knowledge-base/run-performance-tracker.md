@@ -92,6 +92,7 @@ the instrument runs are not the game's experience. The stutter itself: see
 | play-2026-12-11-release | 2026-12-11 01:06 | `3f6495ed` | release, no switches | 28.0 | 35.8 | 2,028 | 3/3 | — | — | play session — the honest experience |
 | stutter-still | 2026-12-11 01:06 | `3f6495ed` | release; `LARP_STALL_S=1` only | 30.4 | 32.9 | 3,083 | 4/4 | — | — | valid-world-run — 6 stalls, one 4.4 s in `texture_send` at the car |
 | texsplit-car | 2026-12-11 02:45 | `ac69dbf4` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1` | 32.5 | 30.8 | 3,510 | 7/7 | — | — | valid-world-run — the car burst is `mips`/`preludes` (see the handoff) |
+| stutter-instr-1 | 2026-12-11 13:26 | `5aaf8f83` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1 LARP_STORE_STATS=1` | 27.8 | 36.0 | 6,310 | 4/4 | — | — | valid-world-run — the four instruments engaged; the travel class is the dstorage queue (1,354 deep, 10/10 workers, ~86 MB/s), the submit path 5–17 ms of the frame |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
