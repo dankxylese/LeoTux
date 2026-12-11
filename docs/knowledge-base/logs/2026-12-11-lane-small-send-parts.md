@@ -18,7 +18,7 @@ Nothing was launched, no Windows test binary was run from this lane, no game dat
 | commit | what |
 |---|---|
 | `dd35bad3` | `test(gpu/submitzones)`: the seven parts' names and glue list, every part's publication, the stage's whole for `small_send`, a chain bounded at both ends, the stray part, the stage line (the measured RED) |
-| `4e07ac9b` | `feat(gpu/submitzones)`: the seven `Place` variants and `part()` at eight work sites, `whole_since`/`short_name` for the whole-stage figure, and the chain of parts charged up from one clock read |
+| `4e07ac9b` | `feat(gpu/submitzones)`: the seven `Place` variants and `part()` at twelve call sites over seven places, `whole_since`/`short_name` for the whole-stage figure, and the chain of parts charged up from one clock read |
 
 The record's own commit is not in the table — it cannot name itself.
 
@@ -43,13 +43,17 @@ and the only one available for a Windows-target crate from this box.
 
 | part | work site | what it covers |
 |---|---|---|
-| `submit: small_send / take` | `host.rs:8152`, `host.rs:8313` | what waits is gathered and split into the readback objects and the rest: `crate::pieces::take`, `crate::shadow::owned_sends` (its lock and the take), `Heapfeed::take_for_send`, and the partition between the two |
-| `submit: small_send / copies` | `host.rs:8182`, `host.rs:8325` | the copy queue's list: the runs planned (`copy_runs`/`copy_stream::prepare`), every `CopyBufferRegion` recorded, the list claimed from the allocator, closed and run — one `copy_send_refs`, one `copy_send` |
-| `submit: small_send / retire` | `host.rs:8222`, `host.rs:8343` | the buffers let go behind the list: `pieces::sent`, the retired set built and `retire_release`'d, or one `retire` a buffer with batching off |
-| `submit: small_send / readback` | `host.rs:8258`, `host.rs:8357` | the readback objects' own list: `graphics_send`'s ordering behind the flights that wrote them, the list claimed (`small_list`), the barrier and the copies recorded, the close and the execute, `card_sent`, and `keep_small` |
-| `submit: small_send / heap` | `host.rs:11601` | the fed heap's copies, to the copy queue, where copy batching is off (`crate::heapfeed::send`) |
-| `submit: small_send / tiles` | `host.rs:8175`, `host.rs:11616` | the tile mappings of reserved buffers (`crate::sparse::send`, once ahead of the pieces and once for the submission) and, ahead of the pieces, `copies_behind_tiles` |
-| `submit: small_send / signal` | `host.rs:11609` | the copy queue's fence signalled behind everything it was sent (`signal_copies`) |
+| `submit: small_send / take` | `host.rs:8201`, `host.rs:8362` | what waits is gathered and split into the readback objects and the rest: `crate::pieces::take`, `crate::shadow::owned_sends` (its lock and the take), `Heapfeed::take_for_send`, and the partition between the two |
+| `submit: small_send / copies` | `host.rs:8231`, `host.rs:8374` | the copy queue's list: the runs planned (`copy_runs`/`copy_stream::prepare`), every `CopyBufferRegion` recorded, the list claimed from the allocator, closed and run — one `copy_send_refs`, one `copy_send` |
+| `submit: small_send / retire` | `host.rs:8271`, `host.rs:8392` | the buffers let go behind the list: `pieces::sent`, the retired set built and `retire_release`'d, or one `retire` a buffer with batching off |
+| `submit: small_send / readback` | `host.rs:8307`, `host.rs:8406` | the readback objects' own list: `graphics_send`'s ordering behind the flights that wrote them, the list claimed (`small_list`), the barrier and the copies recorded, the close and the execute, `card_sent`, and `keep_small` |
+| `submit: small_send / heap` | `host.rs:11650` | the fed heap's copies, to the copy queue, where copy batching is off (`crate::heapfeed::send`) |
+| `submit: small_send / tiles` | `host.rs:8224`, `host.rs:11665` | the tile mappings of reserved buffers (`crate::sparse::send`, once ahead of the pieces and once for the submission) and, ahead of the pieces, `copies_behind_tiles` |
+| `submit: small_send / signal` | `host.rs:11658` | the copy queue's fence signalled behind everything it was sent (`signal_copies`) |
+
+The line numbers are `lane/instrument-followups`'s HEAD, which is `master` `5b3148f8` plus the
+follow-ups' seam: 16 lines had landed above these sites by the merge (`827ade58`), and the seam's
+`second_reports` module 33 more. The seven places are twelve `part()` calls.
 
 `SMALL_PARTS` is seven long and `parts(Place::SmallSend)` is it, so the stage row behind
 `LARP_CARD_TIMES` carries the seven rows beside it and `small_send / other` for the glue — the stage's
@@ -223,7 +227,7 @@ Docs and backstops from the worktree: `python3 -I scripts/check_no_game_data.py`
   orchestrator's Wine gate. The host harness above is a copy and does not compile the host side.
 - **No run.** Whether the car-entry burst's 905.6 ms lands in `/ copies`, `/ readback` or `/ take` is a
   measurement, not a claim.
-- **The work sites in `host.rs` open their parts by hand.** A mutant that deletes one of the eight
+- **The work sites in `host.rs` open their parts by hand.** A mutant that deletes one of the twelve
   `part()` lines, or moves the `drop` of the batched path's `_copies` across the retire block, is
   caught only by reading the diff or by a run: there is no `Host` without a D3D12 device, so no host
   test can drive `small_send`, `small_and_heap_send` or the stage's own site.

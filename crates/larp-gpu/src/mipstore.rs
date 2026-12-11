@@ -56,15 +56,30 @@ pub(crate) struct Figures {
     pub(crate) dropped_bytes: u64,
 }
 
+/// Kept textures in the store at the frame: a count, not a byte figure.
+/// Its own type because the pair was two `u64`s, and `Level { kept: bytes,
+/// bytes: kept, .. }` compiled and printed "474 kept at the frame (4610 MiB
+/// of a 512 MiB ceiling)" with every test green.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Kept(pub(crate) u64);
+
+/// The kept textures' bytes at the frame: a byte figure, not the count
+/// ([`Kept`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Bytes(pub(crate) u64);
+
 /// What the store holds, as `crate::mips::Store` is read for the line
-/// ([`line`]): a name per figure, so a caller cannot pass its three `u64`s in
-/// the wrong order — a bytes/limit swap used to compile and print "512 MiB of
-/// a 474 MiB ceiling", and both formatter tests built [`Figures`] directly and
-/// would still have passed.
+/// ([`line`]): a name per figure, and a type for each of the two that a
+/// position alone could not tell apart. `Kept` and `Bytes` are distinct
+/// types, so `Level { kept: bytes, bytes: kept, .. }` does not compile — the
+/// swap the first form of this struct admitted, where both were `u64` and
+/// every test passed on the wrong line. `limit` is `Option<u64>`: bytes, and
+/// `None` until a trim has computed one, which is not a ceiling of zero (see
+/// [`Figures::limit`]), so a bytes/limit swap does not compile either.
 pub(crate) struct Level {
     /// Kept textures, and their bytes: the level at the frame.
-    pub(crate) kept: u64,
-    pub(crate) bytes: u64,
+    pub(crate) kept: Kept,
+    pub(crate) bytes: Bytes,
     /// The ceiling the store last computed; see [`Figures::limit`].
     pub(crate) limit: Option<u64>,
 }
@@ -135,7 +150,11 @@ pub(crate) fn line(frames: f64, level: impl FnOnce() -> Level) -> String {
     }
     let Level { kept, bytes, limit } = level();
     let (dropped, dropped_bytes) = take_dropped();
-    text(frames, crate::frame::current(), &Figures { kept, bytes, limit, dropped, dropped_bytes })
+    text(
+        frames,
+        crate::frame::current(),
+        &Figures { kept: kept.0, bytes: bytes.0, limit, dropped, dropped_bytes },
+    )
 }
 
 /// The line [`line`] prints: pure, so the figures can be read without a run.
@@ -225,8 +244,7 @@ mod tests {
     }
 
     /// The store is read into a named [`Level`], so its three figures cannot be
-    /// passed in the wrong order (a bytes/limit swap used to compile and print
-    /// "512 MiB of a 474 MiB ceiling"); the line puts each where it says.
+    /// passed in the wrong order; the line puts each where it says.
     #[test]
     fn the_level_carries_the_stores_three_figures_by_name() {
         // `line` is the switch's, so a test that reads it must force the switch
@@ -234,9 +252,25 @@ mod tests {
         // passes and this one does not (found by the Wine gate, 2026-12-11).
         let _clean = Clean::take();
         set_on_for_test(Some(true));
-        let level = || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) };
+        let level = || Level { kept: Kept(4610), bytes: Bytes(474 << 20), limit: Some(512 << 20) };
         let text = line(40.0, level);
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
+    }
+
+    /// `Kept` and `Bytes` are two types and not one `u64` under two names. The
+    /// swap `Level { kept: bytes, bytes: kept, .. }` compiles only while the two
+    /// figures are one type, and the line it printed — "474 kept at the frame
+    /// (4610 MiB of a 512 MiB ceiling)" — passed every other test. A test cannot
+    /// write the swap and ask the compiler to refuse it; it can pin the property
+    /// that makes the compiler refuse it, which this does (both were `u64`
+    /// before the split, and their `TypeId`s would be equal again).
+    #[test]
+    fn kept_and_bytes_are_two_types_so_the_swap_cannot_compile() {
+        assert_ne!(
+            std::any::TypeId::of::<Kept>(),
+            std::any::TypeId::of::<Bytes>(),
+            "one type for both figures lets `Level {{ kept: bytes, bytes: kept, .. }}` compile"
+        );
     }
 
     /// The line is the switch's (`LARP_CARD_TIMES`, forced either way here):
@@ -257,7 +291,7 @@ mod tests {
         assert!(on(), "the test override is on");
         dropped(1 << 20);
         dropped(3 << 20);
-        let text = line(40.0, || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) });
+        let text = line(40.0, || Level { kept: Kept(4610), bytes: Bytes(474 << 20), limit: Some(512 << 20) });
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
         assert!(text.contains("0.05 dropped a frame (0.10 MiB a frame)"), "{text}");
         assert_eq!(take_dropped(), (0, 0), "a line takes the drops it printed, so the next counts its own");

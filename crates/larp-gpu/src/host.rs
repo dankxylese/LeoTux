@@ -2404,15 +2404,48 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
-/// What the runtime prints with each second's line in every build, release
-/// too, in the order they were added (`larp-hle`'s storage figures). The
-/// lines that divide by the last second's frames call this; the ones that
-/// divide by a whole report's frames are [`on_every_report`]'s.
-static ON_SECOND: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+/// The list of what the runtime prints with each second's line, and the only
+/// way to run it: [`each`]. The lines that divide by the last second's frames
+/// are registered here; the ones that divide by a whole report's frames are
+/// [`on_every_report`]'s.
+///
+/// The list is private to this module, so its name is not in scope at the
+/// frame line: the shape that hung — `for report in ON_SECOND.lock()…clone()`,
+/// whose `for` head keeps the guard alive over every body — cannot be written
+/// there at all (a compile error, not a regression a test has to catch). A
+/// report that reaches back into the list — `larp-hle`'s `store_report` calls
+/// `scheduler()`, whose start registers itself here — would deadlock on a lock
+/// the printing thread already holds. [`each`] clones the list out before
+/// running anything ([`each_report`](super::each_report)).
+mod second_reports {
+    use std::sync::Mutex;
 
-/// Adds to what the runtime prints with each second's line, in every build.
+    /// What the runtime prints with each second's line in every build, release
+    /// too, in the order they were added (`larp-hle`'s storage figures).
+    static LIST: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+    /// Adds to what the runtime prints with each second's line.
+    pub(super) fn add(report: fn()) {
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+    }
+
+    /// Runs every report, with the list's lock released first.
+    pub(super) fn each() {
+        super::each_report(&LIST);
+    }
+
+    /// The list itself, for a test that must see whether its lock is held
+    /// while a report runs.
+    #[cfg(test)]
+    pub(super) fn list_for_test() -> &'static Mutex<Vec<fn()>> {
+        &LIST
+    }
+}
+
+/// Adds to what the runtime prints with each second's line, in every build,
+/// release too, in the order they were added (`larp-hle`'s storage figures).
 pub fn on_second(report: fn()) {
-    ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+    second_reports::add(report);
 }
 
 /// Runs every report `list` holds, with `list`'s lock **released** first.
@@ -15275,10 +15308,12 @@ impl Meter {
         crate::mips::store_line(frames);
         // What the layer's own modules print with each second's line, in
         // every build (`larp-hle`'s storage figures, `LARP_STORE_STATS`):
-        // beside the lines above, and over the same second. `each_report`
-        // releases the list's lock before the first one runs: a report that
-        // registers another must not wait on this thread's own guard.
-        each_report(&ON_SECOND);
+        // beside the lines above, and over the same second. The seam releases
+        // the list's lock before the first report runs: a report that
+        // registers another must not wait on this thread's own guard. The list
+        // is private to its module for that reason — the inline `for` over it
+        // cannot be written here (`second_reports`).
+        second_reports::each();
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());
@@ -20233,6 +20268,13 @@ mod second_report_tests {
     static LIST: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
     static RAN: AtomicU64 = AtomicU64::new(0);
     static UNLOCKED: AtomicBool = AtomicBool::new(false);
+    static SEAM_RAN: AtomicU64 = AtomicU64::new(0);
+    static SEAM_UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn takes_the_list() {
         // `try_lock`, not `lock`: a guard held over the loop would make a
@@ -20243,6 +20285,12 @@ mod second_report_tests {
         RAN.fetch_add(1, Relaxed);
     }
 
+    /// The same probe on the real list the frame line runs.
+    fn takes_the_second_list() {
+        SEAM_UNLOCKED.store(second_reports::list_for_test().try_lock().is_ok(), Relaxed);
+        SEAM_RAN.fetch_add(1, Relaxed);
+    }
+
     /// No report runs with its list's lock held. A `for` head's temporary
     /// (`for report in LIST.lock()…clone()`) keeps the `MutexGuard` alive over
     /// the whole body, so a report that registers another report — the storage
@@ -20250,6 +20298,7 @@ mod second_report_tests {
     /// already holds.
     #[test]
     fn no_report_runs_with_its_lists_lock_held() {
+        let _one = serial();
         LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LIST.lock().unwrap_or_else(|e| e.into_inner()).push(takes_the_list);
         RAN.store(0, Relaxed);
@@ -20263,5 +20312,29 @@ mod second_report_tests {
             "a report that takes its own list's lock must not block on the printing thread"
         );
         LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// What the frame line's per-second block goes through: `second_reports::
+    /// each` is the only way to run the real list, and it runs the reports with
+    /// the list's lock released. The list's name is not in scope outside that
+    /// module, so a call site cannot restore the inline `for` over it — the
+    /// shape that hung — and this pins the one entry there is.
+    #[test]
+    fn the_frame_lines_reports_run_through_the_seam_with_the_list_unlocked() {
+        let _one = serial();
+        let list = second_reports::list_for_test();
+        list.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        SEAM_RAN.store(0, Relaxed);
+        SEAM_UNLOCKED.store(false, Relaxed);
+
+        second_reports::add(takes_the_second_list);
+        second_reports::each();
+
+        assert_eq!(SEAM_RAN.load(Relaxed), 1, "the report registered through `on_second` ran");
+        assert!(
+            SEAM_UNLOCKED.load(Relaxed),
+            "and it ran with the second list's lock released, as `store_report` needs"
+        );
+        list.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }

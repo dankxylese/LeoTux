@@ -28,7 +28,8 @@
 //! the locks, not the call into the driver, and adding the two charged one
 //! driver-blocked reset twice (a 960 ms stall printed as 1,918 ms, one blocked
 //! open as "2 slow"). Every other row is in the totals, so the rows of a line
-//! add up to them, and the line says which row it left out.
+//! add up to the totals plus the reset row, and the line says which row it
+//! left out.
 //!
 //! With the switch off a call costs one atomic load (`crate::cardzones::times`
 //! reads its `OnceLock`) and nothing else: no clock read, no counter touched —
@@ -226,7 +227,8 @@ fn in_the_totals(call: usize) -> bool {
 ///
 /// The totals leave `list.Reset` out, because its microseconds are already in
 /// the `allocators::open` row that contains it: the rows of a line add up to
-/// its totals, and one driver-blocked reset reads as one slow call, not two.
+/// its totals plus the reset row it left out, and one driver-blocked reset
+/// reads as one slow call, not two.
 /// Every call is in the totals, so a window with nothing slow says `0 slow of
 /// N` — a measurement, not a missing one — and every kind that was called has
 /// a row, with the count of its own calls that crossed the bar. (A window that

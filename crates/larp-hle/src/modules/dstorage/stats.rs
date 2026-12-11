@@ -492,7 +492,7 @@ pub(super) fn store_stats() -> bool {
 static ON_TEST: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-fn set_on_for_test(on: Option<bool>) {
+pub(super) fn set_on_for_test(on: Option<bool>) {
     ON_TEST.store(
         match on {
             Some(true) => 1,
@@ -517,11 +517,11 @@ fn reset_for_test() {
 /// panics included — so no test's figures depend on the order the harness ran
 /// them in. One test at a time on them.
 #[cfg(test)]
-struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub(super) struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 #[cfg(test)]
 impl Clean {
-    fn take() -> Clean {
+    pub(super) fn take() -> Clean {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_for_test();
