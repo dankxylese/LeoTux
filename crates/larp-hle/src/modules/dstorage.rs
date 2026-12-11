@@ -30,6 +30,8 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+#[cfg(test)]
+use std::sync::atomic::AtomicI64;
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -231,6 +233,12 @@ extern "system" fn create_queue(
 }
 
 fn staging_override() -> Option<u64> {
+    #[cfg(test)]
+    match STAGING_TEST.load(Ordering::Relaxed) {
+        0 => return None,
+        bytes if bytes > 0 => return Some(bytes as u64),
+        _ => {}
+    }
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
         std::env::var("LARP_DSTORAGE_STAGING_MB")
@@ -239,6 +247,30 @@ fn staging_override() -> Option<u64> {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|mb| mb.clamp(16, 512) << 20)
     })
+}
+
+/// The staging override a test has put in the environment's place (tests
+/// only): `-1` the environment's, `0` none, else the bytes. The switch is read
+/// once and latched, so a test of the start line's source cannot set it in the
+/// environment — this is what `store_stats` and `mipstore::on` do for theirs,
+/// and it is what lets the test name the arm it is proving.
+#[cfg(test)]
+static STAGING_TEST: AtomicI64 = AtomicI64::new(-1);
+
+/// Puts a staging override in the environment's place, for one test: `None`
+/// restores the environment's, `Some(None)` forces none, `Some(Some(bytes))`
+/// forces that size. Tests only, and taken with the module's serial slate
+/// (`start_line_tests::Slate`).
+#[cfg(test)]
+fn set_staging_for_test(staging: Option<Option<u64>>) {
+    STAGING_TEST.store(
+        match staging {
+            None => -1,
+            Some(None) => 0,
+            Some(Some(bytes)) => bytes.min(i64::MAX as u64) as i64,
+        },
+        Ordering::Relaxed,
+    );
 }
 
 /// The pool's worker priority: `LARP_DSTORAGE_PRIORITY`'s arm.
@@ -671,6 +703,12 @@ static WORKERS_FROM_ENV: AtomicBool = AtomicBool::new(false);
 /// `SetStagingBufferSize` after a line said "the title set none".
 static STAGING_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The staging generation the last start line named (`u64::MAX`: none yet).
+/// Written by [`store_report`] where it prints the line, read at the top of
+/// the next tick; module level (not the tick's own static) so a test can put
+/// the tick back to its first call.
+static START_PRINTED: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// The pool's streaming line, once a second in every build
 /// (`LARP_STORE_STATS`, [`stats::Store`]): what the queue held, the workers
 /// busy and the source read's rate per worker, and beside it the phases' line
@@ -693,9 +731,7 @@ static STAGING_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// `SetStagingBufferSize` can come after the first tick, and a line that went
 /// on saying "the title set none" is the negative read as a fact.
 fn store_report() {
-    /// The staging generation the last start line named (`u64::MAX`: none yet).
-    static PRINTED: AtomicU64 = AtomicU64::new(u64::MAX);
-    let printed = PRINTED.load(Ordering::Relaxed);
+    let printed = START_PRINTED.load(Ordering::Relaxed);
     // With the switch off this is the tick's whole cost when nothing moved —
     // two relaxed loads — and no lock: the start line is not the switch's,
     // but it is only re-issued when the staging actually changes.
@@ -733,7 +769,7 @@ fn store_report() {
     };
     // Out of the lock: the log's own work is not the pool's.
     if let Some(start) = start {
-        PRINTED.store(generation, Ordering::Relaxed);
+        START_PRINTED.store(generation, Ordering::Relaxed);
         tracing::info!("{start}");
     }
     if !lines.store.is_empty() {
@@ -2433,5 +2469,185 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+}
+
+#[cfg(test)]
+mod start_line_tests {
+    use std::sync::{Arc, PoisonError};
+
+    use tracing::span::{Attributes, Id, Record};
+
+    use super::*;
+
+    /// The lines a tick logged, as it logged them: `store_report` prints
+    /// through `tracing::info!`, and `with_default` is this thread's, so a
+    /// capture reads this tick's lines and no other thread's.
+    #[derive(Clone)]
+    struct Lines(Arc<Mutex<Vec<String>>>, tracing::Level);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= self.1
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        // `Debug` of the message's `Arguments` quotes it.
+                        self.0 = format!("{value:?}").trim_matches('"').to_owned();
+                    }
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).push(text.0);
+        }
+
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// The lines `f` logs on this thread.
+    fn captured(f: impl FnOnce()) -> Vec<String> {
+        let lines = Lines(Arc::default(), tracing::Level::INFO);
+        tracing::subscriber::with_default(lines.clone(), f);
+        let lines = lines.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        lines
+    }
+
+    /// The module's globals, clean for one test and clean again after it —
+    /// panics included. The switch's slate is the stats module's (the tick
+    /// reads it, so a test forces it there and nowhere else), taken with this
+    /// one's guard for the tick's own state: one test at a time on them.
+    struct Slate {
+        #[allow(dead_code)]
+        switch: stats::Clean,
+        #[allow(dead_code)]
+        one: MutexGuard<'static, ()>,
+    }
+
+    impl Slate {
+        fn take() -> Slate {
+            let switch = stats::Clean::take();
+            // Off: the tick prints the start line and nothing to tell it
+            // from — no store line and no phases line (both the switch's).
+            stats::set_on_for_test(Some(false));
+            static SERIAL: Mutex<()> = Mutex::new(());
+            let one = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+            Slate::reset();
+            Slate { switch, one }
+        }
+
+        /// The pool's staging description as it was made, the tick's printed
+        /// generation back to its first call, and the test's staging override
+        /// gone: the next test starts where a run does.
+        fn reset() {
+            START_PRINTED.store(u64::MAX, Ordering::Relaxed);
+            STAGING_GENERATION.store(0, Ordering::Relaxed);
+            set_staging_for_test(None);
+            if let Some(pool) = scheduler() {
+                let mut lanes = pool.lock();
+                lanes.staging = staging_override().unwrap_or(STAGING);
+                lanes.staging_from = if staging_override().is_some() {
+                    StagingFrom::Environment
+                } else {
+                    StagingFrom::Default
+                };
+            }
+        }
+    }
+
+    impl Drop for Slate {
+        fn drop(&mut self) {
+            Slate::reset();
+        }
+    }
+
+    /// The state the pool would print, read from it: the staging in force and
+    /// its source, the workers and the arm they were started at.
+    fn pool_description() -> (u64, StagingFrom) {
+        let pool = scheduler().expect("the pool the tick reads");
+        let lanes = pool.lock();
+        (lanes.staging, lanes.staging_from)
+    }
+
+    /// The first tick's line is the pool's own description, printed by
+    /// `store_report`: the wiring from the per-second tick to
+    /// `stats::start_line_for`, and from the pool's `Lanes` into it. Delete
+    /// that call and the tick logs nothing (`the_start_line_names_…` tests the
+    /// formatter only, and stays green).
+    #[test]
+    fn the_first_tick_prints_the_pools_start_line_out_of_the_store() {
+        let _slate = Slate::take();
+        let (staging, from) = pool_description();
+        let expected = stats::start_line(
+            staging,
+            from,
+            stats::started_workers(),
+            WORKERS_FROM_ENV.load(Ordering::Relaxed),
+            applied_priority(),
+        );
+
+        let lines = captured(store_report);
+
+        assert!(
+            lines.iter().any(|line| line.contains(&expected)),
+            "the tick must log the pool's start line; it logged {lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("dstorage pool start")).count(),
+            1,
+            "one start line a tick: {lines:?}"
+        );
+    }
+
+    /// `SetStagingBufferSize` sets the source the line names. Without the
+    /// assignment the pool runs at the title's size while the line still says
+    /// "the console's default (the title set none)" — the negative a reader
+    /// uses the line to decide, asserted as a fact.
+    #[test]
+    fn a_titles_request_sets_the_source_the_start_line_names() {
+        let _slate = Slate::take();
+        // The title's arm: no environment override, so the title's request is
+        // the size in force and its own the source.
+        set_staging_for_test(Some(None));
+        assert_eq!(set_staging_buffer_size(std::ptr::null(), 96 << 20), S_OK);
+        assert_eq!(
+            pool_description(),
+            (96 << 20, StagingFrom::Title),
+            "the pool runs at the size the title asked for, from the title's request"
+        );
+        let lines = captured(store_report);
+        assert!(
+            lines.iter().any(|line| line.contains("staging 96.0 MiB from the title's request")),
+            "the start line must name the title's request: {lines:?}"
+        );
+
+        // The environment wins wherever it is set, and the change after the
+        // first line is printed again, naming the source it moved to.
+        set_staging_for_test(Some(Some(128 << 20)));
+        assert_eq!(set_staging_buffer_size(std::ptr::null(), 32 << 20), S_OK);
+        assert_eq!(
+            pool_description(),
+            (128 << 20, StagingFrom::Environment),
+            "the switch's size wins over the title's request"
+        );
+        let lines = captured(store_report);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB")),
+            "a staging change after the start line is printed again: {lines:?}"
+        );
     }
 }
