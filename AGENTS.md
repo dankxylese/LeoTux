@@ -115,8 +115,10 @@ python3 -I scripts/check_no_game_data.py    # no game data in any tracked file
 2. Read `docs/knowledge-base/2026-12-06-rebase-to-larp.md` (why this tree, what closed, what is
    being ported).
 3. Read the most recent session logs under `docs/knowledge-base/logs/` (if any).
-4. Read `../run-dirs/review-queue/queue.md` and restore every
+4. Read the live queues — `../run-dirs/fleet/queue-2026-12-11-stutter.md` and
+   `../run-dirs/fleet/queue-2026-12-10-post-batch.md` — and restore every
    active lane's branch, worktree and uncommitted diff rather than guessing from a branch name.
+   (`../run-dirs/review-queue/queue.md` is the pre-rebase VICTORY queue: record only, never live work.)
 5. Summarize the state and what is left.
 
 ### /save
