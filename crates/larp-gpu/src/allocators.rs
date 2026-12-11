@@ -254,10 +254,20 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
 /// Opens the closed list `list`, of `kind`, for recording on one of this
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
+///
+/// Timed as a whole and its `Reset` alone inside it (`crate::cardcalls`,
+/// printed behind the frame line with `LARP_CARD_TIMES`): an open that costs a
+/// second with a cheap reset is the claim of the allocator, the reset pool and
+/// the locks, not the call into the driver. The timing changes nothing.
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    crate::cardcalls::timed(crate::cardcalls::Call::Open, || {
+        open_with(kind, |allocator| {
+            crate::cardcalls::timed(crate::cardcalls::Call::Reset, || unsafe { list.Reset(allocator, None) })
+        })
+        .map(|(lease, ())| lease)
+    })
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
