@@ -801,20 +801,74 @@ mod tests {
         drop(sub);
     }
 
-    /// A part of `texture_send` is named with its parent, so the stall line can
-    /// say which of the send's four parts a stall landed in, and knows the
-    /// parent it belongs to (whose row its time is in too).
+    /// The six parts of `texture_send` are named with their parent, so the
+    /// stall line can say which part a stall landed in and knows the parent it
+    /// belongs to (whose row its time is in too). The gathers are parts as well
+    /// as the work: `take` is the queue's lock, `due` the held slots' lock,
+    /// `linger` the linger list and title memory.
     #[test]
     fn a_part_of_texture_send_is_named_with_its_parent() {
         assert_eq!(Place::TextureMips.name(), "submit: texture_send / mips");
+        assert_eq!(Place::TextureTake.name(), "submit: texture_send / take");
         assert_eq!(Place::TextureDrain.name(), "submit: texture_send / drain");
+        assert_eq!(Place::TextureDue.name(), "submit: texture_send / due");
         assert_eq!(Place::TextureFlips.name(), "submit: texture_send / flips");
         assert_eq!(Place::TextureLinger.name(), "submit: texture_send / linger");
-        for part in [Place::TextureMips, Place::TextureDrain, Place::TextureFlips, Place::TextureLinger] {
+        for part in SEND_PARTS {
             assert_eq!(part.part_of(), Some(Place::TextureSend), "{part:?}");
         }
+        assert_eq!(SEND_PARTS.len(), 6, "the gathers are parts too");
         assert_eq!(Place::TextureSend.part_of(), None, "the send is no part of another stage");
         assert_eq!(Place::PiecesSend.part_of(), None, "a top-level stage has no parent");
+    }
+
+    /// The crown decision: `part()` publishes the part — so `stage_now` names
+    /// it while it runs — and publishes the send it belongs to (`send_since`),
+    /// then both go back to the parent on the drop. A `part()` that published
+    /// the parent would leave a stall line saying `texture_send` while the
+    /// drain ate the seconds.
+    #[test]
+    fn part_publishes_the_part_it_opens_and_the_send_it_belongs_to() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        // Publication is every build's: the sums are off here on purpose.
+        set_sums_for_test(Some(false));
+        let sub = submission();
+        preparing();
+        to(Place::TextureSend);
+        {
+            let _part = part(Place::TextureTake);
+            assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureTake), "the part is published");
+            assert!(send_since(Place::TextureTake).is_some(), "the send it belongs to is published with it");
+        }
+        assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureSend), "back to the parent");
+        assert_eq!(send_since(Place::TextureSend), None, "the parent is no part");
+        prepared();
+        drop(sub);
+    }
+
+    /// Every one of the send's parts is published under its own name: the six
+    /// are opened by hand at six work sites in `host.rs`, and one that publishes
+    /// the parent (or a neighbour) would hide exactly the seconds it exists for.
+    #[test]
+    fn every_part_of_the_send_is_published_with_its_own_name() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(false));
+        let sub = submission();
+        preparing();
+        to(Place::TextureSend);
+        for &one in &SEND_PARTS {
+            {
+                let _part = part(one);
+                assert_eq!(stage_now().map(|(place, _)| place), Some(one), "{one:?} is not what was published");
+            }
+            assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureSend), "{one:?} left a stage behind");
+        }
+        prepared();
+        drop(sub);
     }
 
     /// A part opened inside `texture_send` is charged to its own row and to the
@@ -844,8 +898,57 @@ mod tests {
         drop(sub);
     }
 
+    /// A part is charged to its parent only while the parent is the stage it
+    /// interrupts: a stray part — one opened under another stage — is its own
+    /// row and leaves `texture_send` at zero, so nothing is added to a parent
+    /// that was not running.
+    #[test]
+    fn a_part_charges_its_parent_only_while_the_parent_is_the_stage() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        preparing();
+        to(Place::PiecesSend);
+        {
+            let _part = part(Place::TextureDrain);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        to(Place::CardBefore);
+        let spent = take_spent();
+        assert!(spent[Place::TextureDrain.id() as usize] >= 1_000, "the stray part keeps its row: {spent:?}");
+        assert_eq!(spent[Place::TextureSend.id() as usize], 0, "no send was the stage: {spent:?}");
+        assert!(spent[Place::PiecesSend.id() as usize] < 1_000, "the part's time is not the interrupted stage's: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
+    /// A `to()` inside a live part (forbidden by `to`'s doc, but cheap to
+    /// survive) does not cut the part's charge to its parent: the charge runs
+    /// from the part's own start, not from `SINCE`, which the `to` resets.
+    #[test]
+    fn a_to_inside_a_part_does_not_cut_the_parent_charge() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        preparing();
+        to(Place::TextureSend);
+        let held = part(Place::TextureDrain);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        to(Place::PiecesSend);
+        drop(held);
+        to(Place::CardBefore);
+        let spent = take_spent();
+        assert!(spent[Place::TextureSend.id() as usize] >= 1_500, "the whole part reached the parent: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
     /// A send that opens no part shows the parent alone: an empty send does not
-    /// print four zero rows, and a reader is not sent looking in a part that
+    /// print six zero rows, and a reader is not sent looking in a part that
     /// never ran.
     #[test]
     fn a_send_that_opens_no_part_shows_the_parent_alone() {
@@ -860,7 +963,7 @@ mod tests {
         to(Place::CardBefore);
         let spent = take_spent();
         assert!(spent[Place::TextureSend.id() as usize] >= 1_000, "the send carries its 2 ms: {spent:?}");
-        for part in [Place::TextureMips, Place::TextureDrain, Place::TextureFlips, Place::TextureLinger] {
+        for part in SEND_PARTS {
             assert_eq!(spent[part.id() as usize], 0, "no part was opened, so none has a row: {spent:?}");
         }
         prepared();
@@ -869,7 +972,8 @@ mod tests {
 
     /// The stage line names a part under its parent and counts the parent once:
     /// a part's time is already in its parent's, so adding both to the total
-    /// would make the line's sum larger than the time it describes.
+    /// would make the line's sum larger than the time it describes. The glue
+    /// between the parts is named `/ other`.
     #[test]
     fn stage_text_names_a_part_under_its_parent_and_counts_the_parent_once() {
         let frames = 2000.0;
@@ -880,24 +984,44 @@ mod tests {
         assert!(text.contains("submit: texture_send 0.05 ms"), "{text}");
         assert!(text.contains("submit: texture_send / drain 0.03 ms"), "{text}");
         assert!(text.contains("0.05 ms in all of them"), "the part is not counted twice: {text}");
+        assert!(text.contains("submit: texture_send / other 0.02 ms"), "the glue is named: {text}");
     }
 
-    /// The four parts of a send are printed beside it even where one cost
-    /// nothing: a slow send's split is the four rows, and a 0.00 is the answer
-    /// "not this part" rather than a missing row.
+    /// Every part of a send is printed beside it even where one cost nothing: a
+    /// slow send's split is the six rows, and a 0.00 is the answer "not this
+    /// part" rather than a missing row.
     #[test]
-    fn stage_text_prints_the_four_parts_of_a_named_send() {
+    fn stage_text_prints_every_part_of_a_named_send() {
         let frames = 2000.0;
         let mut spent = [0u64; STAGES];
         spent[Place::TextureSend.id() as usize] = 100_000; // 0.05 ms a frame
         spent[Place::TextureDrain.id() as usize] = 60_000; // 0.03 ms
         let text = text(frames, 7, &spent);
-        for part in [Place::TextureMips, Place::TextureFlips, Place::TextureLinger] {
+        for part in SEND_PARTS {
+            if part == Place::TextureDrain {
+                continue;
+            }
             let row = format!("{} 0.00 ms", part.name());
             assert!(text.contains(&row), "a named send names its part at 0.00: {row} in {text}");
         }
         assert!(text.contains("submit: texture_send / drain 0.03 ms"), "{text}");
         assert!(text.contains("0.05 ms in all of them"), "the parts are still not counted twice: {text}");
+    }
+
+    /// The total does not lose a row: a part whose parent shows less than it (a
+    /// stray part, charged while its parent was no stage) counts on its own
+    /// rather than being subtracted into a 0.00 total; and `/ other` is not
+    /// printed when the send is not named.
+    #[test]
+    fn stage_text_counts_a_stray_part_on_its_own() {
+        let frames = 2000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::TextureDrain.id() as usize] = 60_000; // 0.03 ms, no parent
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: texture_send / drain 0.03 ms"), "{text}");
+        assert!(text.contains("0.03 ms in all of them"), "the stray part is in the total: {text}");
+        assert!(!text.contains("/ other"), "nothing to name without the send's row: {text}");
+        assert!(!text.contains("-0.00"), "{text}");
     }
 
     /// The sums are a switch's (`LARP_CARD_TIMES`): off, a stage costs nothing to

@@ -41,9 +41,47 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// while it ran are charged to it.
 static MADE_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Whether the figures are kept: the same switch as the card's time.
+/// Whether the figures are kept: the same switch as the card's time. A test
+/// build may force it either way ([`set_on_for_test`]), as `submitzones` does,
+/// so a wiring test counts its own figures and nobody else's.
 fn on() -> bool {
+    #[cfg(test)]
+    match ON_TEST.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
     crate::cardzones::times()
+}
+
+/// 0: the environment's, 1: on, 2: off (tests only).
+#[cfg(test)]
+static ON_TEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn set_on_for_test(on: Option<bool>) {
+    ON_TEST.store(
+        match on {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        },
+        Relaxed,
+    );
+}
+
+/// A clean slate for a test of the module's globals: the frame's figures, the
+/// since-start counts and the switch. They outlive a test, so a test that does
+/// not do this sees the last one's.
+#[cfg(test)]
+fn reset_for_test() {
+    for slot in FRAME.each_ref() {
+        slot.store(0, Relaxed);
+    }
+    for slot in MADE_ALL.each_ref() {
+        slot.store(0, Relaxed);
+    }
+    ON_TEST.store(0, Relaxed);
 }
 
 fn add(slot: usize, n: u64) {
@@ -159,5 +197,61 @@ mod tests {
     #[test]
     fn counts_text_is_empty_when_nothing_was_made() {
         assert_eq!(text(60.0, 1, &[0; COUNTS]), "");
+    }
+
+    /// The counts are a switch's: off, a texture made and a send's submission
+    /// add nothing; on, the same calls are on the frame's figures. The switch
+    /// is the same one the stage sums keep (`LARP_CARD_TIMES`), forced either
+    /// way here.
+    #[test]
+    fn the_counts_are_off_with_the_switch_off_and_on_with_it() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(false));
+        texture_made(1 << 20);
+        let before = made();
+        assert_eq!(before, (0, 0), "nothing is counted with the switch off");
+        submission(before);
+        uploads(2, 3 << 20);
+        shown(4);
+        let counts: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].load(Relaxed));
+        assert_eq!(counts, [0; COUNTS], "no add lands with the switch off");
+        assert_eq!(text(1.0, 7, &counts), "");
+
+        set_on_for_test(Some(true));
+        texture_made(1 << 20);
+        submission(before);
+        uploads(2, 3 << 20);
+        shown(4);
+        let counts: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].load(Relaxed));
+        assert_eq!(counts[MADE_TEXTURES], 1, "{counts:?}");
+        assert_eq!(counts[MADE_BYTES], 1 << 20, "{counts:?}");
+        assert_eq!(counts[UPLOAD_BUFFERS], 2, "{counts:?}");
+        assert_eq!(counts[COPIED_BYTES], 3 << 20, "{counts:?}");
+        assert_eq!(counts[SLOTS_SHOWN], 4, "{counts:?}");
+        let text = text(1.0, 7, &counts);
+        assert!(text.contains("1.0 textures (1.00 MB)"), "{text}");
+        assert!(text.contains("2.0 upload buffers"), "{text}");
+        assert!(text.contains("3.00 MB copied"), "{text}");
+        assert!(text.contains("4.0 slots shown"), "{text}");
+    }
+
+    /// The module's globals, clean for one test and clean again after it —
+    /// panics included — so no test's figures depend on the order the harness
+    /// ran them in. One test at a time on them.
+    struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Clean {
+        fn take() -> Clean {
+            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            reset_for_test();
+            Clean(one)
+        }
+    }
+
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            reset_for_test();
+        }
     }
 }
