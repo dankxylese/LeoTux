@@ -203,31 +203,37 @@ mod tests {
     /// add nothing; on, the same calls are on the frame's figures. The switch
     /// is the same one the stage sums keep (`LARP_CARD_TIMES`), forced either
     /// way here.
+    ///
+    /// The figures are decimal megabytes (`1_000_000`), not MiB: the line
+    /// divides bytes by `1e6`, so a test that hands it `1 << 20` would read
+    /// `1.05 MB` and the round numbers here would be wrong.
     #[test]
     fn the_counts_are_off_with_the_switch_off_and_on_with_it() {
         let _clean = Clean::take();
         set_on_for_test(Some(false));
-        texture_made(1 << 20);
+        assert!(!on(), "the test override is off; a latch here would make the phase below a lie");
+        texture_made(1_000_000);
         let before = made();
         assert_eq!(before, (0, 0), "nothing is counted with the switch off");
         submission(before);
-        uploads(2, 3 << 20);
+        uploads(2, 3_000_000);
         shown(4);
         let counts: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].load(Relaxed));
         assert_eq!(counts, [0; COUNTS], "no add lands with the switch off");
-        assert_eq!(text(1.0, 7, &counts), "");
+        assert_eq!(text(1.0, 7, &counts), "", "an empty figure is no line");
 
         set_on_for_test(Some(true));
-        texture_made(1 << 20);
+        assert!(on(), "the test override is on");
+        texture_made(1_000_000);
         submission(before);
-        uploads(2, 3 << 20);
+        uploads(2, 3_000_000);
         shown(4);
         let counts: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].load(Relaxed));
-        assert_eq!(counts[MADE_TEXTURES], 1, "{counts:?}");
-        assert_eq!(counts[MADE_BYTES], 1 << 20, "{counts:?}");
-        assert_eq!(counts[UPLOAD_BUFFERS], 2, "{counts:?}");
-        assert_eq!(counts[COPIED_BYTES], 3 << 20, "{counts:?}");
-        assert_eq!(counts[SLOTS_SHOWN], 4, "{counts:?}");
+        assert_eq!(counts[MADE_TEXTURES], 1, "textures made: {counts:?}");
+        assert_eq!(counts[MADE_BYTES], 1_000_000, "their bytes: {counts:?}");
+        assert_eq!(counts[UPLOAD_BUFFERS], 2, "upload buffers: {counts:?}");
+        assert_eq!(counts[COPIED_BYTES], 3_000_000, "copied bytes: {counts:?}");
+        assert_eq!(counts[SLOTS_SHOWN], 4, "slots shown: {counts:?}");
         let text = text(1.0, 7, &counts);
         assert!(text.contains("1.0 textures (1.00 MB)"), "{text}");
         assert!(text.contains("2.0 upload buffers"), "{text}");
