@@ -979,6 +979,29 @@ mod tests {
         assert_eq!(Place::Preludes.part_of(), None, "preludes is no part of a stage, so its parts end there");
     }
 
+    /// `small_send` split into the work it is made of: what waits gathered
+    /// (`/ take`), the copy queue's list (`/ copies`), the buffers let go behind
+    /// it (`/ retire`), the readback objects' own list (`/ readback`), the fed
+    /// heap's copies where copy batching is off (`/ heap`), the tile mappings
+    /// (`/ tiles`) and the copy queue's fence (`/ signal`). The stage held
+    /// 905.6 ms of a 1092.0 ms prepare at the car entry and named none of it.
+    #[test]
+    fn a_part_of_small_send_is_named_with_its_whole_path() {
+        assert_eq!(Place::SmallTake.name(), "submit: small_send / take");
+        assert_eq!(Place::SmallCopies.name(), "submit: small_send / copies");
+        assert_eq!(Place::SmallRetire.name(), "submit: small_send / retire");
+        assert_eq!(Place::SmallReadback.name(), "submit: small_send / readback");
+        assert_eq!(Place::SmallHeap.name(), "submit: small_send / heap");
+        assert_eq!(Place::SmallTiles.name(), "submit: small_send / tiles");
+        assert_eq!(Place::SmallSignal.name(), "submit: small_send / signal");
+        for part in SMALL_PARTS {
+            assert_eq!(part.part_of(), Some(Place::SmallSend), "{part:?} splits small_send");
+        }
+        assert_eq!(SMALL_PARTS.len(), 7, "take, copies, retire, readback, heap, tiles, signal");
+        assert_eq!(Place::SmallSend.part_of(), None, "the stage is no part of another");
+        assert_eq!(parts(Place::SmallSend).len(), 7, "the stage's glue list is its seven");
+    }
+
     /// Every part of a stage is in the list that stage's glue is computed from
     /// ([`parts`]), and every entry of a list is that stage's part: a part named
     /// in a row but missing from its parent's list would stay in `/ other` and
@@ -1000,16 +1023,20 @@ mod tests {
         }
         assert_eq!(parts(Place::TextureMips).len(), 3, "mips' list is its three");
         assert_eq!(parts(Place::Preludes).len(), 3, "preludes' list is its three");
+        assert_eq!(parts(Place::SmallSend).len(), 7, "small_send's list is its seven");
+        for part in SMALL_PARTS {
+            assert!(parts(Place::SmallSend).contains(&part), "{part:?} is one of small_send's");
+        }
         assert!(parts(Place::PiecesSend).is_empty(), "a stage with no parts names no glue");
     }
 
     /// The crown decision: `part()` publishes the part — so `stage_now` names
-    /// it while it runs — and publishes the send it belongs to (`send_since`),
-    /// then both go back to the parent on the drop. A `part()` that published
-    /// the parent would leave a stall line saying `texture_send` while the
-    /// drain ate the seconds.
+    /// it while it runs — and publishes the stage the part belongs to
+    /// (`whole_since`), then both go back to the parent on the drop. A `part()`
+    /// that published the parent would leave a stall line saying `texture_send`
+    /// while the drain ate the seconds.
     #[test]
-    fn part_publishes_the_part_it_opens_and_the_send_it_belongs_to() {
+    fn part_publishes_the_part_it_opens_and_the_stage_it_belongs_to() {
         let _clean = Clean::take();
         let me = crate::stall::thread_id();
         crate::host::set_submitting_tid(me);
@@ -1021,10 +1048,14 @@ mod tests {
         {
             let _part = part(Place::TextureTake);
             assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureTake), "the part is published");
-            assert!(send_since(Place::TextureTake).is_some(), "the send it belongs to is published with it");
+            assert_eq!(
+                whole_since(Place::TextureTake).map(|(place, _)| place),
+                Some(Place::TextureSend),
+                "the stage it belongs to is published with it"
+            );
         }
         assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureSend), "back to the parent");
-        assert!(send_since(Place::TextureSend).is_some(), "the parent still carries the send");
+        assert!(whole_since(Place::TextureSend).is_some(), "the parent still carries the whole");
         prepared();
         drop(sub);
     }
@@ -1052,32 +1083,43 @@ mod tests {
         drop(sub);
     }
 
-    /// The send's moment is published with a sentinel that is not the clock's
+    /// The whole's moment is published with a sentinel that is not the clock's
     /// 0: `now_us` is 0 for the first microsecond of the process, so a test
     /// that is first to touch the clock (a filtered or serial run) would
-    /// otherwise read a real send as unpublished.
+    /// otherwise read a real stage's whole as unpublished.
     #[test]
-    fn a_send_that_began_at_microsecond_zero_is_still_published() {
+    fn a_whole_that_began_at_microsecond_zero_is_still_published() {
         let _clean = Clean::take();
-        set_published_send_for_test(0);
-        assert_eq!(send_since(Place::TextureSend), Some(0), "0 is a moment, not the sentinel");
-        assert_eq!(send_since(Place::TextureMips), Some(0), "a part reads the same moment");
-        assert_eq!(send_since(Place::PiecesSend), None, "another stage reads no send");
+        set_published_whole_for_test(Place::TextureSend, 0);
+        assert_eq!(whole_since(Place::TextureSend), Some((Place::TextureSend, 0)), "0 is a moment, not the sentinel");
+        assert_eq!(whole_since(Place::TextureMips), Some((Place::TextureSend, 0)), "a part reads the same moment");
+        assert_eq!(whole_since(Place::PiecesSend), None, "another stage reads no whole");
     }
 
-    /// The parent lookup walks the chain of parts: a part of a part reads the
-    /// send's moment (the figure a stall line carries), and a stage that is no
-    /// part of the send, however deep, reads none — `preludes`' parts are
-    /// `preludes`', not the send's.
+    /// The parent lookup walks the chain of parts to the stage a stall line
+    /// carries the whole of: a part of a part reads its stage's whole
+    /// (`mips / send` reads `texture_send`'s), and no stage reads another's —
+    /// `preludes`' parts read `preludes`', not the send's, and a stage with no
+    /// parts reads nothing (nothing of it is lost between parts).
     #[test]
-    fn the_send_moment_is_read_through_every_depth_of_its_parts() {
+    fn the_whole_of_a_stage_with_parts_is_read_from_any_depth_and_no_other() {
         let _clean = Clean::take();
-        set_published_send_for_test(0);
+        set_published_whole_for_test(Place::TextureSend, 0);
         for place in [Place::TextureSend, Place::TextureMips, Place::MipsTrim, Place::MipsSlots] {
-            assert_eq!(send_since(place), Some(0), "{place:?} is the send's, from any depth");
+            assert_eq!(whole_since(place), Some((Place::TextureSend, 0)), "{place:?} is the send's, from any depth");
         }
-        for place in [Place::Preludes, Place::PreludeLists, Place::PreludeCopyback, Place::PiecesSend] {
-            assert_eq!(send_since(place), None, "{place:?} is no part of the send");
+        set_published_whole_for_test(Place::Preludes, 5);
+        assert_eq!(whole_since(Place::Preludes), Some((Place::Preludes, 5)), "preludes is its own whole");
+        assert_eq!(whole_since(Place::PreludeLists), Some((Place::Preludes, 5)), "{:?}", Place::PreludeLists);
+        assert_eq!(
+            whole_since(Place::MipsSend),
+            None,
+            "the send's whole is not read as preludes' successor's: the published stage is not this one's root"
+        );
+        set_published_whole_for_test(Place::SmallSend, 7);
+        assert_eq!(whole_since(Place::SmallCopies), Some((Place::SmallSend, 7)), "small_send's parts read its whole");
+        for place in [Place::PiecesSend, Place::CardBefore, Place::PreludeCopyback] {
+            assert_eq!(whole_since(place), None, "{place:?} belongs to no stage with parts");
         }
     }
 
@@ -1111,7 +1153,11 @@ mod tests {
     /// A part of a part is charged up the whole chain: `mips / send` is its own
     /// row, `mips`'s time and `texture_send`'s too — and the stall line carries
     /// the send's whole from that depth, because the part's own `for` has just
-    /// restarted.
+    /// restarted. The chain is asserted at both ends: each parent is at least
+    /// the part under it (the sibling lane's one-microsecond inversion sat in
+    /// the gap a floor-only assertion leaves) and at most it plus the glue the
+    /// parent was measured spending above the part, so a charge added twice to a
+    /// parent is caught as well.
     #[test]
     fn a_part_of_a_part_is_charged_up_the_whole_chain() {
         let _clean = Clean::take();
@@ -1130,7 +1176,11 @@ mod tests {
                     Some(Place::MipsSend),
                     "the part of a part is what is published"
                 );
-                assert!(send_since(Place::MipsSend).is_some(), "the send it belongs to is published with it");
+                assert_eq!(
+                    whole_since(Place::MipsSend).map(|(place, _)| place),
+                    Some(Place::TextureSend),
+                    "the send it belongs to is published with it"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
             assert_eq!(
@@ -1140,7 +1190,11 @@ mod tests {
             );
         }
         assert_eq!(stage_now().map(|(place, _)| place), Some(Place::TextureSend), "back to the send");
+        // The glue `mips` and then the send spent above their parts, measured:
+        // from just after `mips` is left to the `to` that ends the send.
+        let glue = std::time::Instant::now();
         to(Place::CardBefore);
+        let glue_us = glue.elapsed().as_micros() as u64;
         let spent = take_spent();
         let leaf = spent[Place::MipsSend.id() as usize];
         let mips = spent[Place::TextureMips.id() as usize];
@@ -1148,9 +1202,135 @@ mod tests {
         assert!(leaf >= 2_000, "the part of a part is a row of its own: {spent:?}");
         assert!(mips >= leaf, "its time is the stage that splits: {spent:?}");
         assert!(send >= mips, "and the whole send's: {spent:?}");
+        assert!(
+            send - mips <= glue_us + 50,
+            "the send carries `mips` once and its own glue, no more: {} us over {} us of glue in {spent:?}",
+            send - mips
+        );
         assert_eq!(spent[Place::MipsTrim.id() as usize], 0, "a part never opened has no row: {spent:?}");
         prepared();
         drop(sub);
+    }
+
+    /// Every one of `small_send`'s parts is published under its own name and
+    /// with its stage's whole: the seven are opened by hand at eight work sites
+    /// in `host.rs` and one that publishes the parent, or another stage's whole,
+    /// would hide exactly the seconds it exists for.
+    #[test]
+    fn every_part_of_small_send_is_published_with_its_own_name() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(false));
+        let sub = submission();
+        preparing();
+        to(Place::SmallSend);
+        for &one in &SMALL_PARTS {
+            {
+                let _part = part(one);
+                assert_eq!(stage_now().map(|(place, _)| place), Some(one), "{one:?} is not what was published");
+                assert_eq!(
+                    whole_since(one).map(|(place, _)| place),
+                    Some(Place::SmallSend),
+                    "{one:?} does not carry the stage's whole"
+                );
+            }
+            assert_eq!(stage_now().map(|(place, _)| place), Some(Place::SmallSend), "{one:?} left a stage behind");
+        }
+        prepared();
+        drop(sub);
+    }
+
+    /// A part of `small_send` is its own row and the stage's, and the stage's row
+    /// is the part's plus the glue the stage spent above it — bounded at both
+    /// ends. The floor alone is what the sibling lane asserted and a
+    /// one-microsecond inversion got through it; the ceiling catches the other
+    /// error, a part charged to its stage twice.
+    #[test]
+    fn a_part_of_small_send_is_charged_up_its_stage_with_a_bound_at_both_ends() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        preparing();
+        to(Place::SmallSend);
+        {
+            let _part = part(Place::SmallCopies);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        // The glue the stage spends above its part: from just after the part is
+        // left to the `to` that ends the stage.
+        let glue = std::time::Instant::now();
+        to(Place::CardBefore);
+        let glue_us = glue.elapsed().as_micros() as u64;
+        let spent = take_spent();
+        let part_us = spent[Place::SmallCopies.id() as usize];
+        let stage_us = spent[Place::SmallSend.id() as usize];
+        assert!(part_us >= 2_000, "the part is a row of its own: {spent:?}");
+        assert!(stage_us >= part_us, "the stage is never under its part, by any microsecond: {spent:?}");
+        assert!(
+            stage_us - part_us <= glue_us + 50,
+            "the stage carries its part once and its glue, no more: {} us over {} us of glue in {spent:?}",
+            stage_us - part_us
+        );
+        assert_eq!(spent[Place::SmallHeap.id() as usize], 0, "a part never opened has no row: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
+    /// A part of `small_send` opened under another stage is a stray part: its
+    /// own row, and `small_send`'s left at zero — no second is added to a stage
+    /// that was not running.
+    #[test]
+    fn a_stray_part_of_small_send_charges_only_itself() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        preparing();
+        to(Place::PiecesSend);
+        {
+            let _part = part(Place::SmallCopies);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        to(Place::CardBefore);
+        let spent = take_spent();
+        assert!(spent[Place::SmallCopies.id() as usize] >= 1_000, "the stray part keeps its row: {spent:?}");
+        assert_eq!(spent[Place::SmallSend.id() as usize], 0, "no small_send was the stage: {spent:?}");
+        assert!(spent[Place::PiecesSend.id() as usize] < 1_000, "the part's time is not the interrupted stage's: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
+    /// The stage line carries `small_send`'s seven parts beside it, each at its
+    /// own figure (0.00 where it cost nothing) and the glue it spent above them
+    /// as `/ other`; the total is the stage's alone, so the parts are counted
+    /// once, through it.
+    #[test]
+    fn stage_text_counts_every_part_of_small_send_and_names_the_glue_once() {
+        // Over 1000 frames a microsecond is a thousandth of a millisecond, so
+        // 10_000 us is 0.01 ms a frame.
+        let frames = 1000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::SmallSend.id() as usize] = 300_000; // 0.30 ms a frame
+        spent[Place::SmallCopies.id() as usize] = 150_000; // 0.15
+        spent[Place::SmallReadback.id() as usize] = 50_000; // 0.05
+        spent[Place::SmallTake.id() as usize] = 30_000; // 0.03
+        spent[Place::SmallSignal.id() as usize] = 20_000; // 0.02
+        spent[Place::SmallRetire.id() as usize] = 10_000; // 0.01
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: small_send 0.30 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies 0.15 ms"), "{text}");
+        assert!(text.contains("submit: small_send / readback 0.05 ms"), "{text}");
+        assert!(text.contains("submit: small_send / take 0.03 ms"), "{text}");
+        assert!(text.contains("submit: small_send / signal 0.02 ms"), "{text}");
+        assert!(text.contains("submit: small_send / retire 0.01 ms"), "{text}");
+        assert!(text.contains("submit: small_send / heap 0.00 ms"), "a part that cost nothing is named: {text}");
+        assert!(text.contains("submit: small_send / tiles 0.00 ms"), "the tile mappings are named too: {text}");
+        assert!(text.contains("submit: small_send / other 0.04 ms"), "the glue is the stage less its parts: {text}");
+        assert!(text.contains("0.30 ms in all of them"), "the parts are counted once, through the stage: {text}");
     }
 
     /// A part is charged to its parent only while the parent is the stage it

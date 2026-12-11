@@ -20080,7 +20080,7 @@ mod submitting_line_tests {
     #[test]
     fn submitting_line_names_the_part_of_texture_send_a_stall_is_in() {
         assert_eq!(
-            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send / drain", 4_400.0)), Some(4_431.9)),
+            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send / drain", 4_400.0)), Some(("texture_send", 4_431.9))),
             "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
              in 'submit: texture_send / drain' for 4400.0 ms, texture_send 4431.9 ms in all of it"
         );
@@ -20093,7 +20093,7 @@ mod submitting_line_tests {
     #[test]
     fn submitting_line_names_the_part_of_a_part_of_texture_send() {
         assert_eq!(
-            submitting_line(1, 1, 958.3, Some((crate::submitzones::Place::MipsSend.name(), 0.4)), Some(958.3)),
+            submitting_line(1, 1, 958.3, Some((crate::submitzones::Place::MipsSend.name(), 0.4)), Some(("texture_send", 958.3))),
             "the submitting thread is preparing a submission (of 1 lists) for 958.3 ms, \
              in 'submit: texture_send / mips / send' for 0.4 ms, texture_send 958.3 ms in all of it"
         );
@@ -20105,9 +20105,28 @@ mod submitting_line_tests {
     #[test]
     fn submitting_line_carries_the_whole_send_with_the_parent_too() {
         assert_eq!(
-            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send", 0.2)), Some(4_431.8)),
+            submitting_line(1, 1, 4_431.9, Some(("submit: texture_send", 0.2)), Some(("texture_send", 4_431.8))),
             "the submitting thread is preparing a submission (of 1 lists) for 4431.9 ms, \
              in 'submit: texture_send' for 0.2 ms, texture_send 4431.8 ms in all of it"
+        );
+    }
+
+    /// A stall inside a part of `small_send` — the car entry's 905.6 ms of a
+    /// 1092.0 ms prepare — carries the stage's whole the same way: the part is
+    /// 0.4 ms old when the stall lands in it, and the figure a reader compares
+    /// with the prepare's is the stage's, named as the stage is named.
+    #[test]
+    fn submitting_line_names_a_part_of_small_send_with_the_whole_stage() {
+        assert_eq!(
+            submitting_line(
+                1,
+                1,
+                1_092.0,
+                Some(("submit: small_send / copies", 0.4)),
+                Some(("small_send", 905.6))
+            ),
+            "the submitting thread is preparing a submission (of 1 lists) for 1092.0 ms, \
+             in 'submit: small_send / copies' for 0.4 ms, small_send 905.6 ms in all of it"
         );
     }
 
