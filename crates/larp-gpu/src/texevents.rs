@@ -598,6 +598,9 @@ impl Hosted {
                          footprints were worked out from (said once; counted)"
                     );
                 }
+                // A texture this send made: counted for the line it sits behind
+                // (`crate::texsend`), when that line's switch is on.
+                crate::texsend::texture_made(bytes);
                 ALIVE[0].fetch_add(1, Relaxed);
                 ALIVE[1].fetch_add(bytes, Relaxed);
                 let sized = &ALIVE_BY[size_class(bytes)];

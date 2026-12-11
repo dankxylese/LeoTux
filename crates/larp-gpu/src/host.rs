@@ -8591,37 +8591,48 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        // What the parts below make goes to this frame's line (`crate::texsend`):
+        // the textures made between here and the end are this send's.
+        let made_before = crate::texsend::made();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
         if let Some(drained) = crate::texevents::take() {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureDrain);
             self.texture_drain(number, drained);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureFlips);
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+            for handle in &due {
+                crate::descriptor::mirror_now(*handle);
+                crate::texevents::tried(*handle);
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+            crate::texsend::shown(due.len() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
-            // (A slot shows only a texture that was made.)
-            if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
-            {
-                crate::slotfree::nulled(
-                    handle,
-                    false,
-                    || "a released texture of the registry".to_string(),
-                    || "by the end of a linger".to_string(),
-                );
-                crate::texevents::nulled();
+        let lingered = crate::texevents::lingered(finished());
+        if !lingered.is_empty() {
+            let _part = crate::submitzones::part(crate::submitzones::Place::TextureLinger);
+            for (handle, hosted) in lingered {
+                // (A slot shows only a texture that was made.)
+                if let Some(texture) = hosted.made()
+                    && crate::descriptor::unmake_shown(handle, texture)
+                {
+                    crate::slotfree::nulled(
+                        handle,
+                        false,
+                        || "a released texture of the registry".to_string(),
+                        || "by the end of a linger".to_string(),
+                    );
+                    crate::texevents::nulled();
+                }
             }
         }
+        crate::texsend::submission(made_before);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -8707,6 +8718,24 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
+        // The upload buffers and the bytes they copy, for the frame line behind
+        // `LARP_CARD_TIMES` (`crate::texsend`), before the drain is taken apart.
+        if crate::cardzones::times() {
+            let mut distinct = FastSet::default();
+            let mut copied = 0u64;
+            for upload in &drained.uploads {
+                if let Some(buffer) = upload.buffer() {
+                    distinct.insert(buffer.as_raw() as usize);
+                }
+                if let Some((_, copies)) = upload.copies() {
+                    for (_, footprint) in copies {
+                        copied = copied.saturating_add(crate::texsend::footprint_bytes(&footprint));
+                    }
+                }
+            }
+            crate::texsend::uploads(distinct.len() as u64, copied);
+        }
+        crate::texsend::shown(drained.mirrors.len() as u64);
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
@@ -8732,6 +8761,7 @@ impl Host {
     fn mips_send(&self, number: u64) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
+        let _part = crate::submitzones::part(crate::submitzones::Place::TextureMips);
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         let ops = crate::mips::take();
@@ -8862,6 +8892,21 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
+        // The uploads this send made and the bytes they copy, for the frame
+        // line behind `LARP_CARD_TIMES` (`crate::texsend`).
+        if crate::cardzones::times() {
+            let mut distinct = FastSet::default();
+            let mut copied = 0u64;
+            for op in &ops {
+                if let Op::Upload { buffer, copies, .. } = op {
+                    distinct.insert(buffer.as_raw() as usize);
+                    for (_, footprint) in copies {
+                        copied = copied.saturating_add(crate::texsend::footprint_bytes(footprint));
+                    }
+                }
+            }
+            crate::texsend::uploads(distinct.len() as u64, copied);
+        }
         drop(seen);
         drop(ops);
         // Every handle the drain showed, in the order it showed them: their
@@ -8871,6 +8916,7 @@ impl Host {
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
+        crate::texsend::shown(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
@@ -15098,6 +15144,9 @@ impl Meter {
         // With `LARP_CARD_TIMES`: the submitting thread's time in each stage of
         // preparing a submission (the sends, the allocation behind them).
         crate::submitzones::line(frames);
+        // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
+        // upload buffers, megabytes copied, slots shown (`crate::texsend`).
+        crate::texsend::line(frames);
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());

@@ -8,6 +8,117 @@
 //! counted with the switch off, and the line prints only when a send made
 //! something worth naming.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+/// Textures made inside a send and their bytes; upload buffers a send put
+/// ahead of its lists; the bytes those copies move; slots a send made show a
+/// texture.
+const MADE_TEXTURES: usize = 0;
+const MADE_BYTES: usize = 1;
+const UPLOAD_BUFFERS: usize = 2;
+const COPIED_BYTES: usize = 3;
+const SLOTS_SHOWN: usize = 4;
+const COUNTS: usize = 5;
+
+/// This frame's figures, by the constants above; zeroed by [`line`].
+static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Textures made since the process began, and their bytes: a send reads it
+/// before and after its parts ([`made`], [`submission`]), so the textures made
+/// while it ran are charged to it.
+static MADE_ALL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the figures are kept: the same switch as the card's time.
+fn on() -> bool {
+    crate::cardzones::times()
+}
+
+fn add(slot: usize, n: u64) {
+    if on() {
+        FRAME[slot].fetch_add(n, Relaxed);
+    }
+}
+
+/// A host texture was made on the card, `bytes` of it
+/// (`crate::texevents`'s `Hosted::texture`): counted for the send it happens
+/// inside, if any.
+pub(crate) fn texture_made(bytes: u64) {
+    if !on() {
+        return;
+    }
+    MADE_ALL[0].fetch_add(1, Relaxed);
+    MADE_ALL[1].fetch_add(bytes, Relaxed);
+}
+
+/// The textures made since the process began, and their bytes.
+pub(crate) fn made() -> (u64, u64) {
+    (MADE_ALL[0].load(Relaxed), MADE_ALL[1].load(Relaxed))
+}
+
+/// A send whose parts began with `before` ([`made`]) ended: the textures made
+/// between then and now are this frame's.
+pub(crate) fn submission(before: (u64, u64)) {
+    if !on() {
+        return;
+    }
+    let (textures, bytes) = made();
+    add(MADE_TEXTURES, textures.saturating_sub(before.0));
+    add(MADE_BYTES, bytes.saturating_sub(before.1));
+}
+
+/// A send put `buffers` distinct upload buffers holding `bytes` of copies
+/// ahead of its lists.
+pub(crate) fn uploads(buffers: u64, bytes: u64) {
+    add(UPLOAD_BUFFERS, buffers);
+    add(COPIED_BYTES, bytes);
+}
+
+/// A send made `n` slots show a texture: a mirror of a handle, a slot remade,
+/// or a flip.
+pub(crate) fn shown(n: u64) {
+    add(SLOTS_SHOWN, n);
+}
+
+/// The bytes one copy of a footprint moves.
+pub(crate) fn footprint_bytes(footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> u64 {
+    let f = footprint.Footprint;
+    u64::from(f.RowPitch) * u64::from(f.Height) * u64::from(f.Depth)
+}
+
+/// With `LARP_CARD_TIMES`, behind the frame line: what the sends over this
+/// second made, per frame.
+pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
+    let counts: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    let text = text(frames, crate::frame::current(), &counts);
+    if !text.is_empty() {
+        tracing::info!("{text}");
+    }
+}
+
+/// The line [`line`] prints, or nothing when no send made anything. Pure, so
+/// the figures can be read without a run.
+pub(crate) fn text(frames: f64, frame: u64, counts: &[u64; COUNTS]) -> String {
+    if counts.iter().all(|&n| n == 0) {
+        return String::new();
+    }
+    let per = |slot: usize| counts[slot] as f64 / frames;
+    let mb = |slot: usize| counts[slot] as f64 / 1e6 / frames;
+    format!(
+        "what texture_send made (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
+         {:.1} textures ({:.2} MB), {:.1} upload buffers, {:.2} MB copied, {:.1} slots shown",
+        per(MADE_TEXTURES),
+        mb(MADE_BYTES),
+        per(UPLOAD_BUFFERS),
+        mb(COPIED_BYTES),
+        per(SLOTS_SHOWN)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
