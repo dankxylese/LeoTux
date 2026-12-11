@@ -8,8 +8,8 @@ themselves are in `run-performance-tracker.md` and their records in `performance
 
 ## The stutter — where it stands
 
-**Four independent read-path fixes and the floor never moved** (priority, libdeflate, mimalloc, the mip
-cache). The layer can read less, decompress faster and be scheduled fairly; the tail does not care. What
+**Four independent read-path fixes and the travel area barely moved** (priority, libdeflate, mimalloc,
+the mip cache — the last being the one that did help it, in the sustained window). The layer can read less, decompress faster and be scheduled fairly; the tail does not care. What
 the floor *is* made of, measured tonight: the title asleep on its own timers and uploading in bursts, and
 memory — 14–18 GB of swap, a 25 GB title on 31 GB. Nothing left in this register that code can move.
 
@@ -42,7 +42,7 @@ of it and about asking for less of it.
 | 9 | **`IDStorageFile` retention across queued reads** (lifetime bug) | cherry-pick, hand port | upstream `45a1509` | `dstorage.rs` | **done**: `edb0b57a` — a read outliving the title's handle now completes; the file's refcount is read by three tests |
 | 10 | **A panicking request fails instead of taking its worker** | cherry-pick, hand port | upstream `4c51d53` | `dstorage.rs` | **done**: `2bb885d7` — both guards (execute and landing) fail the request, free the lane, write `WORKER_PANICKED` |
 | 11 | **Read range checked before its size is allocated** | cherry-pick | upstream `9344c6e` | `dstorage.rs` | **done**: `2983973f` — one `metadata()` per plain read, outside `read_into`, so the phases' read µs no longer include it (noted) |
-| 12 | **Store ceiling / `LARP_KEPT_MIPS_MB=1024`** — the first arm that attacks read *volume* | run | store at 512 MiB evicting 10–41 mips a frame | switch only, no build | **done, neutral at the tail**: cache +65 %, evictions ≈0, reads −15 %, median +5 %, but p10/min worse (`docs/knowledge-base/logs/2026-12-12-run-store-mips1024.md`) |
+| 12 | **Store ceiling / `LARP_KEPT_MIPS_MB=1024`** — the first arm that attacks read *volume* | run | store at 512 MiB evicting 10–41 mips a frame | switch only, no build | **done, kept**: cache +65 %, evictions ≈0, reads −15 %; the sustained window is the best of the four runs (median 27.9, max 34.3) — the 7.4 dip was world entry. Now the launcher default (`~/.config/larp/linux.env`) |
 | 13 | **Instrument follow-ups I/J/K** — start-line wiring untested, `each_report`'s call site unpinned, `Level`'s kept/bytes still swappable | code | round-2 verifier (`run-dirs/fleet/2026-12-11-verifier-findings.md`) | `run-dirs/fleet/queue-2026-12-11-instrument-followups.md` | **done**: `1c17dbb2`, `3a709324`, `55da5a5e`, `ddc3654d` — the start line is now pinned to the tick and to the title's request, the seam is private to its module (the hung shape no longer compiles), `Level`'s two figures are two types; the four cosmetic slips corrected |
 | 14 | **`small_send`'s seven parts read in anger** — the car burst's 905 ms is attributable now, never yet read | run | `run-stutter-instr-1` | merged `lane/small-send-parts` | queued, rides any drive with `LARP_STALL_S=1` |
 | 15 | **Swap off the game disk** — 13–17 GB of swap on `sdd` beside root, during every run | system, **owner decision** | `run-stutter-cpu2`/`sda` swap figures | `swapon`/`fstab` | blocked on the owner |

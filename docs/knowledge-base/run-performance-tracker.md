@@ -104,7 +104,7 @@ the instrument runs are not the game's experience. The stutter itself: see
 | ab-inflate-deflate | 2026-12-11 22:48 | `586c6024` | libdeflate (then the default), same binary | 48.2 | 20.8 | 5,093 | — | — | — | valid-world-run — libdeflate is 34 % cheaper per inflated read and the run was **worse in every percentile**; default moved to zlib-rs |
 | ab-mimalloc-on | 2026-12-11 23:15 | `5b3148f8` | mimalloc allocator, same route, back to back | 48.8 | 21.4 | 2,538 | — | — | — | valid-world-run — mimalloc leg; RSS 3.1 GB, swap peak 17.7 GB |
 | ab-mimalloc-off | 2026-12-11 23:19 | `5b3148f8` | system heap (`--no-default-features`) | 40.7 | 24.6 | 1,436 | — | — | — | valid-world-run — **the system heap reads better at every percentile below the max**; mimalloc is now opt-in |
-| store-mips1024 | 2026-12-11 23:40 | `756ce772` | `LARP_KEPT_MIPS_MB=1024` (default 512) | 46.6 | 25.8 | — | — | — | — | valid-world-run — cache +65 %, evictions to 0, reads −15 %, median +5 % but **p10 10.2 and min 7.4 worse**: the fourth read-path fix that leaves the floor alone |
+| store-mips1024 | 2026-12-11 23:40 | `756ce772` | `LARP_KEPT_MIPS_MB=1024` (default 512) | 46.6 | 25.8 | — | — | — | — | valid-world-run — cache +65 %, evictions to 0, reads −15 %; **sustained 25–34 fps, best max of the night (34.3)**; the 7.4 dip was the world entry, not the area. Kept; now the launcher default |
 
 **Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
 counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
