@@ -1690,6 +1690,93 @@ mod priority_tests {
 }
 
 #[cfg(test)]
+mod inflate_tests {
+    use super::{Inflater, inflate_through, inflate_zlib, inflater};
+
+    /// A zlib stream of `bytes`, made with zlib-rs — the fallback arm's own
+    /// deflater, so the comparison is against the inflater a run falls back to.
+    fn compressed(bytes: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(bytes.len())];
+        let (stream, rc) = zlib_rs::compress_slice(&mut buf, bytes, zlib_rs::DeflateConfig::default());
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok, "compressing {} bytes: {rc:?}", bytes.len());
+        stream.to_vec()
+    }
+
+    /// The bytes the tests inflate: a pattern with matches and literals.
+    fn payload(size: usize) -> Vec<u8> {
+        (0..size).map(|i| if i % 4 == 0 { b'G' } else { (i.wrapping_mul(37) >> 3) as u8 }).collect()
+    }
+
+    /// The switch's grammar: exactly `zlib`, `zlib-rs` and `0` (space
+    /// ignored) hand the streams to zlib-rs; an unset or empty value and every
+    /// other word — a typo included — keep libdeflate, the default.
+    #[test]
+    fn the_inflate_switch_reads_zlib_zlib_rs_and_zero_as_the_zlib_arm() {
+        for word in ["zlib", "zlib-rs", "0"] {
+            assert_eq!(inflater(Some(word)), Inflater::Zlib, "{word:?} turns libdeflate off");
+            let spaced = format!(" {word} ");
+            assert_eq!(
+                inflater(Some(spaced.as_str())),
+                Inflater::Zlib,
+                "{word:?} with surrounding space is the same word"
+            );
+        }
+        for word in [None, Some(""), Some("   "), Some("libdeflate"), Some("Zlib"), Some("no"), Some("1")] {
+            assert_eq!(
+                inflater(word),
+                Inflater::Libdeflate,
+                "{word:?} is not an arm of the switch: the default stays"
+            );
+        }
+    }
+
+    /// A decompressor that could not be made — injected as `None`, because out
+    /// of memory is not a test's lever — does not fail the read: the fallback
+    /// is what took the stream, and it produced the bytes that went in.
+    #[test]
+    fn a_decompressor_that_could_not_be_made_falls_back_to_zlib_rs() {
+        let original = payload(4096);
+        let stream = compressed(&original);
+        let mut out = vec![0u8; original.len()];
+
+        let took_it = std::cell::Cell::new(false);
+        let result = inflate_through(None, &stream, &mut out, |source, dest| {
+            took_it.set(true);
+            inflate_zlib(source, dest)
+        });
+
+        assert!(took_it.get(), "with no decompressor the fallback must read the stream");
+        assert_eq!(result, Ok(original.len()), "the read still succeeds");
+        assert_eq!(out, original, "and to the bytes that went in");
+    }
+
+    /// A decompressor that was made reads the same stream to the same bytes as
+    /// the zlib arm, and the fallback is not consulted — so `None` is a
+    /// fallback and not a different answer.
+    #[test]
+    fn a_decompressor_that_was_made_agrees_with_the_zlib_arm() {
+        let original = payload(64 << 10);
+        let stream = compressed(&original);
+        let mut through_libdeflate = vec![0u8; original.len()];
+        let mut d = larp_deflate::Decompressor::new().expect("a decompressor");
+
+        let fell_back = std::cell::Cell::new(false);
+        let result = inflate_through(Some(&mut d), &stream, &mut through_libdeflate, |source, dest| {
+            fell_back.set(true);
+            inflate_zlib(source, dest)
+        });
+
+        assert_eq!(result, Ok(original.len()));
+        assert!(!fell_back.get(), "a decompressor that was made must be the one that ran");
+        assert_eq!(through_libdeflate, original, "libdeflate's bytes");
+
+        let mut through_zlib = vec![0u8; original.len()];
+        assert_eq!(inflate_zlib(&stream, &mut through_zlib), Ok(original.len()));
+        assert_eq!(through_libdeflate, through_zlib, "the two arms must agree byte for byte");
+    }
+}
+
+#[cfg(test)]
 mod queue_tests {
     use super::*;
 

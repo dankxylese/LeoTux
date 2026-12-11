@@ -21,6 +21,9 @@ larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
+# libdeflate 1.27 (MIT, C) built by its own crate: whole-buffer zlib
+# decompression for the storage's inflate phase (`LARP_INFLATE`).
+larp-deflate = { path = "crates/larp-deflate" }
 
 # External crates
 anyhow = "1.0.104"

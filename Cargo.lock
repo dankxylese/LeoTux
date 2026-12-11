@@ -288,6 +288,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "larp-core",
+ "larp-deflate",
  "larp-formats",
  "larp-game",
  "larp-gpu",
