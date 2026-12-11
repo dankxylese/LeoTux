@@ -27,7 +27,7 @@ Nine figures, each with its unit:
 |---|---|
 | `reads 500` | requests the pool ran to completion in the window; one refused before it ran (a page destination, an unsupported option) is not a read |
 | `source read 512 MB` | the streaming line's own bytes — a read's **file** source, counted whole, store hits and memory sources excluded |
-| `14300000 us in all` | the six phases' microseconds added: worker time inside `execute` and the landing, exclusive (a phase inside another takes its own stretch) |
+| `14300000 us in all` | the six phases' microseconds added: worker time inside the **timed spans** of `execute` and the landing, exclusive (a phase inside another takes its own stretch). It is not all of `execute`: the allocations (`vec![0; size]`), the store's `wanted`/`put` and the trace are outside every span |
 | `28600 us a read` | the same divided by `reads`: what one read cost **inside the timed phases** |
 | `read 8100000, 16200 (480)` | phase `read`: 8.1 s of worker time in the window, 16.2 ms of it per read, and 480 reads entered it |
 | … five more | `inflate`, `unpack`, `write`, `store`, `land`, in `Phase`'s order |
@@ -82,10 +82,17 @@ every worker busy — the streaming line's own condition).
 1. **`us a read` first.** It is the per-read figure the three arms could only compute from the
    outside (~29,000 µs at 10 workers, 5 MB/s each, 133 KiB a read). If the phases' figure is the same
    order as the arms' tens of milliseconds, the read's own work is the cost and the split below says
-   where. **If it is far smaller** (say 2 ms against 30), the reads are not slow — they wait: the cost is
-   before `execute` (the queue, the pool's lock, the worker's wake, staging refusals), and the streaming
-   line's `queue {W} waiting` in the same seconds is the figure to read. That state reopens the
-   scheduler's start path (`Lanes::start`, `MAX_HOL_BYPASS`, the staging gate), not the read.
+   where. **If it is far smaller** (say 2 ms against 30), there are two states, and the second is the one
+   this instrument cannot see: either the reads wait — the cost is before `execute` (the queue, the
+   pool's lock, the worker's wake, staging refusals), and the streaming line's `queue {W} waiting` in the
+   same seconds is the figure; or the time is inside `execute` but **outside every timed span** (the
+   `vec![0; size]` allocations, `store::wanted`/`put`, the trace), which the phases line does not count.
+   Tell them apart by arithmetic: `us in all` ÷ (window seconds x workers) is the pool's occupancy inside
+   the timed spans; if that is low while the workers are provably busy and the queue is deep, the read
+   waits; if the workers are saturated but occupancy is near 1, the time is in the untimed work and the
+   next instrument is the allocations, not the queue. (The first printed line after the pool starts is
+   not a valid window for this division: `Store::line` returns on the first tick before taking its
+   charges, so the second printed line carries up to two ticks of figures against a one-tick `last`.)
 2. **Which phase dominates**, and the arm that follows each:
    - **`read`** → the archive reads: seeks in a 76 GB archive on a 96%-full disk, or the title's read
      pattern (small, scattered reads). The arm after that is **fewer reads** (the store:
@@ -119,10 +126,15 @@ dstorage staging changed after the pool started: 64.0 MiB from the title's reque
 
 The first line keeps its grammar and its "once a run" claim; a change is not the start, so it has its
 own words and does not repeat the worker count, which has not moved. A title re-asking the same size
-prints nothing; a title that asks twice gets two lines. The environment arm cannot move (its size is read
-once, at the pool's construction), and a title's request under an override leaves the description where
-it was, so nothing prints. With the switch off the tick's cost is still no lock: two relaxed loads (the
-remembered generation and the current one) and no work unless they differ.
+prints nothing. Two asks inside one second print **one** line naming the latest description, because the
+tick compares the current generation with the last one it printed — so at most one line a second, and the
+pure `start_line_for`'s "two asks, two descriptions" property is not the tick's behaviour. The environment
+arm cannot move (its size is read once, at the pool's construction), and a title's request under an
+override leaves the description where it was, so nothing prints. With the switch off the tick's cost is
+still no lock: two relaxed loads (the remembered generation and the current one) and no work unless they
+differ. Note one grammar looseness: `set_staging_buffer_size` creates the pool with the console default
+and moves the description immediately after, so a title that asks before the first tick makes the "pool
+start" line report the title's size as what the pool started with.
 
 ## Commits
 
