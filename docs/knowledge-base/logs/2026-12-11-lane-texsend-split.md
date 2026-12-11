@@ -23,6 +23,8 @@ commit (`scripts/check_no_game_data.py` clean).
 | `e30a228b` | the whole send is published with the parent too, from its first instant |
 | `88f8f498` | the record: commit table and the parent's whole-send test |
 | `52471313` | the counts test's figures are decimal MB (the Wine gate's one failure) |
+| `ddac0681` | sentinel `SEND_NOTHING` (0 is a moment), the `to`-inside-part clamp, `/ other` at its parent |
+| `4f0e8c8d` | tests: a send at microsecond zero, and the no-double-count total |
 
 ## The intentional RED (first round)
 
@@ -75,10 +77,10 @@ well: the parent's own `for` restarts at every boundary just as a part's does.
 
 ```
 the submitting thread's stages of a submission (LARP_CARD_TIMES), per frame over 40 frames,
-to frame 3536: submit: texture_send 183.20 ms, submit: texture_send / mips 0.00 ms,
-submit: texture_send / take 0.10 ms, submit: texture_send / drain 182.90 ms,
-submit: texture_send / due 0.00 ms, submit: texture_send / flips 0.10 ms,
-submit: texture_send / linger 0.00 ms, submit: texture_send / other 0.10 ms;
+to frame 3536: submit: texture_send 183.20 ms, submit: texture_send / other 0.10 ms,
+submit: texture_send / mips 0.00 ms, submit: texture_send / take 0.10 ms,
+submit: texture_send / drain 182.90 ms, submit: texture_send / due 0.00 ms,
+submit: texture_send / flips 0.10 ms, submit: texture_send / linger 0.00 ms;
 183.20 ms in all of them
 ```
 
@@ -87,11 +89,17 @@ submit: texture_send / linger 0.00 ms, submit: texture_send / other 0.10 ms;
 - The parent's row is the whole send. The parts are its time too (double-booked on purpose), so
   the total counts it once, through the parent.
 - `/ other` is the glue: parent minus the six parts (entering and leaving each, the `made` and
-  counts ends). It is computed, not a stage, and named so the parent and its parts cannot
-  disagree invisibly.
+  counts ends). It is computed, not a stage, printed at the parent's row so a reader finds it
+  beside `texture_send`, and named so the parent and its parts cannot disagree invisibly.
 - A part is excluded from the total only where `spent[parent] >= spent[part]`. A stray part
   charged while its parent was no stage counts on its own; a parent with no charge cannot make
   the total 0.00 for a send that cost something.
+- The send's published moment is held in `PUBLISHED_SEND` with `SEND_NOTHING` (`u64::MAX`) as
+  "no send", not 0: `host::now_us()` is 0 for the first microsecond of the process, and a
+  filtered or serial run can have its send be the first clock read.
+- A `to()` inside a live part is forbidden, but survives honestly: the parent's charge stops at
+  the `to` (`SINCE`), so the post-`to` seconds belong to the new stage only and the line's total
+  does not count them twice.
 
 ### The counts (`crate::texsend`, same switch)
 
