@@ -385,6 +385,24 @@ Same title build, same console output and effectively the same draw count: 30.7 
 87.2 ms, with ray tracing **on** here and off there. The gap is the coherence model (copies 0.1 ms
 against 26.1 ms), not the shader path.
 
+## Upstream watch — the three repositories we scout for cherry-picks
+
+The tree's policy is cherry-picks, never a base move (`TODO.md`, `2026-12-08-upstream-take.md`), so
+scouting the upstreams is recurring work. This table is the record of the last look at each, so the next
+session starts where the last one stopped instead of re-cloning. **Refresh before reading**:
+`git -C ../larpcity-main fetch` for `larp`, `git ls-remote <url> HEAD` for the other two, and update the
+row with the scouted commit and date.
+
+| Repository | What it is | **Last scouted** | To refresh | What we know is in it | Taken / queued |
+|---|---|---|---|---|---|
+| [`larpcity/larp`](https://github.com/larpcity/larp) | the base this tree is built on | **`94d17b1`, 2026-12-11** — "guard idle LDS reads in the static sphere emitter (#5329)" — **769 commits past our base `645cc19`** | `git -C ../larpcity-main fetch origin`, then list the range `645cc19..origin/main` | `f9d8aee` four-class queue priority (real-time preserved), `0f50bf7` store stops before the drive fills, `1a0ed80` allocators affine to their thread, `45a1509` `IDStorageFile` retention across queued reads, `4c51d53` a panicking request fails instead of taking its worker, `9344c6e` range check before allocation, `2e1e205` staging clamp, `2666255` a Linux memory-pressure sampler tool | **queued**: the whole list, `f9d8aee` first; `0f50bf7` and `1a0ed80` apply to our tree cleanly, the `dstorage.rs` three need a hand port |
+| [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd) | AMD-focused fork of `larpcity/larp` (branches `main`, `stable`, `strides-keep`); the "AMD build" | **`6b5c936`, 2026-12-08** — "Merge amd-4.6.1: FSR frame generation flicker, tile-mapping race, ultrawide on Series S, XeSS frame generation, saves, AZERTY, Linux" — **223 commits its own, 1,472 behind upstream** | `git ls-remote https://github.com/iceboerg00/larp-amd HEAD`; compare with the GitHub compare API | AMD work we do not have: fixed view heap size so replacement shaders read the right slots, compute programs a 64-lane host refused, BVH builder atomic UAV fences, `LARP_FSR_VERSION`, mouse/keyboard `bindings.ini`, borderless fullscreen | **scouted only** — read the AMD commits when the I/O wall is done; on a 7900 XTX they are the ones that matter for correctness |
+| [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) | Windows-only, NVIDIA-focused fork of `larp`, "high-performance" | **`8c65543`, 2026-12-11** — "v0.5.5: warm pipeline manifest, red smoke fix, RR moire fix, XeSS ini fix, 16:10, languages & launcher polish" | `git ls-remote https://github.com/skuza-oss/vodka HEAD`; clone blobless to `~/.hermes/cache/scratch/vodka-scout` | **worker priority `NORMAL`** (their #185: "DirectStorage audio/streaming slowdown on busy CPUs"), **`larp-deflate`** (libdeflate 1.27 behind `LARP_INFLATE`), **mimalloc** as the process allocator, warm pipeline manifest, preload scaling | **taken**: the priority finding (lane `worker-priority`); **queued**: libdeflate, mimalloc; scout notes in `run-dirs/fleet/2026-12-11-vodka-scout.md` |
+
+Scouting notes for the series: `run-dirs/fleet/2026-12-11-vodka-scout.md` (vodka, in full), and the
+commit lists in this table. A scout is read-only: nothing from these repositories is ever committed here
+except a cherry-pick with its provenance in the message.
+
 ## Pending
 
 - **S1 — closed at the variable level (2026-12-06).** Three runs at the reference spot (50/53/47
