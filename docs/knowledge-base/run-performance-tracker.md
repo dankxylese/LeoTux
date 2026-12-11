@@ -80,24 +80,25 @@ Read the rows for the *shape*, not as a comparison — the launch config differs
 the instrument runs are not the game's experience. The stutter itself: see
 `docs/knowledge-base/logs/2026-12-11-stutter-handoff.md`.
 
-| Run | Started | Commit | Launch config and levers | Median ms | fps | Verdict |
-|---|---|---|---|---|---|---|
-| run-instruments-live | 2026-12-10 21:29 | `b88388cc` | release; `LARP_FEED_CHECK=1 LARP_UNDECLARED=1 LARP_READ_COST=1` | 35.9 | 27.9 | diagnostic — the three instruments live; feed oracle's differing ranges benign; read cost within 1% |
-| run-feed-control | 2026-12-10 21:29 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=flip` | 53.5 | 18.7 | void control — `flip` kept 0 announcements |
-| run-feed-control-writeback | 2026-12-10 21:34 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=write-back` | 44.6 | 22.5 | diagnostic — control fired (2 kept); differing jumped to 20k+/report |
-| run-askonce-diag | 2026-12-10 21:41 | `b88388cc` | diagnostics build | 82.2 | 12.2 | diagnostic — `ask_once` 0 calls (I3 closed at zero) |
-| stutter-hunt-2 | 2026-12-10 22:29 | `b88388cc` | release; stall notes + card times; **pre-coalescing** | 33.4 | 30.0 | diagnostic — 10 stalls 1–3 s; copies 4,901/frame |
-| ab-coalesce-on | 2026-12-10 23:26 | `b88388cc` | release; same; **coalescing on** | 35.9 | 29.0 | diagnostic — copies 1/frame; 4 stalls ~1 s |
-| play-2026-12-11-pad | 2026-12-11 01:06 | `3f6495ed` | release, no switches (pad fix) | 67.6 | 14.9 | play session — pad stable; short |
-| play-2026-12-11-release | 2026-12-11 01:06 | `3f6495ed` | release, no switches | 28.0 | 35.8 | play session — the honest experience |
-| stutter-still | 2026-12-11 01:06 | `3f6495ed` | release; `LARP_STALL_S=1` only | 30.4 | 32.9 | valid-world-run — 6 stalls, one 4.4 s in `texture_send` at the car |
-| texsplit-car | 2026-12-11 02:45 | `ac69dbf4` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1` | 32.5 | 30.8 | valid-world-run — the car burst is `mips`/`preludes` (see the handoff) |
+| Run | Started | Commit | Launch config and levers | Median ms | fps | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| run-instruments-live | 2026-12-10 21:29 | `b88388cc` | release; `LARP_FEED_CHECK=1 LARP_UNDECLARED=1 LARP_READ_COST=1` | 35.9 | 27.9 | 1,324 | 3/3 | — | — | diagnostic — the three instruments live; feed oracle's differing ranges benign; read cost within 1% |
+| run-feed-control | 2026-12-10 21:29 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=flip` | 53.5 | 18.7 | 5,374 | 12/12 | — | — | void control — `flip` kept 0 announcements |
+| run-feed-control-writeback | 2026-12-10 21:34 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=write-back` | 44.6 | 22.5 | 3,664 | 7/7 | — | — | diagnostic — control fired (2 kept); differing jumped to 20k+/report |
+| run-askonce-diag | 2026-12-10 21:41 | `b88388cc` | diagnostics build | 82.2 | 12.2 | 3,585 | 26/26 | — | — | diagnostic — `ask_once` 0 calls (I3 closed at zero) |
+| stutter-hunt-2 | 2026-12-10 22:29 | `b88388cc` | release; stall notes + card times; **pre-coalescing** | 33.4 | 30.0 | 2,108 | 8/9 | — | — | diagnostic — 10 stalls 1–3 s; copies 4,901/frame |
+| ab-coalesce-on | 2026-12-10 23:26 | `b88388cc` | release; same; **coalescing on** | 35.9 | 29.0 | 2,976 | 2/2 | — | — | diagnostic — copies 1/frame; 4 stalls ~1 s |
+| play-2026-12-11-pad | 2026-12-11 01:06 | `3f6495ed` | release, no switches (pad fix) | 67.6 | 14.9 | 2,335 | 3/3 | — | — | play session — pad stable; short |
+| play-2026-12-11-release | 2026-12-11 01:06 | `3f6495ed` | release, no switches | 28.0 | 35.8 | 2,028 | 3/3 | — | — | play session — the honest experience |
+| stutter-still | 2026-12-11 01:06 | `3f6495ed` | release; `LARP_STALL_S=1` only | 30.4 | 32.9 | 3,083 | 4/4 | — | — | valid-world-run — 6 stalls, one 4.4 s in `texture_send` at the car |
+| texsplit-car | 2026-12-11 02:45 | `ac69dbf4` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1` | 32.5 | 30.8 | 3,510 | 7/7 | — | — | valid-world-run — the car burst is `mips`/`preludes` (see the handoff) |
 
-Worst single frame in each run (a load or a burst — the legend's over-600 ms rule): instruments-live
-1,324 ms · feed-control 5,374 · feed-control-writeback 3,664 · askonce-diag 3,585 · stutter-hunt-2
-2,108 · ab-coalesce-on 2,976 · pad 2,335 · release 2,028 · stutter-still 3,083 · texsplit-car 3,511.
-Samples over 60 ms were **zero** in every run whose record carries the field; the spikes are single
-frames and intervals, which is why the stall notes rather than the sample statistics carry them.
+**Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
+counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
+stall notes, not the sample statistics, say what the frame was. The em dashes in **Draws** and
+**prep · copies · GPU** are *not tracked* for these rows: the harness reads both from the run's log and
+the record has no field for either, so neither is invented here (see
+[What a record contains](#what-a-record-contains)).
 
 ### Base larpcity/larp `645cc19` + our delta (2026-12-08, master `c3321854`, binary `81a7c64c…` from `cd6c9620`)
 
