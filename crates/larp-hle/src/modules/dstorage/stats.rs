@@ -1263,4 +1263,26 @@ mod line_tests {
         // same description as before and prints nothing.
         assert_eq!(start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true), None);
     }
+
+    /// A read that enters one phase twice — the store's lookup that misses and
+    /// then its keep, in one request — counts once in that phase: the count is
+    /// the reads that entered it, so it never reads higher than the window's
+    /// reads, and both stretches are the phase's time.
+    #[test]
+    fn a_read_counts_once_in_a_phase_it_enters_twice() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        let mut store = Store::default();
+        let now = Instant::now();
+        assert_eq!(store.line(now, 0, 10).phases, "", "the first print has no interval");
+        timed(Phase::Store, || timed(Phase::Store, || ()));
+        let split = finished(&request(), Served::Decoded);
+        assert_eq!(split.entered[Phase::Store as usize], 1, "one read, though it entered twice");
+        assert_eq!(split.reads, 1, "and it is one read");
+        assert!(split.entered.iter().all(|&n| n <= split.reads), "no phase reads more entries than reads");
+        store.finished(1024, true, split);
+        let text = store.line(now + Duration::from_secs(1), 0, 10).phases;
+        assert!(text.contains("store ") && text.contains("(1)"), "{text}");
+        assert!(text.contains("reads 1,"), "{text}");
+    }
 }
