@@ -19,7 +19,8 @@ clean).
 | `d5e2f39d` | `test(hle/dstorage)`: G's formatter test alone (the measured RED) |
 | `b151fd26` | `fix(gpu/instruments)`: A–F, and two test bodies corrected (below) |
 | `7667b5fc` | `fix(hle/dstorage)`: G — the pool's start line |
-| (this file) | `docs(knowledge-base)`: this record, and the two sibling records corrected (B, E) |
+| `5da2a745` | `docs(knowledge-base)`: this record, and the two sibling records corrected (B, E) |
+| `f5b767b9` | `docs(gpu/cardcalls)`: the one-reset window said in `text`'s doc, not left to read as a defect |
 
 ## The intentional RED
 
