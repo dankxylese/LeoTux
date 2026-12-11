@@ -1850,8 +1850,8 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn store_line(frames: f64) {
     let text = crate::mipstore::line(frames, || {
         with_mips(|m| crate::mipstore::Level {
-            kept: m.store.kept.len() as u64,
-            bytes: m.store.kept_bytes,
+            kept: crate::mipstore::Kept(m.store.kept.len() as u64),
+            bytes: crate::mipstore::Bytes(m.store.kept_bytes),
             limit: m.store.limit,
         })
     });
