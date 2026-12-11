@@ -39,8 +39,11 @@ D3D12 through vkd3d-proton under Proton. The shader compiler is `dxc`; the runti
   larp's native audio harness; `tools/descriptor_locks.rs` — larp's descriptor-lock contention
   benchmark (standalone `rustc`, no game files).
 - This tree is larp plus our work only. The runtime is larpcity/larp `645cc19` (`origin/main`,
-  2026-12-08); this tree was moved to it on that day, with our delta re-applied on top. Before that
-  it was larp `v1.1.8` (`33974a0b`), where this repository's history begins. The old LeoTux runtime,
+  2026-12-08); this tree was moved to it on that day, with our delta re-applied on top. Since then
+  ~25 upstream commits have been cherry-picked onto that base — nine in the 2026-12-10/11 batch
+  alone — and the policy is cherry-picks, never a base move (`docs/knowledge-base/TODO.md` holds
+  the base policy; the batch's record is `docs/knowledge-base/logs/2026-12-11-stutter-handoff.md`).
+  Before that it was larp `v1.1.8` (`33974a0b`), where this repository's history begins. The old LeoTux runtime,
   its forks and tooling were removed on 2026-12-06 and survive only in the history. **The repository
   is published** at `github.com/dankxylese/LeoTux`, with a flattened history: one commit holding the
   v1.1.8 import and the work on top; the move to `645cc19` lands as its own import and delta. The
@@ -136,4 +139,7 @@ python3 -I scripts/check_no_game_data.py    # no game data in any tracked file
   hold (~24 s) is a blob scan of ~86,000 cached pipelines plus the compute set loaded; every
   graphics pipeline is created from its blob at its first draw, so the first in-world frame carries
   that cost (S2, `docs/knowledge-base/2026-12-06-s2-pipeline-coverage.md`).
-- `AppData/Local/larp` in the prefix holds the caches; `LARP_HOME`/`LARP_CACHE_DIR` move them.
+- The caches are outside the prefix on this harness: `~/.cache/larp`, or `$LARP_HOME/cache`
+  (`linux/common.sh:77-81`), which `linux/run.sh:193` exports as `LARP_CACHE_DIR`; `play.log` and the
+  prefix sit under the data dir (`~/.local/share/larp`, or `$LARP_HOME`). `LARP_HOME`/`LARP_CACHE_DIR`
+  move them.
