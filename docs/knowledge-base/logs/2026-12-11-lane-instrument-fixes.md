@@ -21,6 +21,7 @@ clean).
 | `7667b5fc` | `fix(hle/dstorage)`: G — the pool's start line |
 | `5da2a745` | `docs(knowledge-base)`: this record, and the two sibling records corrected (B, E) |
 | `f5b767b9` | `docs(gpu/cardcalls)`: the one-reset window said in `text`'s doc, not left to read as a defect |
+| `561cbb95`, `0517f650` | this table and the gate section, corrected in place (docs only) |
 
 ## The intentional RED
 
