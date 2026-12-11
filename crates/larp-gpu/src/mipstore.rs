@@ -229,6 +229,11 @@ mod tests {
     /// "512 MiB of a 474 MiB ceiling"); the line puts each where it says.
     #[test]
     fn the_level_carries_the_stores_three_figures_by_name() {
+        // `line` is the switch's, so a test that reads it must force the switch
+        // on and take the slate — a test that only stubs `on` on a host harness
+        // passes and this one does not (found by the Wine gate, 2026-12-11).
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
         let level = || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) };
         let text = line(40.0, level);
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
