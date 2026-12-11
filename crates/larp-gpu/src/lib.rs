@@ -17,6 +17,10 @@
 
 mod submitzones;
 mod texsend;
+/// The host calls a submission makes — the allocators a list is opened on, its
+/// `Reset`, its `Close` and the `ExecuteCommandLists` on a host queue — timed
+/// and counted, printed behind the frame line (`LARP_CARD_TIMES`).
+mod cardcalls;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
