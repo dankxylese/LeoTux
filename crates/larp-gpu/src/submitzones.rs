@@ -893,6 +893,19 @@ mod tests {
         drop(sub);
     }
 
+    /// The send's moment is published with a sentinel that is not the clock's
+    /// 0: `now_us` is 0 for the first microsecond of the process, so a test
+    /// that is first to touch the clock (a filtered or serial run) would
+    /// otherwise read a real send as unpublished.
+    #[test]
+    fn a_send_that_began_at_microsecond_zero_is_still_published() {
+        let _clean = Clean::take();
+        set_published_send_for_test(0);
+        assert_eq!(send_since(Place::TextureSend), Some(0), "0 is a moment, not the sentinel");
+        assert_eq!(send_since(Place::TextureMips), Some(0), "a part reads the same moment");
+        assert_eq!(send_since(Place::PiecesSend), None, "another stage reads no send");
+    }
+
     /// A part opened inside `texture_send` is charged to its own row and to the
     /// send's: the send's time is what a stall line for the whole send says, and
     /// the part's is what the finer line says. The parent therefore never shows
@@ -947,8 +960,10 @@ mod tests {
     }
 
     /// A `to()` inside a live part (forbidden by `to`'s doc, but cheap to
-    /// survive) does not cut the part's charge to its parent: the charge runs
-    /// from the part's own start, not from `SINCE`, which the `to` resets.
+    /// survive) does not cut the part's charge to its parent, and the parent's
+    /// charge stops at the `to`: the time after it belongs to the stage the
+    /// `to` entered, and must not be in the parent as well — the printed total
+    /// adds both, and would read longer than the wall.
     #[test]
     fn a_to_inside_a_part_does_not_cut_the_parent_charge() {
         let _clean = Clean::take();
@@ -961,10 +976,16 @@ mod tests {
         let held = part(Place::TextureDrain);
         std::thread::sleep(std::time::Duration::from_millis(2));
         to(Place::PiecesSend);
+        std::thread::sleep(std::time::Duration::from_millis(40));
         drop(held);
         to(Place::CardBefore);
         let spent = take_spent();
-        assert!(spent[Place::TextureSend.id() as usize] >= 1_500, "the whole part reached the parent: {spent:?}");
+        let parent = spent[Place::TextureSend.id() as usize];
+        let after = spent[Place::PiecesSend.id() as usize];
+        assert!((1_000..10_000).contains(&parent), "the part's charge stops at the to: {spent:?}");
+        assert!(after >= 30_000, "the post-to time is the stage it went to: {spent:?}");
+        let total_ms = (parent + after) as f64 / 1e3;
+        assert!(total_ms <= 55.0, "the total does not count the post-to seconds twice: {total_ms} ms in {spent:?}");
         prepared();
         drop(sub);
     }
