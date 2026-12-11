@@ -786,7 +786,7 @@ mod line_tests {
     use super::super::{Request, StagingFrom};
     use super::{
         Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
-        split_line, start_line, store_line, store_stats, timed,
+        split_line, start_line, start_line_for, store_line, store_stats, timed,
     };
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
@@ -1179,5 +1179,48 @@ mod line_tests {
         assert_eq!(lines.store, "", "nothing was read and nothing waits");
         assert!(lines.phases.contains("store ") && lines.phases.contains("(1)"), "the store phase ran: {}", lines.phases);
         assert!(lines.phases.contains("reads 1, source read 0 MB"), "a hit read no file: {}", lines.phases);
+    }
+
+    /// The start line is the pool's first tick, and it is printed again
+    /// whenever the staging description changes after it: a title that calls
+    /// `SetStagingBufferSize` once the pool is running makes "the title set
+    /// none" false, and that negative is what a reader decides with. A tick
+    /// whose staging has not changed prints nothing, and a title that asks
+    /// twice gets two lines.
+    #[test]
+    fn the_start_line_is_printed_again_only_when_the_staging_changes() {
+        assert_eq!(
+            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false),
+            Some(
+                "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the title set \
+                 none); 10 workers from this machine's default"
+                    .to_string()
+            ),
+            "the first tick prints the start, and the pool's own description"
+        );
+        assert_eq!(
+            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false),
+            None,
+            "nothing changed: no second line"
+        );
+        assert_eq!(
+            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false),
+            Some("dstorage staging changed after the pool started: 64.0 MiB from the title's request".to_string()),
+            "the title's request after the first tick is a second line, naming the new source"
+        );
+        assert_eq!(
+            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false),
+            None,
+            "the same request again is no change"
+        );
+        assert_eq!(
+            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false),
+            Some("dstorage staging changed after the pool started: 128.0 MiB from the title's request".to_string()),
+            "a title that asks twice gets two lines"
+        );
+        // The environment arm does not move: its size is read once at the
+        // pool's construction, so a title's request under an override is the
+        // same description as before and prints nothing.
+        assert_eq!(start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true), None);
     }
 }
