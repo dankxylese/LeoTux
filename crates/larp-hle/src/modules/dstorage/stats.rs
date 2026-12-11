@@ -27,6 +27,15 @@
 //! phase inside another takes its own stretch and the outer resumes when it
 //! ends) in the units a playable run can afford, and the read path pays it
 //! only under the switch.
+//!
+//! Under that, still the same window, the CPU line ([`cpu_line`]): the CPU the
+//! OS charged the pool's worker threads (`GetThreadTimes`) against the
+//! worker-seconds they could have used, and the whole process's own
+//! (`GetProcessTimes`) against one core. The phases measure wall time, so a
+//! read's 2.6 ms in `read` is the same figure whether the worker was computing
+//! or waiting its turn on a machine the title is saturating; this is the
+//! figure that separates them, once a second, and it costs the read path
+//! nothing at all.
 
 use super::StagingFrom;
 
@@ -104,6 +113,70 @@ impl Split {
         }
         self.reads = self.reads.saturating_add(other.reads);
     }
+}
+
+/// The CPU the OS accounts to a thread or a process: its own user and kernel
+/// time, in the 100 ns units a `FILETIME` holds.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Cpu {
+    pub(super) user: u64,
+    pub(super) kernel: u64,
+}
+
+impl Cpu {
+    /// This figure less `before` — the window between two samples. Each
+    /// counter only grows, and a stretch is charged nothing where one did not
+    /// (a handle the run closed, a platform that reset its clock): a saturated
+    /// difference is a figure the OS did not give, and it must not read as one
+    /// that wrapped to the far end of a `u64`'s hundred nanoseconds.
+    fn since(self, before: Cpu) -> Cpu {
+        Cpu {
+            user: self.user.saturating_sub(before.user),
+            kernel: self.kernel.saturating_sub(before.kernel),
+        }
+    }
+
+    /// The line's figure: user and system together, which is the workers'
+    /// share the brief asks for.
+    fn total(self) -> u64 {
+        self.user.saturating_add(self.kernel)
+    }
+
+    fn add(&mut self, other: Cpu) {
+        self.user = self.user.saturating_add(other.user);
+        self.kernel = self.kernel.saturating_add(other.kernel);
+    }
+}
+
+/// One window's CPU, as the OS accounted it: the pool's worker threads summed
+/// over the ones whose figure could be taken, against the wall they could have
+/// used, and the whole process against the machine's cores.
+///
+/// This is the figure the phases' line cannot give on its own. A pool whose
+/// workers charge the wall they had (`97% busy`) is a read path that burns CPU
+/// and the phases' `read` is where it burns it; one that charges a fraction of
+/// it while the phases' occupancy is near 1 is a pool being descheduled — the
+/// workers were runnable and often not running — and the lever is priority or
+/// cores, not the read.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct CpuWindow {
+    /// The workers' CPU over the window, user and system, summed over the
+    /// threads that could be read (`measured` of `started`).
+    pub(super) threads: Cpu,
+    /// How many of the pool's workers a figure was taken for: the wall's
+    /// multiplier, and the count the line prints.
+    pub(super) measured: usize,
+    /// The workers the pool started: what `measured` is of.
+    pub(super) started: usize,
+    /// The whole process's CPU — every thread of it, the title's included —
+    /// where the query answered. `None` prints "not measured", never a zero
+    /// that would read as an idle process.
+    pub(super) process: Option<Cpu>,
+    /// The window's length, from the sampler's own clock.
+    pub(super) seconds: f64,
+    /// The cores this machine has: the process's own wall is the window times
+    /// them.
+    pub(super) cores: f64,
 }
 
 /// The phases' clock, one stretch per worker thread: the release line's
@@ -256,6 +329,149 @@ mod off {
     pub(crate) fn read_bytes(_: u64) {}
 }
 
+/// The pool's worker threads and the process as the OS accounts their CPU: the
+/// release line's [`CpuWindow`], one sample a second at the tick.
+///
+/// Nothing on a read's path, deliberately. A thread's times move in steps of
+/// the system's clock tick (about 15.6 ms), so a call made per read would buy a
+/// figure that hundreds of consecutive reads share, 1,224 times a second, and
+/// pay a syscall for each of them to learn nothing. Once a second it is eleven
+/// calls — one a worker, one for the process — against 1,224 reads, and the
+/// window they divide is the one the phases print.
+#[cfg(windows)]
+pub(super) mod cpu {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, GetThreadTimes, OpenThread,
+        THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    use super::{Cpu, CpuWindow};
+
+    /// The pool's workers as handles to their threads, in the order they
+    /// started. Each worker opens one on itself at its start ([`started`]) and
+    /// none is closed: the pool lives as long as the process, and the tick must
+    /// be able to name a thread it never saw start. Held as the handle's value
+    /// so the list is `Send`; cast back where it is queried.
+    static HANDLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// What the last sample saw, and when: a window is the difference.
+    struct Last {
+        /// Each worker's figure at the last sample, in [`HANDLES`]' order.
+        threads: Vec<Option<Cpu>>,
+        process: Option<Cpu>,
+        at: Option<Instant>,
+    }
+
+    static LAST: Mutex<Last> = Mutex::new(Last { threads: Vec::new(), process: None, at: None });
+
+    /// A worker has begun: keeps a handle to its own thread, once, so a tick
+    /// can ask the OS what CPU it was charged. With the switch off nothing is
+    /// opened — the pool prints no line then either, so there is nothing a
+    /// handle would be kept for.
+    pub(crate) fn started() {
+        if !super::store_stats() {
+            return;
+        }
+        // SAFETY: `GetCurrentThreadId` names this thread, and `OpenThread` on
+        // it answers a handle this run holds (never closed, as `HANDLES` says)
+        // or null, which is checked below.
+        let handle =
+            unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        if handle.is_null() {
+            // A worker whose handle cannot be had still runs: the line counts
+            // it among the threads it did not measure.
+            return;
+        }
+        HANDLES.lock().unwrap_or_else(|e| e.into_inner()).push(handle as usize);
+    }
+
+    /// A zeroed `FILETIME`, for the queries' outputs a reader does not use.
+    fn zero() -> FILETIME {
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }
+    }
+
+    /// A `FILETIME`'s 100 ns count.
+    fn time(t: FILETIME) -> u64 {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    }
+
+    /// A thread's CPU, user and kernel; `None` where the query failed — a
+    /// thread that has ended, a handle this run did not open.
+    fn thread(handle: usize) -> Option<Cpu> {
+        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        // SAFETY: the handle is one `started` opened on a worker of this pool,
+        // and the four pointers are initialized `FILETIME`s.
+        let ok = unsafe { GetThreadTimes(handle as HANDLE, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0).then(|| Cpu { user: time(user), kernel: time(kernel) })
+    }
+
+    /// The whole process's CPU, user and kernel; `None` where the query failed.
+    fn process() -> Option<Cpu> {
+        let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        // SAFETY: the pseudo-handle is this process and always has the right to
+        // be queried; the four pointers are initialized `FILETIME`s.
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0).then(|| Cpu { user: time(user), kernel: time(kernel) })
+    }
+
+    /// This tick's window: every worker's figure and the process's, less the
+    /// last sample's. `None` on the tick that sets the baseline (there is no
+    /// window behind it) and where no worker's handle was kept.
+    pub(crate) fn sample() -> Option<CpuWindow> {
+        // Outside the pool's lock, which eleven syscalls a second are not worth
+        // holding it for: the workers' queue waits for a tick on nothing.
+        let handles: Vec<usize> = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let threads: Vec<Option<Cpu>> = handles.iter().map(|&handle| thread(handle)).collect();
+        let process = process();
+        let now = Instant::now();
+        let (at, workers, measured, before_process) = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let at = last.at.replace(now);
+            let mut workers = Cpu::default();
+            let mut measured = 0;
+            // A worker that opened its handle after the last sample has no
+            // figure behind it and is not measured this window: the count the
+            // line prints is the threads it could see, not the ones it guesses.
+            for (now, before) in threads.iter().zip(&last.threads) {
+                if let (Some(now), Some(before)) = (now, before) {
+                    workers.add(now.since(*before));
+                    measured += 1;
+                }
+            }
+            let before_process = std::mem::replace(&mut last.process, process);
+            last.threads = threads;
+            (at, workers, measured, before_process)
+        };
+        Some(CpuWindow {
+            threads: workers,
+            measured,
+            started: super::started_workers() as usize,
+            process: process.zip(before_process).map(|(now, before)| now.since(before)),
+            seconds: now.duration_since(at?).as_secs_f64(),
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64,
+        })
+    }
+}
+
+/// A host build has no pool: no thread to open a handle on, and no figures to
+/// sample. The line is a Windows release's.
+#[cfg(not(windows))]
+pub(super) mod cpu {
+    use super::CpuWindow;
+
+    /// Nothing to keep a handle for.
+    pub(crate) fn started() {}
+
+    /// No window: the line prints nothing for it.
+    pub(crate) fn sample() -> Option<CpuWindow> {
+        None
+    }
+}
+
 /// Whether the pool's streaming figures are printed (`LARP_STORE_STATS`),
 /// read once — the switch of the release line ([`store_line`]). A test build
 /// may force it either way ([`set_on_for_test`]), as `texsend`'s counts do,
@@ -378,6 +594,67 @@ fn split_line(seconds: f64, bytes: u64, split: &Split) -> String {
         us(in_all),
         per_read(in_all),
         phases.join("; ")
+    )
+}
+
+/// The CPU line (`LARP_STORE_STATS`), printed immediately under the phases'
+/// and from the same window: what the OS charged the pool's worker threads
+/// against the worker-seconds they could have used, and the whole process
+/// against one core.
+///
+/// The figure the phases cannot give. Their `us in all` divided by the
+/// window's worker-seconds is how much of the wall a worker spent *inside the
+/// timed spans*; this is how much CPU it was charged for the whole second. The
+/// two together are the finding: charged ≈ wall, and the read path burns CPU
+/// (the phases say where); charged far under the wall while the phases'
+/// occupancy is near 1, and the workers were runnable and often not running —
+/// priority or cores, not the read.
+///
+/// Nothing here prints above the wall it is measured against. A thread's times
+/// move in steps of the system's clock tick, so a sample can charge a step more
+/// CPU than the window holds: the workers' figure and their share are capped at
+/// the wall of the threads that were measured, and the process's at the
+/// window's own cores. The user/system split is a split of what was charged, so
+/// it stays a split of the whole wherever the cap bites. A window with no
+/// length prints zeros, never a `NaN`.
+pub(super) fn cpu_line(window: &CpuWindow) -> String {
+    let secs = |t: u64| t as f64 / 1e7;
+    let seconds = if window.seconds.is_finite() && window.seconds > 0.0 {
+        window.seconds
+    } else {
+        0.0
+    };
+    // A thread can burn one core and no more, so the wall the measured workers
+    // could have used is the window over their own count — not the pool's: a
+    // worker whose handle was not taken is out of both sides of the division
+    // and named by the count beside it.
+    let wall = seconds * window.measured as f64;
+    let charged = secs(window.threads.total());
+    let total = charged.min(wall);
+    let busy = if wall > 0.0 { total / wall * 100.0 } else { 0.0 };
+    let share = |part: u64| {
+        if charged > 0.0 && wall > 0.0 {
+            secs(part) / charged * 100.0
+        } else {
+            0.0
+        }
+    };
+    let cores = if window.cores >= 1.0 { window.cores } else { 1.0 };
+    let process = match window.process {
+        Some(process) => {
+            let charge = secs(process.total()).min(seconds * cores);
+            let core = if seconds > 0.0 { charge / seconds * 100.0 } else { 0.0 };
+            format!("process {charge:.1} s ({core:.0}% of one core)")
+        }
+        None => "process cpu not measured".to_string(),
+    };
+    format!(
+        "dstorage cpu (LARP_STORE_STATS), last {seconds:.1} s: workers {total:.1} s of {wall:.1} \
+         worker-seconds ({busy:.0}% busy, {} of {} threads; user {:.0}%, system {:.0}%); {process}",
+        window.measured,
+        window.started,
+        share(window.threads.user),
+        share(window.threads.kernel)
     )
 }
 

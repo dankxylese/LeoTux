@@ -612,7 +612,11 @@ static STAGING_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// (`LARP_STORE_STATS`, [`stats::Store`]): what the queue held, the workers
 /// busy and the source read's rate per worker, and beside it the phases' line
 /// from the same window — what each phase of the read path cost, the reads
-/// that entered it and the microseconds a read. It is called from the frame
+/// that entered it and the microseconds a read. Under the phases, from the same
+/// window, the CPU line ([`stats::cpu_line`]): the CPU the OS charged the
+/// pool's worker threads against the worker-seconds they could have used, and
+/// the whole process against one core — the figure that separates a read path
+/// burning CPU from a pool being descheduled. It is called from the frame
 /// line's own per-second lines (`larp_gpu::on_second`), so it sits beside
 /// them and shares their clock.
 ///
@@ -637,6 +641,11 @@ fn store_report() {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    // The CPU the OS charged the pool's threads and the process over the same
+    // window, taken here and not under the pool's lock: eleven calls once a
+    // second, and none of them on a read's path (`stats::cpu::sample`). With
+    // the switch off there is none at all.
+    let cpu = stats::store_stats().then(stats::cpu::sample).flatten();
     let (start, lines, generation) = {
         let mut lanes = scheduler.lock();
         // Read under the lock the bump takes: the generation and the staging
@@ -664,11 +673,22 @@ fn store_report() {
     }
     if !lines.phases.is_empty() {
         tracing::info!("{}", lines.phases);
+        // The phases' line's sibling, from the same window: the worker time
+        // the phases account for, and the CPU the OS charged the workers over
+        // it — the two together tell a read path that burns CPU from a pool
+        // that is being descheduled.
+        if let Some(cpu) = &cpu {
+            tracing::info!("{}", stats::cpu_line(cpu));
+        }
     }
 }
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // The CPU line's handle on this thread, taken once and only with
+    // `LARP_STORE_STATS` set (`stats::cpu::started`): the OS's own account of
+    // what CPU the pool was charged is the figure the phases cannot give.
+    stats::cpu::started();
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
