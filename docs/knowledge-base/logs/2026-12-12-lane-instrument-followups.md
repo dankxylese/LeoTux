@@ -22,8 +22,9 @@ pushed or rewritten.
 | `1c17dbb2` | `feat(gpu/instruments)`: J — the per-second list is private to its module, and the seam is pinned |
 | `3a709324` | `feat(gpu/mipstore)`: K — `Kept` and `Bytes`, so `Level`'s swap cannot compile |
 | `55da5a5e` | `test(hle/dstorage)`: I — the first tick's line, and the title's request as its source |
+| `ddc3654d` | `fix(hle/dstorage)`: the staging-change assertion, corrected to the words that line prints |
 | `02561d7e` | `docs(knowledge-base)`: the four cosmetic slips, and the rows-versus-totals claim |
-| this file | `docs(knowledge-base)`: the record |
+| this file's commit | `docs(knowledge-base)`: the record (it cannot name itself) |
 
 Each finding's test is in its finding's commit: the production change and the test that fails
 without it are one commit, because two of the three production changes **are** the test's seam
@@ -69,7 +70,11 @@ Three measurements were possible from this box and were taken; a fourth was not.
   `staging 96.0 MiB from the title's request`. Then it sets the environment's override to 128 MiB,
   calls `set_staging_buffer_size(32 MiB)` again, and asserts the switch's size wins, the source is
   `LARP_DSTORAGE_STAGING_MB`, and the line is printed a second time naming it — H's fix, pinned
-  through the same tick.
+  through the same tick. That second line is `staging_line`, not `start_line`:
+  `dstorage staging changed after the pool started: 128.0 MiB from LARP_DSTORAGE_STAGING_MB`. The
+  assertion first looked for `staging 128.0 MiB from …`, which that sentence does not contain;
+  `ddc3654d` corrects it. It was found by reading the two tests against the two formatters before
+  the gate, not by running them — no test body runs from this box.
 
 Two test-only seams, both the house pattern (`store_stats`' `ON_TEST`, `mipstore`'s, `texsend`'s):
 
@@ -170,7 +175,9 @@ From the worktree root, the AGENTS.md `xwin` environment, `CARGO_BUILD_JOBS=4 ni
 
 The target directory was already warm: this session's first `--tests` check of both crates, at
 `55da5a5e` (before the two `host.rs` comment edits and the cosmetic commit), took 53 s and was
-clean too.
+clean too. `ddc3654d` changes one string literal inside a `#[cfg(test)]` module, so only the
+`--tests` shapes can see it; both were re-run after it — `larp-hle --tests` exit 0, 0 warnings,
+8 s; `larp-hle --tests --features diagnostics` exit 0, 0 warnings, 2 s.
 
 Docs and backstops, from the worktree: the nine `tests/test_docs_*.py` and
 `tests/test_check_no_game_data.py` all pass; `python3 -I scripts/check_no_game_data.py` exit 0. No
@@ -178,7 +185,8 @@ Docs and backstops, from the worktree: the nine `tests/test_docs_*.py` and
 
 ## What this lane could not verify
 
-- **The four new tests' GREEN under Wine** — two in `larp-gpu`:
+- **The four new tests' GREEN under Wine** (after `ddc3654d`'s correction to the one assertion) —
+  two in `larp-gpu`:
   `second_report_tests::the_frame_lines_reports_run_through_the_seam_with_the_list_unlocked`,
   `mipstore::tests::kept_and_bytes_are_two_types_so_the_swap_cannot_compile`; two in `larp-hle`:
   `start_line_tests::the_first_tick_prints_the_pools_start_line_out_of_the_store`,
