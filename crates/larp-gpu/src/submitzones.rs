@@ -58,11 +58,18 @@ pub(crate) enum Place {
     TextureSend,
     /// `texture_send`'s part for the mip handles ([`crate::mips`]).
     TextureMips,
+    /// `texture_send`'s gather of what the texture events queued
+    /// (`crate::texevents::take`, under the queue's lock).
+    TextureTake,
     /// `texture_send`'s drain of what the texture events queued.
     TextureDrain,
+    /// `texture_send`'s gather of the held slots that became due
+    /// (`crate::texevents::due`, under the held slots' lock).
+    TextureDue,
     /// `texture_send`'s flips of the held slots that became due.
     TextureFlips,
-    /// `texture_send`'s end: the slots whose released texture nothing reads.
+    /// `texture_send`'s end: the slots whose released texture nothing reads,
+    /// gathered (`crate::texevents::lingered`) and made null.
     TextureLinger,
     SmallSend,
     CardBefore,
@@ -117,7 +124,9 @@ impl Place {
         Place::PiecesSend,
         Place::TextureSend,
         Place::TextureMips,
+        Place::TextureTake,
         Place::TextureDrain,
+        Place::TextureDue,
         Place::TextureFlips,
         Place::TextureLinger,
         Place::SmallSend,
@@ -152,9 +161,12 @@ impl Place {
     /// a stage of its own.
     pub(crate) fn part_of(self) -> Option<Place> {
         match self {
-            Place::TextureMips | Place::TextureDrain | Place::TextureFlips | Place::TextureLinger => {
-                Some(Place::TextureSend)
-            }
+            Place::TextureMips
+            | Place::TextureTake
+            | Place::TextureDrain
+            | Place::TextureDue
+            | Place::TextureFlips
+            | Place::TextureLinger => Some(Place::TextureSend),
             _ => None,
         }
     }
@@ -177,7 +189,9 @@ impl Place {
             Place::PiecesSend => "submit: pieces_send",
             Place::TextureSend => "submit: texture_send",
             Place::TextureMips => "submit: texture_send / mips",
+            Place::TextureTake => "submit: texture_send / take",
             Place::TextureDrain => "submit: texture_send / drain",
+            Place::TextureDue => "submit: texture_send / due",
             Place::TextureFlips => "submit: texture_send / flips",
             Place::TextureLinger => "submit: texture_send / linger",
             Place::SmallSend => "submit: small_send",
@@ -203,6 +217,18 @@ impl Place {
 /// length [`Place::ALL`] must have.
 const STAGES: usize = Place::Count as usize;
 
+/// The parts of `texture_send`, in the order they run: its gathers (take,
+/// due, linger), the drain between the first two, and the flips and linger
+/// pass. Their rows add up to the send's but for the glue between them.
+pub(crate) const SEND_PARTS: [Place; 6] = [
+    Place::TextureMips,
+    Place::TextureTake,
+    Place::TextureDrain,
+    Place::TextureDue,
+    Place::TextureFlips,
+    Place::TextureLinger,
+];
+
 /// The word [`PUBLISHED`] holds: the publishing thread's id in the high 32 bits,
 /// its stage's [`Place::id`] in the low 32 (`0`: nothing published — a thread id
 /// is never 0, and no place is entered unpublished).
@@ -217,6 +243,11 @@ fn published_word(tid: u32, place: Place) -> u64 {
 /// [`crate::host::now_us`]). Read by the stall line, in every build
 /// ([`stage_now`]).
 static PUBLISHED: [AtomicU64; 2] = [AtomicU64::new(NOTHING), AtomicU64::new(0)];
+
+/// The moment the `texture_send` whose part the publisher is in began
+/// (`SEND_SINCE`, published with the part): the stall line's whole-send
+/// figure, so a stall inside a part still carries the seconds of the send.
+static PUBLISHED_SEND: AtomicU64 = AtomicU64::new(0);
 
 /// Per place, the microseconds the submission-lock holder spent in it since the
 /// last frame line ([`line`]).
@@ -260,6 +291,8 @@ fn reset_for_test() {
     }
     PUBLISHED[1].store(0, Relaxed);
     PUBLISHED[0].store(NOTHING, Release);
+    PUBLISHED_SEND.store(0, Relaxed);
+    SEND_SINCE.with(|s| s.set(0));
     SUMS_TEST.store(0, Relaxed);
     STAGE.with(|s| s.take());
     SINCE.with(|s| s.set(0));
@@ -294,6 +327,9 @@ thread_local! {
     /// the lock would otherwise publish "submit: the submission lock" over the
     /// stage the one inside it has been in for seconds.
     static HOLDING: Cell<bool> = const { Cell::new(false) };
+    /// When this thread's `texture_send` began ([`to`] with `TextureSend`): the
+    /// whole-send figure a part's stall line carries.
+    static SEND_SINCE: Cell<u64> = const { Cell::new(0) };
 }
 
 fn of(place: Place) -> Zone {
@@ -315,7 +351,9 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::TextureMips => at!("submit: texture_send / mips"),
+        Place::TextureTake => at!("submit: texture_send / take"),
         Place::TextureDrain => at!("submit: texture_send / drain"),
+        Place::TextureDue => at!("submit: texture_send / due"),
         Place::TextureFlips => at!("submit: texture_send / flips"),
         Place::TextureLinger => at!("submit: texture_send / linger"),
         Place::SmallSend => at!("submit: small_send"),
@@ -365,6 +403,11 @@ fn leave_for(next: Option<Place>) {
                 // The moment before the stage, so a reader that sees the stage
                 // sees a time no later than now.
                 PUBLISHED[1].store(now, Relaxed);
+                // A part is published with the send it belongs to, so the
+                // stall line can carry the whole send beside the part.
+                if next.part_of() == Some(Place::TextureSend) {
+                    PUBLISHED_SEND.store(SEND_SINCE.with(|s| s.get()), Relaxed);
+                }
                 PUBLISHED[0].store(published_word(tid, next), Release);
             }
             None => PUBLISHED[0].store(NOTHING, Release),
@@ -405,6 +448,18 @@ pub(crate) fn stage_now() -> Option<(Place, u64)> {
     Place::from_id(word as u32).map(|place| (place, PUBLISHED[1].load(Relaxed)))
 }
 
+/// The moment the `texture_send` whose part `place` is began (microseconds,
+/// [`crate::host::now_us`]): the stall line's whole-send figure. `None` for any
+/// stage that is no part of the send, so a part's figure is never read as its
+/// parent's.
+pub(crate) fn send_since(place: Place) -> Option<u64> {
+    if place.part_of() != Some(Place::TextureSend) {
+        return None;
+    }
+    let since = PUBLISHED_SEND.load(Relaxed);
+    (since != 0).then_some(since)
+}
+
 /// A place's zone and the stage it interrupts, until the guard goes.
 #[must_use]
 pub(crate) struct Opened {
@@ -416,13 +471,16 @@ pub(crate) struct Opened {
     /// The stage this one is a part of, where it is one ([`part`]): its time
     /// is charged there too when it ends.
     part_of: Option<Place>,
+    /// When this part began ([`crate::host::now_us`]): its whole time is
+    /// charged to its parent from here, however often `SINCE` is reset.
+    part_since: u64,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     leave_for(Some(place));
     let outer = STAGE.with(|s| s.replace(Some((place, of(place)))));
-    Opened { _zone: None, outer, submission: false, part_of: None }
+    Opened { _zone: None, outer, submission: false, part_of: None, part_since: 0 }
 }
 
 /// In `place`, a part of the stage this thread is in ([`Place::part_of`]),
@@ -438,16 +496,22 @@ pub(crate) fn part(place: Place) -> Opened {
         (Some(parent), Some(outer)) if parent == outer => Some(parent),
         _ => None,
     };
+    if opened.part_of.is_some() {
+        // The moment `enter` published the part as begun: the part's own
+        // start, whatever a later `to` does to `SINCE`.
+        opened.part_since = SINCE.with(|s| s.get());
+    }
     opened
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     INSIDE.with(|i| i.set(true));
+    SEND_SINCE.with(|s| s.set(0));
     leave_for(Some(Place::Lock));
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some((Place::Lock, of(Place::Lock)))));
-    Opened { _zone: Some(zone), outer, submission: true, part_of: None }
+    Opened { _zone: Some(zone), outer, submission: true, part_of: None, part_since: 0 }
 }
 
 impl Drop for Opened {
@@ -458,13 +522,14 @@ impl Drop for Opened {
             INSIDE.with(|i| i.set(false));
         } else {
             // A part's time is its parent's too: charged before the part
-            // itself is left, so both rows carry it.
+            // itself is left, so both rows carry it. Its own start, not
+            // `SINCE`, so a `to` inside the part cannot cut the parent's charge.
             if let Some(parent) = self.part_of
                 && INSIDE.with(|i| i.get())
                 && HOLDING.with(|h| h.get())
                 && sums_on()
             {
-                let spent = crate::host::now_us().saturating_sub(SINCE.with(|s| s.get()));
+                let spent = crate::host::now_us().saturating_sub(self.part_since);
                 add_spent(parent, spent);
             }
             leave_for(self.outer.as_ref().map(|(place, _)| *place));
@@ -479,9 +544,15 @@ impl Drop for Opened {
     }
 }
 
-/// The next stage of a submission (or the next part of a place).
+/// The next stage of a submission (or the next part of a place). A part must
+/// end (its guard dropped) before the next `to`: called inside a live part, the
+/// part's own row stops here (the part's elapsed time is charged to its parent
+/// whole on the drop, so no part of it is lost from the parent).
 pub(crate) fn to(place: Place) {
     leave_for(Some(place));
+    if place == Place::TextureSend {
+        SEND_SINCE.with(|s| s.set(SINCE.with(|since| since.get())));
+    }
     // Its zone ends before the next one begins: zones end in the order they
     // began.
     drop(STAGE.with(|s| s.take()));
