@@ -15,8 +15,12 @@
 //! line is written**, not a rate — the header's "per frame" is the drops' — so
 //! the clause says "at the frame" and the kept bytes are printed against the
 //! ceiling the store last computed (`Store::limit`): a reader need not redo the
-//! budget arithmetic to see whether the store was full. "Dropped" is a rate:
-//! the drops since the last line, per frame.
+//! budget arithmetic to see whether the store was full. That ceiling is `no
+//! ceiling yet` until a trim has computed one — the store assigns it only once
+//! it has a texture to keep, so a zero before then is "not measured", not "the
+//! card reported no budget", and a *computed* zero (nothing may be kept) is
+//! printed as a zero. "Dropped" is a rate: the drops since the last line, per
+//! frame.
 //!
 //! MiB (`>> 20`), not the counts line's decimal MB: the ceiling is set and
 //! reported in MiB (`LARP_KEPT_MIPS_MB`, `kept_limit`'s bounds, `kept_cap`'s
@@ -42,12 +46,27 @@ pub(crate) struct Figures {
     /// Kept textures, and their bytes: the level at the frame.
     pub(crate) kept: u64,
     pub(crate) bytes: u64,
-    /// The kept-side ceiling the store last computed: zero when nothing may
-    /// be kept (no budget, no `LARP_KEPT_MIPS_MB`).
-    pub(crate) limit: u64,
+    /// The kept-side ceiling the store last computed: `None` until a trim has
+    /// computed one, because the store has kept nothing yet — which is not a
+    /// ceiling of zero, the one a computed `kept_limit` of nothing gives, and
+    /// the line prints the two differently.
+    pub(crate) limit: Option<u64>,
     /// The drops since the last line, and their bytes.
     pub(crate) dropped: u64,
     pub(crate) dropped_bytes: u64,
+}
+
+/// What the store holds, as `crate::mips::Store` is read for the line
+/// ([`line`]): a name per figure, so a caller cannot pass its three `u64`s in
+/// the wrong order — a bytes/limit swap used to compile and print "512 MiB of
+/// a 474 MiB ceiling", and both formatter tests built [`Figures`] directly and
+/// would still have passed.
+pub(crate) struct Level {
+    /// Kept textures, and their bytes: the level at the frame.
+    pub(crate) kept: u64,
+    pub(crate) bytes: u64,
+    /// The ceiling the store last computed; see [`Figures::limit`].
+    pub(crate) limit: Option<u64>,
 }
 
 /// Whether the figures are kept: the same switch as the card's time. A test
@@ -68,7 +87,7 @@ fn on() -> bool {
 static ON_TEST: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-fn set_on_for_test(on: Option<bool>) {
+pub(crate) fn set_on_for_test(on: Option<bool>) {
     ON_TEST.store(
         match on {
             Some(true) => 1,
@@ -110,11 +129,11 @@ pub(crate) fn take_dropped() -> (u64, u64) {
 /// The line, behind `LARP_CARD_TIMES`; nothing at all when the switch is off —
 /// `level` is what reads the store (it answers `kept`, `bytes`, `limit`), so it
 /// does not run.
-pub(crate) fn line(frames: f64, level: impl FnOnce() -> (u64, u64, u64)) -> String {
+pub(crate) fn line(frames: f64, level: impl FnOnce() -> Level) -> String {
     if !on() {
         return String::new();
     }
-    let (kept, bytes, limit) = level();
+    let Level { kept, bytes, limit } = level();
     let (dropped, dropped_bytes) = take_dropped();
     text(frames, crate::frame::current(), &Figures { kept, bytes, limit, dropped, dropped_bytes })
 }
@@ -124,14 +143,45 @@ pub(crate) fn text(frames: f64, frame: u64, f: &Figures) -> String {
     let mib = |bytes: u64| bytes >> 20;
     let dropped_a_frame = f.dropped as f64 / frames;
     let dropped_mib_a_frame = f.dropped_bytes as f64 / frames / MIB;
+    // A ceiling of zero is one the store computed and means nothing may be
+    // kept; no ceiling at all is the store having kept nothing yet, before any
+    // trim could compute one. Only the second is "not measured".
+    let ceiling = match f.limit {
+        Some(limit) => format!(" of a {} MiB ceiling", mib(limit)),
+        None => ", no ceiling yet".to_owned(),
+    };
     format!(
         "what the mip store held (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
-         {} kept at the frame ({} MiB of a {} MiB ceiling), {dropped_a_frame:.2} dropped a frame \
+         {} kept at the frame ({} MiB{ceiling}), {dropped_a_frame:.2} dropped a frame \
          ({dropped_mib_a_frame:.2} MiB a frame)",
         f.kept,
         mib(f.bytes),
-        mib(f.limit),
     )
+}
+
+/// The module's globals, clean for one test and clean again after it — panics
+/// included — so no test's figures depend on the order the harness ran them in.
+/// One test at a time on them. Module level because the drops are shared state:
+/// `crate::mips`'s drop test charges the same counter, so it takes this guard
+/// too.
+#[cfg(test)]
+pub(crate) struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Clean {
+    pub(crate) fn take() -> Clean {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        Clean(one)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Clean {
+    fn drop(&mut self) {
+        reset_for_test();
+    }
 }
 
 #[cfg(test)]
@@ -145,7 +195,7 @@ mod tests {
     #[test]
     fn store_text_gives_kept_dropped_and_the_ceiling_over_its_frames() {
         let figures =
-            Figures { kept: 4610, bytes: 474 << 20, limit: 512 << 20, dropped: 12, dropped_bytes: 40 << 20 };
+            Figures { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20), dropped: 12, dropped_bytes: 40 << 20 };
         let text = text(40.0, 3536, &figures);
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
         assert!(text.contains("0.30 dropped a frame (1.00 MiB a frame)"), "{text}");
@@ -153,14 +203,35 @@ mod tests {
         assert!(text.contains("LARP_CARD_TIMES"), "the line says the switch it needs: {text}");
     }
 
-    /// A store that holds nothing and drops nothing says so: with no budget
-    /// the ceiling is zero and nothing may be kept, and that is the answer a
-    /// run needs (not an empty line, which would read as "not measured").
+    /// A ceiling the store computed as zero and one it never computed are two
+    /// facts, and the line tells them apart. `Store::limit` is assigned by a
+    /// trim that had a texture to keep, so an untouched store prints `0 MiB of
+    /// a 0 MiB ceiling` for a limit that was never computed — which reads as
+    /// "the card reported no budget" and is not that.
     #[test]
-    fn store_text_says_an_empty_store_and_a_zero_ceiling_plainly() {
-        let text = text(1.0, 5, &Figures { kept: 0, bytes: 0, limit: 0, dropped: 0, dropped_bytes: 0 });
-        assert!(text.contains("0 kept at the frame (0 MiB of a 0 MiB ceiling)"), "{text}");
-        assert!(text.contains("0.00 dropped a frame (0.00 MiB a frame)"), "{text}");
+    fn store_text_tells_a_computed_zero_ceiling_from_one_never_computed() {
+        let computed_none = Figures { kept: 0, bytes: 0, limit: Some(0), dropped: 0, dropped_bytes: 0 };
+        let at_zero = text(1.0, 5, &computed_none);
+        assert!(at_zero.contains("0 kept at the frame (0 MiB of a 0 MiB ceiling)"), "{at_zero}");
+        assert!(at_zero.contains("0.00 dropped a frame (0.00 MiB a frame)"), "{at_zero}");
+
+        let never = Figures { kept: 0, bytes: 0, limit: None, dropped: 0, dropped_bytes: 0 };
+        let untrimmed = text(1.0, 5, &never);
+        assert!(untrimmed.contains("0 kept at the frame (0 MiB, no ceiling yet)"), "{untrimmed}");
+        assert!(
+            !untrimmed.contains("of a 0 MiB ceiling"),
+            "a ceiling never computed is not a ceiling of zero: {untrimmed}"
+        );
+    }
+
+    /// The store is read into a named [`Level`], so its three figures cannot be
+    /// passed in the wrong order (a bytes/limit swap used to compile and print
+    /// "512 MiB of a 474 MiB ceiling"); the line puts each where it says.
+    #[test]
+    fn the_level_carries_the_stores_three_figures_by_name() {
+        let level = || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) };
+        let text = line(40.0, level);
+        assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
     }
 
     /// The line is the switch's (`LARP_CARD_TIMES`, forced either way here):
@@ -174,38 +245,18 @@ mod tests {
         assert!(!on(), "the test override is off; a latch here would make the phase below a lie");
         dropped(1 << 20);
         assert_eq!(take_dropped(), (0, 0), "no drop is counted with the switch off");
-        let unread = || -> (u64, u64, u64) { panic!("the store is not read with the switch off") };
+        let unread = || -> Level { panic!("the store is not read with the switch off") };
         assert_eq!(line(40.0, unread), "", "the switch off is no line");
 
         set_on_for_test(Some(true));
         assert!(on(), "the test override is on");
         dropped(1 << 20);
         dropped(3 << 20);
-        let text = line(40.0, || (4610, 474 << 20, 512 << 20));
+        let text = line(40.0, || Level { kept: 4610, bytes: 474 << 20, limit: Some(512 << 20) });
         assert!(text.contains("4610 kept at the frame (474 MiB of a 512 MiB ceiling)"), "{text}");
         assert!(text.contains("0.05 dropped a frame (0.10 MiB a frame)"), "{text}");
         assert_eq!(take_dropped(), (0, 0), "a line takes the drops it printed, so the next counts its own");
         dropped(2 << 20);
         assert_eq!(take_dropped(), (1, 2 << 20), "the drops are counted with the switch on");
-    }
-
-    /// The module's globals, clean for one test and clean again after it —
-    /// panics included — so no test's figures depend on the order the harness
-    /// ran them in. One test at a time on them.
-    struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
-
-    impl Clean {
-        fn take() -> Clean {
-            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-            reset_for_test();
-            Clean(one)
-        }
-    }
-
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            reset_for_test();
-        }
     }
 }

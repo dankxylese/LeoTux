@@ -246,7 +246,13 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = effective;
+        let mut lanes = scheduler.lock();
+        lanes.staging = effective;
+        // The environment wins over the title wherever it is set, so the
+        // title's request is only the size in force when it is not.
+        if staging_override().is_none() {
+            lanes.staging_from = StagingFrom::Title;
+        }
     }
     S_OK
 }
@@ -361,6 +367,19 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+
+/// Where the staging buffer's size came from: the environment's override
+/// (`LARP_DSTORAGE_STAGING_MB`, which wins wherever the title asks), the
+/// title's `SetStagingBufferSize`, or [`STAGING`] because neither was made.
+/// The pool's start line prints it (`stats::start_line`), so an arm can prove
+/// from a release log that its switch took.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StagingFrom {
+    Environment,
+    Title,
+    Default,
+}
+
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -381,6 +400,9 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// Where `staging` came from: the pool's start line says so, once a run
+    /// (`stats::start_line`). Written where the size is.
+    staging_from: StagingFrom,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
@@ -494,6 +516,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
+                    staging_from: if staging_override().is_some() {
+                        StagingFrom::Environment
+                    } else {
+                        StagingFrom::Default
+                    },
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -509,12 +536,12 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let workers = asked.map(|n| n.clamp(1, 64)).unwrap_or(default_workers);
+        WORKERS_FROM_ENV.store(asked.is_some(), Ordering::Relaxed);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -559,26 +586,51 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Whether the pool's workers came from `LARP_DSTORAGE_WORKERS` rather than
+/// the machine's tier: the start line says which, so a workers arm can prove
+/// its switch took (`stats::start_line`).
+static WORKERS_FROM_ENV: AtomicBool = AtomicBool::new(false);
+
 /// The pool's streaming line, once a second in every build
 /// (`LARP_STORE_STATS`, [`stats::Store`]): what the queue held, the workers
 /// busy and the source read's rate per worker. It is called from the frame
 /// line's own per-second lines (`larp_gpu::on_second`), so it sits beside
 /// them and shares their clock.
+///
+/// Its first call also prints the pool's start line, once a run and whatever
+/// the switch says: the staging buffer in force and where its size came from,
+/// and the workers started and whether the arm set them. Both arms were
+/// unprovable from a release log before it — the staging size was a DEBUG
+/// line, and the worker count was on none.
 fn store_report() {
-    if !stats::store_stats() {
+    static STARTED_LINE: AtomicBool = AtomicBool::new(false);
+    let first = !STARTED_LINE.swap(true, Ordering::Relaxed);
+    if !first && !stats::store_stats() {
         return;
     }
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let text = {
+    let (start, line) = {
         let mut lanes = scheduler.lock();
+        let start = first.then(|| {
+            stats::start_line(
+                lanes.staging,
+                lanes.staging_from,
+                stats::started_workers(),
+                WORKERS_FROM_ENV.load(Ordering::Relaxed),
+            )
+        });
         let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
-        lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers())
+        let line = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
+        (start, line)
     };
     // Out of the lock: the log's own work is not the pool's.
-    if !text.is_empty() {
-        tracing::info!("{text}");
+    if let Some(start) = start {
+        tracing::info!("{start}");
+    }
+    if !line.is_empty() {
+        tracing::info!("{line}");
     }
 }
 
@@ -1562,6 +1614,7 @@ mod queue_tests {
             next_seq: 0,
             staged: 0,
             staging,
+            staging_from: StagingFrom::Default,
             starved: false,
             blocked: None,
             clock: [0; 3],

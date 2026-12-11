@@ -42,20 +42,33 @@ behind the frame line with `LARP_CARD_TIMES`:
 
 `open` and its `Reset` are **not** added together: an open of 958 ms with a
 0.4 ms reset is the claim, the pool and the locks, not the call into the
-driver. The rows are printed in that order for exactly that reading.
+driver. The rows are printed in that order for exactly that reading, and
+**corrected 2026-12-11** (lane `instrument-fixes`, finding B) the line's
+totals enforce it: they are the rows without `list.Reset`, which the headline
+says in its own words (`list.Reset left out of both (an open's figures contain
+it)`). As first printed the totals added every row, so one driver-blocked
+reset was charged twice and one blocked open read as "2 slow"; the rows of a
+line now add up to its totals.
 
 The line (pure formatter, one call site a second, beside the stage rows at
-`host.rs:15164`) reads, from the host harness below:
+`host.rs:15164`) reads, from the host harness below (**corrected 2026-12-11**:
+these are the formatter's output for the figures named, illustrative and not a
+run's — the first cut's samples came from no code path and one of them, `1.0`
+opens beside `35.0` resets, cannot arise, since a reset is at most one per
+open):
 
 ```
-the host calls on our lists and queues (LARP_CARD_TIMES), per frame over 60 frames, to frame 101930: 2.3 calls, 0.12 ms a frame; 0 slow of 140 calls at 10 ms or more (0.00 ms a frame), the longest 0.3 ms (list.Close); allocators::open 0.6 calls 0.04 ms, list.Reset (inside an open) 0.6 calls 0.03 ms, list.Close 0.6 calls 0.02 ms, ExecuteCommandLists 0.6 calls 0.04 ms
+the host calls on our lists and queues (LARP_CARD_TIMES), per frame over 60 frames, to frame 101930: 1.8 calls, 1.00 ms a frame, list.Reset left out of both (an open's figures contain it); 0 slow of 108 calls at 10 ms or more (0.00 ms a frame), the longest 0.7 ms (list.Close); allocators::open 0.6 calls 0.40 ms, list.Reset (inside an open) 0.6 calls 0.30 ms, list.Close 0.6 calls 0.20 ms, ExecuteCommandLists 0.6 calls 0.40 ms
 ```
 
-and, with one 958 ms open in the window:
+and, with one 960 ms open in the window and the 958.3 ms reset inside it:
 
 ```
-... per frame over 1 frames, to frame 26408: 106.0 calls, 963.40 ms a frame; 1 slow of 106 calls at 10 ms or more (958.30 ms a frame), the longest 958.3 ms (allocators::open); allocators::open 1.0 calls 958.30 ms, 1 slow, list.Reset (inside an open) 35.0 calls 1.80 ms, list.Close 35.0 calls 0.90 ms, ExecuteCommandLists 35.0 calls 2.40 ms
+... per frame over 1 frames, to frame 26408: 36.0 calls, 960.70 ms a frame, list.Reset left out of both (an open's figures contain it); 1 slow of 36 calls at 10 ms or more (960.00 ms a frame), the longest 960.0 ms (allocators::open); allocators::open 1.0 calls 960.00 ms, 1 slow, list.Reset (inside an open) 1.0 calls 958.30 ms, 1 slow, list.Close 35.0 calls 0.70 ms
 ```
+
+One blocked reset is one slow call: the reset's row still says what it cost,
+inside the open whose figures already contain it.
 
 Decisions taken in the shape, each with the reason it has to be that way:
 
@@ -88,6 +101,12 @@ Decisions taken in the shape, each with the reason it has to be that way:
   too, and its two relaxed loads per send are here one load per call.
 - Switch on: two `Instant::now()` reads and four relaxed adds per call; ~50-110
   calls a frame across all threads in a submission-heavy second.
+  (**Corrected 2026-12-11**, findings C and D: the four adds and the longest
+  are one charge under the window's mutex, `cardcalls::WINDOW`, taken after the
+  clock has been read and the call has returned, and once a second for the
+  take. A call therefore pays one uncontended lock turn on the timed path
+  instead of four independent atomics; nothing else changed, and with the
+  switch off nothing is touched.)
 - The formatter is pure and runs once a second; `line()` returns before it
   reads a counter when the switch is off.
 
@@ -178,6 +197,12 @@ the same harness, so the formatter's output is evidence and not a claim.
   formatter: the switch's name, the frames and the frame, the per-frame call
   and millisecond totals, `1 slow of 2280 calls at 10 ms or more`, the longest
   with its kind, and one row per kind that was called at its own figures.
+  (**Corrected 2026-12-11**, finding B: the totals no longer add the nested
+  `list.Reset`, so this test's figures are `37.0 calls, 1.70 ms` and `1 slow
+  of 2220 calls` for a window of 2,280 calls with 60 resets among them; the
+  rule has its own test,
+  `the_totals_leave_out_the_reset_an_open_already_contains`, in
+  `docs/knowledge-base/logs/2026-12-11-lane-instrument-fixes.md`.)
 - `text_names_the_slow_call_of_a_kind_and_the_bar_it_crossed` — the stall's
   case: a 958.3 ms open is `allocators::open … 958.30 ms, 1 slow`, `1 slow of
   36`, and `the longest 958.3 ms (allocators::open)`; a kind with no call has

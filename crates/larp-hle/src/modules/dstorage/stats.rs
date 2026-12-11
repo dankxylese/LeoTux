@@ -18,6 +18,8 @@
 //! down in. It is fed under the pool's own lock and times nothing: the
 //! switch off costs the read path one predictable test of a field.
 
+use super::StagingFrom;
+
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
@@ -216,6 +218,28 @@ pub(super) fn store_line(
          {:.0} MB/s per worker (a read's file source, store hits excluded)",
         mb(bytes),
         read_rate(bytes, seconds, workers)
+    )
+}
+
+/// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
+/// not): the staging buffer it runs with and where that size came from, and
+/// the workers it started and whether the arm set them.
+///
+/// The two arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
+/// was applied and logged at **debug** only — and logged as what the title
+/// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
+/// line at all, so a release A/B could not say whether either took.
+pub(super) fn start_line(staging: u64, from: StagingFrom, workers: u64, workers_from_env: bool) -> String {
+    let staging_from = match from {
+        StagingFrom::Environment => "LARP_DSTORAGE_STAGING_MB",
+        StagingFrom::Title => "the title's request",
+        StagingFrom::Default => "the console's default (the title set none)",
+    };
+    let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
+    format!(
+        "dstorage pool start (once a run): staging {:.1} MiB from {staging_from}; \
+         {workers} workers from {workers_from}",
+        staging as f64 / 1_048_576.0
     )
 }
 
@@ -560,7 +584,8 @@ mod on {
 mod line_tests {
     use std::time::{Duration, Instant};
 
-    use super::{Clean, Store, phase_line, read_rate, set_on_for_test, store_line, store_stats};
+    use super::super::StagingFrom;
+    use super::{Clean, Store, phase_line, read_rate, set_on_for_test, start_line, store_line, store_stats};
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
     /// no worker reads nothing at any rate (never a NaN or an infinity in
@@ -696,5 +721,34 @@ mod line_tests {
         let text = store.line(now + Duration::from_secs(2), 4, 10);
         assert!(text.contains("queue 4 waiting, 0 running;"), "{text}");
         assert!(text.contains("source read 0 MB at 0 MB/s per worker"), "{text}");
+    }
+
+    /// The pool's start, once a run and in every build: the staging buffer it
+    /// runs with and where that size came from, and the workers it started and
+    /// whether the arm set them. Both arms were unprovable from a release log
+    /// before this line — the staging size was a DEBUG line (and the wrong one
+    /// when the title's request won), and no line carried the worker count. The
+    /// three states of each are different strings, so a reader cannot mistake
+    /// the environment's value for the title's.
+    #[test]
+    fn the_start_line_names_the_staging_its_source_and_the_workers() {
+        assert_eq!(
+            start_line(128 << 20, StagingFrom::Environment, 16, true),
+            "dstorage pool start (once a run): staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB; \
+             16 workers from LARP_DSTORAGE_WORKERS"
+        );
+        assert_eq!(
+            start_line(32 << 20, StagingFrom::Title, 12, false),
+            "dstorage pool start (once a run): staging 32.0 MiB from the title's request; \
+             12 workers from this machine's default"
+        );
+        assert_eq!(
+            start_line(32 << 20, StagingFrom::Default, 8, false),
+            "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the \
+             title set none); 8 workers from this machine's default"
+        );
+        // The override wins wherever the title asks: the title's 32 MiB is not
+        // what the pool runs with, and the line says which did.
+        assert!(start_line(16 << 20, StagingFrom::Environment, 1, false).contains("16.0 MiB from LARP_DSTORAGE_STAGING_MB"));
     }
 }

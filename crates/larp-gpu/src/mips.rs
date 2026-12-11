@@ -1600,8 +1600,12 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
-    limit: u64,
+    /// The kept-side ceiling at that look, or `None` before any look has
+    /// computed one (a trim with nothing kept returns first). A computed zero
+    /// is a ceiling of nothing — no budget and no `LARP_KEPT_MIPS_MB` — and is
+    /// not the same state as never having computed one (`crate::mipstore`
+    /// prints the two differently).
+    limit: Option<u64>,
 }
 
 impl Store {
@@ -1699,11 +1703,11 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = Some(kept_limit(None, kept_cap()));
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = Some(kept_limit(Some(f.target()), kept_cap()));
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1719,7 +1723,10 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
+        // Every path into here has just set `limit`; a store that never
+        // computed one keeps nothing, exactly as a computed zero does.
+        let limit = self.limit.unwrap_or(0);
+        while limit == 0 || self.kept_bytes > limit {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
@@ -1773,7 +1780,7 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{Store, kept_limit, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -1803,6 +1810,30 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    /// The ceiling is the trim's, and a trim with nothing kept returns before
+    /// it computes one: an untouched store has no ceiling at all, which is not
+    /// a ceiling of zero (that one means the card's budget allows nothing to be
+    /// kept). The line prints the two differently (`crate::mipstore`).
+    #[test]
+    fn a_store_that_has_kept_nothing_has_no_ceiling_yet() {
+        let mut store = Store::default();
+        store.trim();
+        assert_eq!(store.limit, None, "the trim returns at an empty store, before the ceiling");
+    }
+
+    /// A drop is counted when a texture actually left: the counter's hook sits
+    /// after the texture is out of the store, so an attempt on an empty store
+    /// counts nothing (a drop counted on the attempt would say the store was
+    /// trimming when it had nothing to trim).
+    #[test]
+    fn a_drop_is_counted_only_when_a_texture_was_dropped() {
+        let _clean = crate::mipstore::Clean::take();
+        crate::mipstore::set_on_for_test(Some(true));
+        let mut store = Store::default();
+        assert_eq!(store.drop_oldest(1), None, "an empty store has nothing to drop");
+        assert_eq!(crate::mipstore::take_dropped(), (0, 0), "an attempt on an empty store counts no drop");
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
@@ -1818,7 +1849,11 @@ pub(crate) fn kept_bytes() -> u64 {
 /// (`crate::mipstore::line`).
 pub(crate) fn store_line(frames: f64) {
     let text = crate::mipstore::line(frames, || {
-        with_mips(|m| (m.store.kept.len() as u64, m.store.kept_bytes, m.store.limit))
+        with_mips(|m| crate::mipstore::Level {
+            kept: m.store.kept.len() as u64,
+            bytes: m.store.kept_bytes,
+            limit: m.store.limit,
+        })
     });
     if !text.is_empty() {
         tracing::info!("{text}");

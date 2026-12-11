@@ -2408,6 +2408,22 @@ pub fn on_second(report: fn()) {
     ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
+/// Runs every report `list` holds, with `list`'s lock **released** first.
+///
+/// The clone must be bound to a local before the loop. A `for` head's
+/// temporary (`for report in LIST.lock()…clone()`) lives to the end of the
+/// statement, and the statement is the loop: the guard would be held over
+/// every body. A report that reaches back into the list then deadlocks on a
+/// lock this thread already holds — `larp-hle`'s `store_report` calls
+/// `scheduler()`, whose start registers itself with `on_second`, and a tick
+/// inside that window hung the present thread.
+fn each_report(list: &Mutex<Vec<fn()>>) {
+    let reports = list.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for report in reports {
+        report();
+    }
+}
+
 /// What each of the layer's threads that does a frame's work beside the
 /// title's threads calls first (`larp-hle`'s placement: binds it where
 /// the title's threads run).
@@ -15204,10 +15220,10 @@ impl Meter {
         crate::mips::store_line(frames);
         // What the layer's own modules print with each second's line, in
         // every build (`larp-hle`'s storage figures, `LARP_STORE_STATS`):
-        // beside the lines above, and over the same second.
-        for report in ON_SECOND.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            report();
-        }
+        // beside the lines above, and over the same second. `each_report`
+        // releases the list's lock before the first one runs: a report that
+        // registers another must not wait on this thread's own guard.
+        each_report(&ON_SECOND);
         // Calls into the system's memory functions of 10 ms or more, in every
         // build: Wine's one lock over the process's memory map, or not.
         crate::vmcalls::slow_line(frames, crate::frame::current());
@@ -20128,5 +20144,50 @@ mod submitting_line_tests {
             submitting_line(1, 2, 0.5, None, None),
             "the submitting thread is preparing a submission (of 2 lists) for 0.5 ms"
         );
+    }
+}
+
+#[cfg(test)]
+mod second_report_tests {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    use super::*;
+
+    /// A per-second list of this module's shape, and whether a report of it
+    /// could take its lock while it ran. The reports are `fn()` pointers, so
+    /// the list and the flags they read are the module's statics.
+    static LIST: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+    fn takes_the_list() {
+        // `try_lock`, not `lock`: a guard held over the loop would make a
+        // report that reaches back into the list (`larp-hle`'s `store_report`
+        // → `scheduler()` → the pool's start → `on_second(store_report)`)
+        // block forever, and this test would hang instead of failing.
+        UNLOCKED.store(LIST.try_lock().is_ok(), Relaxed);
+        RAN.fetch_add(1, Relaxed);
+    }
+
+    /// No report runs with its list's lock held. A `for` head's temporary
+    /// (`for report in LIST.lock()…clone()`) keeps the `MutexGuard` alive over
+    /// the whole body, so a report that registers another report — the storage
+    /// pool's start does exactly that — deadlocks on a lock the printing thread
+    /// already holds.
+    #[test]
+    fn no_report_runs_with_its_lists_lock_held() {
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).push(takes_the_list);
+        RAN.store(0, Relaxed);
+        UNLOCKED.store(false, Relaxed);
+
+        each_report(&LIST);
+
+        assert_eq!(RAN.load(Relaxed), 1, "the report ran");
+        assert!(
+            UNLOCKED.load(Relaxed),
+            "a report that takes its own list's lock must not block on the printing thread"
+        );
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
