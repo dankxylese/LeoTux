@@ -20044,6 +20044,19 @@ mod submitting_line_tests {
         );
     }
 
+    /// A part of a part of the send names its whole path and still carries the
+    /// send: `mips / send` is 0.4 ms old when a 958 ms stall lands in it, and
+    /// the figure a reader compares with the prepare is the send's — the part's
+    /// own `for` has just restarted, so on its own it reads as innocent.
+    #[test]
+    fn submitting_line_names_the_part_of_a_part_of_texture_send() {
+        assert_eq!(
+            submitting_line(1, 1, 958.3, Some((crate::submitzones::Place::MipsSend.name(), 0.4)), Some(958.3)),
+            "the submitting thread is preparing a submission (of 1 lists) for 958.3 ms, \
+             in 'submit: texture_send / mips / send' for 0.4 ms, texture_send 958.3 ms in all of it"
+        );
+    }
+
     /// The whole send is carried with the parent's row as well as a part's:
     /// between parts the parent's own `for` has just restarted, so its figure
     /// alone would read as innocent too.
