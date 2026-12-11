@@ -111,7 +111,7 @@ Once configured, you can start the game simply with:
 
 ## First-Run Shader Pre-Warming & Controls
 
-- **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). Both batches cache to disk for fast subsequent launches.
+- **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms while holding title input on the landing screen (`Compiling pipelines` bar at the top) — in practice a **blob scan**, not a compile: the menu queued 88,527 records, loaded 2,687 (the compute set, kept) and skipped 86,027 after one `stat()` each, in 23.6 s (S2, 2026-12-06). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading; every graphics pipeline is then created from its blob at its first draw. Both caches go to disk for fast subsequent launches.
 - **Overlays & windowing**:
   - `F8` (or `F9`): Toggle performance overlay.
   - `F7`: Frame generation on/off.

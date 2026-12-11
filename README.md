@@ -2,31 +2,35 @@
 
 Running the Xbox Series build of a game on Linux and AMD through **larp**, the Xbox → D3D12
 compatibility layer, on Proton and vkd3d-proton. The tree is larp `645cc19` (GPL-3.0, a fork of
-VIctory by Marvisak) with a small delta of our own — the keys, the LeoTux window caption, the
-`half_sum` translator fix, the `0aa793…` replacement shader, and this repository's launcher, run
-harness and docs.
+VIctory by Marvisak) with our delta: the keys and window caption, the `half_sum` translator fix, the
+`0aa793…` replacement shader, this repository's launcher, run harness and docs, and upstream
+cherry-picks on top of the base (the policy is cherry-picks, never a base move — the imports are
+listed in [docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md)).
 
 No game files are in this repository and none are accepted into it; you need your own copy of the
 game.
 
-## Status (2026-12-08)
+## Status (2026-12-11)
 
 One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), GE-Proton 11-14 through
-umu-launcher. Prologue, in-world, `series-x` 3840×2160, the title's own upscaler, ray tracing on,
-frame generation off, 60 fps cap not binding — median of 42 five-second samples:
+umu-launcher. In-world, `series-x` 3840×2160, the title's own upscaler, ray tracing on, frame
+generation off, 60 fps cap not binding, alias sharing on — the four-hour run, 1,379 five-second
+samples:
 
 | | |
 |---|---|
-| Frame | **27.8 ms / 36.0 fps**; p90 29.6 ms |
-| Frames over 60 ms | **none** — no sample and no 5 s interval |
-| Worst frame | 286 ms, the first in-world interval |
-| Draws | 5,115 a frame (median) |
-| Layer split | preparing 4.8 ms · copies **0.1 ms / 0.3 MB** · GPU 0.7 ms · copy-back 0.0 ms |
-| VRAM | 13.0 GB of 14.6 GB |
+| Frame | **28.2 ms / 35.5 fps** (median); p90 35.2 ms |
+| Frames over 60 ms | **none** — no sample and no interval; worst 436 ms |
+| Draws | 5,375 a frame (median) |
+| Layer split | preparing 5.0 ms · copies **0.1 ms / 0.3 MB** · GPU 0.4 ms · copy-back 0.0 ms |
+| VRAM | 13.15 GB of 15.15 GB, flat for the run |
 
-The v1.1.8 base read 27.4 ms / 36.6 fps at the same spot, but its line was a one-second mean where
-this one is a five-second aggregate, so only the shape at a matched draw count is comparable. Every
-run, with its conditions, statistics and verdict, is in
+The owner's save sits at the top of that band (30–35 fps, about 32 ms). Two stutter classes are the
+current work: a burst inside the submit path at a car entry (`texture_send`'s parts and a mip-store
+trim, 0.1–0.5 s each), and a load-period slowdown where the title waits on its own streaming. The
+instruments that measure them are `LARP_STALL_S`, `LARP_CARD_TIMES` and `LARP_STALL_STACKS`; the
+layer's test suites are 602 (`larp-gpu`) and 328 (`larp-hle`). Every run, with its conditions,
+statistics and verdict, is in
 [docs/knowledge-base/run-performance-tracker.md](docs/knowledge-base/run-performance-tracker.md).
 
 ## Requirements

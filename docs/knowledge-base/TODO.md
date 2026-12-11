@@ -32,12 +32,10 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   auto-center (`menu.rs:27`, `vehicle.rs:130`); diagnostics capture/passrec moved to F4/F3
   (`gameinput.rs:368`). The key handler test passes under Wine (`larp-hle key_tests`). One of the
   four has been seen live: run8's log carries the whole F7 cycle, off -> 2x -> 3x -> 4x -> off, each
-  step printed by the row and written to `settings.ini` (`run8.log:244-291`). No run in
-  `run8`-`run15` or `cnf-comparison` has a press of F11 or of F12, both of which would have printed
-  (`menu.rs:741`, `vehicle.rs:151`); run16, after them and with no conditions file of its own, does
-  cycle the camera auto-center, but its lines name the old key (`F8`), so it is not an F12 check
-  under this key map. F8's panel prints nothing at all, so no log can settle it: the live check for
-  F8, F11 and F12 still needs a run.
+  step printed by the row and written to `settings.ini` (`run8.log:244-291`). F11 and F12 have since been seen: run `n2-keys` (2026-12-08) records `F11 printed first_person
+  off -> on` and `F12 printed five cycles` (`menu.rs:741`, `vehicle.rs:151` are the print sites).
+  Only F8's panel prints nothing at all, so no log can settle it: F8's visual check still needs a
+  run.
 - **N3 — Controlled reference measurement (done 2026-12-06).** Run `run5-n3-reference` at the
   prologue standing spot, series-x, RT on, no FG, cap 60: 50 in-world samples, sample median
   **27.4 ms / 36.6 fps**, sample mean 27.2, interval median 27.0 ms, frame-weighted mean **26.0 ms**,
@@ -69,7 +67,7 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 - **N4 — ray tracing has no switch, and cannot have one (closed 2026-12-06).** The title receives
   the layer's own D3D12.X device, not the host device; that object answers `CheckFeatureSupport`
   for feature ids 0–4 only and returns `E_NOTIMPL` for `D3D12_OPTIONS5`, and the layer's only
-  OPTIONS5 query is its own (skipped by `LARP_RT`). Ray tracing is inherent to the series-x
+  OPTIONS5 query is its own (answered by the layer itself, never the host's). Ray tracing is inherent to the series-x
   profile, so nothing outside the title's own code can make it take a non-RT path. The vtable mask
   built on `lane/n4-rt` is inert by construction and is not merged; the branch is kept as evidence.
   The launcher keeps `rt=auto`; a layer-side RT-off switch would only drop the layer's RT work
@@ -105,7 +103,10 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   `LARP_FEED_CHECK` (the fed heap's read oracle, sampled, with `LARP_FEED_DROP` as its negative
   control and an accounting identity), `LARP_UNDECLARED` (the undeclared-write sweep over whole
   card copies, declared ranges subtracted) and `LARP_READ_COST` (a frame's copies by key, conserved
-  against the frame line's own copies MB). All three are default off; each needs one run to read.
+  against the frame line's own copies MB). All three are default off. The first runs (2026-12-10/11) read the feed check (its differing
+  ranges benign; the `write-back` control proved it sensitive) and the read cost (within 1%), and
+  the undeclared sweep had no subject in that scene; a run in a scene that exercises each is still
+  owed.
 - **I5 — CBV rescue/pattern.** Unchanged: only if `LARP_READ_COST`'s run shows the per-frame
   cross-format copies price.
 
@@ -302,6 +303,19 @@ a base would drop everything after the fork. Detail and porting hazards:
   `3891806` (reverted by `ac1bae2`); ultrawide `f3db608` only as the decal constant.
 
 ## Then — the stutters
+
+**2026-12-11 — the stutter is now two named classes, both measured; read
+`logs/2026-12-11-stutter-handoff.md` and `run-dirs/fleet/2026-12-11-mips-preludes-dig.md` before
+picking S1/S2/S3 up.** (a) **Car entry / area burst, inside the submit path:** `texture_send / mips`
+100–530 ms and `preludes` 333 ms in a burst, the coalesced `small_send` 167 ms, and once 4.4 s in
+`texture_send`; the dig proved the `mips` time is a blocking host call (not the store trim, not the
+slot remakes alone; suspects `allocators::open`/`list.Reset`, `Close`, `ExecuteCommandLists`), and
+`preludes` is one list's tail plus `copyback::behind`. (b) **Travel/area load, outside the submit
+path:** 15 fps until stable, a 898 ms frame with only 37.8 ms in all submit stages over two frames —
+the title waiting (dstorage workers active). The coalescing import (`60cf468e`) cut the fed-heap
+copies from 4,901 to 1 a frame and the worst stalls from 3 s to ~1 s. Four lanes are prepared but not
+started (`run-dirs/fleet/queue-2026-12-11-stutter.md`): `texsend-parts2`, `alloc-timing`,
+`mips-store-line`, `s3-release`.
 
 - **S1 — Quantify (first probe done 2026-12-06; the 60–390 ms class still unnamed).** First-use
   pipeline creation vs texture/geometry streaming on scene cuts; the cold comparison run had 18

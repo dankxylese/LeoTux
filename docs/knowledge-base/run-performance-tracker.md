@@ -73,6 +73,32 @@ runs. **prep · copies · GPU** are the medians of the layer's own split, in ms,
 **Worst** is the longest single frame in the run; a number over 600 ms is an entry or load stall
 unless the note says otherwise.
 
+### Base larpcity/larp `645cc19` + our delta — the instrument batch and the stutter hunt (2026-12-11, master `ac69dbf4`)
+
+The night this table exists for: the instruments' first live runs, the coalescing A/B, and the pad.
+Read the rows for the *shape*, not as a comparison — the launch config differs per row (switches), and
+the instrument runs are not the game's experience. The stutter itself: see
+`docs/knowledge-base/logs/2026-12-11-stutter-handoff.md`.
+
+| Run | Started | Commit | Launch config and levers | Median ms | fps | Verdict |
+|---|---|---|---|---|---|---|
+| run-instruments-live | 2026-12-10 21:29 | `b88388cc` | release; `LARP_FEED_CHECK=1 LARP_UNDECLARED=1 LARP_READ_COST=1` | 35.9 | 27.9 | diagnostic — the three instruments live; feed oracle's differing ranges benign; read cost within 1% |
+| run-feed-control | 2026-12-10 21:29 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=flip` | 53.5 | 18.7 | void control — `flip` kept 0 announcements |
+| run-feed-control-writeback | 2026-12-10 21:34 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=write-back` | 44.6 | 22.5 | diagnostic — control fired (2 kept); differing jumped to 20k+/report |
+| run-askonce-diag | 2026-12-10 21:41 | `b88388cc` | diagnostics build | 82.2 | 12.2 | diagnostic — `ask_once` 0 calls (I3 closed at zero) |
+| stutter-hunt-2 | 2026-12-10 22:29 | `b88388cc` | release; stall notes + card times; **pre-coalescing** | 33.4 | 30.0 | diagnostic — 10 stalls 1–3 s; copies 4,901/frame |
+| ab-coalesce-on | 2026-12-10 23:26 | `b88388cc` | release; same; **coalescing on** | 35.9 | 29.0 | diagnostic — copies 1/frame; 4 stalls ~1 s |
+| play-2026-12-11-pad | 2026-12-11 01:06 | `3f6495ed` | release, no switches (pad fix) | 67.6 | 14.9 | play session — pad stable; short |
+| play-2026-12-11-release | 2026-12-11 01:06 | `3f6495ed` | release, no switches | 28.0 | 35.8 | play session — the honest experience |
+| stutter-still | 2026-12-11 01:06 | `3f6495ed` | release; `LARP_STALL_S=1` only | 30.4 | 32.9 | valid-world-run — 6 stalls, one 4.4 s in `texture_send` at the car |
+| texsplit-car | 2026-12-11 02:45 | `ac69dbf4` | release; `LARP_STALL_S=1 LARP_CARD_TIMES=1` | 32.5 | 30.8 | valid-world-run — the car burst is `mips`/`preludes` (see the handoff) |
+
+Worst single frame in each run (a load or a burst — the legend's over-600 ms rule): instruments-live
+1,324 ms · feed-control 5,374 · feed-control-writeback 3,664 · askonce-diag 3,585 · stutter-hunt-2
+2,108 · ab-coalesce-on 2,976 · pad 2,335 · release 2,028 · stutter-still 3,083 · texsplit-car 3,511.
+Samples over 60 ms were **zero** in every run whose record carries the field; the spikes are single
+frames and intervals, which is why the stall notes rather than the sample statistics carry them.
+
 ### Base larpcity/larp `645cc19` + our delta (2026-12-08, master `c3321854`, binary `81a7c64c…` from `cd6c9620`)
 
 | Run | Started | Commit | Launch config and levers | Samples · span · line | Median ms | fps | p90 ms | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
@@ -359,4 +385,4 @@ against 26.1 ms), not the shader path.
   run. `LARP_PIPELINE_WAIT_MS=8` cut it 739 → 475 ms for ~1 ms of frame-weighted mean;
   `LARP_DSTORAGE_STAGING_MB=128` had the worst tail of the three (1,108 ms). Defaults stay. The
   remaining first-use events are S2/S3 work, not an environment variable.
-- **F1 — frame generation** and **F2 — LARP_RT=0 / RT parity** runs, each stating the switch state.
+- **F1 — frame generation** and **F2 — RT parity** (there is no `LARP_RT` switch: RT is inherent to the series-x profile; F2 compares the base against `709b8be`, below), each stating the switch state.
