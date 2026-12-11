@@ -32,16 +32,23 @@ run's, not that stub's.
   (`Store::kept.len()`, `Store::kept_bytes`), not a rate — the clause says "at the frame".
 - **the ceiling** is `Store::limit`, the kept side's cap the store last computed (`kept_limit`: `target/24`
   clamped to 128–512 MiB, or `LARP_KEPT_MIPS_MB`). It is printed so "was the store full?" is readable off
-  the line instead of re-derived from the budget. Zero means nothing may be kept (no budget, no cap).
-- **dropped count and MiB** are the drops since the last line, per frame (`{:.2}`), so a trim that ran is
-  visible even when its cost is not. `Store::drop_oldest` counts each drop.
+  the line instead of re-derived from the budget. **Corrected 2026-12-11** (lane `instrument-fixes`, finding
+  E): the store assigns it only inside a trim that had a texture to keep, so the line has three states, not
+  two — `of a N MiB ceiling` computed, `of a 0 MiB ceiling` computed as zero (nothing may be kept), and
+  `, no ceiling yet` never computed at all. The record below as first written said a zero was the second.
+- **dropped count and MiB** are the drops since the last line, per frame (`{:.2}`), so a drop that happened is
+  visible even when its cost is not. `Store::drop_oldest` counts each drop — and **corrected 2026-12-11**: it
+  is called from the ceiling's loop *and* from the heap-budget loop (`Store::trim`), so drops > 0 does not
+  prove the ceiling path ran, and kept well under the ceiling does not exclude dropping.
 - **MiB for all three byte figures** (`>> 20`), not the counts line's decimal MB: the ceiling is set and
   reported in MiB (`LARP_KEPT_MIPS_MB`, `kept_limit`'s bounds, `kept_cap`'s startup line), the kept bytes
   have to compare with it on the line, and the card's own figures in the release log (budget 14754 MB,
   target 13832 MB, use 5099 MB in the dig) are MiB too.
-- **shape**: the counts line's — `per frame over N frames, to frame F`. An empty store and a zero ceiling
-  are printed, not suppressed: `0 kept at the frame (0 MiB of a 0 MiB ceiling), 0.00 dropped a frame
-  (0.00 MiB a frame)` is the answer "the store was off", where a missing line would read "not measured".
+- **shape**: the counts line's — `per frame over N frames, to frame F`. An empty store is printed, not
+  suppressed: `0 kept at the frame (0 MiB, no ceiling yet), 0.00 dropped a frame (0.00 MiB a frame)` is the
+  answer "the store has kept nothing", where a missing line would read "not measured". **Corrected
+  2026-12-11**: as first printed this line said `0 MiB of a 0 MiB ceiling` for that state, which reads as a
+  budget the card never reported; the zero is now printed only for a ceiling the store computed as zero.
 - the diagnostics lines (`mips::line`'s `debug!` pair, `hostmem`'s DEBUG-gated account line) are unchanged.
 
 ## What it costs, exactly
@@ -144,12 +151,19 @@ that produced frame 26408. The line to read:
    13832 MB target, ceiling 512 MiB) expect a store well under its ceiling and few drops — then the trim
    did not iterate and the 958 ms is not its drop loops (L1's `/ mips / trim` row should read ~0.00 ms,
    which is the same statement from the other side).
-2. **if `kept` sits at the ceiling with drops per frame in the hundreds or thousands**, the trim did run,
-   and its cost — linear in drops — belongs in the stall's account; that is the one condition under which
-   `LARP_KEPT_MIPS_MB=1024` (dig action 5) is the next arm.
-3. **`0 kept at the frame (0 MiB of a 0 MiB ceiling)`** means the card reported no budget and the store was
-   never used: the stall cannot be the store's, and the premise line (`mip handles: premises`) should say
-   so too.
+2. **if `kept` sits at the ceiling with drops per frame in the hundreds or thousands**, the ceiling's loop
+   did run, and its cost — linear in drops — belongs in the stall's account; that is the one condition under
+   which `LARP_KEPT_MIPS_MB=1024` (dig action 5) is the next arm. **Corrected 2026-12-11** (finding E): the
+   drops alone prove nothing — `Store::drop_oldest` is also called from the heap-budget loop — and kept well
+   under the ceiling does not exclude dropping; the pair (`kept` at the ceiling, drops per frame) is the
+   ceiling path's signature, either half alone is not.
+3. **`0 kept at the frame (0 MiB, no ceiling yet)`** means the store was never used, so no trim has computed
+   a ceiling: the stall cannot be the store's, and the premise line (`mip handles: premises`) should say so
+   too. **Corrected 2026-12-11** (finding E): as first written this rule read the zero ceiling as "the card
+   reported no budget", which was the opposite of the code — a *computed* zero is the different state
+   `0 kept at the frame (0 MiB of a 0 MiB ceiling)`, and with it the trim drops every kept texture as it is
+   kept, so that line can stand beside `drops > 0` (keep-then-drop churn, the one state in which the trim
+   runs on every keep), which is a finding, not an idle store.
 4. **the dropped rate against `/ mips / trim`'s row** is the cross-check: a trim row above the drops' cost
    means the time is somewhere else in the trim (the `cardmem::figures()` look, the heaps' bytes).
 
