@@ -182,6 +182,13 @@ have; the port keeps the behaviour and moves the comment. The `9344c6e` helper a
 - **The EOF check reads a length the title can change.** A file that grows or shrinks between the
   `metadata()` and the read is caught by `read_from`'s short-read `END_OF_FILE` as before — the guard is
   an early refusal, not the only one.
+- **A panic unwinds through a `stats::timed` span, so one phase figure after it is wrong.**
+  `split::boundary` restores the open phase at the end of `timed`, and a panic skips that restore: the
+  phase that was open when the panic happened keeps the clock until the next `timed` call closes it, so
+  that one sample is inflated (the panic itself plus the gap to the next call). Bounded — one stretch,
+  self-healing at the next boundary — and visible beside the `dstorage: request panicked` ERROR line, but
+  a reader comparing a window's `by phase` figures across a panic is comparing one bad sample. Making
+  `timed` unwind-safe is a `stats.rs` change this lane did not make.
 
 ## Next drive's reading
 
