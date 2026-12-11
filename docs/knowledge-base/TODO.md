@@ -10,6 +10,11 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
 
 ## Now
 
+- **The open work as one list (2026-12-11): `work-register-2026-12-11.md`.** Every open item — the
+  stutter's code arms, the cherry-picks the three upstream scouts produced, the instrument follow-ups and
+  the owner decisions — with its evidence, artefact and status, plus the order to run them in. This file
+  stays the narrative and the detail; that one is the checklist.
+
 - **N0 — Launcher (done).** `play.sh`: menu and flags, settings in
   `~/.config/leotux/play.conf`; composes the `LARP_*` environment and runs `linux/run.sh`.
   Game path, console, resolution, gpu, upscaler/scale, frame generation/generator, overlay, cap

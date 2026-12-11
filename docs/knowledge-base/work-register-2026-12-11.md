@@ -1,0 +1,64 @@
+# Work register — 2026-12-11 (the stutter, and everything the scouts produced)
+
+One ordered list of everything open tonight, each row naming its evidence, its artefact and its status,
+so nothing lives only in a session log or in someone's head. **Status** is one of `done`, `running`,
+`queued` (ready to start), `blocked` (needs an owner decision) or `parked` (deliberately not now).
+Everything here is derived from measurements taken 2026-12-11 under `docs/knowledge-base/logs/`; the runs
+themselves are in `run-performance-tracker.md` and their records in `performance.jsonl`.
+
+## The stutter — where it stands
+
+Measured tonight, in order: the travel stall is the layer's dstorage read path, not the submit path
+(`run-stutter-instr-1`); the pool is not the cap (`run-stutter-workers16`); the read-size "arm" was void
+— the launcher already defaulted staging to 128 (`run-stutter-staging128`); a read is 33 KB and 4.36 ms
+timed, with the disk 40× faster on an idle box (`run-stutter-phases`); the workers are blocked in I/O at
+4 % CPU with ten cores idle (`run-stutter-cpu2`); the dump on a second SSD is worth +78 % on the median
+and the class is unchanged (`run-stutter-sda`).
+
+So the wall is I/O the workers cannot get at, and the register below is about giving them a fairer share
+of it and about asking for less of it.
+
+## Register
+
+| # | item | kind | evidence | artefact | status |
+|---|---|---|---|---|---|
+| 1 | **Pool priority `NORMAL`** (was `BELOW_NORMAL`), switch `LARP_DSTORAGE_PRIORITY`, printed on the pool start line | code, merged | VODKA's #185 + our 4 %-CPU/`D`-state runs | `baaec588`, `larp.exe` `59a037fd…` | **running**: built and gated (larp-hle 349/0/8), waiting on the drive |
+| 2 | **The `below` A/B** of #1, same route | run | #1 | `LARP_DSTORAGE_PRIORITY=below` | queued, after #1's drive |
+| 3 | **Diskstats during a burst** — is sda saturated or partly idle when reads cost 2.4 ms? | measurement | `run-stutter-sda` | `~/.hermes/cache/scratch/ioprobe.py`, must start **at launch** | queued, attaches to #1's drive |
+| 4 | **Four-class queue priority** (real-time preserved; console weights 1000/100/10/1) | cherry-pick, hand port | upstream `f9d8aee`; our base clamps to three classes | `crates/larp-hle/src/modules/dstorage.rs` | queued |
+| 5 | **libdeflate for zlib whole-buffer inflate**, behind `LARP_INFLATE` | code, new crate | VODKA `larp-deflate`; our `inflate` is 25–29 % of the timed wall | new `crates/larp-deflate` + `dstorage.rs` call site | queued (after the priority A/B, so the arms stay separable) |
+| 6 | **mimalloc as the process allocator** | dependency | VODKA `apps/larp/src/main.rs`; ~35 KB allocated per read, ~1,000 reads/s | `apps/larp/src/main.rs` + `Cargo.toml` | queued |
+| 7 | **Store stops before the drive fills** (free-space guard) | cherry-pick, applies clean | upstream `0f50bf7`; our drive is 76 % full and the store appends blindly | `dstorage/store.rs` | queued |
+| 8 | **Allocators affine to their thread** | cherry-pick, applies clean | upstream `1a0ed80`; our runs show 237 `allocators::open` a frame | `crates/larp-gpu/src/allocators.rs` | queued |
+| 9 | **`IDStorageFile` retention across queued reads** (lifetime bug) | cherry-pick, hand port | upstream `45a1509` | `dstorage.rs` | queued |
+| 10 | **A panicking request fails instead of taking its worker** | cherry-pick, hand port | upstream `4c51d53` | `dstorage.rs` | queued |
+| 11 | **Read range checked before its size is allocated** | cherry-pick | upstream `9344c6e` | `dstorage.rs` | queued |
+| 12 | **Store ceiling / `LARP_KEPT_MIPS_MB=1024`** — the first arm that attacks read *volume* | run | store at 512 MiB evicting 28–41 mips a frame (`run-stutter-workers16`) | switch only, no build | queued, after 1–5 |
+| 13 | **Instrument follow-ups I/J/K** — start-line wiring untested, `each_report`'s call site unpinned, `Level`'s kept/bytes still swappable | code | round-2 verifier (`run-dirs/fleet/2026-12-11-verifier-findings.md`) | `run-dirs/fleet/queue-2026-12-11-instrument-followups.md` | queued, low priority |
+| 14 | **`small_send`'s seven parts read in anger** — the car burst's 905 ms is attributable now, never yet read | run | `run-stutter-instr-1` | merged `lane/small-send-parts` | queued, rides any drive with `LARP_STALL_S=1` |
+| 15 | **Swap off the game disk** — 13–17 GB of swap on `sdd` beside root, during every run | system, **owner decision** | `run-stutter-cpu2`/`sda` swap figures | `swapon`/`fstab` | blocked on the owner |
+| 16 | **Reclaim the 209 GB original dump on `sdd`** once Misiats proves out over a few runs | housekeeping, **owner decision** | `run-stutter-sda` (+78 % median from the copy) | `/home/manse/A.Projects/GTA6-Emulation/GTA6.Xbox…` | blocked on the owner |
+| 17 | **AMD cherry-picks from `larp-amd`** (view heap size, 64-lane compute translation, BVH atomic UAV fences) | scout, correctness | `larp-amd` `6b5c936`, 223 commits of its own | tracker's upstream-watch row | parked: correctness on the 7900 XTX, not the I/O wall |
+| 18 | **Warm pipeline manifest** (startup, not stutter) | scout | VODKA v0.5.5, upstream `c2f2cc1` | — | parked |
+
+## Order I would run them
+
+1. **#1 + #2 + #3 in one session** — the priority arm and its control, with the disk sampler attached to
+   both. If the priority fix holds, it is the cheapest win of the whole night and it also tells us whether
+   the `D`-state share moves.
+2. **#4, #7, #8, #9, #10, #11** as one cherry-pick lane, smallest first, each gated separately — all are
+   upstream-tested against the same base, and two apply to our tree clean.
+3. **#5 then #6** — the two VODKA leads, each its own lane and its own drive, because they change
+   different halves of the same cost (inflate CPU, allocator time).
+4. **#12** — the volume arm, once the above are in and the numbers are quiet enough to see it.
+5. **#13, #14** ride along with whatever drive is next; **#15, #16** are the owner's; **#17, #18** are
+   parked until the I/O wall is behind us.
+
+## What would make this register wrong
+
+- If #1's start line says `below`, or the workers' `NI` is unchanged from the old arm, the priority
+  mechanism is disproved and #2 becomes a formality — then #4 (queue classes) is the next lever, not #5.
+- If #3 shows sda at ~100 % busy through every burst, then #5–#8 buy nothing and the answer is #12 and
+  #15/#16 (less I/O, more devices), not faster code.
+- If the floor disappears on the Misiats copy in the next two runs, #1–#3 are measuring a solved problem
+  and the register collapses to the cherry-picks.
