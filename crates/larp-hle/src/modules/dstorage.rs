@@ -1570,6 +1570,39 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod priority_tests {
+    use super::{WorkerPriority, worker_priority};
+
+    /// The switch's grammar: `below` is the pool's old arm; `normal`, an
+    /// unset or empty value and every word the switch does not know are
+    /// `normal`, so the default is what a typo gets and cannot move the pool
+    /// by accident on a run whose whole point was to leave it alone.
+    #[test]
+    fn the_priority_switch_reads_below_and_everything_else_is_normal() {
+        assert_eq!(worker_priority(Some("below")), WorkerPriority::Below);
+        assert_eq!(worker_priority(Some("BELOW")), WorkerPriority::Below, "the word's case is not the switch's");
+        assert_eq!(worker_priority(Some(" below\n")), WorkerPriority::Below, "nor is its surrounding space");
+        assert_eq!(worker_priority(Some("normal")), WorkerPriority::Normal);
+        for word in [None, Some(""), Some("   "), Some("Normal"), Some("high"), Some("below1"), Some("1")] {
+            assert_eq!(worker_priority(word), WorkerPriority::Normal, "{word:?} is not the old arm: the default");
+        }
+    }
+
+    /// The start line's word is the parse's own: a value that parses to an
+    /// arm prints as that arm, so the line cannot name one priority while the
+    /// workers run at the other, and the unset switch says what it applied.
+    #[test]
+    fn each_priority_prints_the_word_it_parsed_from() {
+        assert_eq!(WorkerPriority::Below.word(), "below");
+        assert_eq!(WorkerPriority::Normal.word(), "normal");
+        for word in ["below", "normal"] {
+            assert_eq!(worker_priority(Some(word)).word(), word);
+        }
+        assert_eq!(worker_priority(None).word(), "normal", "unset prints the default it applied");
+    }
+}
+
+#[cfg(test)]
 mod queue_tests {
     use super::*;
 
