@@ -21,7 +21,8 @@ register and the tracker are untouched; nothing merged, pushed or rewritten.
 |---|---|
 | `bfc5f628` | `test(gpu/allocators)`: the policy a free allocator is taken by, and the reset rule |
 | `40385f0b` | `feat(gpu/allocators)`: an open takes a landed allocator or makes one, and never resets under a live list |
-| this file's commit | `docs(knowledge-base)`: the record (it cannot name itself) |
+| `8616f112` | `fix(gpu/allocators)`: the growth call's guard deref written out rather than left to a coercion (a compile risk, no behaviour) |
+| this file's commits | `docs(knowledge-base)`: the record (it cannot name itself) |
 
 ## Measured RED
 
