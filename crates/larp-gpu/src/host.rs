@@ -15644,6 +15644,10 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            // Where a second between a worker taking a pipeline and the
+            // driver's create went (`LARP_CARD_TIMES`): beside the frame's
+            // own stage rows, which is the frame it stood in.
+            crate::pipeline::maker_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             // The sampled check's line: its tally and its budget are the

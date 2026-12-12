@@ -645,6 +645,11 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
+        // The take's build interval starts here (`make::building`): the
+        // stages, the translations' lookups, the root signature and the
+        // entry's name are what stand between a worker's take and the
+        // driver's create, and none of them was timed.
+        super::make::building();
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
         super::blobs::label(format!("{shaders:?}"));

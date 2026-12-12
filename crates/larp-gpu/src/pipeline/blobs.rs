@@ -700,9 +700,14 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    // The entry's read starts (`make::reading_entry`): the store's lock, the
+    // file and its check are the last of a take's own work before the
+    // driver is asked.
+    super::make::reading_entry();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
+            super::make::calling_driver();
             let made = {
                 let _call = call("load", name);
                 create(Some(&blob))
@@ -710,6 +715,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     let driver = created.elapsed();
+                    super::make::driver_returned();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -752,11 +758,13 @@ fn pipeline_in<T>(
         }
     };
     let created = Instant::now();
+    super::make::calling_driver();
     let pso = {
         let _call = call("make", name);
         create(None)?
     };
     let driver = created.elapsed();
+    super::make::driver_returned();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

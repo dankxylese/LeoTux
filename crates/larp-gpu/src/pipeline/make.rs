@@ -30,6 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -143,6 +144,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        let _clock = Took::new(self);
         if self.made.get().is_some() {
             return;
         }
@@ -1133,6 +1135,8 @@ fn claim(p: &Pending) -> bool {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
+    // This thread's take, as a worker's is at its pop ([`took`]).
+    took(true);
     true
 }
 
@@ -1925,6 +1929,511 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// What a take costs: from a worker taking a pipeline to the driver's create
+
+/// `LARP_CARD_TIMES`: the split is taken, and its line printed with the
+/// frame's ([`maker_line`]). Off, a take costs one branch; on, seven clock
+/// reads and a score of atomic adds a pipeline — no lock, and nothing
+/// allocated (the slowest take's key is kept as one number, not a string).
+fn armed() -> bool {
+    crate::cardzones::times()
+}
+
+// The marks of a take, each the moment an interval of `POP` to `TAIL`
+// ends: the make's first line, the host's pipeline begun, the entry's read
+// begun, the driver asked, and the driver's answer.
+//
+// A pipeline sits between "a worker took it" and "the driver is asked" in
+// places none of which was timed: the worker's own work after its pop
+// (raising itself, its priority call, the counters), what `Pending::make`
+// looks at before the host's pipeline (what the pipeline is, whether
+// anything keeps it, the warm manifest's decision), `HostPipeline::new`'s
+// own work up to the entry (the stages, the translations' lookups, the root
+// signature, the name's hash over the DXIL), the entry's read (the store's
+// lock, the file, its check), the driver's create, and what the make does
+// after it (the manifest's note, the release's judgement, the waiters'
+// telling).
+//
+// A second in one of them is a different fault in each, which is what the
+// line is read against:
+//
+// - in `POP` or `PROLOGUE` while the window's other takes are fast: the
+//   thread was not running — a worker at below normal priority behind the
+//   title's own threads and the pool's, or one the scheduler took away for
+//   a second, and the interval it is in is whichever it was in;
+// - one interval long and the rest fast, on two takes at once: a lock, or a
+//   wait both of them shared (the store's, the manifest's, a translation
+//   another thread was in);
+// - in `CREATE` on the first take of the run and on no later one: the
+//   driver's first call for that kind of pipeline (its compiler's own
+//   start), which the eight-thousandth pipeline of a run cannot be;
+// - in `TAIL`, or with the waiter's `ms=` in the "waited in play" line far
+//   above the take to made here: the make was done and the waiting thread
+//   was not woken — the title's own wait, not ours.
+const MAKER: usize = 0;
+const HOST: usize = 1;
+const ENTRY: usize = 2;
+const DRIVEN: usize = 3;
+const ANSWERED: usize = 4;
+const MARKS: usize = 5;
+
+/// The intervals the marks make, in the order they run: the worker's pop to
+/// the make's first line, the make's look, the host's pipeline, the entry's
+/// read, the driver, and after the driver.
+const POP: usize = 0;
+const PROLOGUE: usize = 1;
+const BUILD: usize = 2;
+const READ: usize = 3;
+const CREATE: usize = 4;
+const TAIL: usize = 5;
+const INTERVALS: usize = 6;
+
+/// A mark not taken.
+const UNSEEN: u32 = u32::MAX;
+
+thread_local! {
+    /// When this thread took the pipeline it is making ([`took`]).
+    static TAKEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The take's marks, in microseconds since it ([`mark`]).
+    static MARKS_NOW: Cell<[u32; MARKS]> = const { Cell::new([UNSEEN; MARKS]) };
+    /// The translations this thread made or waited for since its take
+    /// ([`noted`]): the part of [`BUILD`] that `translation` already counts
+    /// for the run as a whole, here said of one take.
+    static TRANSLATED_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A worker has just taken a pipeline ([`Queue::pop`]), or a title thread
+/// has ([`claim`], and makes it itself): the take starts here, and what
+/// follows is attributed to this thread until its make ends.
+pub(super) fn took(title_thread: bool) {
+    if !armed() {
+        return;
+    }
+    TAKEN_AT.with(|at| at.set(Some(Instant::now())));
+    MARKS_NOW.with(|marks| marks.set([UNSEEN; MARKS]));
+    TRANSLATED_NS.with(|ns| ns.set(0));
+    TAKES_STARTED.fetch_add(1, Ordering::Relaxed);
+    TAKEN.fetch_add(1, Ordering::Relaxed);
+    if title_thread {
+        TAKEN_HERE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Marks `stage` at now for the take this thread has in hand: the first mark
+/// of a stage stands, [`ANSWERED`]'s the last (the driver may be asked
+/// twice, its blob refused and the pipeline made again without it, and both
+/// calls are the driver's time).
+fn mark(stage: usize) {
+    if !armed() {
+        return;
+    }
+    let Some(us) = since_take() else { return };
+    MARKS_NOW.with(|marks| {
+        let mut all = marks.get();
+        if all[stage] == UNSEEN || stage == ANSWERED {
+            all[stage] = us;
+            marks.set(all);
+        }
+    });
+}
+
+/// How long ago this thread took the pipeline it has in hand.
+fn since_take() -> Option<u32> {
+    TAKEN_AT
+        .with(Cell::get)
+        .map(|at| u32::try_from(at.elapsed().as_micros()).unwrap_or(u32::MAX))
+}
+
+/// The make of the take in hand begins (`Pending::make`'s first look).
+pub(super) fn making() {
+    mark(MAKER);
+}
+
+/// `HostPipeline::new` begins: the stages, the translations, the root
+/// signature, the DXIL's hash into the entry's name.
+pub(super) fn building() {
+    mark(HOST);
+}
+
+/// The entry's read begins (`super::blobs::pipeline_in`): the store's lock,
+/// the file, its check.
+pub(super) fn reading_entry() {
+    mark(ENTRY);
+}
+
+/// The driver is asked for the pipeline (its create, from an entry or
+/// compiled).
+pub(super) fn calling_driver() {
+    mark(DRIVEN);
+}
+
+/// The driver answered: its create's own time ends here. What a created
+/// pipeline's answer leaves (its blob taken back off it and queued for the
+/// writer) is the interval after.
+pub(super) fn driver_returned() {
+    mark(ANSWERED);
+}
+
+/// One shader's translation, made or waited for, in ns: what [`BUILD`]'s
+/// part is that is not the host pipeline's own work.
+pub(super) fn noted(ns: u64) {
+    if !armed() || TAKEN_AT.with(Cell::get).is_none() {
+        return;
+    }
+    TRANSLATED_NS.with(|all| all.set(all.get().saturating_add(ns)));
+}
+
+/// A make, timed from the take on this thread and counted when it ends,
+/// however it ends ([`finish`]): nothing at all with no take in hand.
+struct Took<'a> {
+    p: &'a Pending,
+    on: bool,
+}
+
+impl<'a> Took<'a> {
+    fn new(p: &'a Pending) -> Took<'a> {
+        let on = armed() && TAKEN_AT.with(Cell::get).is_some();
+        if on {
+            making();
+        }
+        Took { p, on }
+    }
+}
+
+impl Drop for Took<'_> {
+    fn drop(&mut self) {
+        if self.on {
+            finish(self.p);
+        }
+    }
+}
+
+/// Takes so far and takes ended: what is between is in flight now, and a
+/// line that says so every report is what a take that never comes back
+/// looks like while it is happening.
+static TAKES_STARTED: AtomicU64 = AtomicU64::new(0);
+static TAKES_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Takes since the last line, and how many of those a title thread took.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+static TAKEN_HERE: AtomicU64 = AtomicU64::new(0);
+
+/// Takes that ended with the driver asked and answered, and takes that
+/// ended without the driver's answer (left out, its blob passed over, no
+/// host pipeline, its create refused).
+static BACK: AtomicU64 = AtomicU64::new(0);
+static NO_CREATE: AtomicU64 = AtomicU64::new(0);
+
+/// Each interval over the takes that ended with the driver, summed and
+/// longest, in µs.
+static SUM_US: [AtomicU64; INTERVALS] = [const { AtomicU64::new(0) }; INTERVALS];
+static LONGEST_US: [AtomicU64; INTERVALS] = [const { AtomicU64::new(0) }; INTERVALS];
+
+/// The take to made time by bucket ([`bucket_of`]), and its shortest and
+/// longest.
+static TOTALS: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
+static SHORTEST_US: AtomicU64 = AtomicU64::new(u64::MAX);
+static LONGEST_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+
+/// The translations inside [`BUILD`], summed and longest, in µs.
+static TRANSLATED_SUM_US: AtomicU64 = AtomicU64::new(0);
+static TRANSLATED_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// The slowest take of the window: its total, its split, its translations,
+/// its pipeline's key's first 16 hex digits and the frame it was asked in.
+/// A take writes them and then its total, and a line reads the total and
+/// then them, so what it prints is the split of some take of the window:
+/// two takes that each break the other's record in the same microsecond can
+/// mix them, which is why the total is printed beside the split, and why a
+/// window with one take in flight — the case this line exists for — cannot.
+static WORST_US: AtomicU64 = AtomicU64::new(0);
+static WORST_SPLIT: [AtomicU64; INTERVALS] = [const { AtomicU64::new(0) }; INTERVALS];
+static WORST_TRANSLATED_US: AtomicU64 = AtomicU64::new(0);
+static WORST_KEY: AtomicU64 = AtomicU64::new(0);
+static WORST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// The upper bound of each bucket of the take to made time, in µs: a quarter
+/// of a millisecond, then doubling, and all longer than eight seconds in the
+/// last.
+const BUCKETS: usize = 16;
+const BUCKET_EDGES: [u64; BUCKETS] = [
+    250,
+    500,
+    1_000,
+    2_000,
+    4_000,
+    8_000,
+    16_000,
+    32_000,
+    64_000,
+    128_000,
+    256_000,
+    512_000,
+    1_000_000,
+    2_000_000,
+    4_000_000,
+    u64::MAX,
+];
+
+/// The bucket `us` falls in.
+fn bucket_of(us: u64) -> usize {
+    BUCKET_EDGES
+        .iter()
+        .position(|&edge| us <= edge)
+        .unwrap_or(BUCKETS - 1)
+}
+
+/// The upper bound of the bucket that first holds half of `hist`'s takes:
+/// the median to the bucket's own resolution, from a fixed array, with no
+/// sort and nothing kept per take. `None` with no takes in it.
+fn median_upper_us(hist: &[u64; BUCKETS]) -> Option<u64> {
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut seen = 0;
+    for (bucket, count) in hist.iter().enumerate() {
+        seen += count;
+        if seen * 2 >= total {
+            return Some(BUCKET_EDGES[bucket]);
+        }
+    }
+    Some(BUCKET_EDGES[BUCKETS - 1])
+}
+
+/// The number a pipeline key's first 16 hex digits make: what the worst take
+/// is named by, kept as one atomic and not as a string.
+fn key_prefix(key: &str) -> u64 {
+    key.get(..16).and_then(|hex| u64::from_str_radix(hex, 16).ok()).unwrap_or(0)
+}
+
+/// `key` as the line prints it.
+fn hex16(key: u64) -> String {
+    format!("{key:016x}")
+}
+
+/// The intervals of the take `marks` describe, against its end `done`;
+/// `None` unless the driver was asked and answered, which is the only case
+/// with a split to attribute.
+fn intervals(marks: &[u32; MARKS], done: u32) -> Option<[u32; INTERVALS]> {
+    let [maker, host, entry, driven, answered] = *marks;
+    if driven == UNSEEN || answered == UNSEEN {
+        return None;
+    }
+    Some([
+        maker,
+        host.saturating_sub(maker),
+        entry.saturating_sub(host),
+        driven.saturating_sub(entry),
+        answered.saturating_sub(driven),
+        done.saturating_sub(answered),
+    ])
+}
+
+/// Counts a take that has just ended: its split, its translations, its
+/// total's bucket, and the window's slowest.
+fn finish(p: &Pending) {
+    let Some(done) = since_take() else { return };
+    let marks = MARKS_NOW.with(Cell::get);
+    let translated = TRANSLATED_NS.with(Cell::get) / 1_000;
+    TAKEN_AT.with(|at| at.set(None));
+    MARKS_NOW.with(|marks| marks.set([UNSEEN; MARKS]));
+    TRANSLATED_NS.with(|ns| ns.set(0));
+    TAKES_ENDED.fetch_add(1, Ordering::Relaxed);
+    let Some(split) = intervals(&marks, done) else {
+        NO_CREATE.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    BACK.fetch_add(1, Ordering::Relaxed);
+    let total = u64::from(done);
+    TOTALS[bucket_of(total)].fetch_add(1, Ordering::Relaxed);
+    SHORTEST_US.fetch_min(total, Ordering::Relaxed);
+    LONGEST_TOTAL_US.fetch_max(total, Ordering::Relaxed);
+    for (i, us) in split.iter().enumerate() {
+        SUM_US[i].fetch_add(u64::from(*us), Ordering::Relaxed);
+        LONGEST_US[i].fetch_max(u64::from(*us), Ordering::Relaxed);
+    }
+    TRANSLATED_SUM_US.fetch_add(translated, Ordering::Relaxed);
+    TRANSLATED_LONGEST_US.fetch_max(translated, Ordering::Relaxed);
+    if total > WORST_US.load(Ordering::Relaxed) {
+        for (i, us) in split.iter().enumerate() {
+            WORST_SPLIT[i].store(u64::from(*us), Ordering::Relaxed);
+        }
+        WORST_TRANSLATED_US.store(translated, Ordering::Relaxed);
+        WORST_KEY.store(key_prefix(p.key()), Ordering::Relaxed);
+        WORST_FRAME.store(frame_asked(p), Ordering::Relaxed);
+        WORST_US.store(total, Ordering::Release);
+    }
+}
+
+/// The frame `p` was first asked for in: the figure the stall line prints
+/// as `0x…` beside a `PipelineWait` (hex there, decimal here, so the two
+/// are read as the same frame).
+fn frame_asked(p: &Pending) -> u64 {
+    match p.asked.load(Ordering::Relaxed) {
+        u64::MAX => crate::frame::current(),
+        asked => asked,
+    }
+}
+
+/// One report's takes, as [`line`] prints them: the counts, the take to made
+/// time's shortest, median and longest, each interval's mean and longest,
+/// the translations inside the build, and the slowest take's own split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Window {
+    taken: u64,
+    taken_here: u64,
+    back: u64,
+    no_create: u64,
+    in_flight: u64,
+    shortest_us: u64,
+    median_us: Option<u64>,
+    longest_us: u64,
+    stages: [[u64; 2]; INTERVALS],
+    translated: [u64; 2],
+    worst: Option<Worst>,
+}
+
+/// The slowest take of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Worst {
+    key: u64,
+    frame: u64,
+    total_us: u64,
+    split: [u64; INTERVALS],
+    translated_us: u64,
+}
+
+/// Each interval's mean and longest, from the window's sums.
+fn means(sums: &[u64; INTERVALS], longest: &[u64; INTERVALS], back: u64) -> [[u64; 2]; INTERVALS] {
+    let n = back.max(1);
+    std::array::from_fn(|i| [sums[i] / n, longest[i]])
+}
+
+/// Milliseconds as the lines print them.
+fn ms(us: u64) -> String {
+    format!("{:.1}", us as f64 / 1e3)
+}
+
+/// The median, whose last bucket's bound is not a time: `8000.0+` for every
+/// take longer than eight seconds.
+fn median_text(median: Option<u64>) -> String {
+    match median {
+        None => "none".to_owned(),
+        Some(u64::MAX) => "8000.0+".to_owned(),
+        Some(us) => ms(us),
+    }
+}
+
+/// The window's line, or `None` when it has nothing to say (no take since
+/// the last one and none in flight).
+fn line(w: &Window) -> Option<String> {
+    if w.taken == 0 && w.back == 0 && w.no_create == 0 && w.in_flight == 0 {
+        return None;
+    }
+    let mut text = format!(
+        "pipelines: a take, from a worker taking one to the driver's create (LARP_CARD_TIMES), since the \
+         last line: {} taken ({} by a title thread), {} back, {} without a create, {} in flight",
+        w.taken, w.taken_here, w.back, w.no_create, w.in_flight
+    );
+    if w.back == 0 {
+        text.push_str("; no take reached the driver's create in it");
+    } else {
+        let mean = |i: usize| ms(w.stages[i][0]);
+        let longest = |i: usize| ms(w.stages[i][1]);
+        text.push_str(&format!(
+            "; take to made shortest {}, median up to {}, longest {} ms; stages mean/longest ms: take to \
+             make {}/{}, make to the host {}/{}, the host to the entry {}/{} (translations {}/{}), the \
+             entry's read {}/{}, the driver {}/{}, after the driver {}/{}",
+            ms(w.shortest_us),
+            median_text(w.median_us),
+            ms(w.longest_us),
+            mean(POP),
+            longest(POP),
+            mean(PROLOGUE),
+            longest(PROLOGUE),
+            mean(BUILD),
+            longest(BUILD),
+            ms(w.translated[0]),
+            ms(w.translated[1]),
+            mean(READ),
+            longest(READ),
+            mean(CREATE),
+            longest(CREATE),
+            mean(TAIL),
+            longest(TAIL),
+        ));
+    }
+    if let Some(worst) = &w.worst {
+        let split: Vec<String> = worst.split.iter().map(|us| ms(*us)).collect();
+        text.push_str(&format!(
+            "; the slowest pso={} in frame {}: {} ms = {} (translations {})",
+            hex16(worst.key),
+            worst.frame,
+            ms(worst.total_us),
+            split.join(" + "),
+            ms(worst.translated_us),
+        ));
+    }
+    Some(text)
+}
+
+/// Says one report's takes ([`line`]) and starts the next window: behind the
+/// frame line, with the card's sums and the mip store's, where a second long
+/// take is read against the frame it stood in.
+pub(crate) fn maker_line() {
+    if !armed() {
+        return;
+    }
+    let back = BACK.swap(0, Ordering::Relaxed);
+    let window = Window {
+        taken: TAKEN.swap(0, Ordering::Relaxed),
+        taken_here: TAKEN_HERE.swap(0, Ordering::Relaxed),
+        back,
+        no_create: NO_CREATE.swap(0, Ordering::Relaxed),
+        in_flight: TAKES_STARTED
+            .load(Ordering::Relaxed)
+            .saturating_sub(TAKES_ENDED.load(Ordering::Relaxed)),
+        shortest_us: SHORTEST_US.swap(u64::MAX, Ordering::Relaxed),
+        median_us: median_upper_us(&drained_totals()),
+        longest_us: LONGEST_TOTAL_US.swap(0, Ordering::Relaxed),
+        stages: means(&drained(&SUM_US), &drained(&LONGEST_US), back),
+        translated: [
+            TRANSLATED_SUM_US.swap(0, Ordering::Relaxed) / back.max(1),
+            TRANSLATED_LONGEST_US.swap(0, Ordering::Relaxed),
+        ],
+        worst: drained_worst(),
+    };
+    if let Some(text) = line(&window) {
+        tracing::info!("{text}");
+    }
+}
+
+/// A window's counts of each interval, and of the take to made time's
+/// buckets, taken out of the statics.
+fn drained<const N: usize>(counts: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|i| counts[i].swap(0, Ordering::Relaxed))
+}
+
+fn drained_totals() -> [u64; BUCKETS] {
+    drained(&TOTALS)
+}
+
+fn drained_worst() -> Option<Worst> {
+    let total_us = WORST_US.swap(0, Ordering::Relaxed);
+    if total_us == 0 {
+        return None;
+    }
+    Some(Worst {
+        key: WORST_KEY.load(Ordering::Relaxed),
+        frame: WORST_FRAME.load(Ordering::Relaxed),
+        total_us,
+        split: drained(&WORST_SPLIT),
+        translated_us: WORST_TRANSLATED_US.load(Ordering::Relaxed),
+    })
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -2066,6 +2575,10 @@ fn workers() -> bool {
                         }
                         let asked = Instant::now();
                         let p = next(i);
+                        // The take: from here to its make's end, what this
+                        // pipeline cost is attributed to this thread
+                        // ([`took`], `LARP_CARD_TIMES`).
+                        took(false);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -3380,5 +3893,154 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod take_tests {
+    use super::*;
+
+    /// The brief's event, as marks: a take, the make's own look (0.1 ms),
+    /// the host's pipeline (0.2), the entry's read (0.9), the driver called
+    /// at 1.3 ms and back at 46.3, and the make ending 1,053 ms after the
+    /// take — the 45.3 ms create is 4 % of it and the second is elsewhere.
+    const EVENT: ([u32; MARKS], u32) = ([100, 300, 1_200, 1_300, 46_300], 1_053_000);
+
+    #[test]
+    fn a_takes_intervals_tile_it_from_the_take_to_the_make_ending() {
+        let (marks, done) = EVENT;
+        let split = intervals(&marks, done).expect("the driver was asked and returned");
+        assert_eq!(split, [100, 200, 900, 100, 45_000, 1_006_700]);
+        assert_eq!(split.iter().sum::<u32>(), done, "the intervals tile the take");
+        // One the driver never returned from has no split to attribute: a
+        // left-out or passed-over pipeline is counted, not timed.
+        assert_eq!(intervals(&[100, 300, 1_200, 1_300, UNSEEN], 1_053_000), None);
+        assert_eq!(intervals(&[UNSEEN; MARKS], 1_053_000), None);
+        // A refused blob's second create is the one the interval ends at
+        // (`mark` keeps the last `RETURNED`), so a fallback is not lost.
+        assert_eq!(intervals(&[0, 0, 0, 5, 70_000], 80_000), Some([0, 0, 0, 5, 69_995, 10_000]));
+    }
+
+    #[test]
+    fn the_medians_bucket_is_the_first_that_holds_half_of_them() {
+        let mut totals = [0u64; BUCKETS];
+        for us in [40, 60, 300, 700, 5_000] {
+            totals[bucket_of(us)] += 1;
+        }
+        assert_eq!(bucket_of(0), 0);
+        assert_eq!(bucket_of(250), 0);
+        assert_eq!(bucket_of(251), 1);
+        assert_eq!(bucket_of(9_000_000), BUCKETS - 1);
+        // Sorted they are 40, 60, 300, 700, 5,000 µs: the third is 300, and
+        // the bucket that first holds half of them ends at 500.
+        assert_eq!(median_upper_us(&totals), Some(500));
+        assert_eq!(median_upper_us(&[0; BUCKETS]), None);
+        let mut one = [0u64; BUCKETS];
+        one[bucket_of(45_300)] += 1;
+        assert_eq!(median_upper_us(&one), Some(64_000));
+    }
+
+    #[test]
+    fn the_worst_take_is_named_by_its_keys_first_16_hex_digits_and_its_frame() {
+        assert_eq!(key_prefix("1725a2d58e416a99a811b90aed1c2b58"), 0x1725_a2d5_8e41_6a99);
+        assert_eq!(hex16(0x1725_a2d5_8e41_6a99), "1725a2d58e416a99");
+        // 32 hex digits is what a key is; a shorter or foreign one is not
+        // the line's subject.
+        assert_eq!(key_prefix("e0e4eaabf0cfc33aefb39d658d705a6e"), 0xe0e4_eaab_f0cf_c33a);
+        assert_eq!(key_prefix("not a key"), 0);
+        assert_eq!(key_prefix(""), 0);
+    }
+
+    #[test]
+    fn the_line_says_the_split_and_never_the_hex_word_the_stall_carries() {
+        let stage = |mean: u64, longest: u64| [mean, longest];
+        let worst = Worst {
+            key: 0x1725_a2d5_8e41_6a99,
+            frame: 69_079,
+            total_us: 1_053_000,
+            split: [100, 200, 900, 100, 45_000, 1_006_700],
+            translated_us: 0,
+        };
+        let window = Window {
+            taken: 2,
+            taken_here: 0,
+            back: 2,
+            no_create: 0,
+            in_flight: 0,
+            shortest_us: 1_045_000,
+            median_us: Some(2_000),
+            longest_us: 1_053_000,
+            stages: [
+                stage(100, 200),
+                stage(200, 300),
+                stage(900, 1_400),
+                stage(100, 500),
+                stage(45_000, 47_000),
+                stage(1_006_700, 1_006_800),
+            ],
+            translated: [0, 0],
+            worst: Some(worst),
+        };
+        let text = line(&window).expect("two takes to say");
+        assert!(
+            text.contains("2 taken (0 by a title thread), 2 back, 0 without a create, 0 in flight"),
+            "{text}"
+        );
+        assert!(
+            text.contains("shortest 1045.0, median up to 2000.0, longest 1053.0 ms"),
+            "{text}"
+        );
+        assert!(text.contains("the driver 45.0/47.0"), "{text}");
+        assert!(text.contains("pso=1725a2d58e416a99 in frame 69079"), "{text}");
+        assert!(
+            text.contains("1053.0 ms = 0.1 + 0.2 + 0.9 + 0.1 + 45.0 + 1006.7"),
+            "{text}"
+        );
+        // The stall line's `0x10dd7` is the frame in hex, not an object: this
+        // one names the pipeline, and says the frame in decimal.
+        assert!(!text.contains("0x"), "{text}");
+        // Nothing taken and nothing in flight: no line.
+        let quiet = Window {
+            taken: 0,
+            back: 0,
+            no_create: 0,
+            in_flight: 0,
+            ..window
+        };
+        assert_eq!(line(&quiet), None);
+        // Takes that are still in flight, or ended without the driver, are
+        // said: the seconds with no completion are the ones this line exists
+        // for.
+        let in_flight = Window {
+            taken: 1,
+            back: 0,
+            no_create: 0,
+            in_flight: 1,
+            ..quiet
+        };
+        let said = line(&in_flight).expect("one in flight");
+        assert!(
+            said.contains("1 taken (0 by a title thread), 0 back, 0 without a create, 1 in flight"),
+            "{said}"
+        );
+        assert!(said.contains("no take reached the driver's create"), "{said}");
+        let without = Window {
+            taken: 1,
+            no_create: 1,
+            in_flight: 0,
+            ..quiet
+        };
+        assert!(line(&without).is_some());
+    }
+
+    #[test]
+    fn the_windows_means_are_over_the_takes_that_reached_the_driver() {
+        let sums = [200, 400, 1_800, 200, 90_000, 2_013_400];
+        let longest = [100, 300, 1_400, 500, 47_000, 1_006_800];
+        let stages = means(&sums, &longest, 2);
+        assert_eq!(stages[CREATE], [45_000, 47_000]);
+        assert_eq!(stages[TAIL], [1_006_700, 1_006_800]);
+        // No take reached the driver: no division by nothing.
+        assert_eq!(means(&sums, &longest, 0)[POP], [200, 100]);
     }
 }
