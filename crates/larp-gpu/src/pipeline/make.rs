@@ -3382,3 +3382,143 @@ mod leave_out_tests {
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }
+
+#[cfg(test)]
+mod take_tests {
+    use super::*;
+
+    /// The brief's event, as marks: a take, the make's own look (0.1 ms),
+    /// the host's pipeline (0.2), the entry's read (0.9), the driver called
+    /// at 1.3 ms and back at 46.3, and the make ending 1,053 ms after the
+    /// take — the 45.3 ms create is 4 % of it and the second is elsewhere.
+    const EVENT: ([u32; MARKS], u32) = ([100, 300, 1_200, 1_300, 46_300], 1_053_000);
+
+    #[test]
+    fn a_takes_intervals_tile_it_from_the_take_to_the_make_ending() {
+        let (marks, done) = EVENT;
+        let split = intervals(&marks, done).expect("the driver was asked and returned");
+        assert_eq!(split, [100, 200, 900, 100, 45_000, 1_006_700]);
+        assert_eq!(split.iter().sum::<u32>(), done, "the intervals tile the take");
+        // One the driver never returned from has no split to attribute: a
+        // left-out or passed-over pipeline is counted, not timed.
+        assert_eq!(intervals(&[100, 300, 1_200, 1_300, UNSEEN], 1_053_000), None);
+        assert_eq!(intervals(&[UNSEEN; MARKS], 1_053_000), None);
+        // A refused blob's second create is the one the interval ends at
+        // (`mark` keeps the last `RETURNED`), so a fallback is not lost.
+        assert_eq!(intervals(&[0, 0, 0, 5, 70_000], 80_000), Some([0, 0, 0, 5, 69_995, 10_000]));
+    }
+
+    #[test]
+    fn the_medians_bucket_is_the_first_that_holds_half_of_them() {
+        let mut totals = [0u64; BUCKETS];
+        for us in [40, 60, 300, 700, 5_000] {
+            totals[bucket_of(us)] += 1;
+        }
+        assert_eq!(bucket_of(0), 0);
+        assert_eq!(bucket_of(250), 0);
+        assert_eq!(bucket_of(251), 1);
+        assert_eq!(bucket_of(9_000_000), BUCKETS - 1);
+        // Sorted they are 40, 60, 300, 700, 5,000 µs: the third is 300, and
+        // the bucket that first holds half of them ends at 500.
+        assert_eq!(median_upper_us(&totals), Some(500));
+        assert_eq!(median_upper_us(&[0; BUCKETS]), None);
+        let mut one = [0u64; BUCKETS];
+        one[bucket_of(45_300)] += 1;
+        assert_eq!(median_upper_us(&one), Some(64_000));
+    }
+
+    #[test]
+    fn the_worst_take_is_named_by_its_keys_first_16_hex_digits_and_its_frame() {
+        assert_eq!(key_prefix("1725a2d58e416a99a811b90aed1c2b58"), 0x1725_a2d5_8e41_6a99);
+        assert_eq!(hex16(0x1725_a2d5_8e41_6a99), "1725a2d58e416a99");
+        // 32 hex digits is what a key is; a shorter or foreign one is not
+        // the line's subject.
+        assert_eq!(key_prefix("e0e4eaabf0cfc33aefb39d658d705a6e"), 0xe0e4_eaab_f0cf_c33a);
+        assert_eq!(key_prefix("not a key"), 0);
+        assert_eq!(key_prefix(""), 0);
+    }
+
+    #[test]
+    fn the_line_says_the_split_and_never_the_hex_word_the_stall_carries() {
+        let stage = |mean: u64, longest: u64| [mean, longest];
+        let worst = Worst {
+            key: 0x1725_a2d5_8e41_6a99,
+            frame: 69_079,
+            total_us: 1_053_000,
+            split: [100, 200, 900, 100, 45_000, 1_006_700],
+            translated_us: 0,
+        };
+        let window = Window {
+            taken: 2,
+            taken_here: 0,
+            back: 2,
+            no_create: 0,
+            in_flight: 0,
+            shortest_us: 1_045_000,
+            median_us: Some(2_000),
+            longest_us: 1_053_000,
+            stages: [
+                stage(100, 200),
+                stage(200, 300),
+                stage(900, 1_400),
+                stage(100, 500),
+                stage(45_000, 47_000),
+                stage(1_006_700, 1_006_800),
+            ],
+            translated: [0, 0],
+            worst: Some(worst),
+        };
+        let text = line(&window).expect("two takes to say");
+        assert!(text.contains("2 taken (0 by a title thread), 2 back, 0 without a create, 0 in flight"), "{text}");
+        assert!(text.contains("shortest 1045.0, median up to 2000.0, longest 1053.0 ms"), "{text}");
+        assert!(text.contains("the driver 45.0/47.0"), "{text}");
+        assert!(text.contains("pso=1725a2d58e416a99 in frame 69079"), "{text}");
+        assert!(
+            text.contains("1053.0 ms = 0.1 + 0.2 + 0.9 + 0.1 + 45.0 + 1006.7"),
+            "{text}"
+        );
+        // The stall line's `0x10dd7` is the frame in hex, not an object: this
+        // one names the pipeline, and says the frame in decimal.
+        assert!(!text.contains("0x"), "{text}");
+        // Nothing taken and nothing in flight: no line.
+        let quiet = Window {
+            taken: 0,
+            back: 0,
+            no_create: 0,
+            in_flight: 0,
+            ..window
+        };
+        assert_eq!(line(&quiet), None);
+        // Takes that are still in flight, or ended without the driver, are
+        // said: the seconds with no completion are the ones this line exists
+        // for.
+        let in_flight = Window {
+            taken: 1,
+            back: 0,
+            no_create: 0,
+            in_flight: 1,
+            ..quiet
+        };
+        let said = line(&in_flight).expect("one in flight");
+        assert!(said.contains("1 taken (0 by a title thread), 0 back, 0 without a create, 1 in flight"), "{said}");
+        assert!(said.contains("no take reached the driver's create"), "{said}");
+        let without = Window {
+            taken: 1,
+            no_create: 1,
+            in_flight: 0,
+            ..quiet
+        };
+        assert!(line(&without).is_some());
+    }
+
+    #[test]
+    fn the_windows_means_are_over_the_takes_that_reached_the_driver() {
+        let sums = [200, 400, 1_800, 200, 90_000, 2_013_400];
+        let longest = [100, 300, 1_400, 500, 47_000, 1_006_800];
+        let stages = means(&sums, &longest, 2);
+        assert_eq!(stages[CREATE], [45_000, 47_000]);
+        assert_eq!(stages[TAIL], [1_006_700, 1_006_800]);
+        // No take reached the driver: no division by nothing.
+        assert_eq!(means(&sums, &longest, 0)[POP], [200, 100]);
+    }
+}
