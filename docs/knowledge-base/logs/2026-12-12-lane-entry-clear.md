@@ -18,6 +18,7 @@ for it. This lane is read, edit and `git` only.
 | `798d1998` | `perf(larp-gpu)`: card buffers from a heap that stays, behind `LARP_CARD_BUFFERS_PLACED` |
 | this file's commit | `docs(knowledge-base)`: the record |
 | its follow-up | `docs(larp-gpu)`: `heaps`' module doc names the switch's card buffers among what is cut from a piece, and the record's table names it |
+| its second follow-up | `docs(knowledge-base)`: the record's `#[test]` count, corrected from nine to eleven |
 
 ## What is measured
 
@@ -80,12 +81,13 @@ Run from the worktree, at `798d1998`:
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | the ten `tests/test_*.py` | all pass |
 
-Not run, and this is the whole of the gate: **no `cargo check`, no `cargo test`, no Wine, no run.** Ten
-`#[test]`s are written and unexecuted — nine in `clears` (the line's figures, the classification by size and
-by heap type including `GPU_UPLOAD` and the custom write-back/write-combine/L1 cases, the peak keeping the
-heaviest flush, a flush with nothing queued not being a peak of zero, the harness's own reading of the
-text, the unclassified bucket, the switch off, a heap of pieces) and one in `heaps` (`asked`, the switch's
-parse). The three shapes most likely to need a fix at the gate: `matches!` over `Option<&str>` in
+Not run, and this is the whole of the gate: **no `cargo check`, no `cargo test`, no Wine, no run.** Twelve
+`#[test]`s are written and unexecuted — eleven in `clears` (the line's figures; the classification by size
+and by heap type, including `GPU_UPLOAD` and the custom write-back/write-combine/L1 cases; the peak keeping
+the heaviest flush and its frame; a flush with nothing queued not being a peak of zero; the clears pending
+taken once and the peak emptied by the line; the unclassified bucket, and a heap of pieces under the block
+counted as a gap rather than guessed; the switch off; a heap of pieces over the block as an allocation of
+its own; nothing made being no line) and one in `heaps` (`asked`, the switch's parse). The three shapes most likely to need a fix at the gate: `matches!` over `Option<&str>` in
 `heaps::asked`, the `let`-chain in `uav_buffer`, and `[0, 1, 2].map(…)` over the peak statics.
 
 Docs and backstops after the second commit: the same ten suites and the no-game-data check pass; the new
