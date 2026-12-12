@@ -12,7 +12,10 @@ this record:
 | `1d57540b` | `test(linux)`: the "never fails a run" arm — a named log that cannot be opened falls back to `play.log` with a warning. |
 | `3b0847f9` | `test(linux)`: round two's four gaps — the stand-in `umu-run` reads the batch's own redirect instead of an environment variable, a collating locale's refusal, one warning and not two from a failed truncation, and `--print-env` claiming a refused name. RED measured on it (below). |
 | `20ad5891` | `fix(linux)`: the verifier's major and three minors — `local LC_ALL=C` around the allowlist, `: 2>/dev/null > log` (redirections apply left to right), `--print-env` stating a refused name as refused, `%q` in the warning, and the per-launch/same-name-twice clauses in both docs. |
-| *this commit* | the record: round two's findings and fixes, and the run this lane voided. |
+| `5b922ea9`–`f577bafa` | the lane record, then round two's findings and the run this lane voided. |
+| `15c5a962` | `test(linux)`: `--print-env`'s refused name must stay on one line. RED measured on it. |
+| `2ae35288` | `fix(linux)`: that branch is built with `printf -v` and `%q`, so a name holding a newline cannot add a line to the printed block. |
+| *this commit* | the record: round three's three items, and the wording they correct. |
 
 The record's own commit is the lane's HEAD; `git log lane/run-log` has it.
 
@@ -133,8 +136,8 @@ file writes.
 
 ## Tests, and what each pins
 
-`tests/test_run_log.py`, 10 tests, all passing on `20ad5891` (eight on `1d57540b`, the two round-two
-tests added in `3b0847f9`):
+`tests/test_run_log.py`, 11 tests, all passing on `2ae35288` (eight on `1d57540b`, two in
+`3b0847f9`, one in `15c5a962`):
 
 | test | what it pins |
 |---|---|
@@ -148,6 +151,7 @@ tests added in `3b0847f9`):
 | `test_a_non_ascii_name_is_refused_in_a_collating_locale` | `café` and `a½` are refused in a locale whose `[A-Za-z0-9]` really collates (probed, `C.UTF-8` excluded), not only under `LC_ALL=C` |
 | `test_print_env_names_the_log_the_run_will_write` | `--print-env` (the capture a run directory takes) names the file, and works with no `LARP_PRELOAD_THREADS` set |
 | `test_print_env_does_not_claim_a_refused_name` | a refused name is printed as refused, beside the `LOG_WIN` that really carries the log |
+| `test_print_env_keeps_a_refused_name_on_one_line` | a name holding a newline is escaped (`%q`), so the printed block gains no line |
 
 The stand-in `umu-run` reads the **batch file's** `> "<LOG_WIN>" 2>&1` target and writes there, not
 an environment variable: `LOG_WIN` is what carries larp's output under Wine (including the one
@@ -228,11 +232,35 @@ as the reason, and `test_print_env_does_not_claim_a_refused_name` pins both halv
 ### The two cosmetic items
 
 - The refusal warning uses `%q`, so a name with a newline or a tab stays on one line.
-- `launch-run.sh` refuses a `$RUN` its own rule rejects, before anything else runs. **It writes the
-  rule out rather than sourcing `larp_run_log_name`**: it launches the *master* checkout, which does
-  not have that function yet, and a guard that can be absent is not a guard. This is the guard whose
-  first version was inert, and the incident below is what that cost. It carries `local LC_ALL=C` for
-  the reason `common.sh` does.
+- `launch-run.sh` refuses a `$RUN` its own rule rejects, before it exports the run's name or prefix,
+  writes anything, or launches. **It writes the rule out rather than sourcing `larp_run_log_name`**:
+  it launches the *master* checkout, which does not have that function yet, and a guard that can be
+  absent is not a guard. This is the guard whose first version was inert, and the incident below is
+  what that cost. It carries `local LC_ALL=C` for the reason `common.sh` does, and it checks **the
+  value it exports** (`${LARP_RUN_NAME:-$RUN}`), not just `$RUN`.
+
+## Round three: the delta verifier's three items
+
+A second pass over the fixes returned **PASS WITH NOTES** — `LC_ALL=C` held in all six locales the
+verifier installed, the stand-in was mutation-proven (deleting the post-truncation `LOG_WIN`
+recompute fails a test), the redirect order fix was measured, and `launch-run.sh`'s guard runs before
+anything is written or launched — with two minors and a nit:
+
+1. **`launch-run.sh` validated `$RUN` but exported `${LARP_RUN_NAME:-$RUN}`** — a pre-set bad
+   `LARP_RUN_NAME` stepped around the guard and landed back on the `play.log` fallback the guard
+   exists to prevent. The exported value is now computed once (`RUN_NAME="${LARP_RUN_NAME:-$RUN}"`),
+   checked, and exported; the `%q` warning names the same variable. Probed as a pure function with
+   the script's own assignment: `LARP_RUN_NAME=../escape` and `LARP_RUN_NAME=café` are refused, a
+   good pre-set name is accepted. The script itself was not run.
+2. **`--print-env`'s refused branch interpolated the name raw**, so a newline in the environment
+   value emitted two lines — the `%q` fix had reached the warning only. `printf -v` with `%q` now
+   builds the entry, and `test_print_env_keeps_a_refused_name_on_one_line` (RED measured on
+   `15c5a962`: `'refused' not found in 'LARP_RUN_NAME:                a'`) pins it.
+3. **The record said "before anything else runs"**, which is slightly strong: `LARP_HOME` is
+   exported first. Corrected above to "before it exports the run's name or prefix, writes anything,
+   or launches".
+
+All ten of round two's tests plus round three's one are green (11) at `2ae35288`; nothing else moved.
 
 ## The run this lane voided
 
@@ -287,7 +315,7 @@ From the worktree root, all green at `20ad5891` and after the record:
 
 ```
 $ python3 -I tests/test_run_log.py          (TMPDIR under the scratch dir)
-Ran 10 tests in 4.202s
+Ran 11 tests in 4.240s
 OK
 
 $ ./play.sh --self-test
