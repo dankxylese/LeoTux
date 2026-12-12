@@ -465,8 +465,42 @@ mod tests {
 
     use super::{
         COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LABELS, LISTS_A_FRAME, MOST_ALIVE,
-        NO_SET, OPENED, Opened, Seen, State, after_a_kept_miss, choose, drain_preserving_capacity,
-        may_reset, release, reserve, split,
+        NO_SET, OPENED, OPENS, OPENS_AT, OPENS_MOST, OPENS_MOST_RUN, Opened, Seen, State, after_a_kept_miss,
+        advances, choose, drain_preserving_capacity, may_reset, note_open, release, reserve, split,
+    };
+
+    /// The demand the ceiling is sized on, as the run's own `allocators` line
+    /// reads it: **the first run of the merged four-lane tree** (2026-12-12,
+    /// `run-dirs/leotux-645cc19/home/fourlanes-2.play.log`) — 2,512 one-second
+    /// windows over 81,523 frames and 18,435,989 opens, which is `mean`.
+    ///
+    /// Written here rather than only in the constant's doc because the figures
+    /// are the derivation: a later lane that re-derives the constant reads them
+    /// beside the arithmetic, and one that re-derives it from a mean breaks
+    /// `the_ceiling_is_the_peak_frame_and_not_a_window_mean`.
+    struct Demand {
+        /// Opens a frame over the whole run: 18,435,989 / 81,523 frames.
+        mean: f64,
+        /// The one-second windows' own means (`opens a frame`): their median
+        /// and their maximum, which is the figure 300 was derived from.
+        window_median: f64,
+        window_max: f64,
+        /// `the most opens in one frame`, direct and copy — the run's peak.
+        peak: usize,
+        peak_copy: usize,
+        /// The windows whose busiest frame opened more than 300 lists.
+        windows_over_300: usize,
+        windows: usize,
+    }
+
+    const MERGED_RUN: Demand = Demand {
+        mean: 226.1,
+        window_median: 245.0,
+        window_max: 332.0,
+        peak: 588,
+        peak_copy: 11,
+        windows_over_300: 152,
+        windows: 2_512,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -721,28 +755,104 @@ mod tests {
     #[test]
     fn the_supply_is_the_lists_in_flight() {
         // The ceiling's arithmetic, in the two measured figures: the lists the
-        // title records in its busiest second (7,623 one-second windows of the
-        // 2026-12-12 run: mean 230.1 a frame, 99th percentile 286.0, maximum
-        // 297.9, `run-dirs/leotux-645cc19/play-1212h.stdout`), times the frames
-        // between a list's opening and its landing (2–3). One allocator to a
-        // list, because an allocator a list has closed on cannot be reset — and
-        // so cannot serve another list without the driver allocating in a pool
-        // the card may still be working on — until that list has landed. Any
-        // ceiling under the product is the counted share path in the steady
-        // state, which is what this is for.
-        assert_eq!(LISTS_A_FRAME, 300, "no second of the run read over 300 lists a frame");
+        // title opens **in one frame** — the peak the merged run's own line
+        // printed, 588 of 300 direct at the constant that run falsified — times
+        // the frames between a list's opening and its landing (2–3, `alive`
+        // evidence in the record). One allocator to a list, because an
+        // allocator a list has closed on cannot be reset — and so cannot serve
+        // another list without the driver allocating in a pool the card may
+        // still be working on — until that list has landed. Any ceiling under
+        // the product is the counted share path in the steady state, which is
+        // what this is for.
+        assert_eq!(LISTS_A_FRAME, MERGED_RUN.peak, "the most opens in one frame the merged run printed");
+        assert_eq!(LISTS_A_FRAME, 588, "no frame of the merged run opened over 588 lists");
         assert_eq!(FRAMES_IN_FLIGHT, 3, "a list lands 2–3 frames after its opening");
         assert_eq!(MOST_ALIVE[DIRECT], (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64);
-        assert_eq!(MOST_ALIVE[DIRECT], 900);
-        assert!(MOST_ALIVE[DIRECT] >= 298 * FRAMES_IN_FLIGHT as u64, "the busiest second, 297.9");
+        assert_eq!(MOST_ALIVE[DIRECT], 1_764);
+        assert!(MOST_ALIVE[DIRECT] >= 588 * FRAMES_IN_FLIGHT as u64, "the peak frame, 588");
+        // …and above the pools the run was seen to hold at once: 1,007 direct
+        // alive over a ceiling of 900, i.e. the old ceiling was under the
+        // working set as well as under the peak.
+        assert!(MOST_ALIVE[DIRECT] > 1_007, "the run's direct alive, 1,007 of 900");
         // The copy queue's supply is its own measurement, not a fraction of the
         // direct one: its line reads 8.04 lists a frame on average and 10.7 at
-        // its most, so 16 x 3. The two are counted apart because a copy list
-        // cannot use a direct allocator, and one allowance shared by both kinds
-        // is a ceiling a full copy queue can spend.
-        assert_eq!(COPIES_A_FRAME, 16, "the copy queue's most was 10.7 a frame");
+        // its most, and the merged run's per-frame peak read 11 of 16, so 16 x 3
+        // stands. The two are counted apart because a copy list cannot use a
+        // direct allocator, and one allowance shared by both kinds is a ceiling
+        // a full copy queue can spend.
+        assert_eq!(COPIES_A_FRAME, 16, "the copy queue's most in one frame was 11 of 16");
+        assert!(COPIES_A_FRAME >= MERGED_RUN.peak_copy, "11 of 16");
         assert_eq!(MOST_ALIVE[COPY], (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64);
         assert_eq!(MOST_ALIVE[COPY], 48);
+    }
+
+    /// The ceiling is the **peak frame**, and the constant that preceded this
+    /// one was derived from a window mean — which is why it was under the
+    /// demand and why the run printed the figure that falsified it. A window's
+    /// `opens a frame` is the mean of the ~30–60 frames inside it, so a frame
+    /// above it is the ordinary case, not a contradiction: the merged run's
+    /// windows read a mean of 237.6 (median 245.0, maximum 332.0) while one of
+    /// its frames opened 588 lists, and 152 of its 2,512 windows held a frame
+    /// over 300.
+    #[test]
+    fn the_ceiling_is_the_peak_frame_and_not_a_window_mean() {
+        assert!(
+            MERGED_RUN.window_max < LISTS_A_FRAME as f64,
+            "the busiest window's mean ({}) is not the demand: the peak frame is",
+            MERGED_RUN.window_max
+        );
+        assert!(MERGED_RUN.window_median < MERGED_RUN.window_max, "245.0 of 332.0");
+        assert!(MERGED_RUN.mean < MERGED_RUN.window_median, "226.1 of 245.0");
+        assert_eq!(MERGED_RUN.windows_over_300, 152, "of the run's 2,512 windows");
+        assert!(MERGED_RUN.windows_over_300 > 0, "the old constant was exceeded inside the run it came from");
+        assert!(MERGED_RUN.windows_over_300 * 4 < MERGED_RUN.windows, "a burst, not the steady state");
+    }
+
+    /// **Advance only**, and it is this constant's own instrument now: the peak
+    /// the supply is sized on is this bucket's maximum, so a bucket that could
+    /// move backwards would read the demand **low** — the one direction that
+    /// hides a ceiling too small. A stale open (a thread that read an older
+    /// frame and reached here after another moved on — the ordinary case on the
+    /// allocator path this module is about) is counted into the frame that is
+    /// current: the bucket is never restarted, and no open is lost.
+    ///
+    /// The last half drives the real counters. It is the only test that does,
+    /// and the states it leaves (`OPENS_AT` on `base + 1`, one open recorded
+    /// there) are read by `line` alone, which no test calls; a later test that
+    /// drives `note_open` must take its own `base`.
+    #[test]
+    fn a_stale_open_is_counted_into_the_frame_that_is_current_and_no_bucket_is_restarted() {
+        assert!(advances(u64::MAX, 1), "the first open of a run moves the bucket on");
+        assert!(advances(7, 8), "a later frame moves the bucket on");
+        assert!(!advances(7, 7), "the frame being recorded does not restart its own bucket");
+        assert!(!advances(7, 6), "a stale open does not move the bucket back");
+
+        // Two opens of a frame, one open from an older frame, then a frame that
+        // moves the bucket on: the three go into the frame being recorded, so
+        // the fold reads 3. The rule this replaced (`at != frame`) read 2 —
+        // it folded the bucket early and restarted it on the stale open.
+        let base = 1_000_000;
+        note_open(COPY, base);
+        note_open(COPY, base);
+        note_open(COPY, base - 1);
+        note_open(DIRECT, base + 1);
+        assert_eq!(OPENS_MOST[COPY].load(Relaxed), 3, "the stale open was counted into the frame it reached");
+        assert!(OPENS_MOST_RUN[COPY].load(Relaxed) >= 3, "and the run's peak kept it");
+        assert_eq!(OPENS_AT.load(Relaxed), base + 1, "the bucket is now the frame that is current");
+        assert_eq!(OPENS[DIRECT].load(Relaxed), 1, "and the new frame counts its own open");
+    }
+
+    /// The ceiling in pools, and the bytes that is at 64 KiB a pool — the
+    /// figure the record states, so a change to either constant is read as the
+    /// memory it may cost before it is made. It is an **estimate**: the layer
+    /// charges a pool nothing (`crate::made::at(…, 0)`), so `cardmem` is where a
+    /// pool's bytes become a measurement, and the number here is the one the
+    /// record labels as an estimate rather than a reading.
+    #[test]
+    fn the_ceiling_in_pools_is_the_memory_the_record_states() {
+        let pools = MOST_ALIVE[DIRECT] + MOST_ALIVE[COPY];
+        assert_eq!(pools, 1_812, "1,764 direct + 48 copy");
+        assert_eq!(pools * 64 * 1024 / (1024 * 1024), 113, "~113 MiB at 64 KiB a pool");
     }
 
     #[test]
