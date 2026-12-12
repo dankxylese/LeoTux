@@ -15308,6 +15308,10 @@ impl Meter {
         // made of — an allocator claimed and a list reset onto it, a close, an
         // `ExecuteCommandLists` — counted, the slow ones named (`crate::cardcalls`).
         crate::cardcalls::line(frames);
+        // …and where those opens found their allocators: one whose lists had
+        // all landed, one taken for the open, or one whose lists may still be
+        // on the card, with the longest such wait named (`crate::allocators`).
+        crate::allocators::line(frames);
         // With `LARP_CARD_TIMES`, beside that: the memory we made that vkd3d
         // must zero before it can use it — how much of it is a suballocation
         // cleared by a command on the card, and the most clears one
