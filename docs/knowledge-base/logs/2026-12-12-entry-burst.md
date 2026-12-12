@@ -43,3 +43,35 @@ the ones already measured — the store, the read path, or memory.
 `cardcalls` earned its keep here: the whole entry burst is one line of it — *1 slow of 6,716 calls, the
 longest 1,970.7 ms (ExecuteCommandLists)* — and without that counter the burst would have looked like
 "the layer is slow" rather than "one driver call took two seconds".
+
+## The double-entry run (`entry-twice`, 2026-12-12 00:00) — the owner's answer, and the numbers
+
+The owner drove in, out and back, and reports: **"a long stutter in the same place 2 times, initially and
+when I came back — it's now one sharp spike instead of a long time at 15 fps."**
+
+The log agrees, and refines the diagnosis:
+
+| visit | frame | the layer's calls |
+|---|---|---|
+| first entry, 23:57:39 | **744.8 ms** (1.3 fps, 757 draws) | `ExecuteCommandLists` 35.67 ms a frame over 4 calls, longest **120.6 ms** |
+| back in the area, 23:58:36 | 153.9 ms (6.5 fps, 8,019 draws) | **0 slow calls of 8,022**, longest 4.8 ms; reads 975–1,498 µs, inflate 2.5–2.6 ms a read |
+| late, 00:00:40 | 58.7 ms (17.0 fps) | `ExecuteCommandLists` 24.01 ms a frame over 8 calls, longest **1,069.4 ms**; `cardcalls` in the same second: 0 slow of 9,037 |
+
+So the burst **does repeat per entry** — it is not first-use work that a warm pass would absorb, the
+hypothesis this run was built to test is refuted — and its shape is now **one long `ExecuteCommandLists`**
+(0.1–2 s depending on the visit) rather than the old sustained stretch at 15 fps. The 6.5 fps dip in the
+middle has **no slow host call at all** and normal read and inflate costs, so that one is the title and the
+card, not us.
+
+### What is left, and what it would cost
+
+The spike is inside one submit. Two ways to go at it, in order of how much is known:
+
+1. **Split the entry's large submission** so the cost spreads across frames instead of landing in one
+   call — the content at that moment is the area's upload (2,400–3,000 fed-heap copies a frame, ~32 MB,
+   coalesced into ~100 blocks) plus the mip sends. Which list carries the spike is not yet known;
+   `framewaits` gives the call's length, not the list's contents, so the first step is to instrument the
+   split (the `small_send` and `texture_send` parts already exist and this run's lines carry them).
+2. **Accept it**: one ~0.1–1 s spike on entering an area, against the sustained 15 fps it used to be, on
+   a layer that now also runs the area at 25–34 fps. That is the owner's call, and the register's remaining
+   items are all outside the tree.
