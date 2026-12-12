@@ -60,17 +60,17 @@ impl Level {
     /// The pitch the driver lays the level's rows at: the row rounded up to
     /// [`PITCH`], and never less than one row.
     pub(crate) fn pitch(&self) -> u64 {
-        unimplemented!("the arithmetic lands in the commit after its tests")
+        self.row_bytes.next_multiple_of(PITCH).max(PITCH)
     }
 
     /// The bytes the copy lays out for it: its pitch, its rows, its depth.
     pub(crate) fn laid(&self) -> u64 {
-        unimplemented!("the arithmetic lands in the commit after its tests")
+        self.pitch() * u64::from(self.rows) * u64::from(self.depth)
     }
 
     /// The level's own bytes: its rows by its row, with no padding.
     pub(crate) fn tight(&self) -> u64 {
-        unimplemented!("the arithmetic lands in the commit after its tests")
+        self.row_bytes * u64::from(self.rows) * u64::from(self.depth)
     }
 
     /// The bytes it pays and needs nothing for: its pitch padding.
@@ -105,16 +105,25 @@ impl Plan {
 /// they cut one staging buffer into per-subresource footprints: each level on
 /// [`PLACEMENT`], the first at 0.
 pub(crate) fn plan(levels: &[Level]) -> Plan {
-    let _ = levels;
-    unimplemented!("the arithmetic lands in the commit after its tests")
+    let mut plan = Plan { offsets: Vec::with_capacity(levels.len()), laid: 0, tight: 0 };
+    for level in levels {
+        // (A footprint starts on the placement alignment; the first at 0.)
+        plan.laid = plan.laid.next_multiple_of(PLACEMENT);
+        plan.offsets.push(plan.laid);
+        plan.laid += level.laid();
+        plan.tight += level.tight();
+    }
+    plan
 }
 
 /// The bytes laid out for each byte of levels: 1.0 is a copy that pads
 /// nothing, and 0.0 where there are no levels to lay out (nothing is made of
 /// nothing, and a ratio of it would read as a figure).
 pub(crate) fn laid_per_tight(laid: u64, tight: u64) -> f64 {
-    let _ = (laid, tight);
-    unimplemented!("the arithmetic lands in the commit after its tests")
+    if tight == 0 {
+        return 0.0;
+    }
+    laid as f64 / tight as f64
 }
 
 /// Which of one drain's uploads copy nothing a later upload in the same drain
@@ -133,8 +142,18 @@ pub(crate) fn laid_per_tight(laid: u64, tight: u64) -> f64 {
 /// neither supersedes an earlier one nor is superseded: a copy is skipped only
 /// where a later copy of the same parts replaces it (fail-closed).
 pub(crate) fn superseded(ids: &[(usize, usize, bool)]) -> Vec<bool> {
-    let _ = ids;
-    unimplemented!("the arithmetic lands in the commit after its tests")
+    let mut superseded = vec![false; ids.len()];
+    let mut last: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for (i, &(texture, layout, has)) in ids.iter().enumerate() {
+        if !has {
+            continue;
+        }
+        if let Some(&earlier) = last.get(&(texture, layout)) {
+            superseded[earlier] = true;
+        }
+        last.insert((texture, layout), i);
+    }
+    superseded
 }
 
 /// Whether a drain skips the copies a later upload of the same texture in the
