@@ -20,8 +20,8 @@ lane and no release line could show it.
 | commit | what |
 |---|---|
 | `b7ec93b9` | **test(gpu/submit)**: the three RED tests for the split, alone. Does not compile. |
-| `75a02bbc` | **feat(gpu/submit)**: `Opened` + the counters + `split()` + the line; the five call sites that open a list now say which kind it is. |
-| this commit | **docs(knowledge-base)**: this record. |
+| `75a02bbc` | **feat(gpu/submit)**: `Opened` + the counters + `split()` + the line; every place that opens a list now says which kind it is. |
+| `05ce646e` + its follow-up | **docs(knowledge-base)**: this record (the follow-up corrects the split's arithmetic and the logged lines it quotes; this tree does not rewrite a commit). |
 
 The test commit's message lost two backticked identifiers to shell quoting; the predicted failure, in
 full, was:
@@ -35,11 +35,11 @@ error[E0425]: cannot find value `OPENED` in this scope
 (`OPENED` is imported by the change commit, not the test commit: the test names it so that a kind added
 to `Opened` later cannot be counted and never read.)
 
-## 2. What opens a host list: six places, and one of them is the title's
+## 2. What opens a host list: seven places, and the first is the title's
 
 An "open" in the allocators' line is one call to `crate::allocators::open` — an allocator claimed and the
 list `Reset` onto it (`crates/larp-gpu/src/allocators.rs`, `open`; counted once, at `COUNTS[LISTS]`).
-Six places make one, and they are the whole of the demand:
+Seven places make one, and they are the whole of the demand:
 
 | where | what it is | lists a frame |
 |---|---|---|
@@ -69,7 +69,7 @@ allocators: 247.9 opens, 1.4 onto one whose lists had all landed, 12.0 onto one 
 host:      the copy queue per frame: … 8.4 lists, 8.4 fence signals
 ```
 
-`stutter-s3-diag` (diagnostics, 2026-12-11T00:55:50.715974, the same shape a second earlier):
+`stutter-s3-diag` (diagnostics, 2026-12-11T00:55:50.715974 — the day before, the same shape):
 
 ```
 allocators a frame: 12.0 recorded into, 226.5 lists opened on them (18.8 an allocator), 12.0 reset;
@@ -79,20 +79,28 @@ copy queue: … 8.0 lists
 copystat:  0 host lists made; 1 parts of held submissions ran alone that the next part could have run with
 ```
 
+(The lines' timestamps and module prefixes are dropped and one clause shortened to `…`; no figure is
+changed.)
+
 So, per frame:
 
 | class | a frame | from |
 |---|---|---|
-| the title's own lists, recording work | **~180** | opens − everything below; `38.2` of them record nothing (§6) |
-| the title's own lists, recording nothing | 38.1 | allocators' `host lists skipped as untouched` |
-| copy-queue lists | 8.0–8.4 | the copy queue's own line |
+| the title's own lists, recording work | **~180** (79 %) | opens − everything below and the row after |
+| the title's own lists, recording nothing | 38.1 (17 %) | allocators' `host lists skipped as untouched` |
+| copy-queue lists | 8.0–8.4 (3.5 %) | the copy queue's own line |
 | a part of a cut list | ~1 | copystat's parts; `cut`'s and `end_at_write`'s counters |
 | prelude, list behind, ours ahead, made | 0.0 / ≤1 / ~0 / 0.0 | the fills' line, the code's gating, `small_send`'s `readback 0.00 ms` |
 
-**The title's lists are 79 % of the opens that record and 95 % of the opens,** and the figure the lane
-started from (230) is one second of one run: the same build reads 177.6, 232.0 and 247.9 opens a frame in
-three consecutive seconds of the same area. The demand moves with what is on screen; it is not a constant
-to halve.
+So: **the title's own command lists are 96 % of the opens a frame** (79 % of them recording work and 17 %
+recording nothing), and **95 % of the opens that record work** are the title's (179.3 of 188.3). The
+figures the lane started from (230) is one second of one run: the same build reads 177.6, 232.0 and 247.9
+opens a frame in three consecutive seconds of the same area. The demand moves with what is on screen; it
+is not a constant to halve.
+
+(The docs commit's message says "79 % of the opens that record work"; the right reading of the same two
+figures is 79 % of *all* opens and 95 % of those that record work — the record above is the authority, and
+the message is left as committed rather than rewritten.)
 
 Two more figures the merge has to be judged against:
 
@@ -143,8 +151,8 @@ change the verdict (§8).
 It is also a different layer: the layer's deferred steps (`run_deferred`, the fills, the copies) are
 recorded **at submission**, into a list that is already closed for recording, which is why a host list is
 kept open from its reset to its submission. A recording buffer would have to re-target all of it, and
-`HostList::list` is a crate-visible field recorded from `list.rs`, `draw.rs` and `host.rs` — the surface
-is ~50 call sites, not one.
+`HostList::list` is a crate-visible field recorded directly from five modules — 92 occurrences of `.list.`
+in the tree, most of them recording — so there is no single place a lazy open could be made.
 
 ## 6. The two mechanisms that were real, and why neither is material
 
@@ -155,8 +163,8 @@ layer opens the list at the title's `Reset`, the title records nothing, and the 
 whose command stream the card may still be reading.
 
 *Why it is not done here:* D3D12 requires `Reset` before the first command, so the open has to happen at
-the first record, and the record path has no choke point — `HostList.list` is recorded directly from three
-modules (dozens of sites). One missed site records into a closed list. That is not a change this lane can
+the first record, and the record path has no choke point — `HostList.list` is recorded directly from five
+modules, 92 places name it. One missed site records into a closed list. That is not a change this lane can
 prove equivalent without a compiler and a run, and "a merge that cannot be proven equivalent must not
 happen". The instrument in §7 is what a later lane needs to size it in one run.
 
