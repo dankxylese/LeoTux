@@ -3614,6 +3614,13 @@ impl Upload {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
+    /// The levels' own bytes with no padding (the entry's range, `Shape`'s
+    /// `len`): what the copies' footprints pad, and what `crate::texsend`
+    /// prints beside the bytes the driver lays out.
+    pub(crate) fn tight(&self) -> u64 {
+        self.from.as_ref().map_or(0, |(_, _, shape)| shape.len)
+    }
+
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
