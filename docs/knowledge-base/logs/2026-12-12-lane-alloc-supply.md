@@ -4,7 +4,9 @@ Branch `lane/alloc-supply`, worktree `worktrees/alloc-supply`, from master `2f7c
 `run-dirs/fleet/queue-2026-12-12-alloc-supply.md` — the other half of the 1.2 s question, built beside
 `lane/alloc-demand` and not coordinated with it.
 
-The target is `alloc-fix-1`'s own line (`run-dirs/leotux-645cc19/play-1212h.stdout`, `LARP_CARD_TIMES=1`):
+The target is `alloc-fix-1`'s own line (`run-dirs/leotux-645cc19/play-1212h.stdout`, `LARP_CARD_TIMES=1`).
+It is **one second's line**, and its rates are that second's means over the frames the second held —
+7,623 of these lines were printed over the run, and this is one of them:
 
 ```
 230.1 opens a frame, 0.53 onto one whose lists had all landed, 11.9 onto one taken for the open
@@ -31,10 +33,13 @@ work register and `run-performance-tracker.md` are untouched; nothing merged, pu
 | `d8c5f44b` | `fix(gpu/allocators)`: a home's count taken under the lock its vectors are |
 | `83c7f5c6` | `feat(gpu/allocators)`: the peak opens a frame, and the supply per kind, in the release line |
 | `36dd7275` | `fix(gpu/allocators)`: the copy queue's supply from its own line, and the headroom said out loud |
+| `09a95b9e` | `test(gpu/allocators)`: the kept miss's own function, and a home counting under a landing (after the second verifier) |
+| `7cdc85f6` | `fix(gpu/allocators)`: the peak bucket advances only, and per kind |
 | this file's commit | `docs(knowledge-base)`: the verifier's findings and what changed (it cannot name itself) |
 
 The last four exist because a fresh-context verifier read the first four and found two majors and
-eight minors — §"What the verifier found" below is the list, with what each became.
+eight minors, and a second verifier read all of those and found one major and seven more — §"What the
+verifiers found" below is both lists, with what each became.
 
 ## Measured RED
 
@@ -64,18 +69,29 @@ error[E0432]: unresolved imports `super::release`, `super::reserve`
 The count arithmetic did not exist as a function yet; everything else in that commit (the kept-miss
 test, the home's invariant) is against code that does exist, so the only failure is the extraction.
 
+A third, for the second verifier's round (`09a95b9e`, committed alone):
+
+```
+error[E0432]: unresolved import `super::after_a_kept_miss`
+```
+
+and, with it, one that is not a compile error: `a_home_counts_exactly_what_it_holds_while_a_landing_pushes`
+compiles against the code of that commit and would fail on it only when the push/drain interleaving
+lands — its RED is the race, not the compiler, and it is the one test in this lane whose failure is
+none of the first two kinds.
+
 ## What an open does now, in one paragraph
 
 An open takes, in order: (1) one of the thread's own allocators that has landed — the *kept stock* in
-its `Home`, which is one relaxed atomic load (`Home::has`, `:208`) and no read of the thread's set at
+its `Home`, which is one relaxed atomic load (`Home::has`, `:213`) and no read of the thread's set at
 all, because an allocator is in a home exactly when every list of it has landed and it was reset
 there; (2) else a member of the thread's set whose lists have all landed, reset on the spot; (3) else
 one more allocator — a home one or a new one — while the per-kind ceiling leaves room
-(`MOST_ALIVE`, `:176`); (4) else the member with the fewest lists out (`Where::Shared`, counted,
+(`MOST_ALIVE`, `:181`); (4) else the member with the fewest lists out (`Where::Shared`, counted,
 named and timed); (5) else, when no member of the set can be shared — every one of them recording, or
 none at all — one made whatever the ceiling says (`Where::Forced`, counted apart). The order is
-`choose` (`:835`), the carrying out is `settle`
-(`:943`), the last resort is `share` (`:1006`) and `force` (`:1038`).
+`choose` (`:902`), the carrying out is `settle`
+(`:1010`), the last resort is `share` (`:1083`) and `force` (`:1115`).
 
 ## The arithmetic
 
@@ -99,8 +115,8 @@ Both figures are measured, and the measurement is in the run's own log rather th
 | frames between an opening and its landing | **2–3** | brief and the 2026-12-12 record |
 
 So `LISTS_A_FRAME` is 300 (`:144`) — the demand no second of a two-hour run exceeded, not the
-average one — and `FRAMES_IN_FLIGHT` is 3 (`:154`), the far end of 2–3. `MOST_ALIVE` is therefore
-**900 direct** and **48 copy** (`:176`), the copy queue's from its own measurement (16 × 3) rather
+average one — and `FRAMES_IN_FLIGHT` is 3 (`:159`), the far end of 2–3. `MOST_ALIVE` is therefore
+**900 direct** and **48 copy** (`:181`), the copy queue's from its own measurement (16 × 3) rather
 than a fraction of the direct one: a copy list cannot use a direct allocator, so one allowance shared
 by both kinds is a ceiling a full copy queue can spend — which is what the run shows (81 alive over a
 shared cap of 64, and never able to grow again).
@@ -110,27 +126,42 @@ one-second window* (~61 of them at 60 Hz), not the busiest frame. A burst inside
 it, and 900 sits only **0.7% above three times the busiest window measured** — so the headroom this
 ceiling has against a per-frame peak is not established by the figure it was sized on. The lane
 answers that in two ways rather than by quietly keeping it: the frame-level peak is now counted and
-printed (`note_open`, `:1275`; "the most opens in one frame N (over the run M)" in the INFO line), and
-the constant's own doc says plainly that it is a window mean and that the peak printed beside it is
-the figure that would *falsify* the constant rather than confirm it. The first reading of the next run
-is that peak; if it is above ~300, `LISTS_A_FRAME` is wrong and must be re-derived from it before the
-run is read as anything else. The failure mode in the meantime is bounded and counted: a frame past
-the ceiling shares (rule 4), it does not reset under a live list.
+printed (`note_open`, `:1356`; "the most opens in one frame N of 300 direct, M of 16 copy" in the INFO
+line), and the constant's own doc says plainly that it is a window mean and that the peak printed
+beside it is the figure that would *falsify* the constant rather than confirm it. The first reading of
+the next run is that peak; if it is above ~300, `LISTS_A_FRAME` is wrong and must be re-derived from it
+before the run is read as anything else. The failure mode in the meantime is bounded and counted: a
+frame past the ceiling shares (rule 4), it does not reset under a live list.
+
+Two properties of that instrument are load-bearing, and the second verifier found the first one wrong
+in the code and right in the comment:
+
+* **Per kind.** One bucket for both kinds over-states the direct peak by the copy queue's ~8 a frame
+  against 2.1 opens of headroom, and can never falsify `COPIES_A_FRAME` at all — so the buckets are
+  `[AtomicU64; 2]`, `note_open` takes the kind, and the line prints each peak beside the constant it
+  falsifies. `COPIES_A_FRAME`'s doc says its 10.7 is a window's most, not a frame's.
+* **Advance only.** A *stale* open is the ordinary case here: a thread reads frame 10, is held up on
+  the allocator path — the waits this lane is about, up to 1.2 s — and reaches `note_open` after
+  another thread has moved to 11. Advancing on `at != frame` let that thread CAS the bucket **back**,
+  swap out frame 11's partial count, fold it as a frame of its own and restart a frame-10 bucket: the
+  peak reads **low**, the one direction that cannot falsify a ceiling with two opens of headroom. The
+  bucket now moves on `frame > at` only (with the sentinel arm for the first open), so a stale open is
+  counted into the frame that is current and the peak is over-stated by an open or two, never under.
 
 One detail of the "3" that a reviewer will ask about, and it is in the code rather than the brief: a
 pool claimed in one frame is out of reach until its list has landed **and** a frame boundary has
-cleared its `taken` (`claim_landed`, `:1092`; `Taken::let_go`) — so it is back for the frame after the
+cleared its `taken` (`claim_landed`, `:1169`; `Taken::let_go`) — so it is back for the frame after the
 one its list lands in, not the same frame. That is the three frames counted, and it is why the
 ceiling is the frame's lists times three rather than times the two-to-three of the flight itself.
 
-`const _: () = assert!(MOST_ALIVE[DIRECT] >= 298 × FRAMES_IN_FLIGHT)` (`:186`) is a compile-time
+`const _: () = assert!(MOST_ALIVE[DIRECT] >= 298 × FRAMES_IN_FLIGHT)` (`:191`) is a compile-time
 refusal to lower the ceiling under the measured demand: a run is too expensive to be the first reader
 of an arithmetic error.
 
-The ceiling is also *exact up to itself* now. `reserve_alive` (`:1354`) is a compare-and-swap, now
-extracted as `reserve`/`release` (`:1329`, `:1343`) so the arithmetic is a test rather than a code path,
+The ceiling is also *exact up to itself* now. `reserve_alive` (`:1437`) is a compare-and-swap, now
+extracted as `reserve`/`release` (`:1412`, `:1426`) so the arithmetic is a test rather than a code path,
 that takes the count before the allocator exists and gives it back if the driver refuses
-(`release_alive`, `:1374`), so `alive` in the line is a bound up to the ceiling. Past it only the
+(`release_alive`, `:1457`), so `alive` in the line is a bound up to the ceiling. Past it only the
 forced path grows (`Where::Forced`), and the line counts that overshoot as "past the ceiling" beside
 `alive`, so the two figures read together say whether the ceiling held. The old check was
 `alive() < 64` on a load, and the run read **81** alive — seventeen allocators past a cap of 64 that
@@ -175,7 +206,7 @@ lists are landed), `keep` (a `Vec::push` and a `fetch_max`). No survey, no alloc
 
 That fast path is what makes a 900-allocator supply affordable: the set a thread holds can be a frame's
 worth of allocators (230), and surveying it per open — one lock a member — is O(set) a call, i.e. ~26k
-locks a frame. The survey (`:860`) now runs only in warm-up, on a shortage, and on the share path.
+locks a frame. The survey (`:927`) now runs only in warm-up, on a shortage, and on the share path.
 
 Two locks are taken a steady-state open, and the only contention possible on either is the home's: a
 *landing* thread pushes into a home while the recording thread pops from it. Both critical sections
@@ -208,8 +239,9 @@ nothing that matters is only in it):
 may still be on the card (expected 0); <made> made, <freed> let go, <unsafe> let go with a list of
 theirs possibly still on the card (expected 0), <unfit> taken from the kept stock and not claimable
 (expected 0); <N> alive of the ceiling's 948 (<n> of 900 direct, <m> of 48 copy), the most <most>; a
-thread's set the most <set>; the most opens in one frame <peak> (over the run <peak-run>); the
-longest open onto one whose lists may still be on the card <longest>; <all> of them so far
+thread's set the most <set>; the most opens in one frame <pd> of 300 direct, <pc> of 16 copy (the
+run's <Pd> and <Pc>); the longest open onto one whose lists may still be on the card <longest>; <all>
+of them so far
 ```
 
 Four things change shape and a reader of the previous lane's record must expect it:
@@ -220,8 +252,10 @@ Four things change shape and a reader of the previous lane's record must expect 
   because the ceiling is per kind and a full copy queue spending the direct supply is the thing the
   split exists to prevent. It is in this line at INFO rather than only in the debug line, which a
   release run never emits.
-* **`the most opens in one frame`** is new, and it is the figure the direct ceiling is falsified by
-  (see the arithmetic above).
+* **`the most opens in one frame`** is new, and it is per kind and *of* the constant it falsifies:
+  `<pd> of 300 direct, <pc> of 16 copy`. The direct figure is what `LISTS_A_FRAME` is falsified by (see
+  the arithmetic above); the copy figure does the same for `COPIES_A_FRAME`, which no other figure in
+  the line could do.
 * `{:.1} an allocator` in the older line will read **~1.0**: one allocator takes one list a frame now,
   so "recorded into" ≈ "lists opened", and `reset` rises toward the opens a frame (12 → ~230, the
   trade the previous lane priced).
@@ -245,12 +279,14 @@ The pure tests the brief asks for, and where each lives: the free-set ordering
 (`the_supply_is_the_lists_in_flight`); the fallback when the ceiling is hit
 (`at_the_ceiling_an_open_shares_the_allocator_with_the_fewest_lists_out`,
 `an_allocator_a_list_is_recording_on_is_never_handed_to_another`); and that a pool is never reset
-while a lease is out (`an_allocator_with_a_list_on_the_card_is_not_reset`). The verifier's round added
-three: the count arithmetic and its refusal path
+while a lease is out (`an_allocator_with_a_list_on_the_card_is_not_reset`). The verifier's rounds
+added four: the count arithmetic and its refusal path
 (`the_supply_count_is_taken_before_the_allocator_and_given_back_when_it_is_not_made`), the kept
 stock's failed claim falling to the share path rather than to a growth
-(`a_kept_allocator_that_cannot_be_claimed_falls_to_the_share_path_not_a_growth`), and a home's count
-agreeing with its vectors (`a_home_counts_exactly_what_it_holds`). Thirteen pure tests in the module
+(`a_kept_allocator_that_cannot_be_claimed_falls_to_the_share_path_not_a_growth`), a home's count
+agreeing with its vectors (`a_home_counts_exactly_what_it_holds`), and the same invariant under a
+landing thread pushing while this one drains
+(`a_home_counts_exactly_what_it_holds_while_a_landing_pushes`). Fourteen pure tests in the module
 and one ignored device test.
 
 The ignored device test
@@ -263,11 +299,11 @@ whose lists landed in the set and resets it there.
 One release run, same save, `LARP_CARD_TIMES=1 LARP_STALL_S=1`, against `alloc-fix-1`'s row
 (`play-1212h`). Read in this order:
 
-1. **`the most opens in one frame`** — the figure this ceiling was *not* sized on (it was sized on the
-   window mean). It is the first reading because it decides whether the rest of the arm means anything:
-   above ~300 and `LISTS_A_FRAME` is wrong, and the run is evidence that the demand is larger rather
-   than evidence about the policy. 300 a frame is 900 ÷ 3 by construction, so this one number says
-   whether the supply covers the peak.
+1. **`the most opens in one frame`**, direct — the figure this ceiling was *not* sized on (it was sized
+   on the window mean). It is the first reading because it decides whether the rest of the arm means
+   anything: above ~300 of 900 ÷ 3 and `LISTS_A_FRAME` is wrong, and the run is evidence that the
+   demand is larger rather than evidence about the policy. Its copy companion, `<pc> of 16`, is read
+   the same way against `COPIES_A_FRAME`.
 2. **`218.0 onto one whose lists may still be on the card`** → **~0**, and "the longest open onto one
    whose lists may still be on the card" → **none**. This is the figure the lane exists to move.
 3. **`made`** — it is printed as a rate (`made` ÷ the window's frames), so a warm-up that creates ~900
@@ -357,7 +393,7 @@ no allocator of the thread's could be shared — which would point at the landin
 * **That the crate compiles**, and that the thirteen pure tests pass. No cargo here (lane rule). The
   file parses; the places I would look first if `cargo check` fails: the borrow of `taken.seen` in
   `open_with` across `settle` (`let set: &[Seen] = …` is dead before `settle` takes `&mut`), the
-  `&mut *taken` derefs on `RefMut`, `const _: () = assert!(…)` at `:186`, and the wide `tracing::info!`
+  `&mut *taken` derefs on `RefMut`, `const _: () = assert!(…)` at `:191`, and the wide `tracing::info!`
   in `line` (19 arguments against 19 placeholders — counted by hand).
 * **The ignored device test's three assertions** under the new order (another allocator while one is
   out; the landed one taken back; its pool reset first). Reasoned through above; not run.
@@ -367,12 +403,16 @@ no allocator of the thread's could be shared — which would point at the landin
 * **The per-frame peak.** It has no history: no run has printed it yet, so `LISTS_A_FRAME` rests on a
   window mean and the instrument exists for the next run to say whether that was enough. This is the
   lane's one honestly open number, and the record says so in the first reading rule.
-* **That `note_open`'s attribution at a frame boundary is harmless.** Two threads in the old frame
-  when the new one is retired can have an open counted into the new frame: a figure or two of drift on
-  a maximum, never a lost frame — reasoned, not observed.
-* **That a home's count cannot drift in a way the single-threaded test would miss.** The push/pop/drain
-  race is a lock-scope fix; `a_home_counts_exactly_what_it_holds` pins the invariant on one thread and
-  would not fail on the old code, and only a run (or a stress test) exercises the interleaving.
+* **That `note_open`'s attribution at a frame boundary is harmless.** It advances only, so a stale open
+  — a thread that read an older frame than the one current — is counted into the current frame: the
+  peak can be over-stated by an open or two and is never under-stated. Reasoned, not observed; the
+  direction is what matters, and the polar case (under-stating) is the one that would hide a ceiling
+  too small, so it is the one the code refuses.
+* **That the home's lock scope is proven rather than sampled.** The push/pop/drain race is fixed and
+  `a_home_counts_exactly_what_it_holds_while_a_landing_pushes` drives the interleaving for 2,000
+  rounds, asserting the invariant under the lock each one — but a race test is a sampled proof: it
+  would fail reliably on the old code only if the window were hit, and it cannot show the window is
+  gone, only that it did not open in those rounds.
 * **That a list lands within three frames in the areas where the stall happens.** The 2–3 figure is
   the brief's and the previous record's; this lane did not re-derive it, and if it is four frames in
   an area entry the ceiling will be reached there and the share path will show (counted, named) —
@@ -382,20 +422,23 @@ no allocator of the thread's could be shared — which would point at the landin
 * **Which call inside `list.Reset` took the 1,236 ms** — unchanged from the previous lane: a run with
   this supply in place distinguishes it by outcome, and the RADV/kernel side is not readable here.
 
-## What the verifier found, and what changed
+## What the verifiers found, and what changed
 
 A fresh-context verifier read `d910e289..0802b690` — the diff, the record and the run's log — and
 returned PASS WITH NOTES: the mechanism held (every `reserve_alive` paired, no reset under a live
 list, homes thread-affine, and the record's figures re-derived exactly from `play-1212h`: 7,623
 windows, mean 230.10, p99 286.00, max 297.90, alive pinned at 81 over the old cap of 64). Two majors
-and eight minors came back, and all of them are in this lane's later commits.
+and eight minors came back. A second verifier then read the result (`d910e289..f1b70918`), re-checked
+each against the control log, confirmed the orchestrator's own `cargo check --tests` on the branch
+returned 0, and returned one major and seven minors of its own. Both lists are below, with the commit
+each one landed in.
 
 | finding | what it was | what it became |
 |---|---|---|
 | **Major 1** | The ceiling is a per-second *mean* of opens per frame, so 3 × a window mean can understate a burst, and 900 sits 0.7% over 3 × 297.9. | `note_open` + `the most opens in one frame` in the INFO line (`83c7f5c6`); the constant's doc and this record state plainly that 300 is a window mean and that the next run's peak falsifies it (`36dd7275`). No ceiling was guessed upward to cover it. |
-| **Major 2** | The per-kind alive and ceiling figures were only in the `tracing::debug!` line, which a release run never emits (0 DEBUG lines against 7,623 INFO in the control log). | They are in `line` at INFO, `N alive of the ceiling's 948 (n of 900 direct, m of 48 copy)` (`83c7f5c6`), and the debug line keeps them. |
+| **Major 2** | The per-kind alive and ceiling figures were only in the `tracing::debug!` line, which a release run never emits (0 DEBUG lines against **107,033** INFO lines in the control log, 7,623 of them this line). | They are in `line` at INFO, `N alive of the ceiling's 948 (n of 900 direct, m of 48 copy)` (`83c7f5c6`), and the debug line keeps them. |
 | (a) | The copy ceiling was "a tenth" of the direct one, cited to `crate::copyback`, which states no such ratio. | Its own measurement (`COPIES_A_FRAME` 16 from 8.04 mean / 10.7 max × 3 = 48), and the cite is gone (`36dd7275`). |
-| (b) | "`alive` is a bound" is true only up to the ceiling — `Where::Forced` deliberately goes past it. | Module doc and `reserve_alive` now say "a bound up to the ceiling; past it only the forced path grows, and the line counts that overshoot apart" (`36dd7275`). |
+| (b) | "`alive` is a bound" is true only up to the ceiling — `Where::Forced` deliberately goes past it. | The module doc's sentence and `reserve_alive`'s now read "a bound up to the ceiling; past it only the forced path grows, and the line counts that overshoot apart" (`36dd7275` for the module doc, `d8c5f44b` for `reserve_alive`, `f1b70918` for `ALIVE_KIND` and `count_alive`). |
 | (c) | The record's `made` rule was wrong: `made` is a rate, so a warm-up of ~900 pools over a window reads a few a frame, not 900. | Reading rule 3 restated as a rate (`~3 a frame` for the first window, `~0` after). |
 | (d) | The memory estimate covered 900 pools while the ceiling allows more. | 948 pools (900 + 48), ≈59 MiB, with the direct and copy parts named. |
 | (e) | `UNSAFE_TO_RESET` counted two unrelated events, one of them a pool with *nothing* on the card, under a line that says "possibly still on the card". | Its own counter `KEPT_UNFIT`, printed as "taken from the kept stock and not claimable (expected 0)" (`83c7f5c6`). |
@@ -404,8 +447,16 @@ and eight minors came back, and all of them are in this lane's later commits.
 | (h) | `Home::push`/`pop` took their counts after the guard's temporary ended, so a concurrent `drain_all` could over-count — `has` true for ever, which is the share path for every open. | The guard is held across the vector and both counts (`d8c5f44b`), with `a_home_counts_exactly_what_it_holds` pinning the invariant. |
 | cosmetic | Two tests and a comment still said "caps". | Renamed (`52589683`). |
 | cosmetic | A record's fields and its gap must be read the same way (the audio lane's swap-then-load finding). | The reading rule now says which fields are window counts, gauges and maxima, and that the 218-beside-81 in play-1212h is a window rate beside a gauge — consistent, not simultaneous. |
+| **Δ Major** | `note_open` advanced on `at != frame`, so a *stale* open (a thread held up on the allocator path — the 1.2 s this lane is about) CASed the bucket backwards, swapped out a live frame's partial count and folded it as its own: the peak reads **low**, the one direction that cannot falsify a 0.7% headroom. The comment claimed the opposite harm. | The bucket advances only (`frame > at`, with the sentinel arm): a stale open is counted into the frame that is current, so the peak is over-stated by an open or two and never under (`7cdc85f6`). |
+| Δ (a) | One peak bucket for both kinds, so it cannot falsify `COPIES_A_FRAME` at all and over-states the direct peak by ~8 a frame against 2.1 opens of headroom. | Per kind: `OPENS`/`OPENS_MOST`/`OPENS_MOST_RUN` are arrays, `note_open` takes the kind, and the line prints `<pd> of 300 direct, <pc> of 16 copy`. `COPIES_A_FRAME`'s doc says its 10.7 is a window's most, not a frame's (`7cdc85f6`). |
+| Δ (b) | The kept-miss test called `choose(false, …)` — the empty-stock case by signature, not the fallthrough it was named for. | `after_a_kept_miss`, one line, on the path both the kept arm and the last resort take, and the test drives it (`09a95b9e`, `7cdc85f6`). |
+| Δ (c) | The home's invariant test pinned the arithmetic but not the lock scope it is named beside. | `a_home_counts_exactly_what_it_holds_while_a_landing_pushes`: a landing thread pushing while this one drains, 2,000 rounds, each re-asserting count against vector under the lock — the test that would fail on the code the fix replaced (`09a95b9e`). |
+| Δ (d) | The record said the control log had "7,623 INFO lines"; it has 107,033, of which 7,623 are this line. | Corrected in the Major 2 row above. |
+| Δ (e) | The finding table was missing `f1b70918` and attributed the "bound up to the ceiling" wording to one commit. | The row splits the three commits that changed it, and `f1b70918` is in this record's commit table. |
+| Δ (f) | The reserve test called a granted slot's give-back "a refused allocator gives its count back", and claimed a floor `fetch_sub` does not provide. | Relabelled, and the comment says the floor is the pairing, not the arithmetic (`09a95b9e`). |
+| Δ (g) | The record's opening block is a mean over 7,623 windows presented as one line. | It now says so: one second's line, whose rates are that second's means over its frames. |
 
-What the verifier's round did **not** change: the policy, the order an open takes an allocator in, the
+What neither verifier's round changed: the policy, the order an open takes an allocator in, the
 reset rule, the per-kind split, or any figure taken from the run. Every finding was a figure's
-justification, a figure's instrument, or a lock's scope.
+justification, a figure's instrument, a test's honesty or a lock's scope.
 
