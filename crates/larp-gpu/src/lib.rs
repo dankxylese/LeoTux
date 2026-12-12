@@ -157,12 +157,20 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, on_second, set_borderless,
+    SubmissionState, WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_second,
+    set_borderless, submission, submission_words,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+/// The name a thread was given (`SetThreadDescription`), by its id (the id the
+/// log's lines print): what a release-visible instrument that noted a thread a
+/// second earlier says to be read — the stall's own `thread N "…"` words. `""`
+/// for a thread with no name, or one that has ended.
+pub fn thread_name(thread: u32) -> String {
+    stall::name_of(thread)
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
