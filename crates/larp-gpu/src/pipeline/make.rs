@@ -4059,3 +4059,131 @@ mod take_tests {
         assert_eq!(means(&sums, &longest, 0)[POP], [200, 100]);
     }
 }
+
+/// The wait policy as a table (`ask_of`, `missing_of`): no device, no clock,
+/// no pipeline. Every row of it, and the one this lane exists for — that the
+/// budget is spent on the second and third ask as it was on the first.
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    /// `LARP_PIPELINE_WAIT_MS=8`, the launcher's own value.
+    const BUDGET: Option<Duration> = Some(BUDGET_EIGHT);
+
+    const BUDGET_EIGHT: Duration = Duration::from_millis(8);
+
+    #[test]
+    fn the_decision_table() {
+        let [ready, waited, expired, failed] = [Made::Yes, Made::Yes, Made::Making, Made::No];
+        // (row, where it stands when asked, where it stands when the ask is
+        // over, what the ask does, the count its drop goes to)
+        let rows = [
+            ("ready", Made::Yes, ready, Ask::Draw, None),
+            (
+                "inside the budget",
+                Made::Making,
+                waited,
+                Ask::Budget(BUDGET_EIGHT),
+                None,
+            ),
+            (
+                "past the budget",
+                Made::Making,
+                expired,
+                Ask::Budget(BUDGET_EIGHT),
+                Some(Missing::Unmade),
+            ),
+            ("failed", failed, failed, Ask::Failed, Some(Missing::Failed)),
+        ];
+        for (row, asked, after, ask, drop) in rows {
+            assert_eq!(ask_of(asked, false, false, BUDGET, false), ask, "{row}");
+            assert_eq!(missing_of(after), drop, "{row}");
+        }
+        // The two counts are apart: one is a frame of a missing effect, the
+        // other is a pipeline that will never be made.
+        assert_ne!(missing_of(Made::Making), missing_of(Made::No));
+    }
+
+    #[test]
+    fn the_budget_bounds_every_ask_not_only_the_first() {
+        // The regression this lane exists for: a pipeline in flight past its
+        // budget used to lift the budget after the first dropped draw
+        // (`dropped_once`), and the next ask waited for the whole make — a
+        // 690 ms driver compile, a 1,637 ms frame. Now each ask is decided
+        // alone, and each one past the budget drops its own draw.
+        let mut made = Made::Making;
+        let mut dropped = [0u64; 2];
+        for nth in 1..=3 {
+            assert_eq!(
+                ask_of(made, false, false, BUDGET, false),
+                Ask::Budget(Duration::from_millis(8)),
+                "ask {nth} is budgeted as the first was"
+            );
+            // The make did not finish inside it: the draw is dropped and
+            // counted against the pipeline.
+            if let Some(which) = missing_of(made) {
+                dropped[which as usize] += 1;
+            }
+        }
+        assert_eq!(
+            dropped,
+            [3, 0],
+            "three asks past the budget are three dropped draws, counted"
+        );
+        // The make lands: the next ask draws, and nothing is counted.
+        made = Made::Yes;
+        assert_eq!(ask_of(made, false, false, BUDGET, false), Ask::Draw);
+        assert_eq!(missing_of(made), None);
+    }
+
+    #[test]
+    fn a_failed_make_fails_its_draw_and_is_never_waited_for() {
+        // Fail-closed, and decided before the budget, the quad mask variant
+        // and lasting work: no switch can turn a failed pipeline into a wait
+        // or a draw with another pipeline's objects.
+        for budget in [None, BUDGET] {
+            for lasting in [false, true] {
+                for is_quad in [false, true] {
+                    for quad_waits in [false, true] {
+                        assert_eq!(
+                            ask_of(Made::No, lasting, is_quad, budget, quad_waits),
+                            Ask::Failed
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(missing_of(Made::No), Some(Missing::Failed));
+    }
+
+    #[test]
+    fn no_budget_is_the_unbounded_wait_the_ab_restores() {
+        // `LARP_PIPELINE_WAIT_MS=off` (`0`) exports nothing, which is this:
+        // an ask for a pipeline that is not made waits for the make, however
+        // long (today's behaviour, and the A/B of the budget).
+        for lasting in [false, true] {
+            assert_eq!(ask_of(Made::Making, lasting, false, None, false), Ask::Full);
+        }
+        // The quad mask variant is the one ask that never waits: its base
+        // pipeline draws the frame either way.
+        assert_eq!(ask_of(Made::Making, false, true, None, false), Ask::Skip);
+        assert_eq!(ask_of(Made::Making, true, true, None, false), Ask::Full);
+    }
+
+    #[test]
+    fn a_made_pipeline_leaves_nothing_to_wait_for_or_count() {
+        for budget in [None, BUDGET] {
+            for lasting in [false, true] {
+                for is_quad in [false, true] {
+                    for quad_waits in [false, true] {
+                        assert_eq!(
+                            ask_of(Made::Yes, lasting, is_quad, budget, quad_waits),
+                            Ask::Draw
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(missing_of(Made::Yes), None);
+    }
+}
