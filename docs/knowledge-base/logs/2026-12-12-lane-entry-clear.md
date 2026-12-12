@@ -75,8 +75,8 @@ Run from the worktree, at `798d1998`:
 
 | command | result |
 |---|---|
-| `rustfmt --edition 2024 --emit stdout` on `clears.rs`, `heaps.rs`, `hostmem.rs`, `cardcalls.rs`, `host.rs`, `lib.rs` | exit 0, empty stderr, all six parse |
-| `rustfmt --edition 2024 clears.rs` (write) | clean at the house width; the neighbours are hand-formatted and are not rustfmt-clean, so only the new file was formatted |
+| `rustfmt` (1.98.1, edition 2024) over `clears.rs`, `heaps.rs`, `hostmem.rs`, `cardcalls.rs`, `host.rs`, `lib.rs`, its output discarded | exit 0, empty stderr, all six parse |
+| `rustfmt` (1.98.1, edition 2024) writing `clears.rs` | clean at the house width; the neighbours are hand-formatted and are not rustfmt-clean, so only the new file was formatted |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | the ten `tests/test_*.py` | all pass |
 
