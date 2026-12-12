@@ -280,6 +280,10 @@ compose() {
     "WINEDLLOVERRIDES=$dllover"
   )
   [ -n "${CFG[preload]}" ] && ENVV+=( "LARP_PRELOAD_THREADS=${CFG[preload]}" )
+  # One log a run (N4): the name the layer's log is written under. It comes from
+  # the environment (launch-run.sh exports one per run) and is never a setting;
+  # repeated here so `--print`, which a run directory captures, names the log.
+  [ -n "${LARP_RUN_NAME:-}" ] && ENVV+=( "LARP_RUN_NAME=${LARP_RUN_NAME}" )
   # One-shot warm run: compile the pipelines earlier runs listed and leave
   # before input. Never written to play.conf, so the next start is a normal run.
   [ "${WARM:-0}" = 1 ] && ENVV+=( "LARP_PRELOAD=1" )
@@ -716,6 +720,19 @@ self_test() {
   expect_absent budget_off "LARP_PIPELINE_WAIT_MS" --set budget=off --print
   expect_word   budget_4 "LARP_PIPELINE_WAIT_MS=4" --set budget=4 --print
   refuse bad_budget budget --set budget=-1 --print
+
+  # N4: a named run hands the name on, so the log run.sh writes is `<name>.play.log`
+  # and `--print`, captured in the run directory, says so. Unnamed composes nothing.
+  out="$(XDG_CONFIG_HOME="$tmp" LARP_RUN_NAME=demo-1 "$SELF" --print 2>/dev/null)"
+  case "$out" in
+    *"LARP_RUN_NAME=demo-1"*) ok run_name_env ;;
+    *) no run_name_env "no LARP_RUN_NAME in: $out" ;;
+  esac
+  out="$(env -u LARP_RUN_NAME XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  case "$out" in
+    *LARP_RUN_NAME*) no run_name_unset "unexpected name in: $out" ;;
+    *) ok run_name_unset ;;
+  esac
 
   rm -rf "$tmp"
   if [ "$fail" -eq 0 ]; then echo "self-test: ok"; else echo "self-test: FAILED"; fi

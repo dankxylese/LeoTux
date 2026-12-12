@@ -9,6 +9,14 @@ source "$SCRIPT_DIR/common.sh"
 REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
+# One log a run (N4). LARP_RUN_NAME names this run's log, and it is named here —
+# before anything is written — so the file is the run's own from its first byte
+# and no later launch can truncate it. No name: play.log, exactly as before.
+# `common.sh` holds the rule, the refusal of anything that is not a file name,
+# and the fallback that keeps a log that cannot be opened from costing the run.
+LARP_LINUX_LOG="$(larp_run_log_path "$LARP_LINUX_LOG" "${LARP_RUN_NAME:-}")"
+export LARP_LINUX_LOG
+
 DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
@@ -296,13 +304,20 @@ LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
+LARP_RUN_NAME:                ${LARP_RUN_NAME:-}
 LOG_WIN:                      $LOG_WIN
 EOF
   exit 0
 fi
 
 mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CACHE/gl-shader-cache"
-: > "$LARP_LINUX_LOG"
+# The log this run writes, truncated here and nowhere else. A log that cannot be
+# opened never costs the run (N4): the unnamed play.log is taken instead and the
+# warning says so. LOG_WIN is recomputed because the tail below and the batch
+# file both follow the path this settles on.
+LARP_LINUX_LOG="$(larp_truncate_log "$LARP_LINUX_LOG" "$LARP_LINUX_DATA/play.log")"
+export LARP_LINUX_LOG
+LOG_WIN="$(larp_to_wine_path "$LARP_LINUX_LOG")"
 
 BATCH_ARGS=()
 for arg in "${RUN_ARGS[@]}"; do
