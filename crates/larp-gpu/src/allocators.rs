@@ -178,7 +178,123 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{
+        COPY, Choice, DIRECT, Home, Seen, State, choose, drain_preserving_capacity, may_reset,
+    };
+
+    /// One allocator of a thread's set as [`choose`] sees it: `out` of its
+    /// lists still on the card, and whether a list is recording on it.
+    fn seen(recording: bool, out: u32) -> Seen {
+        Seen { recording, out }
+    }
+
+    #[test]
+    fn an_allocator_whose_lists_have_all_landed_is_taken_before_one_still_out() {
+        // The open after a flight lands takes that allocator back, wherever it
+        // sits in the set: it is the one whose pool may be reset on the spot,
+        // so the list's own `Reset` costs no driver allocation. This is the
+        // free-on-signal half of the policy — `out == 0` is the signal.
+        assert_eq!(choose(&[seen(false, 0), seen(false, 4)], true), Choice::Take { at: 0, landed: true });
+        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], true), Choice::Take { at: 1, landed: true });
+        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], false), Choice::Take { at: 1, landed: true });
+    }
+
+    #[test]
+    fn a_thread_with_no_landed_allocator_grows_while_the_caps_leave_room() {
+        // Nothing of the thread's has landed: one is taken for this open
+        // alone rather than a pool whose lists are still out being reset.
+        assert_eq!(choose(&[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(&[], true), Choice::Grow { forced: false });
+    }
+
+    #[test]
+    fn at_the_cap_an_open_shares_the_allocator_with_the_fewest_lists_out() {
+        // Both caps reached: the one wait left, taken on the allocator with
+        // the least on the card — the one most likely to have landed what it
+        // holds. It is counted and named, so a run says whether it happened.
+        assert_eq!(
+            choose(&[seen(false, 5), seen(false, 2), seen(false, 7)], false),
+            Choice::Take { at: 1, landed: false }
+        );
+    }
+
+    #[test]
+    fn an_allocator_a_list_is_recording_on_is_never_handed_to_another() {
+        // The single recorder rule: `claim` refuses one, and the choice never
+        // offers it — not as landed, not as the one with the fewest out. A
+        // set made only of those grows, even past the caps: a list cannot
+        // wait for an allocator.
+        assert_eq!(choose(&[seen(true, 0)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(&[seen(true, 0)], false), Choice::Grow { forced: true });
+        assert_eq!(choose(&[seen(true, 0), seen(false, 3)], false), Choice::Take { at: 1, landed: false });
+    }
+
+    #[test]
+    fn an_allocator_with_a_list_on_the_card_is_not_reset() {
+        // The rule every reset goes through (`may_reset`, and `reset_if_safe`
+        // is the only call into the allocator's `Reset`): a pool is reset only
+        // with no list recording on it and no list of it the card may still
+        // run. A lease is given back once its flight has landed, so
+        // `leases == 0` is that second half — and it is the lease, not the
+        // `recording` flag, that keeps a reset off a live list.
+        let mut state = State::default();
+        assert!(may_reset(&state));
+        state.recording = true;
+        assert!(!may_reset(&state));
+        state.recording = false;
+        state.leases = 1;
+        assert!(!may_reset(&state));
+        state.leases = 2;
+        assert!(!may_reset(&state));
+        state.leases = 0;
+        assert!(may_reset(&state));
+    }
+
+    /// Three host lists, no title: the second open, made while the first's
+    /// list is out, takes an allocator of its own rather than sharing the one
+    /// whose pool holds that list's command buffer; and once both have landed,
+    /// the next open takes one of them back and resets its pool first.
+    #[test]
+    #[ignore = "requires D3D12; three host command lists, no title"]
+    fn a_list_open_while_another_is_out_takes_another_allocator_and_the_landed_one_comes_back() {
+        let host = crate::host::host().expect("a device");
+        let closed =
+            || crate::allocators::closed_list(DIRECT, &host.device).expect("a closed list");
+        let (a, b, c) = (closed(), closed(), closed());
+        let first = crate::allocators::open(DIRECT, &a).expect("the first list opens");
+        let first_at = first.allocator_for_test();
+        let second = crate::allocators::open(DIRECT, &b).expect("the second list opens");
+        assert_ne!(
+            first_at,
+            second.allocator_for_test(),
+            "the second open shared an allocator whose list was still out"
+        );
+        // Closed, and their leases given back as the landing of their flight
+        // gives them: the next open takes the first back, and its pool is
+        // reset before that list records — the call that puts the command
+        // buffers of a landed list back in the pool.
+        // SAFETY: our own closed lists.
+        unsafe {
+            a.Close().expect("the first list closes");
+            b.Close().expect("the second list closes");
+        }
+        let resets = crate::allocators::resets_for_test();
+        drop(first);
+        drop(second);
+        let third = crate::allocators::open(DIRECT, &c).expect("the third list opens");
+        assert_eq!(
+            third.allocator_for_test(),
+            first_at,
+            "the allocator whose list had landed was not taken back"
+        );
+        assert!(
+            crate::allocators::resets_for_test() > resets,
+            "the pool of a landed allocator was not reset before its next list"
+        );
+        // SAFETY: our own closed list.
+        unsafe { c.Close().expect("the third list closes") };
+        drop(third);
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
