@@ -15,17 +15,24 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   the owner decisions — with its evidence, artefact and status, plus the order to run them in. This file
   stays the narrative and the detail; that one is the checklist.
 
-- **N3 — the allocator supply (next session's main work, 2026-12-12).** A command-pool reset can still
-  land on a pool whose command stream is on the card: `alloc-fix-1`'s own line reads **218 of 230
-  opens a frame** doing exactly that, and that wait is the record's 1–2 s freeze. The choice is to size
-  the supply to the demand (allocate on landing, recycle on landing, with a measured memory ceiling:
-  ~230 lists a frame, two to three frames in flight, hundreds alive) or to attack the 230-list demand
-  itself. The session's runs, the mechanism and the closed questions are
-  `logs/2026-12-12-entry-reset-and-allocators.md`.
-- **N4 — one log a run.** `linux/run.sh` truncates `home/play.log` at every launch, so a run's only
-  evidence is whatever was copied before the next one started. Three rows in the tracker are marked
-  *not recorded* for that reason. Copy the log to `<run>.play.log` at exit (the launcher or the
-  harness) before the next run can overwrite it.
+- **N3 — the allocator supply (both halves built and merged 2026-12-12).** `lane/alloc-supply`
+  (master `37f5a071`) sizes the supply to the demand: the ceiling is `LISTS_A_FRAME` 300 x
+  `FRAMES_IN_FLIGHT` 3 = 900 direct and `COPIES_A_FRAME` 16 x 3 = 48 copy, the alive count is exact
+  (a CAS taken before the pool exists), the per-thread caps are gone, an open is served from the
+  thread's kept stock, and the release line prints the peak opens a frame per kind — the figure that
+  confirms or falsifies the constants on the next run. `lane/alloc-demand` (master `b29ad755`) found the
+  demand side **not reducible by merging**: ~95–96 % of the opens are the title's own command lists, one
+  host list each, and a closed D3D12 list cannot be concatenated; the one real lever is not opening the
+  38.2 a frame that record nothing (16.9 %, ~0.47 ms/frame), deferred with its price as the first
+  follow-up. The conflict between the two lanes was resolved by hand in the merge. Records:
+  `logs/2026-12-12-lane-alloc-supply.md`, `logs/2026-12-12-lane-alloc-demand.md`.
+- **N4 — one log a run (done 2026-12-12, master `cc29dd48`).** `LARP_RUN_NAME` names the log at launch
+  (`linux/common.sh` validates it under `LC_ALL=C`, `linux/run.sh` resolves it before anything is
+  written), so a run writes `<name>.play.log` from its first byte and an unnamed launch keeps today's
+  `play.log`. The run-directory `launch-run.sh` exports it, so the next run proves it in the artefact
+  rather than in a promise. `tests/test_run_log.py` drives the real script through a stand-in umu-run.
+  Record: `logs/2026-12-12-lane-run-log.md` — which also records the lane's own rule break (it launched
+  the title while a run was live, voiding a 25-minute measurement).
 
 - **N0 — Launcher (done).** `play.sh`: menu and flags, settings in
   `~/.config/leotux/play.conf`; composes the `LARP_*` environment and runs `linux/run.sh`.
