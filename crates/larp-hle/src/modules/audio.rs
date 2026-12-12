@@ -1560,7 +1560,6 @@ fn take_done(begun_us: u64, context: Context, size: u32) {
     let now = deadline_now_us();
     let ring = pack_ring(size, context.channels(), context.rate());
     let previous = LAST_TAKE_US.swap(now, Ordering::Relaxed);
-    LAST_RING.store(ring, Ordering::Relaxed);
     let gap = (previous != NEVER).then(|| now.saturating_sub(previous));
     note_feed(gap, ring, now.saturating_sub(begun_us));
 }
@@ -1576,6 +1575,9 @@ fn note_feed(gap_us: Option<u64>, ring: u64, path_us: u64) {
         TAKES_EVER.store(true, Ordering::Relaxed);
     }
     TAKE_PATH_US.fetch_add(path_us, Ordering::Relaxed);
+    // The ring a window of no late take names its deadline from: the last one
+    // any take came from, which crosses a window's edge like the last take.
+    LAST_RING.store(ring, Ordering::Relaxed);
     let Some(gap_us) = gap_us else {
         return;
     };
