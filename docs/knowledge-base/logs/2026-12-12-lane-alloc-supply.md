@@ -26,7 +26,7 @@ work register and `run-performance-tracker.md` are untouched; nothing merged, pu
 | `d910e289` | `test(gpu/allocators)`: the ceiling's arithmetic, the kept-stock-first order, `Home::has` |
 | `e9961ad8` | `feat(gpu/allocators)`: the ceiling is the lists in flight, and an open is served from the kept stock |
 | `c3650a9d` | `fix(gpu/allocators)`: the ceiling on the busiest second the run measured, not a sampled one (256/768 → 300/900) |
-| this file's commit | `docs(knowledge-base)`: the record (it cannot name itself) |
+| this file's commits | `docs(knowledge-base)`: the record (it cannot name itself), and the three-frame detail it first left unsaid |
 
 ## Measured RED
 
@@ -85,6 +85,12 @@ average one — and `FRAMES_IN_FLIGHT` is 3 (`:139`), the far end of 2–3. `MOS
 tenth of its direct ones (`crate::copyback`), and a copy list cannot use a direct allocator, so one
 allowance shared by both kinds is a ceiling a full copy queue can spend — which is what the run shows
 (81 alive over a shared cap of 64, and never able to grow again).
+
+One detail of the "3" that a reviewer will ask about, and it is in the code rather than the brief: a
+pool claimed in one frame is out of reach until its list has landed **and** a frame boundary has
+cleared its `taken` (`claim_landed`, `:981`; `Taken::let_go`) — so it is back for the frame after the
+one its list lands in, not the same frame. That is the three frames counted, and it is why the
+ceiling is the frame's lists times three rather than times the two-to-three of the flight itself.
 
 `const _: () = assert!(MOST_ALIVE[DIRECT] >= 298 × FRAMES_IN_FLIGHT)` (`:171`) is a compile-time
 refusal to lower the ceiling under the measured demand: a run is too expensive to be the first reader
