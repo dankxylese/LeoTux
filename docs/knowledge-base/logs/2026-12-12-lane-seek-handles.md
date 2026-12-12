@@ -64,9 +64,11 @@ a 3.6 ms p90, 5.8 of 10 workers inside `pread` at 16:28:10, 64 MB/s aggregate.
 * **Fail-closed on handles**: when the arm wants a handle per worker, the first file's open probes
   one (`reopen`, the same `ReOpenFile` the read path uses) and keeps it as the pool's first reader.
   If the host refuses (an open-handle limit), `resolve_seek` returns `One` + `SeekWhy::ReaderLimit`,
-  the open logs a warning that names the limit, and the run starts — the read path already had that
-  fallback (`File::reader` latches per file); what is new is that the *start line* says the pool is
-  on one handle and why.
+  the open logs a warning that names the limit, and the run starts. For `auto` the pool settles on
+  that one handle and the *start line* says so (`a handle per worker would not open (the host's
+  handle limit)`); `none` keeps the per-file fallback it has always had — the refused file reads
+  through its own handle, the next file tries again — so the forced arm's behaviour and its start
+  line (`none, forced: a handle per worker`) are unchanged.
 * **A host-readable signal, and no new question inside the guest**: the layer itself reads no host
   files — verified, `grep -rn '/proc' --include='*.rs' crates/` finds nothing, and `/sys` is not
   read anywhere in `crates/` either, outside these comments (the `/proc` figures in the fleet docs are the orchestrator's external
@@ -133,6 +135,7 @@ path that does not exist → `unknown`, exit 0 under `set -e`.
 | `33bda895` | `fix(launcher)`: `larp_device_class` — the device's rotational bit, asked on the host, exported as `LARP_DSTORAGE_DEVICE` |
 | `52f7eefd` | `docs`: `LARP_DSTORAGE_SEEK_PENALTY`'s new contract and the new `LARP_DSTORAGE_DEVICE` row |
 | `b8f840cf` | `fix(hle/dstorage)`: `auto` resolves on the host's device class, then the volume's answer, then a handle per worker; fail-closed on the handle limit; the start line names the arm and why; pure tests |
+| `ac79a228` | `fix(hle/dstorage)`: `none` keeps its per-file handle fallback — only `auto` settles the pool on the refused arm |
 | this file's commit | `docs(knowledge-base)`: the record (it cannot name itself) |
 
 ## Predicted RED (not measured)
