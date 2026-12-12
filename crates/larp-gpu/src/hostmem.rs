@@ -188,6 +188,10 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
+    // What vkd3d will have to zero for this one (`crate::clears`): a
+    // suballocation under 2 MiB is cleared by a command, and on the card that
+    // command is a clear queued for the next `ExecuteCommandLists`.
+    crate::clears::committed(bytes, heap);
     tag(resource, pool, place_of(heap), bytes);
 }
 
@@ -196,12 +200,17 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
+    // A heap one maker uses whole is an allocation of its size, granted as a
+    // committed resource's is — a small one is suballocated and cleared
+    // (`crate::clears`).
+    crate::clears::heap(desc.SizeInBytes, &desc.Properties);
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
+    crate::clears::heaps(bytes);
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 

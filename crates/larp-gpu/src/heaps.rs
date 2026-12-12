@@ -396,6 +396,10 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    // A placed buffer takes no allocation of its own, so vkd3d queues no clear
+    // for it (`crate::clears`): the figure that keeps a reader from reading
+    // this module's buffers as the flush's k.
+    crate::clears::placed(len);
     Some(buffer)
 }
 

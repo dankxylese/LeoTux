@@ -15300,6 +15300,11 @@ impl Meter {
         // made of — an allocator claimed and a list reset onto it, a close, an
         // `ExecuteCommandLists` — counted, the slow ones named (`crate::cardcalls`).
         crate::cardcalls::line(frames);
+        // With `LARP_CARD_TIMES`, beside that: the memory we made that vkd3d
+        // must zero before it can use it — how much of it is a suballocation
+        // cleared by a command on the card, and the most clears one
+        // `ExecuteCommandLists` flushed (`crate::clears`).
+        crate::clears::line(frames);
         // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
         // upload buffers, megabytes copied, slots shown (`crate::texsend`).
         crate::texsend::line(frames);
