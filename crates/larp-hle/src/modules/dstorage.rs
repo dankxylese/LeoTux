@@ -2317,6 +2317,103 @@ mod seek_tests {
 }
 
 #[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    /// The switch and its two numbers: an off word, an unset value and a word
+    /// no switch takes read as off, the four on words as on, and the caps come
+    /// from their own numbers — a number the parse cannot read is the default
+    /// and not a cap of zero, so a run that meant to coalesce keeps its merge
+    /// while the start line prints what it got.
+    #[test]
+    fn the_coalesce_switch_reads_its_words_and_its_two_numbers() {
+        let off = |switch: Option<&str>| !merge_limits(switch, None, None).on();
+        for word in [None, Some(""), Some("   "), Some("0"), Some("off"), Some("no"), Some("FALSE")] {
+            assert!(off(word), "{word:?} is not an arm: the read path as it was");
+        }
+        for word in ["1", "on", "true", "yes", " ON "] {
+            assert!(merge_limits(Some(word), None, None).on(), "{word:?} is the arm");
+        }
+        // The default caps, and the numbers read from their own vars.
+        let on = merge_limits(Some("1"), None, None);
+        assert_eq!((on.bytes, on.wait_us), (MERGE_BYTES, MERGE_WAIT_US), "the defaults");
+        let read = merge_limits(Some("1"), Some("512"), Some("250"));
+        assert_eq!((read.bytes, read.wait_us), (512 << 10, 250), "the numbers as set");
+        // Clamped, and a number that is no number is the default.
+        assert_eq!(merge_limits(Some("1"), Some("1"), None).bytes, MERGE_BYTES_MIN, "under the floor");
+        assert_eq!(merge_limits(Some("1"), Some("99999"), None).bytes, MERGE_BYTES_MAX, "over the ceiling");
+        assert_eq!(merge_limits(Some("1"), Some("lots"), None).bytes, MERGE_BYTES, "not a number");
+        assert_eq!(merge_limits(Some("1"), None, Some("-5")).wait_us, 0, "a negative wait is no wait");
+        assert_eq!(merge_limits(Some("1"), None, Some("99")).wait_us, 99, "and a number is its number");
+        // Off, the caps are nothing and no clock is read for them.
+        assert_eq!(merge_limits(None, Some("512"), Some("250")), Merge::OFF, "off is off");
+    }
+
+    /// Only a source that starts exactly where the merge ends joins it: a gap
+    /// would read bytes nobody asked for, an overlap would put the same bytes
+    /// in the buffer twice, another file is another read, and an empty source
+    /// has nothing to add.
+    #[test]
+    fn only_a_contiguous_source_in_the_same_file_joins_the_read() {
+        let (file, max) = (8usize, 1 << 20);
+        let next = |file, offset, bytes| Source { file, offset, bytes };
+        assert!(joins(1024, 1024, next(file, 1024, 512), file, max), "contiguous");
+        assert!(!joins(1024, 1024, next(file, 1536, 512), file, max), "a gap");
+        assert!(!joins(1024, 1024, next(file, 900, 512), file, max), "an overlap");
+        assert!(!joins(1024, 1024, next(9, 1024, 512), file, max), "another file");
+        assert!(!joins(1024, 1024, next(file, 1024, 0), file, max), "an empty source");
+        // The head's own source is the first merge: it is where `end` comes
+        // from, so the rule holds for the first neighbour and every one after.
+        assert!(joins(Source { file, offset: 0, bytes: 1024 }.end(), 1024, next(file, 1024, 1024), file, max));
+    }
+
+    /// The byte cap is the merge's own: a neighbour that would take it past the
+    /// cap is not merged, and the one behind it is not either (the caller
+    /// stops where the merge stops, so the queue is never re-ordered to find a
+    /// smaller one).
+    #[test]
+    fn a_merge_stops_at_the_byte_cap() {
+        let (file, cap) = (1usize, 4096);
+        let next = |offset, bytes| Source { file, offset, bytes };
+        assert!(joins(2048, 2048, next(2048, 2048), file, cap), "reaches the cap exactly");
+        assert!(!joins(2048, 2048, next(2048, 2049), file, cap), "one byte over");
+        assert!(!joins(4096, 4096, next(4096, 1), file, cap), "already at the cap");
+        // A cap of nothing merges nothing, whatever is contiguous behind it.
+        assert!(!joins(0, 0, next(0, 512), file, 0), "no cap, no merge");
+    }
+
+    /// The wait cap: a head that has already waited in its queue past the cap
+    /// takes no neighbour at all, so a read that must not wait is not grown by
+    /// its neighbours' bytes. Nothing in the group waits for a neighbour to
+    /// arrive — it is built from what is already queued — and this is the one
+    /// bound on what a merge may add to a head's own read.
+    #[test]
+    fn a_head_that_waited_past_the_cap_takes_no_neighbour() {
+        assert!(takes_neighbours(0, MERGE_WAIT_US), "a head that just landed takes them");
+        assert!(takes_neighbours(MERGE_WAIT_US, MERGE_WAIT_US), "at the cap it still does");
+        assert!(!takes_neighbours(MERGE_WAIT_US + 1, MERGE_WAIT_US), "past it, it reads alone");
+        assert!(takes_neighbours(0, 0), "a cap of zero bounds a head that has not waited");
+        assert!(!takes_neighbours(1, 0), "and one that has");
+    }
+
+    /// A span's bytes for a request: its own range and no other. A request
+    /// whose range the span does not hold reads the file itself, which is the
+    /// read path it has always had — never bytes that are not its own.
+    #[test]
+    fn a_span_serves_the_range_it_holds_and_no_other() {
+        let bytes: Vec<u8> = (0..64u8).collect();
+        let span = Prefetched { base: 1024, bytes: &bytes };
+        assert_eq!(span.slice(1024, 8), Some(&bytes[..8]), "at the span's start");
+        assert_eq!(span.slice(1064, 24), Some(&bytes[40..64]), "at its end, whole");
+        assert_eq!(span.slice(1064, 25), None, "one byte past its end");
+        assert_eq!(span.slice(1023, 4), None, "one byte before its start");
+        assert_eq!(span.slice(2048, 4), None, "outside it altogether");
+        assert_eq!(span.slice(u64::MAX, 4), None, "no range at all, and no panic");
+        assert_eq!(span.slice(1024, 0), Some(&bytes[..0]), "an empty range is empty, not missing");
+    }
+}
+
+#[cfg(test)]
 mod inflate_tests {
     use super::{Inflater, inflate_through, inflate_zlib, inflater};
 
@@ -2436,10 +2533,18 @@ mod queue_tests {
         raw.cast()
     }
 
-    /// The bytes of a test file, 64 of them, and the path they are written to.
+    /// The bytes of a test file, 64 of them, and the path they are written
+    /// to.
     fn reading_file(name: &str) -> (std::path::PathBuf, Vec<u8>) {
+        reading_file_of(name, 64)
+    }
+
+    /// The bytes of a test file of `size`, each byte its own offset's low
+    /// byte, and the path they are written to: a source whose every byte says
+    /// where it came from, so a read served from the wrong place is visible.
+    fn reading_file_of(name: &str, size: usize) -> (std::path::PathBuf, Vec<u8>) {
         let path = std::env::temp_dir().join(format!("larp-dstorage-{name}-{}", std::process::id()));
-        let bytes: Vec<u8> = (0..64u8).collect();
+        let bytes: Vec<u8> = (0..size).map(|n| n as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         (path, bytes)
     }
@@ -2648,6 +2753,173 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    /// The job a worker would run for one read alone: the request and its
+    /// destination, with nothing merged behind it.
+    fn job_of(file: *const c_void, offset: u64, source_size: u32) -> Job {
+        Job {
+            lane: 1,
+            seq: 0,
+            request: QueuedRequest::new(read_request(file, offset, source_size)),
+            into: Some(Destination::Title),
+            staging: u64::from(source_size),
+            queued: Stamp::now(),
+        }
+    }
+
+    /// `landed` for a test that writes no title memory: the mip landing is
+    /// `larp_gpu`'s and not this module's.
+    fn landed_nothing(_: Destination, _: bool) {}
+
+    thread_local! {
+        /// What `recording_execute` was handed, by request: the fn pointer
+        /// `run_job` takes cannot close over a test's own local.
+        static SEEN: std::cell::RefCell<std::sync::Arc<Mutex<Vec<(u64, Option<Vec<u8>>)>>>> =
+            std::cell::RefCell::new(std::sync::Arc::new(Mutex::new(Vec::new())));
+    }
+
+    /// An `execute` that records each request's offset and the source bytes it
+    /// was handed, and writes nothing: the merge's own bytes, with none of the
+    /// title's memory in the way.
+    fn recording_execute(
+        request: &Request,
+        _into: Option<&Destination>,
+        source: Option<Prefetched<'_>>,
+    ) -> Result<Served, HRESULT> {
+        let bytes = source
+            .and_then(|span| span.slice(request.offset, u64::from(request.source_size)))
+            .map(<[u8]>::to_vec);
+        SEEN.with(|seen| seen.borrow().lock().unwrap().push((request.offset, bytes)));
+        Ok(Served::Plain)
+    }
+
+    /// The read a merge replaces is the file's own bytes: the span is the
+    /// group's sources end to end, and a span the file does not hold is no
+    /// span — the group then reads one request at a time, as it always did.
+    #[test]
+    fn a_span_the_file_does_not_hold_is_no_span() {
+        let (path, bytes) = reading_file("span");
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(std::fs::File::open(&path).unwrap(), SeekArm::Seek, None),
+        );
+        let head = job_of(file.cast_const(), 32, 16);
+        assert_eq!(read_span(&head, 32), Some(bytes[32..64].to_vec()), "the span's own bytes");
+        assert_eq!(read_span(&head, 40), None, "one byte past the file's end");
+        assert_eq!(read_span(&head, 0), None, "an empty span reads nothing");
+        head.request.release_file();
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A lane's contiguous reads are one read: `start` hands the worker the
+    /// group and the span, `run_job` reads that span once, each request is
+    /// still executed with its own bytes, and the window's counters say what
+    /// the read path paid — three requests, one read, the bytes in one span.
+    #[test]
+    fn a_lane_of_contiguous_reads_is_read_once() {
+        let _clean = stats::Clean::take();
+        stats::set_on_for_test(Some(true));
+        let (path, bytes) = reading_file_of("merged", 3 << 20);
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(std::fs::File::open(&path).unwrap(), SeekArm::Seek, None),
+        );
+        let mut lanes = test_lanes(32 << 20);
+        lanes.merge = Merge { bytes: 4 << 20, wait_us: MERGE_WAIT_US };
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for n in 0..3u64 {
+                let request = read_request(file.cast_const(), n << 20, 1 << 20);
+                lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+            }
+        }
+        lanes.submit(1);
+        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        let group = scheduler.lock().start().expect("the lane's first read");
+        assert_eq!(group.behind.len(), 2, "both neighbours the head's read can serve");
+        assert_eq!(group.span, 3 << 20, "one span for the three");
+
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        SEEN.with(|record| *record.borrow_mut() = seen.clone());
+        let lanes = run_job(&scheduler, group, recording_execute, landed_nothing);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "every request still runs");
+        for (n, (offset, source)) in seen.iter().enumerate() {
+            let expected = &bytes[(n << 20)..((n + 1) << 20)];
+            assert_eq!(*offset, (n as u64) << 20, "in queue order");
+            assert_eq!(
+                source.as_deref(),
+                Some(expected),
+                "request {n} is served its own bytes, out of the one read"
+            );
+        }
+        // The window's counters, read the way a run reads them.
+        let at = std::time::Instant::now();
+        assert_eq!(lanes.store.line(at, 0, 10).store, "", "the first print has no interval");
+        let line = lanes.store.line(at + std::time::Duration::from_secs(1), 0, 10).store;
+        assert!(
+            line.contains("coalesced 3 requests into 1 reads (3.00 a read), 3 MB in merged reads"),
+            "the line says what the merge paid: {line}"
+        );
+        drop(lanes);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The caps hold where the group is formed: a neighbour past the byte cap
+    /// is left for its own read, one behind a gap is not reached at all, and a
+    /// head that waited past the wait cap takes none of them.
+    #[test]
+    fn the_caps_hold_where_the_group_is_formed() {
+        let (path, _) = reading_file_of("caps", 1 << 20);
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(std::fs::File::open(&path).unwrap(), SeekArm::Seek, None),
+        );
+        // Three contiguous reads of 4 KiB, and one across a gap behind them.
+        let offsets = [0u64, 4096, 8192, 65536];
+        let group = |merge: Merge, waited: Option<std::time::Instant>| {
+            let mut lanes = test_lanes(32 << 20);
+            lanes.merge = merge;
+            lanes.lanes.insert(1, Lane::new(0, 8));
+            {
+                let lane = lanes.lanes.get_mut(&1).unwrap();
+                for offset in offsets {
+                    let request = read_request(file.cast_const(), offset, 4096);
+                    lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+                }
+            }
+            lanes.submit(1);
+            if let Some(waited) = waited {
+                let lane = lanes.lanes.get_mut(&1).unwrap();
+                for waiting in lane.reads.iter_mut() {
+                    waiting.since = Some(waited);
+                }
+            }
+            let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+            scheduler.lock().start().expect("a start")
+        };
+
+        // The cap fits two reads and no more.
+        let group = group(Merge { bytes: 8192, wait_us: MERGE_WAIT_US }, None);
+        assert_eq!(group.behind.len(), 1, "one neighbour, then the cap");
+        assert_eq!(group.span, 8192);
+        // The gap is not reached, whatever the cap.
+        let group = group(Merge { bytes: 1 << 20, wait_us: MERGE_WAIT_US }, None);
+        assert_eq!(group.behind.len(), 2, "the contiguous two, and not the one past the gap");
+        assert_eq!(group.span, 12288);
+        // A head that has waited past the cap reads alone, with the queue
+        // behind it untouched for the next start.
+        let late = std::time::Instant::now() - std::time::Duration::from_micros(MERGE_WAIT_US + 1_000);
+        let group = group(Merge { bytes: 1 << 20, wait_us: MERGE_WAIT_US }, Some(late));
+        assert!(group.behind.is_empty(), "no neighbour for a head past the wait cap");
+        assert_eq!(group.span, 4096, "its own source alone");
+
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

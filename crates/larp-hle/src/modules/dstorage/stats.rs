@@ -1153,10 +1153,10 @@ mod on {
 mod line_tests {
     use std::time::{Duration, Instant};
 
-    use super::super::{Request, SeekArm, SeekSwitch, StagingFrom, WorkerPriority, seek_switch};
+    use super::super::{Merge, Request, SeekArm, SeekSwitch, StagingFrom, WorkerPriority, seek_switch};
     use super::{
-        Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
-        split_line, start_line, start_line_for, store_line, store_stats, timed,
+        Clean, MERGE_BYTES, MERGE_WAIT_US, MergeCount, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished,
+        phase_line, read_rate, set_on_for_test, split_line, start_line, start_line_for, store_line, store_stats, timed,
     };
     use super::{Cpu, CpuWindow, cpu_line};
 
@@ -1233,6 +1233,38 @@ mod line_tests {
              1 of 1 workers busy now; source read 400 MB at 80 MB/s per worker (a read's file \
              source, store hits excluded)"
         );
+    }
+
+    /// What coalescing paid, on the line a run reads: the requests that
+    /// entered the read path, the reads they cost, the ratio and the bytes a
+    /// merged read brought in — beside the per-read figures, from the same
+    /// window, and absent when nothing merged.
+    #[test]
+    fn the_store_line_names_what_coalescing_paid_beside_the_per_read_figures() {
+        let merged = MergeCount { requests: 1_030, reads: 902, bytes: 8_000_000 };
+        let line = store_line(1.0, 274, 10, 10, 54_000_000, merged);
+        assert!(
+            line.starts_with("dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 274 waiting, 10 running; \
+             10 of 10 workers busy now; source read 54 MB at 1 MB/s per worker"),
+            "the per-read figures come first and unchanged: {line}"
+        );
+        assert!(
+            line.ends_with("; coalesced 1,030 requests into 902 reads (1.14 a read), 8 MB in merged reads"),
+            "and the merge's own figures after them: {line}"
+        );
+        // Nothing merged is no clause at all: a line that said `0 requests
+        // into 0 reads` would read as a merge that never fired.
+        let plain = store_line(1.0, 274, 10, 10, 54_000_000, MergeCount::default());
+        assert_eq!(
+            plain,
+            "dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 274 waiting, 10 running; \
+             10 of 10 workers busy now; source read 54 MB at 1 MB/s per worker (a read's file \
+             source, store hits excluded)"
+        );
+        // A window that issued no read at all divides by nothing rather than
+        // by a zero: a ratio is never `inf`.
+        let none = store_line(1.0, 0, 0, 10, 0, MergeCount { requests: 4, reads: 0, bytes: 0 });
+        assert!(none.contains("coalesced 4 requests into 0 reads (0.00 a read), 0 MB in merged reads"), "{none}");
     }
 
     /// The figures are a switch's (`LARP_STORE_STATS`), forced either way
