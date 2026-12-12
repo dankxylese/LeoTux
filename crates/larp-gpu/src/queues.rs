@@ -72,6 +72,11 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
+/// The copy queue (`crate::host`'s `copy_queue`): a queue of its own, no index
+/// into the two above, named here for the lines that count a send to it
+/// (`crate::cardcalls`).
+pub(crate) const COPY: usize = 2;
+
 /// The type of host queue [`COMPUTE`]. A second direct queue takes the
 /// host lists as they are made (all direct) and every resource state the
 /// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
@@ -112,7 +117,11 @@ pub(crate) const fn other(queue: usize) -> usize {
 
 /// A host queue's name for the log.
 pub(crate) fn name(queue: usize) -> &'static str {
-    if queue == COMPUTE { "compute" } else { "graphics" }
+    match queue {
+        COMPUTE => "compute",
+        COPY => "copy",
+        _ => "graphics",
+    }
 }
 
 /// Why a host queue was told to wait for the other ([`waited`]): a value

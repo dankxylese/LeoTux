@@ -1834,11 +1834,14 @@ pub(crate) fn set_submitting_tid(tid: u32) {
 }
 
 /// What the submitting thread is doing now and for how long (the stall
-/// observer's report, `crate::stall::say`).
+/// observer's report, `crate::stall::say`), and — with `LARP_CARD_TIMES` — the
+/// slow host call in flight, whichever thread is inside it
+/// (`crate::cardcalls::in_flight`): a stall's figure and the call that covers
+/// it, said together rather than read apart.
 pub(crate) fn submitting_now() -> String {
     let now = now_us();
     let at = crate::submitzones::stage_now();
-    submitting_line(
+    let mut text = submitting_line(
         SUBMITTING[0].load(Ordering::Relaxed),
         SUBMITTING[1].load(Ordering::Relaxed),
         now.saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)) as f64 / 1000.0,
@@ -1847,7 +1850,12 @@ pub(crate) fn submitting_now() -> String {
         // part's `for` restarts at every boundary, the stage's does not.
         at.and_then(|(place, _)| crate::submitzones::whole_since(place))
             .map(|(stage, since)| (stage.short_name(), now.saturating_sub(since) as f64 / 1000.0)),
-    )
+    );
+    if let Some(call) = crate::cardcalls::in_flight() {
+        text.push_str("; ");
+        text.push_str(&call);
+    }
+    text
 }
 
 /// [`submitting_now`]'s line: what the submitting thread is doing and for how
@@ -7976,7 +7984,7 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                crate::cardcalls::close(|| list.Close())?;
+                crate::cardcalls::close(&list, || list.Close())?;
                 Ok((allocator, list))
             })()
         };
@@ -8157,7 +8165,7 @@ impl Host {
         }
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
-        let closed = crate::cardcalls::close(|| unsafe { list.Close() }).is_ok();
+        let closed = crate::cardcalls::close(&list, || unsafe { list.Close() }).is_ok();
         let out = if recorded && closed { list.cast().ok() } else { None };
         keep_small(number, (lease, list), Vec::new());
         out
@@ -8327,8 +8335,8 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(|| list.Close())?;
-                    crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::cardcalls::close(&list, || list.Close())?;
+                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -8421,8 +8429,8 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(|| list.Close())?;
-                    crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::cardcalls::close(&list, || list.Close())?;
+                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -8560,8 +8568,8 @@ impl Host {
                             }
                             emit_run(&list, r_idx, &mut local);
                         }
-                        crate::cardcalls::close(|| list.Close())?;
-                        crate::cardcalls::execute(&self.copy_queue, &[Some(list.cast()?)]);
+                        crate::cardcalls::close(&list, || list.Close())?;
+                        crate::cardcalls::execute(crate::queues::COPY, &self.copy_queue, &[Some(list.cast()?)]);
                         Ok(())
                     })
                 };
@@ -8591,8 +8599,8 @@ impl Host {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
-                    crate::cardcalls::close(|| list.Close())?;
-                    crate::cardcalls::execute(&self.copy_queue, &[Some(list.cast()?)]);
+                    crate::cardcalls::close(&list, || list.Close())?;
+                    crate::cardcalls::execute(crate::queues::COPY, &self.copy_queue, &[Some(list.cast()?)]);
                     Ok(())
                 })
             };
@@ -8828,8 +8836,8 @@ impl Host {
                     }
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        crate::cardcalls::close(|| list.Close())?;
-                        crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::cardcalls::close(&list, || list.Close())?;
+                        crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -8999,8 +9007,8 @@ impl Host {
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(|| list.Close())?;
-                    crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::cardcalls::close(&list, || list.Close())?;
+                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -9113,8 +9121,8 @@ impl Host {
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(|| list.Close())?;
-                    crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::cardcalls::close(&list, || list.Close())?;
+                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     Ok(())
                 })?;
                 Ok(())
@@ -9483,8 +9491,8 @@ impl Host {
                     }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        crate::cardcalls::close(|| list.Close())?;
-                        crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::cardcalls::close(&list, || list.Close())?;
+                        crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -9521,8 +9529,8 @@ impl Host {
                     }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        crate::cardcalls::close(|| list.Close())?;
-                        crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        crate::cardcalls::close(&list, || list.Close())?;
+                        crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -9755,7 +9763,7 @@ impl Host {
                         plan.inflight_landed = inflight.landed;
                     }
                     crate::cardzones::layer_close(list);
-                    crate::cardcalls::close(|| list.Close())?;
+                    crate::cardcalls::close(&list, || list.Close())?;
                     list.cast()
                 })()
             };
@@ -9934,9 +9942,9 @@ impl Host {
                     };
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
-                crate::cardcalls::close(|| list.Close())?;
+                crate::cardcalls::close(&list, || list.Close())?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                crate::cardcalls::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                crate::cardcalls::execute(crate::queues::GRAPHICS, graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
@@ -10069,7 +10077,7 @@ impl Host {
                 for (shadow, lo, hi, at) in &pieces {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
-                crate::cardcalls::close(|| list.Close())?;
+                crate::cardcalls::close(&list, || list.Close())?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 // In the order of the graphics queue, where every send
                 // goes: the sends of title bytes so far are ahead of this
@@ -10085,7 +10093,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                crate::cardcalls::execute(graphics, &lists);
+                crate::cardcalls::execute(crate::queues::GRAPHICS, graphics, &lists);
                 graphics.Signal(&fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -10522,8 +10530,8 @@ impl Host {
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
-                    crate::cardcalls::close(|| list.Close())?;
-                    crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    crate::cardcalls::close(&list, || list.Close())?;
+                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -10727,7 +10735,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            crate::cardcalls::execute(&self.queues[queue], lists);
+            crate::cardcalls::execute(queue, &self.queues[queue], lists);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10761,7 +10769,7 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            crate::cardcalls::execute(&self.queues[queue], &lists[start..end]);
+            crate::cardcalls::execute(queue, &self.queues[queue], &lists[start..end]);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11149,7 +11157,7 @@ impl Host {
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
-        crate::cardcalls::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+        crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
         // SAFETY: our queue and the caller's fence.
         unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value)?; }
         self.card_sent(crate::queues::GRAPHICS);
@@ -12353,7 +12361,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = crate::cardcalls::close(|| unsafe { self.list.Close() }) {
+        if let Err(e) = crate::cardcalls::close(&self.list, || unsafe { self.list.Close() }) {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -12794,7 +12802,7 @@ impl HostList {
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
-                crate::cardcalls::close(|| list.Close())
+                crate::cardcalls::close(&list, || list.Close())
             })
         };
         if let Err(e) = recorded {
@@ -13273,7 +13281,7 @@ impl HostList {
             record(list);
             crate::cardzones::layer_close(list);
             // SAFETY: as above; the caller records commands on live objects.
-            crate::cardcalls::close(|| unsafe { list.Close() })
+            crate::cardcalls::close(&list, || unsafe { list.Close() })
         });
         if let Err(e) = recorded {
             fail(format_args!("a host list of texture copies back did not record ({e})"));

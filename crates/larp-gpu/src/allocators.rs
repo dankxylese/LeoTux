@@ -354,16 +354,29 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 /// Timed as a whole and its `Reset` alone inside it (`crate::cardcalls`,
 /// printed behind the frame line with `LARP_CARD_TIMES`): an open that costs a
 /// second with a cheap reset is the claim of the allocator, the reset pool and
-/// the locks, not the call into the driver. The timing changes nothing.
+/// the locks, not the call into the driver. The reset is a call of its own
+/// there (`cardcalls::timed_inner`), named with the allocator it was made
+/// onto; where that reset is where the open's second went, the line names the
+/// reset and counts the pair as one slow call, not two. The timing changes
+/// nothing.
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
-    // SAFETY: a closed list of ours, onto an allocator of its type no other
-    // list is recording on.
-    crate::cardcalls::timed(crate::cardcalls::Call::Open, || {
-        open_with(kind, |allocator| {
-            crate::cardcalls::timed(crate::cardcalls::Call::Reset, || unsafe { list.Reset(allocator, None) })
-        })
-        .map(|(lease, ())| lease)
-    })
+    let nested = std::cell::Cell::new(crate::cardcalls::Nested::default());
+    crate::cardcalls::timed_open(
+        crate::cardcalls::Call::Open,
+        crate::cardcalls::On::Nobody,
+        &nested,
+        || {
+            open_with(kind, |allocator| {
+                let on = crate::cardcalls::On::allocator(allocator, kind == COPY);
+                // SAFETY: a closed list of ours, onto an allocator of its type
+                // no other list is recording on.
+                crate::cardcalls::timed_inner(crate::cardcalls::Call::Reset, on, &nested, || unsafe {
+                    list.Reset(allocator, None)
+                })
+            })
+            .map(|(lease, ())| lease)
+        },
+    )
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
