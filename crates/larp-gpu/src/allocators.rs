@@ -49,36 +49,71 @@
 //! So an open takes its allocator in this order ([`choose`]), and the line
 //! says which it was:
 //!
-//! 1. One of this thread's whose every list has landed: nothing recorded from
-//!    it is on the card, so its pool is reset on the spot — a call that waits
-//!    for nothing — and reset **there**, at the moment it is used, rather than
-//!    at the frame's end. A pool that lands mid-frame therefore serves the
-//!    next list in the same frame with its command buffers already back.
-//!    Nothing else has to happen for that: `leases == 0` *is* the fence having
-//!    signalled, because a lease is given back by the landing and by nothing
-//!    else.
-//! 2. Else one taken for this open alone — a new allocator, or one this
-//!    thread's pool kept reset — while the caps leave room: [`MOST_HELD`]
-//!    allocators a thread for a kind, [`MOST_ALIVE`] alive in the process.
-//!    Growing costs a `CreateCommandAllocator` and one pool's worth of command
-//!    memory; sharing a pool with lists on the card can cost a wait for the
-//!    card, which is the trade this module makes.
-//! 3. Else — both caps reached — the allocator of the thread's with the fewest
-//!    lists still out, which is the one most likely to have landed what it
-//!    holds. This is the only open that can wait for the card, and it is
+//! 1. One of the thread's own that has landed — its *kept stock*, the
+//!    [`Home`] pool. Nothing recorded from it is on the card, so its pool was
+//!    reset when it landed and a second reset here is not needed; asking is
+//!    one atomic load and no member of the set is read, which is what makes
+//!    the steady state's open two uncontended locks and no scan. A lease is
+//!    given back by the landing and by nothing else, so a pool is in a home
+//!    exactly when every list of it has landed.
+//! 2. Else a member of the thread's set whose every list has landed: the same
+//!    case, found in the set because a flight landed mid-frame and the pool
+//!    has not been returned yet. Its pool is reset on the spot — a call that
+//!    waits for nothing — so the list's own `Reset` takes a command buffer out
+//!    of it and asks the driver for nothing.
+//! 3. Else one more allocator, while the ceiling leaves room ([`MOST_ALIVE`]):
+//!    a new one, or one this thread's home kept reset. Growing costs a
+//!    `CreateCommandAllocator` and one pool's worth of command memory;
+//!    sharing a pool with lists on the card can cost a wait for the card,
+//!    which is the trade this module makes.
+//! 4. Else — the ceiling reached — the allocator of the thread's with the
+//!    fewest lists still out, which is the one most likely to have landed what
+//!    it holds. This is the only open that can wait for the card, and it is
 //!    counted and named for it ([`Where::Shared`], [`line`]), so a run proves
 //!    it either did not happen or where it did.
-//! 4. A set every member of which a list is recording on takes a new allocator
-//!    whatever the caps say ([`Where::Forced`]): a list cannot wait for an
+//! 5. A set every member of which a list is recording on takes a new allocator
+//!    whatever the ceiling says ([`Where::Forced`]): a list cannot wait for an
 //!    allocator, and [`claim`] never hands one to two recorders.
 //!
-//! The caps are counts, not bytes: the layer cannot read a pool's
+//! # The supply, and why the ceiling is that number
+//!
+//! **One allocator a list in flight.** A pool cannot be reset while anything
+//! recorded from it may still be on the card (that is the [`Lease`]), and one
+//! that is not reset hands the next list's `Reset` an empty set of command
+//! buffers — the driver allocation the 1,236 ms waited in. So a pool serves
+//! one list, sits out the 2–3 frames that list is in flight, and serves the
+//! next only once it has landed: the supply a frame needs is the frame's
+//! lists times the frames in flight. The two figures are measured, not
+//! chosen: 230.1 lists opened a frame over the 7,623 one-second windows of
+//! the 2026-12-12 run and 297.9 in its busiest (the `allocators` line of
+//! `run-dirs/leotux-645cc19/play-1212h.stdout`), and a list's lease comes
+//! back 2–3 frames after it was taken. [`MOST_ALIVE`] is 300 × 3 = 900 for
+//! the direct kind and 16 × 3 = 48 for the copy queue's (its own line reads
+//! 8.04 a frame on average and 10.7 at its most), per kind because a copy list
+//! cannot use a direct allocator: one allowance shared by both let a full
+//! copy queue spend the direct lists' supply, and the 2026-12-12 run shows
+//! exactly that — 81 alive over a cap of 64, after which no open could grow
+//! again for the rest of the run and 218 opens a frame took the share path.
+//!
+//! The ceiling is a count, not bytes: the layer cannot read a pool's
 //! command-stream memory (`crate::made::at(…, 0)` charges it nothing), and a
-//! pool's memory is proportional to the lists recorded into it, so the pools
-//! alive are what bounds the total. Both are stated where they are defined. A
-//! request past them is still served — a list cannot be refused — and the
-//! figure that says so is in the line, so an arm that reads the caps as a
-//! promise can see it was not one.
+//! pool's memory is proportional to the lists recorded into it — so the pools
+//! alive are what bounds the total, and the ceiling is stated with its
+//! arithmetic. It is exact up to the ceiling: the count is taken before an
+//! allocator is made ([`reserve_alive`]) and given back if the driver refuses
+//! it, so the line's figure is a bound rather than an estimate — past the
+//! ceiling only the forced path grows, and the line counts that overshoot as
+//! its own figure. And it is not a promise: past it an open still takes an
+//! allocator, on the counted share path (4) or past the ceiling entirely (5),
+//! so an arm that reads it as one can see it was not.
+//!
+//! There is no per-thread count under the ceiling any more. A supply sized to
+//! the demand must not have a second, smaller count beneath it: the record's
+//! own line shows one thread recording nearly every list of a frame (its set
+//! reached the old cap of eight at nine opens a frame, `play-1212g`), so any
+//! per-thread figure below the whole supply is the share path again. A
+//! thread's set the most is still in the line, as the figure that says
+//! whether one thread is holding the supply.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -136,45 +171,110 @@ const OPENED: usize = 7;
 /// the parts and the line's own `opens` figure are the same opens.
 static OPENED_BY: [AtomicU64; OPENED] = [const { AtomicU64::new(0) }; OPENED];
 
-/// The allocators a thread keeps for reuse, per kind, past which an open takes
-/// one whose lists may still be on the card instead of making another
-/// ([`Where::Shared`]): eight for the direct kind, four for the copy queue's.
+/// The lists the title records a frame **in its busiest second**: 7,623
+/// one-second windows of the 2026-12-12 run read a mean of 230.1 a frame, a
+/// median of 230.6, a 99th percentile of 286.0, and a **maximum of 297.9**
+/// (`allocators`' own line, `run-dirs/leotux-645cc19/play-1212h.stdout`), and
+/// none read over 300. So 300: the ceiling is the demand no second of the run
+/// exceeded, not the average one.
 ///
-/// Why eight: the record's frames record into twelve allocators over all
-/// threads — 226.5 lists opened a frame, 18.9 to an allocator (`allocators`'
-/// own line, `run-dirs/leotux-645cc19/stutter-*.stdout`) — so a thread that
-/// records a submission's lists one after another needs a handful, with room
-/// for the flights that have not landed; eight is that with the room. The copy
-/// queue's lists are a tenth of the direct ones' (`crate::copyback`), hence
-/// four. What the number bounds is the ordinary case: a set at the cap still
-/// shares, and says so.
-const MOST_HELD: [usize; 2] = [8, 4];
+/// **What it is not**: a per-frame peak. That figure is a mean over the frames
+/// of a window (~61 to a second at 60 Hz), so a frame inside the second can be
+/// above it, and 300 is only 0.7% over the busiest window measured. The
+/// frame-level figure is what a run prints beside it now (`the most opens in
+/// one frame`, [`note_open`]): the next run reads it, and it is the figure that
+/// would falsify this constant rather than confirm it.
+const LISTS_A_FRAME: usize = 300;
 
-/// The allocators alive at once, all threads: the memory cap (a count, because
-/// a pool's bytes cannot be read — see the module doc). The record's runs hold
-/// 34 alive at the twelve-a-frame rate above; 64 leaves a thread room to grow
-/// into a backlog without the layer holding twice the command memory the
-/// workload needed. Past it an open shares ([`Where::Shared`]) and counts it.
-const MOST_ALIVE: u64 = 64;
+/// The copy queue's lists a frame, measured the same way and from its own line:
+/// `host`'s "the copy queue per frame" reads a mean of 8.04 and a most of 10.7
+/// lists a frame over the same run's 7,622 windows, and none over 16.
+///
+/// **10.7 is a window's most, not the most in one frame** — the distinction
+/// [`LISTS_A_FRAME`] draws, and the reason the per-frame peak is printed beside
+/// this figure as well as beside that one: 16 is a window's maximum rounded up,
+/// not a frame's.
+const COPIES_A_FRAME: usize = 16;
 
-/// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
+/// The frames between a list's opening and the landing of its flight, as the
+/// 2026-12-12 record measures it (2–3; the lease is given back by the landing
+/// and by nothing else, `crate::host`'s `FINISHED`). Three, the far end.
+const FRAMES_IN_FLIGHT: usize = 3;
+
+/// The allocators alive at once, per kind: **the supply**, one allocator a
+/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = 900 direct, and for the
+/// copy queue `COPIES_A_FRAME × FRAMES_IN_FLIGHT` = 48.
+///
+/// One a list, because a pool a list has closed on cannot be reset until that
+/// list has landed (the [`Lease`] rule), and a pool not reset hands the next
+/// list's `Reset` no command buffer to reuse — the driver allocation the
+/// 1,236 ms of the 2026-12-12 record waited in. So a pool serves one list and
+/// sits out the frames that list is in flight: a frame needs its own lists,
+/// times the frames in flight, allocators.
+///
+/// Per kind, because a copy list cannot use a direct allocator: the
+/// 2026-12-12 run read **81 alive over a shared cap of 64**, and from the
+/// moment the cap was crossed no open of the run could grow again — 218 of
+/// 230 opens a frame took the counted share path for the rest of it. Counted
+/// apart, a full copy queue cannot spend the direct lists' supply.
+///
+/// A bound, not a reservation: allocators are made as the working set reaches
+/// them (900 only in a second as busy as the busiest the run measured) and
+/// then kept, so the memory spent is the lists actually in flight.
+const MOST_ALIVE: [u64; 2] = [
+    (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64,
+    (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64,
+];
+
+// The ceiling under the measured demand is the share path in the steady
+// state, and this is the build refusing to be that: the busiest second of the
+// 2026-12-12 run read 297.9 lists a frame, and 298 × 3 frames in flight is
+// the floor. It is checked at compile time because a run is too expensive to
+// be the first reader of an arithmetic error.
+const _: () = assert!(
+    MOST_ALIVE[DIRECT] >= (298 * FRAMES_IN_FLIGHT) as u64,
+    "the ceiling is under the measured demand: opens will share in the steady state"
+);
+
+/// One thread's reset-and-free allocators, by kind (LIFO for hot reuse): the
+/// thread's *kept stock*, and the supply an open is served from in the steady
+/// state.
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
+    /// How many each kind holds, so that an open can ask whether it has stock
+    /// without taking the lock: one relaxed load on the open path.
+    free: [AtomicUsize; 2],
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]), free: [AtomicUsize::new(0), AtomicUsize::new(0)] }
+    }
+
+    /// Whether this home holds an allocator of `kind` — the first rule of an
+    /// open's order, asked before the thread's set is read at all.
+    fn has(&self, kind: usize) -> bool {
+        self.free[kind].load(Relaxed) > 0
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+        // The counts are taken under the same lock the vectors are: a `drain_all`
+        // on another thread reads a vector's length and subtracts it from the
+        // count, so a push whose count landed after that subtraction would make
+        // the count disagree with the vector — under-counted, an allocator in
+        // the stock that `has` will not offer; over-counted (an `usize` wrap),
+        // `has` true for ever, which is the share path for every open.
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        by_kind[kind].push(item);
+        self.free[kind].fetch_add(1, Relaxed);
         free_count.fetch_add(1, Relaxed);
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let item = by_kind[kind].pop();
         if item.is_some() {
+            self.free[kind].fetch_sub(1, Relaxed);
             free_count.fetch_sub(1, Relaxed);
         }
         item
@@ -183,7 +283,9 @@ impl<T> Home<T> {
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
-        for q in &mut *by_kind {
+        for kind in [DIRECT, COPY] {
+            let q = &mut by_kind[kind];
+            self.free[kind].fetch_sub(q.len(), Relaxed);
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
         }
@@ -231,6 +333,7 @@ struct State {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
+        ALIVE_KIND[self.kind].fetch_sub(1, Relaxed);
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
         COUNTS[FREED].fetch_add(1, Relaxed);
     }
@@ -358,11 +461,12 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, Home, LABELS, OPENED, Opened, Seen, State, choose, drain_preserving_capacity,
-        may_reset, split,
+        COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LABELS, LISTS_A_FRAME, MOST_ALIVE,
+        NO_SET, OPENED, Opened, Seen, State, after_a_kept_miss, choose, drain_preserving_capacity,
+        may_reset, release, reserve, split,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -446,31 +550,216 @@ mod tests {
     }
 
     #[test]
+    fn the_supply_count_is_taken_before_the_allocator_and_given_back_when_it_is_not_made() {
+        // `reserve`/`release` are `reserve_alive`'s arithmetic without a
+        // device, which is the half that can be wrong on its own: the count is
+        // taken **before** the allocator exists and given back when the driver
+        // refuses to make it, so a refusal leaves the figure exactly where it
+        // was. That is what makes the line's `alive` a bound up to the ceiling
+        // rather than an estimate — the 2026-12-12 run read 81 alive over a cap
+        // of 64.
+        let count = AtomicU64::new(0);
+        assert!(reserve(&count, 2), "an empty count has room");
+        assert!(reserve(&count, 2), "the second of two");
+        assert!(!reserve(&count, 2), "a third past a ceiling of two");
+        assert_eq!(count.load(Relaxed), 2, "a refusal takes nothing");
+        release(&count);
+        assert_eq!(count.load(Relaxed), 1, "a slot given back is the count minus one");
+        assert!(reserve(&count, 2), "and the room it gave back is room again");
+        release(&count);
+        release(&count);
+        // There is no floor in `release` — it is a `fetch_sub` — so the figure
+        // is only 0 because every path pairs a release with a reserve or with
+        // a counted creation. The assertion is that the pairing in this
+        // sequence balances, not that the arithmetic could not wrap.
+        assert_eq!(count.load(Relaxed), 0, "a balanced sequence returns to nothing");
+        assert!(!reserve(&count, 0), "a ceiling of nothing has no room");
+        assert_eq!(count.load(Relaxed), 0, "and it took nothing to say so");
+    }
+
+    #[test]
+    fn a_kept_allocator_that_cannot_be_claimed_falls_to_the_share_path_not_a_growth() {
+        // `after_a_kept_miss` is the one function `settle`'s kept arm and the
+        // share path both go through: the set's choice with no room asked. So
+        // the next rule is the member with the fewest lists out, and past that
+        // one made whatever the ceiling says — never a growth. An allocator
+        // that failed the kept rule is not replaced with a new one: the ceiling
+        // would be paying for a pool the layer already had.
+        assert_eq!(
+            after_a_kept_miss(&[seen(false, 6), seen(false, 2)]),
+            Choice::Take { at: 1, landed: false }
+        );
+        assert_eq!(after_a_kept_miss(&[seen(true, 6)]), Choice::Grow { forced: true });
+        assert_eq!(after_a_kept_miss(NO_SET), Choice::Grow { forced: true });
+    }
+
+    #[test]
+    fn a_home_counts_exactly_what_it_holds() {
+        // The figure `has` answers an open from and the vectors it stands for
+        // cannot disagree, through pushes, pops and a drain. (`has` is read
+        // without the lock, so the count is what keeps a landing from taking
+        // the fast path to nothing — or from claiming stock that is not
+        // there, which would be the share path for every open.)
+        let free_count = AtomicUsize::new(0);
+        let home = Arc::new(Home::new());
+        let agree = |home: &Home<u8>, total: usize| {
+            let by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+            for kind in [DIRECT, COPY] {
+                assert_eq!(
+                    home.free[kind].load(Relaxed),
+                    by_kind[kind].len(),
+                    "a home's count and its vector, kind {kind}"
+                );
+            }
+            assert_eq!(
+                total,
+                by_kind[DIRECT].len() + by_kind[COPY].len(),
+                "the shared free figure and the two vectors"
+            );
+        };
+
+        agree(&home, 0);
+        home.push(DIRECT, 1, &free_count);
+        home.push(COPY, 2, &free_count);
+        home.push(DIRECT, 3, &free_count);
+        assert_eq!(free_count.load(Relaxed), 3);
+        agree(&home, 3);
+        assert_eq!(home.pop(DIRECT, &free_count), Some(3));
+        agree(&home, 2);
+        assert_eq!(home.pop(COPY, &free_count), Some(2));
+        assert_eq!(home.pop(COPY, &free_count), None);
+        agree(&home, 1);
+        let drained = home.drain_all(&free_count);
+        assert_eq!(drained, [1]);
+        agree(&home, 0);
+        assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    /// The lock's scope, not only the arithmetic: a landing thread pushes
+    /// allocators into a home while this one drains it, and every round
+    /// re-asserts the count against the vectors under the lock. With a count
+    /// taken outside the guard (the shape the verifier found) a drain and a
+    /// push interleave into an `usize` wrap, and `has` answers true for the rest
+    /// of the run — the fast path to an empty vector, i.e. the share path for
+    /// every open.
+    #[test]
+    fn a_home_counts_exactly_what_it_holds_while_a_landing_pushes() {
+        let free_count = Arc::new(AtomicUsize::new(0));
+        let home: Arc<Home<u64>> = Arc::new(Home::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let pusher = {
+            let (home, free_count, stop) = (Arc::clone(&home), Arc::clone(&free_count), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut landed = 0u64;
+                while !stop.load(Relaxed) {
+                    home.push(DIRECT, landed, &free_count);
+                    landed += 1;
+                }
+                landed
+            })
+        };
+        for _ in 0..2_000 {
+            let mut drained = Vec::new();
+            for kind in [DIRECT, COPY] {
+                while let Some(allocator) = home.pop(kind, &free_count) {
+                    drained.push(allocator);
+                }
+            }
+            drop(drained);
+            {
+                let by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+                for kind in [DIRECT, COPY] {
+                    assert_eq!(
+                        home.free[kind].load(Relaxed),
+                        by_kind[kind].len(),
+                        "a home's count and its vector under a landing, kind {kind}"
+                    );
+                }
+                assert_eq!(
+                    free_count.load(Relaxed),
+                    by_kind[DIRECT].len() + by_kind[COPY].len(),
+                    "the shared free figure and the two vectors under a landing"
+                );
+            }
+        }
+        stop.store(true, Relaxed);
+        let landed = pusher.join().expect("the landing thread");
+        assert!(landed > 0, "the landing thread pushed nothing, so nothing was tested");
+        assert_eq!(
+            free_count.load(Relaxed),
+            home.by_kind.lock().unwrap_or_else(|e| e.into_inner())[DIRECT].len(),
+            "the counts at rest after the landing thread stopped"
+        );
+    }
+
+    #[test]
+    fn a_kept_allocator_is_taken_before_anything_in_the_set() {
+        // The first rule of the order, and the open path of the steady state:
+        // an allocator in the thread's home has no lease out — a landing put
+        // it there — and was reset when it landed, so it is the landed case
+        // with the set unread. A member whose lists have all landed loses to
+        // it, because it is the same case at a higher price (each member's
+        // lock). With nothing kept, the order below it is unchanged.
+        assert_eq!(choose(true, &[], true), Choice::Kept);
+        assert_eq!(choose(true, &[seen(false, 0)], true), Choice::Kept);
+        assert_eq!(choose(true, &[seen(false, 0), seen(false, 0)], false), Choice::Kept);
+        assert_eq!(choose(true, &[seen(true, 5)], false), Choice::Kept);
+        assert_eq!(choose(false, &[seen(false, 0)], true), Choice::Take { at: 0, landed: true });
+    }
+
+    #[test]
+    fn the_supply_is_the_lists_in_flight() {
+        // The ceiling's arithmetic, in the two measured figures: the lists the
+        // title records in its busiest second (7,623 one-second windows of the
+        // 2026-12-12 run: mean 230.1 a frame, 99th percentile 286.0, maximum
+        // 297.9, `run-dirs/leotux-645cc19/play-1212h.stdout`), times the frames
+        // between a list's opening and its landing (2–3). One allocator to a
+        // list, because an allocator a list has closed on cannot be reset — and
+        // so cannot serve another list without the driver allocating in a pool
+        // the card may still be working on — until that list has landed. Any
+        // ceiling under the product is the counted share path in the steady
+        // state, which is what this is for.
+        assert_eq!(LISTS_A_FRAME, 300, "no second of the run read over 300 lists a frame");
+        assert_eq!(FRAMES_IN_FLIGHT, 3, "a list lands 2–3 frames after its opening");
+        assert_eq!(MOST_ALIVE[DIRECT], (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64);
+        assert_eq!(MOST_ALIVE[DIRECT], 900);
+        assert!(MOST_ALIVE[DIRECT] >= 298 * FRAMES_IN_FLIGHT as u64, "the busiest second, 297.9");
+        // The copy queue's supply is its own measurement, not a fraction of the
+        // direct one: its line reads 8.04 lists a frame on average and 10.7 at
+        // its most, so 16 x 3. The two are counted apart because a copy list
+        // cannot use a direct allocator, and one allowance shared by both kinds
+        // is a ceiling a full copy queue can spend.
+        assert_eq!(COPIES_A_FRAME, 16, "the copy queue's most was 10.7 a frame");
+        assert_eq!(MOST_ALIVE[COPY], (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64);
+        assert_eq!(MOST_ALIVE[COPY], 48);
+    }
+
+    #[test]
     fn an_allocator_whose_lists_have_all_landed_is_taken_before_one_still_out() {
         // The open after a flight lands takes that allocator back, wherever it
         // sits in the set: it is the one whose pool may be reset on the spot,
         // so the list's own `Reset` costs no driver allocation. This is the
         // free-on-signal half of the policy — `out == 0` is the signal.
-        assert_eq!(choose(&[seen(false, 0), seen(false, 4)], true), Choice::Take { at: 0, landed: true });
-        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], true), Choice::Take { at: 1, landed: true });
-        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], false), Choice::Take { at: 1, landed: true });
+        assert_eq!(choose(false, &[seen(false, 0), seen(false, 4)], true), Choice::Take { at: 0, landed: true });
+        assert_eq!(choose(false, &[seen(false, 4), seen(false, 0)], true), Choice::Take { at: 1, landed: true });
+        assert_eq!(choose(false, &[seen(false, 4), seen(false, 0)], false), Choice::Take { at: 1, landed: true });
     }
 
     #[test]
-    fn a_thread_with_no_landed_allocator_grows_while_the_caps_leave_room() {
+    fn a_thread_with_no_landed_allocator_grows_while_the_ceiling_leaves_room() {
         // Nothing of the thread's has landed: one is taken for this open
         // alone rather than a pool whose lists are still out being reset.
-        assert_eq!(choose(&[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
-        assert_eq!(choose(&[], true), Choice::Grow { forced: false });
+        assert_eq!(choose(false, &[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(false, &[], true), Choice::Grow { forced: false });
     }
 
     #[test]
-    fn at_the_cap_an_open_shares_the_allocator_with_the_fewest_lists_out() {
-        // Both caps reached: the one wait left, taken on the allocator with
+    fn at_the_ceiling_an_open_shares_the_allocator_with_the_fewest_lists_out() {
+        // The ceiling reached: the one wait left, taken on the allocator with
         // the least on the card — the one most likely to have landed what it
         // holds. It is counted and named, so a run says whether it happened.
         assert_eq!(
-            choose(&[seen(false, 5), seen(false, 2), seen(false, 7)], false),
+            choose(false, &[seen(false, 5), seen(false, 2), seen(false, 7)], false),
             Choice::Take { at: 1, landed: false }
         );
     }
@@ -479,11 +768,11 @@ mod tests {
     fn an_allocator_a_list_is_recording_on_is_never_handed_to_another() {
         // The single recorder rule: `claim` refuses one, and the choice never
         // offers it — not as landed, not as the one with the fewest out. A
-        // set made only of those grows, even past the caps: a list cannot
+        // set made only of those grows, even past the ceiling: a list cannot
         // wait for an allocator.
-        assert_eq!(choose(&[seen(true, 0)], true), Choice::Grow { forced: false });
-        assert_eq!(choose(&[seen(true, 0)], false), Choice::Grow { forced: true });
-        assert_eq!(choose(&[seen(true, 0), seen(false, 3)], false), Choice::Take { at: 1, landed: false });
+        assert_eq!(choose(false, &[seen(true, 0)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(false, &[seen(true, 0)], false), Choice::Grow { forced: true });
+        assert_eq!(choose(false, &[seen(true, 0), seen(false, 3)], false), Choice::Take { at: 1, landed: false });
     }
 
     #[test]
@@ -575,17 +864,29 @@ mod tests {
         let heavy = Arc::new(Home::new());
         let light = Arc::new(Home::new());
 
+        assert!(!heavy.has(DIRECT), "an empty home has nothing of a kind");
         heavy.push(DIRECT, "heavy-1", &free_count);
         heavy.push(DIRECT, "heavy-2", &free_count);
         light.push(DIRECT, "light-1", &free_count);
         light.push(COPY, "light-copy", &free_count);
         assert_eq!(free_count.load(Relaxed), 4);
+        // What an open asks before it reads its set: is there stock of this
+        // kind? A kind's stock is its own — the copy queue's does not answer
+        // for the direct lists' — and the answer follows the pops (the order
+        // below is last in, first out: an allocator that has just landed is
+        // the hottest and the one whose command buffers are already back).
+        assert!(heavy.has(DIRECT));
+        assert!(!heavy.has(COPY));
+        assert!(light.has(COPY));
 
         assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
         assert_eq!(light.pop(DIRECT, &free_count), None);
+        assert!(!light.has(DIRECT));
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
+        assert!(!heavy.has(DIRECT));
         assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
+        assert!(!light.has(COPY));
         assert_eq!(free_count.load(Relaxed), 0);
     }
 
@@ -598,10 +899,12 @@ mod tests {
         home.push(DIRECT, 10u32, &free_count);
         home.push(COPY, 20u32, &free_count);
         assert_eq!(free_count.load(Relaxed), 2);
+        assert!(home.has(DIRECT) && home.has(COPY));
 
         let drained = home.drain_all(&free_count);
         assert_eq!(drained, [10, 20]);
         assert_eq!(free_count.load(Relaxed), 0);
+        assert!(!home.has(DIRECT) && !home.has(COPY));
 
         drop(home);
         assert!(weak.upgrade().is_none());
@@ -657,15 +960,24 @@ struct Seen {
     out: u32,
 }
 
+/// The set an open does not read: the thread's kept stock answers it, and this
+/// is what says so to [`choose`] without a stale survey standing in for one.
+const NO_SET: &[Seen] = &[];
+
 /// What [`open_with`] does next, over the set of allocators it has.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Choice {
+    /// Take one of the thread's own kept stock — an allocator that has landed
+    /// and is reset, in the thread's [`Home`]. The first rule of the order,
+    /// and the steady state's: the set is not read to make it.
+    Kept,
     /// Take the member at this place in the set. `landed`: every list of it
     /// has come back, so its pool may be reset on the spot.
     Take { at: usize, landed: bool },
     /// Take one for this open alone — made, or kept reset by the thread's
-    /// pool. `forced`: past the caps, because every member of the set is
-    /// recording on ([`Where::Forced`]).
+    /// pool. `forced`: past the ceiling, because no member of the set could be
+    /// shared — every one of them recording on, or no member at all
+    /// ([`Where::Forced`]).
     Grow { forced: bool },
 }
 
@@ -673,32 +985,42 @@ enum Choice {
 /// line counts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Where {
-    /// One of the thread's whose every list had landed. Its pool is reset
-    /// first, so the list's own `Reset` takes a command buffer out of it and
+    /// One the thread had kept, or a member of its set, whose every list had
+    /// landed. Its pool is reset before the list records — at the landing, or
+    /// here — so the list's own `Reset` takes a command buffer out of it and
     /// asks the driver for nothing.
     Landed,
-    /// One taken for this open alone, the caps leaving room.
+    /// One taken for this open alone, the ceiling leaving room.
     Grown,
     /// One whose earlier lists may still be on the card, taken because none of
-    /// the thread's had landed and both caps were reached: `out` of its lists
+    /// the thread's had landed and the ceiling was reached: `out` of its lists
     /// were still out. The one wait left — counted and named.
     Shared { out: u32 },
-    /// One taken past the caps because every one of the thread's was
-    /// recording on: a list cannot wait for an allocator, and [`claim`] never
-    /// hands one to two recorders.
+    /// One taken past the ceiling because no allocator of the thread's could be
+    /// shared — every one of them recording on, or the set empty: a list cannot
+    /// wait for an allocator, and [`claim`] never hands one to two recorders.
     Forced,
 }
 
-/// The choice over a thread's set for a kind, in the order an open makes it: a
-/// member whose lists have all landed, else room to grow, else the member with
-/// the fewest lists out, else a new one whatever the caps say.
+/// The choice over a thread's set for a kind, in the order an open makes it:
+/// the thread's own kept stock, else a member whose lists have all landed, else
+/// room to grow, else the member with the fewest lists out, else a new one
+/// whatever the ceiling says.
 ///
-/// `room` is whether both caps leave room for one more — [`MOST_HELD`] for the
-/// thread and [`MOST_ALIVE`] in the process. The order is the cost model of the
-/// module doc: a landed pool's reset waits for nothing and puts its command
-/// buffers back, growth is a `CreateCommandAllocator`, and a pool with lists
-/// out may make the driver wait for the card.
-fn choose(set: &[Seen], room: bool) -> Choice {
+/// `stock` is whether the thread's [`Home`] holds an allocator of this kind —
+/// one atomic load, and the answer needs nothing else: it has no lease out (a
+/// landing put it there) and was reset when it landed. The set is not read for
+/// it, which is why the steady state's open takes no member's lock.
+///
+/// `room` is whether the ceiling leaves room for one more ([`MOST_ALIVE`] for
+/// the kind). The order is the cost model of the module doc: the kept stock and
+/// a landed pool's reset wait for nothing and put its command buffers back,
+/// growth is a `CreateCommandAllocator`, and a pool with lists out may make the
+/// driver wait for the card.
+fn choose(stock: bool, set: &[Seen], room: bool) -> Choice {
+    if stock {
+        return Choice::Kept;
+    }
     if let Some(at) = set.iter().position(|s| !s.recording && s.out == 0) {
         return Choice::Take { at, landed: true };
     }
@@ -714,6 +1036,20 @@ fn choose(set: &[Seen], room: bool) -> Choice {
         .min_by_key(|(_, s)| s.out)
         .map(|(at, _)| Choice::Take { at, landed: false })
         .unwrap_or(Choice::Grow { forced: true })
+}
+
+/// Fills this thread's scratch with what its set for `kind` looks like now, one
+/// member's lock at a time, into the vector it already has: no allocation of an
+/// open's own after the first. Only the shortage paths read the set — the
+/// steady state is answered from the thread's kept stock ([`choose`]).
+fn survey(taken: &mut Taken, kind: usize) {
+    let mut seen = std::mem::take(&mut taken.seen);
+    seen.clear();
+    seen.extend(taken.by_kind[kind].iter().map(|p| {
+        let state = lock(p);
+        Seen { recording: state.recording, out: state.leases }
+    }));
+    taken.seen = seen;
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -732,57 +1068,25 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            // What the set looks like now, one member's lock at a time, into
-            // the scratch this thread already has: no allocation of the open's
-            // own after the first.
-            let mut seen = std::mem::take(&mut taken.seen);
-            seen.clear();
-            seen.extend(taken.by_kind[kind].iter().map(|p| {
-                let state = lock(p);
-                Seen { recording: state.recording, out: state.leases }
-            }));
-            let room = taken.by_kind[kind].len() < MOST_HELD[kind] && alive() < MOST_ALIVE;
-            let choice = choose(&seen, room);
-            taken.seen = seen;
-            match choice {
-                Choice::Take { at, landed: true } => {
-                    let pooled = taken.by_kind[kind][at].clone();
-                    // Nothing on another thread takes a member of this set (it
-                    // is this thread's), but a lease given back on a landing
-                    // thread can have moved one to this thread's home: the
-                    // claim is what decides, so a refusal grows instead.
-                    if claim_landed(&pooled, frame) {
-                        COUNTS[LANDED].fetch_add(1, Relaxed);
-                        Ok((pooled, Where::Landed))
-                    } else {
-                        Ok((grow(&mut *taken, kind, frame)?, Where::Grown))
-                    }
-                }
-                Choice::Take { at, landed: false } => {
-                    let pooled = taken.by_kind[kind][at].clone();
-                    match claim(&pooled, frame) {
-                        Some(out) => {
-                            COUNTS[SHARED].fetch_add(1, Relaxed);
-                            Ok((pooled, Where::Shared { out }))
-                        }
-                        None => Ok((grow(&mut *taken, kind, frame)?, Where::Grown)),
-                    }
-                }
-                Choice::Grow { forced } => {
-                    let pooled = grow(&mut *taken, kind, frame)?;
-                    if forced {
-                        COUNTS[FORCED].fetch_add(1, Relaxed);
-                        Ok((pooled, Where::Forced))
-                    } else {
-                        Ok((pooled, Where::Grown))
-                    }
-                }
+            // The thread's own kept stock first, and the set not read when it
+            // has any: an allocator in a home has no lease out and was reset
+            // when it landed, so this is the landed case — one atomic load,
+            // then one lock the home and one the allocator. That is the open
+            // path of the steady state; the survey below is warm-up, a
+            // shortage, or a set of allocators all still in flight.
+            let stock = taken.home.as_ref().is_some_and(|h| h.has(kind));
+            if !stock {
+                survey(&mut *taken, kind);
             }
+            let set: &[Seen] = if stock { NO_SET } else { taken.seen.as_slice() };
+            let choice = choose(stock, set, alive(kind) < MOST_ALIVE[kind]);
+            settle(&mut *taken, kind, frame, choice)
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone, counted
-            // as a growth so that the line's opens add up.
-            let p = take(kind, false, None)?;
+            // as a growth so that the line's opens add up, and made past the
+            // ceiling if need be (a list cannot be refused).
+            let p = take(kind, false, None, false)?.ok_or_else(windows::core::Error::empty)?;
             let _ = claim(&p, frame);
             COUNTS[GROWN].fetch_add(1, Relaxed);
             Ok((p, Where::Grown))
@@ -792,6 +1096,9 @@ fn open_with<T>(
     // The same opens the line's `opens` figure names: counted here, beside it,
     // so the split cannot disagree with the whole by a path that forgets it.
     OPENED_BY[opened as usize].fetch_add(1, Relaxed);
+    // The frame's own count, for the peak the supply has to cover: beside
+    // `LISTS` because it is the same event, and off the allocate-a-pool path.
+    note_open(kind, frame);
     // The one wait left, timed around the call that takes it: an open onto an
     // allocator whose lists may still be on the card. Nothing is read with the
     // switch off, and no other open pays for it.
@@ -804,6 +1111,137 @@ fn open_with<T>(
         note_wait(crate::host::now_us().saturating_sub(began), &lease.pooled, out);
     }
     Ok((lease, made))
+}
+
+/// Takes `pooled` into this thread's set for the frame: lists may still be
+/// opened on it, its landing does not return it to the home until the frame has
+/// moved on ([`Taken::let_go`]), and it is the figure the line's "a thread's
+/// set the most" reports.
+fn keep(taken: &mut Taken, kind: usize, pooled: Arc<Pooled>) {
+    taken.by_kind[kind].push(pooled);
+    HW_SET.fetch_max(taken.by_kind[kind].len() as u64, Relaxed);
+}
+
+/// Carries out a [`Choice`]: the allocator the list is opened on, and where it
+/// came from.
+///
+/// Every refusal falls to the next rule of the order and never to a wait of our
+/// own making: a claim that loses a member to another thread, and the ceiling
+/// reached between the choice and the growth, both end on the counted share
+/// path ([`share`]).
+fn settle(taken: &mut Taken, kind: usize, frame: u64, choice: Choice) -> windows::core::Result<(Arc<Pooled>, Where)> {
+    match choice {
+        Choice::Kept => {
+            let kept = taken.home.as_ref().and_then(|h| h.pop(kind, &FREE_COUNT));
+            if let Some(pooled) = kept {
+                if claim_landed(&pooled, frame) {
+                    COUNTS[LANDED].fetch_add(1, Relaxed);
+                    keep(taken, kind, pooled.clone());
+                    return Ok((pooled, Where::Landed));
+                }
+                // (Not reached: nothing is recording on an allocator in a home
+                // and it has no lease out — that is what put it there. A pool
+                // that fails the rule is dropped rather than reset under a
+                // list, and counted apart from the let-go figure: nothing of
+                // this one is on the card, which is not what that figure says.)
+                COUNTS[KEPT_UNFIT].fetch_add(1, Relaxed);
+            }
+            share(taken, kind, frame)
+        }
+        Choice::Take { at, landed: true } => {
+            let pooled = taken.by_kind[kind][at].clone();
+            if claim_landed(&pooled, frame) {
+                COUNTS[LANDED].fetch_add(1, Relaxed);
+                Ok((pooled, Where::Landed))
+            } else {
+                grow_or_share(taken, kind, frame)
+            }
+        }
+        Choice::Take { at, landed: false } => {
+            let pooled = taken.by_kind[kind][at].clone();
+            match claim(&pooled, frame) {
+                Some(out) => {
+                    COUNTS[SHARED].fetch_add(1, Relaxed);
+                    Ok((pooled, Where::Shared { out }))
+                }
+                None => grow_or_share(taken, kind, frame),
+            }
+        }
+        Choice::Grow { forced: true } => force(taken, kind, frame),
+        Choice::Grow { forced: false } => grow_or_share(taken, kind, frame),
+    }
+}
+
+/// Grows for this open alone, or — the ceiling having been reached between the
+/// choice and the making — shares, which is the counted path.
+fn grow_or_share(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<(Arc<Pooled>, Where)> {
+    match grow(taken, kind, frame)? {
+        Some(pooled) => Ok((pooled, Where::Grown)),
+        None => share(taken, kind, frame),
+    }
+}
+
+/// The choice after an allocator from the thread's kept stock could not be
+/// claimed: the set's, with no room asked. Never a growth — a pool that failed
+/// [`may_reset`] is not replaced with a new one, which would charge the ceiling
+/// for an allocator the layer already had. One line, on the path both the kept
+/// miss and the last resort take, so that the property is a function a test can
+/// drive.
+fn after_a_kept_miss(set: &[Seen]) -> Choice {
+    choose(false, set, false)
+}
+
+/// The last resort with the ceiling reached: the thread's allocator with the
+/// fewest lists out — the one most likely to have landed what it holds. This is
+/// the only open that can wait for the card, it is counted and named for it
+/// ([`Where::Shared`], [`line`]), and it is where the lane's figure of 218 of
+/// 230 opens a frame has to go to zero: it is reached only when the ceiling is
+/// genuinely spent and the thread has no allocator whose lists have all landed.
+///
+/// Past that — no allocator of the thread's can be shared, so that a share
+/// would be the one thing the single-recorder rule forbids — one is made
+/// whatever the ceiling says ([`force`]): a list cannot be refused. Neither
+/// path resets a pool a list may be live on ([`may_reset`] gates every reset).
+fn share(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<(Arc<Pooled>, Where)> {
+    survey(taken, kind);
+    let choice = after_a_kept_miss(&taken.seen);
+    match choice {
+        Choice::Take { at, landed: true } => {
+            let pooled = taken.by_kind[kind][at].clone();
+            if claim_landed(&pooled, frame) {
+                COUNTS[LANDED].fetch_add(1, Relaxed);
+                return Ok((pooled, Where::Landed));
+            }
+            force(taken, kind, frame)
+        }
+        Choice::Take { at, landed: false } => {
+            let pooled = taken.by_kind[kind][at].clone();
+            match claim(&pooled, frame) {
+                Some(out) => {
+                    COUNTS[SHARED].fetch_add(1, Relaxed);
+                    Ok((pooled, Where::Shared { out }))
+                }
+                None => force(taken, kind, frame),
+            }
+        }
+        // (With no stock and no room those are the two answers `choose` gives,
+        // or growth past the ceiling — which is this.)
+        Choice::Kept | Choice::Grow { .. } => force(taken, kind, frame),
+    }
+}
+
+/// One allocator taken whatever the ceiling says: every allocator of the
+/// thread's is recording on, so a share is what the single-recorder rule
+/// forbids, and a list cannot wait for an allocator. Counted as past the
+/// ceiling ([`Where::Forced`]) so that a run sees it give.
+fn force(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<(Arc<Pooled>, Where)> {
+    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+    let pooled = take(kind, true, Some(&home), false)?.ok_or_else(windows::core::Error::empty)?;
+    let _ = claim(&pooled, frame);
+    keep(taken, kind, pooled.clone());
+    COUNTS[GROWN].fetch_add(1, Relaxed);
+    COUNTS[FORCED].fetch_add(1, Relaxed);
+    Ok((pooled, Where::Forced))
 }
 
 /// One allocator's bookkeeping, the caller holding its `state`: the lease a
@@ -847,7 +1285,9 @@ fn claim(pooled: &Pooled, frame: u64) -> Option<u32> {
 /// `VkCommandBuffer` — the allocation that waited 1.2 s in the record. It is
 /// safe and it is cheap exactly because nothing of it is on the card, and it
 /// happens here, at the moment the allocator is used, rather than at the
-/// frame's end: a pool that lands mid-frame serves the next list at once.
+/// frame's end: a pool that lands mid-frame serves the next list at once. A
+/// pool taken from the thread's kept stock was reset by its landing and needs
+/// no second reset (`dirty` says so).
 fn claim_landed(pooled: &Pooled, frame: u64) -> bool {
     let mut state = lock(pooled);
     if !may_reset(&state) {
@@ -856,38 +1296,65 @@ fn claim_landed(pooled: &Pooled, frame: u64) -> bool {
     if state.dirty {
         reset_if_safe(pooled, &mut state);
     }
+    // Taken for the frame: from here it is in this thread's set, so a landing
+    // does not return it to a home until the frame has moved on.
+    state.taken = true;
     record(&mut state, frame);
     true
 }
 
 /// Takes an allocator for this open alone: one this thread's [`Home`] kept
-/// reset, or a new one. Past the caps only where every allocator of the set is
-/// recording on ([`Where::Forced`]).
-fn grow(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<Arc<Pooled>> {
+/// reset, or a new one while the ceiling leaves room. `None` where the home is
+/// empty and the ceiling is reached — the caller shares instead, which is
+/// counted and named, rather than making the allocator the ceiling counts.
+fn grow(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<Option<Arc<Pooled>>> {
     let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
-    let pooled = take(kind, true, Some(&home))?;
+    let Some(pooled) = take(kind, true, Some(&home), true)? else {
+        return Ok(None);
+    };
     let _ = claim(&pooled, frame);
-    taken.by_kind[kind].push(pooled.clone());
+    keep(taken, kind, pooled.clone());
     COUNTS[GROWN].fetch_add(1, Relaxed);
-    HW_SET.fetch_max(taken.by_kind[kind].len() as u64, Relaxed);
-    Ok(pooled)
+    Ok(Some(pooled))
 }
 
 /// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
-/// taken by a thread (`taken`) or by one list alone.
-fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = home.and_then(|h| h.pop(kind, &FREE_COUNT));
-    let pooled = match kept {
-        Some(p) => p,
+/// taken by a thread (`taken`) or by one list alone. `ceiling` asks the count of
+/// allocators alive of this kind before making one and answers `None` where it
+/// is reached; with it `false` one is made anyway, counted as past the ceiling
+/// (a list cannot be refused, so that is where the ceiling gives).
+fn take(
+    kind: usize,
+    taken: bool,
+    home: Option<&Arc<Home<Arc<Pooled>>>>,
+    ceiling: bool,
+) -> windows::core::Result<Option<Arc<Pooled>>> {
+    let pooled = match home.and_then(|h| h.pop(kind, &FREE_COUNT)) {
+        Some(pooled) => pooled,
         None => {
+            if ceiling && !reserve_alive(kind) {
+                return Ok(None);
+            }
+            if !ceiling {
+                count_alive(kind);
+            }
             let Some(host) = crate::host::host() else {
+                release_alive(kind);
                 return Err(windows::core::Error::empty());
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let made = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) };
+            let allocator = match made {
+                Ok(allocator) => allocator,
+                Err(e) => {
+                    // The count was taken before the object existed: give it
+                    // back, so that the ceiling stays a bound.
+                    release_alive(kind);
+                    return Err(e);
+                }
+            };
             COUNTS[MADE].fetch_add(1, Relaxed);
-            HW_ALIVE.fetch_max(COUNTS[ALIVE].fetch_add(1, Relaxed) + 1, Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
@@ -897,7 +1364,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
         }
     };
     lock(&pooled).taken = taken;
-    Ok(pooled)
+    Ok(Some(pooled))
 }
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this
@@ -970,21 +1437,67 @@ const GROWN: usize = 8;
 const FORCED: usize = 9;
 const SHARED: usize = 10;
 const UNSAFE_TO_RESET: usize = 11;
-const COUNTS_LEN: usize = 12;
+const KEPT_UNFIT: usize = 12;
+const COUNTS_LEN: usize = 13;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); allocators alive; made and let go; opens that took an
 /// allocator whose lists had all landed, one taken for the open, one past the
-/// caps as every one of the thread's was recording, and one whose lists may
-/// still be on the card; and pools let go with a list of theirs possibly still
-/// on the card (a figure expected to be 0).
+/// ceiling as none of the thread's could be shared, and one whose lists may
+/// still be on the card; pools let go with a list of theirs possibly still on
+/// the card (a figure expected to be 0); and allocators taken from a thread's
+/// kept stock that could not be claimed (the same, and counted apart because it
+/// is a different event: nothing of that pool is on the card).
 static COUNTS: [AtomicU64; COUNTS_LEN] = [const { AtomicU64::new(0) }; COUNTS_LEN];
 
-/// The most allocators alive at once — the memory cap's own figure — and the
-/// most one thread has held at once since the last line.
+/// The most allocators alive at once — the ceiling's own figure read whole —
+/// and the most one thread has held at once since the last line.
 static HW_ALIVE: AtomicU64 = AtomicU64::new(0);
 static HW_SET: AtomicU64 = AtomicU64::new(0);
+
+/// The allocators alive now, per kind: the ceiling's own count, taken before an
+/// allocator is made ([`reserve_alive`]) so that it is a bound up to the
+/// ceiling rather than an estimate.
+static ALIVE_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The opens made in the frame being recorded, per kind, the frame they belong
+/// to, and the most any one frame made since the last line and over the run.
+///
+/// The supply argument is per frame — a frame's lists are what its allocators
+/// have to cover — and the `allocators` line's "opens a frame" is a window
+/// mean, so it does not bound the busiest frame inside the window. This does,
+/// and per kind, because the two ceilings are per kind: one bucket for both
+/// would over-state the direct peak by the copy queue's eight a frame against a
+/// headroom of about two opens, and could not falsify `COPIES_A_FRAME` at all.
+static OPENS_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static OPENS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static OPENS_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static OPENS_MOST_RUN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts one open of `kind` made in `frame`; a frame that has moved on
+/// publishes what the last one reached, for both kinds.
+///
+/// **Advance only.** A stale open is the ordinary case in this module: a thread
+/// reads the frame, is held up on the allocator path — the waits this lane is
+/// about, up to 1.2 s — and reaches here after another thread has moved on. If
+/// that put the bucket back, the live frame's partial count would be swapped out
+/// and folded as a frame of its own, and the peak would read **low** — the one
+/// direction that cannot falsify a ceiling whose headroom is two opens. So
+/// `frame > at` (or the sentinel) is the only way in, and a stale open falls
+/// through to the count of the frame that is current: the peak is then
+/// over-stated by an open or two, never under.
+fn note_open(kind: usize, frame: u64) {
+    let at = OPENS_AT.load(Relaxed);
+    if (at == u64::MAX || frame > at) && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
+        for each in [DIRECT, COPY] {
+            let done = OPENS[each].swap(0, Relaxed);
+            OPENS_MOST[each].fetch_max(done, Relaxed);
+            OPENS_MOST_RUN[each].fetch_max(done, Relaxed);
+        }
+    }
+    OPENS[kind].fetch_add(1, Relaxed);
+}
 
 /// The opens that had to share an allocator whose lists may still be on the
 /// card: how many, and the longest of them with what a reader needs to act on
@@ -1021,9 +1534,63 @@ fn note_wait(us: u64, pooled: &Pooled, out: u32) {
     }
 }
 
-/// The allocators alive now (the cap is [`MOST_ALIVE`]).
-fn alive() -> u64 {
-    COUNTS[ALIVE].load(Relaxed)
+/// The allocators alive of `kind` now — the ceiling is [`MOST_ALIVE`].
+fn alive(kind: usize) -> u64 {
+    ALIVE_KIND[kind].load(Relaxed)
+}
+
+/// [`reserve_alive`]'s arithmetic over a count, so that the half that can be
+/// wrong alone — a count taken before the allocator exists, and given back when
+/// it is not made — is a function a test can drive without a device. Answers
+/// whether there was room; a refusal moves nothing.
+fn reserve(count: &AtomicU64, ceiling: u64) -> bool {
+    let mut alive = count.load(Relaxed);
+    loop {
+        if alive >= ceiling {
+            return false;
+        }
+        match count.compare_exchange_weak(alive, alive + 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(now) => alive = now,
+        }
+    }
+}
+
+/// Gives a count taken by [`reserve`] back.
+fn release(count: &AtomicU64) {
+    count.fetch_sub(1, Relaxed);
+}
+
+/// Counts one more allocator of `kind` before it is made, if the ceiling has
+/// room: answers whether it had. The count is taken before the object exists
+/// and given back if the driver refuses it ([`release_alive`]), and its drop
+/// gives the last one back — so the line's figure is a bound up to the ceiling.
+/// Past it only the forced path grows ([`Where::Forced`]), and the line shows
+/// that overshoot as its own figure. The 2026-12-12 run read 81 alive over a cap
+/// of 64, taken by a load, after which no open of the run could grow again.
+fn reserve_alive(kind: usize) -> bool {
+    if !reserve(&ALIVE_KIND[kind], MOST_ALIVE[kind]) {
+        return false;
+    }
+    let total = COUNTS[ALIVE].fetch_add(1, Relaxed) + 1;
+    HW_ALIVE.fetch_max(total, Relaxed);
+    true
+}
+
+/// Counts one more allocator of `kind` made past the ceiling: no allocator of
+/// the thread's could be shared, and a list cannot be refused, so the last
+/// resort gives here and the line counts it ([`Where::Forced`]).
+fn count_alive(kind: usize) {
+    ALIVE_KIND[kind].fetch_add(1, Relaxed);
+    let total = COUNTS[ALIVE].fetch_add(1, Relaxed) + 1;
+    HW_ALIVE.fetch_max(total, Relaxed);
+}
+
+/// Gives a count back: the driver did not make the allocator the ceiling had
+/// been asked about.
+fn release_alive(kind: usize) {
+    release(&ALIVE_KIND[kind]);
+    COUNTS[ALIVE].fetch_sub(1, Relaxed);
 }
 
 #[cfg(test)]
@@ -1139,12 +1706,15 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {}+{} alive of the ceiling's {}+{}, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
-        COUNTS[ALIVE].load(Relaxed),
+        alive(DIRECT),
+        alive(COPY),
+        MOST_ALIVE[DIRECT],
+        MOST_ALIVE[COPY],
         skipped as f64 / frames,
     );
 }
@@ -1166,8 +1736,8 @@ pub(crate) fn line(frames: f64) {
     // Its own counters, not `log`'s: that line is per five seconds and reads
     // `LISTS`/`RESET`/`USED`, and a second one draining them would divide its
     // figures by five. The opens here are the paths they took, added up.
-    let [landed, grown, forced, shared, made, freed, unsafe_to_reset] =
-        [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [landed, grown, forced, shared, made, freed, unsafe_to_reset, kept_unfit] =
+        [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET, KEPT_UNFIT].map(|i| COUNTS[i].swap(0, Relaxed));
     let opened = landed + grown + shared;
     let by = OPENED_BY.each_ref().map(|c| c.swap(0, Relaxed));
     if opened == 0 {
@@ -1189,10 +1759,12 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "command allocators an open (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {}: {:.1} opens, \
-         {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the caps, \
-         every one of the thread's recording), {:.1} onto one whose lists may still be on the card (expected 0); \
+         {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the ceiling, \
+         none of the thread's shareable), {:.1} onto one whose lists may still be on the card (expected 0); \
          {:.1} made, {:.1} let go, {unsafe_to_reset} let go with a list of theirs possibly still on the card \
-         (expected 0); {by_kind}; {} alive, the most {}; a thread's set the most {}; the longest open onto one whose lists \
+         (expected 0), {kept_unfit} taken from the kept stock and not claimable (expected 0); {by_kind}; \
+         {} alive of the ceiling's {} ({} of {} direct, {} of {} copy), the most {}; a thread's set the most {}; \
+         the most opens in one frame {} of {} direct, {} of {} copy (the run's {} and {}); the longest open onto one whose lists \
          may still be on the card {longest}; {} of them so far",
         crate::frame::current(),
         per(opened),
@@ -1202,9 +1774,20 @@ pub(crate) fn line(frames: f64) {
         per(shared),
         per(made),
         per(freed),
-        COUNTS[ALIVE].load(Relaxed),
+        alive(DIRECT) + alive(COPY),
+        MOST_ALIVE[DIRECT] + MOST_ALIVE[COPY],
+        alive(DIRECT),
+        MOST_ALIVE[DIRECT],
+        alive(COPY),
+        MOST_ALIVE[COPY],
         HW_ALIVE.load(Relaxed),
         HW_SET.swap(0, Relaxed),
+        OPENS_MOST[DIRECT].swap(0, Relaxed),
+        LISTS_A_FRAME,
+        OPENS_MOST[COPY].swap(0, Relaxed),
+        COPIES_A_FRAME,
+        OPENS_MOST_RUN[DIRECT].load(Relaxed),
+        OPENS_MOST_RUN[COPY].load(Relaxed),
         all,
     );
 }
