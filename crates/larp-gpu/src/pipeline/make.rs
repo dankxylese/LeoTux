@@ -703,8 +703,11 @@ enum Ask {
     /// apart ([`Missing::Failed`]), never waited for, and never drawn with
     /// another pipeline's objects.
     Failed,
-    /// A quad mask variant while its base pipeline draws the frame instead
-    /// ([`quad_variant_waits`]).
+    /// A quad mask variant whose base pipeline draws the frame instead: no
+    /// wait, and no count, since a draw happens either way. Two routes reach
+    /// it — the variant's own wait switch is off (`!quad_variant_waits`), or
+    /// a budget is set, in which case that switch does not apply to it and it
+    /// does not spend the budget the other pipelines' draws need.
     Skip,
     /// Not made: wait up to this, and drop the draw or dispatch if it is
     /// still not made then.
@@ -785,6 +788,22 @@ fn missing_of(made: Made) -> Option<Missing> {
     }
 }
 
+/// The count a drop goes to when the pipeline is looked at a second time, in
+/// [`note_missing`], after the ask was decided.
+///
+/// That read can land nanoseconds after the make did, so it is not
+/// [`missing_of`]: a pipeline that was not there when the draw was dropped
+/// belongs in a count even if it arrived since, or the counters would not add
+/// up to the drops the frame line prints. Only the split can be wrong then,
+/// and only toward `Unmade` — which is what was true when the ask was
+/// decided.
+fn counted_as(made: Made) -> Missing {
+    match made {
+        Made::No => Missing::Failed,
+        Made::Making | Made::Yes => Missing::Unmade,
+    }
+}
+
 /// Draws and dispatches dropped with their pipeline still being made, and
 /// those dropped because its make failed: the two figures beside the frame
 /// line's dropped count ([`take_waits`]), counted in release builds.
@@ -797,20 +816,15 @@ static DROPPED_FAILED: AtomicU64 = AtomicU64::new(0);
 /// drops it caused.
 static LONGEST_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
-/// Counts a draw or dispatch that found no host pipeline ([`missing_of`]):
-/// with its pipeline still being made, or its make failed. Two relaxed
-/// additions and a look at [`Pending::made`] — no lock, no allocation, on
-/// the path a dropped draw takes.
+/// Counts a draw or dispatch that found no host pipeline: with its pipeline
+/// still being made, or its make failed ([`counted_as`]), apart from each
+/// other. Two relaxed additions and a look at [`Pending::made`] — no lock, no
+/// allocation, on the path a dropped draw takes.
 pub(crate) fn note_missing(p: &Pending) {
-    match missing_of(made_of(p.made.get())) {
-        Some(Missing::Unmade) => {
-            DROPPED_UNMADE.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(Missing::Failed) => {
-            DROPPED_FAILED.fetch_add(1, Ordering::Relaxed);
-        }
-        None => {}
-    }
+    match counted_as(made_of(p.made.get())) {
+        Missing::Unmade => DROPPED_UNMADE.fetch_add(1, Ordering::Relaxed),
+        Missing::Failed => DROPPED_FAILED.fetch_add(1, Ordering::Relaxed),
+    };
 }
 
 /// The figures since the last call: draws and dispatches dropped with their
@@ -4304,5 +4318,33 @@ mod ask_tests {
             }
         }
         assert_eq!(missing_of(Made::Yes), None);
+    }
+
+    #[test]
+    fn a_drop_is_counted_once_and_the_read_clears_it() {
+        // How the two figures reach the frame line: one note per drop, apart
+        // by whether the make failed, and the read that prints them empties
+        // them, so the next window starts from nothing.
+        let p = Pending::new_described(Vec::new(), None, "");
+        let _ = take_waits();
+        note_missing(&p);
+        let (unmade, failed, _) = take_waits();
+        assert_eq!(
+            (unmade, failed),
+            (1, 0),
+            "a drop with its pipeline in flight"
+        );
+        let (unmade, failed, _) = take_waits();
+        assert_eq!((unmade, failed), (0, 0), "the read took it");
+        // A make that failed is counted apart, and once.
+        assert!(p.made.set(None).is_ok(), "the first answer");
+        note_missing(&p);
+        let (unmade, failed, _) = take_waits();
+        assert_eq!((unmade, failed), (0, 1), "a drop whose make failed");
+        assert_eq!(counted_as(Made::No), Missing::Failed);
+        // A make that landed between the drop and the note still counts as
+        // the drop it was: the counters add up to the frame line's own.
+        assert_eq!(counted_as(Made::Yes), Missing::Unmade);
+        assert_eq!(counted_as(Made::Making), Missing::Unmade);
     }
 }

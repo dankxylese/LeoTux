@@ -6911,6 +6911,11 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            // The indirect execution is dropped for want of its pipeline
+            // here, before `prepare` can be reached: counted with the draws
+            // (the frame line's own total counts it as an indirect
+            // execution), and counted apart when the make failed.
+            crate::pipeline::note_missing_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
