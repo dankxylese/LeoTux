@@ -133,9 +133,53 @@ Once configured, you can start the game simply with:
 
 ---
 
+## Sampling memory pressure during a run
+
+A stop of two to four seconds that the log cannot explain is often below the layer: pages that are
+not resident and one disk. `scripts/larp_mem_sample.py` records what the process's memory cost it —
+once a second, from procfs, in its own CSV beside the run's other artefacts. Standard library only,
+no build, and it never starts, stops or drives the game.
+
+```sh
+python3 scripts/larp_mem_sample.py --process larp.exe \
+  --path /run/media/<you>/<the game-data store> \
+  --output <run dir>/<run>.memory.csv
+```
+
+`--process` waits for a `larp.exe` that did **not** exist when the sampler started, so start it
+*first* — a match already running is the previous session's, and is ignored on purpose. A capture
+that starts after the title has begun misses the stops it was meant to catch. The launcher's shape:
+
+```sh
+setsid nohup python3 "$LEOTUX_REPO/scripts/larp_mem_sample.py" \
+  --process larp.exe --path "$GAME_DATA_DIR" \
+  --output "$R/$RUN.memory.csv" > "$R/$RUN.memory.sampler.log" 2>&1 &
+exec ./play.sh --run
+```
+
+It ends by itself when the title exits; SIGTERM ends it early with the rows it has, and the sibling
+`<run>.memory.summary.json` carries the peaks (swap, major faults a second, `pswpin`, PSI, the
+busiest device) for the record.
+
+**The columns that decide a stop.** `process_majflt_per_sec` against `process_minflt_per_sec` is the
+pair a fault-in stop has to fit into: this host's title churns 50 k *minor* faults a second at rest,
+so only the major column moves when pages are missing. `pswpin_bytes_per_sec` says whether they came
+back from swap or from the page cache. `psi_some_avg10` / `psi_full_avg10` say whether the whole
+process stalled or one task. `disk_<device>_ios_in_progress` and `disk_<device>_reading_percent` are
+the other wall in the same second: a stop with nothing in flight and reading under ten percent is not
+the device. `sample_ms` is the sampler's own cost per row (about 0.6 ms on a 131-thread process), so
+"invisible" is measured rather than claimed.
+
+`smaps_rollup` is off by default — it walks the target's page tables under the mapping's lock, and a
+sampler that takes that lock while the title faults into the same mappings is a candidate cause of
+the stall it is measuring. `--smaps-interval-sec N` turns it on when the *composition* of the
+resident set (Pss by anon, file and shared) is what a run needs.
+
+---
+
 ## Troubleshooting
 
 - **Host ray tracing disabled / shader compile errors**: run `./linux/setup.sh` to install the native Microsoft `d3dcompiler_47.dll`. Wine's builtin may fail on `RWByteAddressBuffer::Load4`; the old 2013 Microsoft DLL can instead fail with `X3506: unrecognized compiler target 'cs_5_1'` or `vs_5_1`. Setup recognizes that exact old version and upgrades it to Windows SDK 10.0.28000.2705, saving the original as `d3dcompiler_47.dll.old-2013`. Other native DLL versions are left untouched. Check `play.log` for `host ray tracing: on` after starting the game; DLL presence alone does not confirm shader compilation.
 - **`int3` / `0x80000003` crash at startup with custom resolution**: the Series X build allocates a fixed 64 MiB 4K backbuffer arena, and a size it does not take is dropped (the title keeps its own output, the reason goes to `play.log`). The settings table's sizes are `3840x2160`, `5120x1440`, `3440x1440`, `2560x1440`, `1920x1080`, `1664x936` and `1280x720` (`crates/larp-game/src/settings.rs`); `play.sh` offers all but the last two, plus `title`, and refuses anything else. If a size still faults, start with `play.sh --set resolution=title` (or with `LARP_RESOLUTION` unset) and let the title choose: that path exports nothing, and `larp` scales the window automatically.
 - **Blank/frozen window under X11 compositors (`picom`, etc.) or tiling WMs**: toggle fullscreen with your window manager or `Alt+Enter` so the compositor unredirects the swap chain window.
-- **Debugging stalls or black frames**: launch with `LARP_STALL_S=5` (dumps all thread stacks on stalls) or `LARP_CAPTURE=/tmp/larp-capture` (saves presented PNGs), e.g. `LARP_STALL_S=5 ./linux/run.sh`.
+- **Debugging stalls or black frames**: launch with `LARP_STALL_S=5` (dumps all thread stacks on stalls) or `LARP_CAPTURE=/tmp/larp-capture` (saves presented PNGs), e.g. `LARP_STALL_S=5 ./linux/run.sh`. For a stop the log cannot explain, also run `scripts/larp_mem_sample.py` beside it ("Sampling memory pressure during a run" above): a 3 s stop that is pages coming back from swap and one that is queueing at the game-data disk look identical from inside the process.
