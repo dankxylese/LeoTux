@@ -37,7 +37,7 @@
 //! figure that separates them, once a second, and it costs the read path
 //! nothing at all.
 
-use super::{StagingFrom, WorkerPriority};
+use super::{SeekArm, SeekSwitch, StagingFrom, WorkerPriority};
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -702,30 +702,56 @@ pub(super) fn store_line(
 
 /// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
 /// not): the staging buffer it runs with and where that size came from, the
-/// workers it started and whether the arm set them, and the priority the
-/// workers run at — the switch's applied arm, which is the one thing about the
-/// pool's scheduling a release log can carry (`SetThreadPriority` has no line
-/// of its own).
+/// workers it started and whether the arm set them, the priority the workers
+/// run at, and the read-handle arm — each switch's applied value, which is
+/// the one thing about them a release log can carry (`SetThreadPriority` has
+/// no line of its own, and a handle per worker is opened by the title's own
+/// file, not by a call with a name).
 ///
 /// The two staging arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
 /// was applied and logged at **debug** only — and logged as what the title
 /// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
 /// line at all, so a release A/B could not say whether either took.
+/// `LARP_DSTORAGE_SEEK_PENALTY` is on it for the same reason: an arm whose
+/// switch the log cannot show is not a measurement.
 pub(super) fn start_line(
     staging: u64,
     from: StagingFrom,
     workers: u64,
     workers_from_env: bool,
     priority: WorkerPriority,
+    seek: &SeekSwitch,
 ) -> String {
     let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
     format!(
         "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from \
-         {workers_from}; priority {} (LARP_DSTORAGE_PRIORITY)",
+         {workers_from}; priority {} (LARP_DSTORAGE_PRIORITY); {}",
         staging as f64 / 1_048_576.0,
         staging_source(from),
-        priority.word()
+        priority.word(),
+        seek_source(seek)
     )
+}
+
+/// The start line's clause for the read-handle arm: which one the files were
+/// given, what it does, and the word it refused if it refused one — so a
+/// release log proves which arm ran, and a typo reads as a refusal rather
+/// than as the arm meant.
+fn seek_source(seek: &SeekSwitch) -> String {
+    let arm = seek.arm.word();
+    match (seek.refused.as_deref(), seek.arm) {
+        (Some(refused), _) => format!(
+            "seek penalty {arm}, {refused:?} refused: none of auto, none, seek, one handle for the pool \
+             (LARP_DSTORAGE_SEEK_PENALTY)"
+        ),
+        (None, SeekArm::NoSeek) => {
+            format!("seek penalty {arm}, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY)")
+        }
+        (None, SeekArm::Seek) => {
+            format!("seek penalty {arm}, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY)")
+        }
+        (None, SeekArm::Auto) => format!("seek penalty {arm}: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"),
+    }
 }
 
 /// Where a staging size came from, as the lines name it.
@@ -766,9 +792,10 @@ pub(super) fn start_line_for(
     workers: u64,
     workers_from_env: bool,
     priority: WorkerPriority,
+    seek: &SeekSwitch,
 ) -> Option<String> {
     match printed {
-        None => Some(start_line(staging, from, workers, workers_from_env, priority)),
+        None => Some(start_line(staging, from, workers, workers_from_env, priority, seek)),
         Some(printed) if printed == generation => None,
         Some(_) => Some(staging_line(staging, from)),
     }
@@ -1126,12 +1153,18 @@ mod on {
 mod line_tests {
     use std::time::{Duration, Instant};
 
-    use super::super::{Request, StagingFrom, WorkerPriority};
+    use super::super::{Request, SeekArm, SeekSwitch, StagingFrom, WorkerPriority, seek_switch};
     use super::{
         Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
         split_line, start_line, start_line_for, store_line, store_stats, timed,
     };
     use super::{Cpu, CpuWindow, cpu_line};
+
+    /// The read-handle switch unset: the arm a run gets when nothing asks for
+    /// another (`LARP_DSTORAGE_SEEK_PENALTY`).
+    fn auto() -> SeekSwitch {
+        seek_switch(None)
+    }
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
     /// no worker reads nothing at any rate (never a NaN or an infinity in
@@ -1271,33 +1304,36 @@ mod line_tests {
 
     /// The pool's start, once a run and in every build: the staging buffer it
     /// runs with and where that size came from, the workers it started and
-    /// whether the arm set them, and the priority they run at. Both staging
-    /// arms were unprovable from a release log before this line — the staging
-    /// size was a DEBUG line (and the wrong one when the title's request won),
-    /// and no line carried the worker count. The three states of each are
-    /// different strings, so a reader cannot mistake the environment's value
-    /// for the title's.
+    /// whether the arm set them, the priority they run at, and the read
+    /// handles they were given. Both staging arms were unprovable from a
+    /// release log before this line — the staging size was a DEBUG line (and
+    /// the wrong one when the title's request won), and no line carried the
+    /// worker count. The three states of each are different strings, so a
+    /// reader cannot mistake the environment's value for the title's.
     #[test]
     fn the_start_line_names_the_staging_its_source_and_the_workers() {
         assert_eq!(
-            start_line(128 << 20, StagingFrom::Environment, 16, true, WorkerPriority::Normal),
+            start_line(128 << 20, StagingFrom::Environment, 16, true, WorkerPriority::Normal, &auto()),
             "dstorage pool start (once a run): staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB; \
-             16 workers from LARP_DSTORAGE_WORKERS; priority normal (LARP_DSTORAGE_PRIORITY)"
+             16 workers from LARP_DSTORAGE_WORKERS; priority normal (LARP_DSTORAGE_PRIORITY); \
+             seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
         );
         assert_eq!(
-            start_line(32 << 20, StagingFrom::Title, 12, false, WorkerPriority::Normal),
+            start_line(32 << 20, StagingFrom::Title, 12, false, WorkerPriority::Normal, &auto()),
             "dstorage pool start (once a run): staging 32.0 MiB from the title's request; \
-             12 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY)"
+             12 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
+             seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
         );
         assert_eq!(
-            start_line(32 << 20, StagingFrom::Default, 8, false, WorkerPriority::Normal),
+            start_line(32 << 20, StagingFrom::Default, 8, false, WorkerPriority::Normal, &auto()),
             "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the \
-             title set none); 8 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY)"
+             title set none); 8 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
+             seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
         );
         // The override wins wherever the title asks: the title's 32 MiB is not
         // what the pool runs with, and the line says which did.
         assert!(
-            start_line(16 << 20, StagingFrom::Environment, 1, false, WorkerPriority::Normal)
+            start_line(16 << 20, StagingFrom::Environment, 1, false, WorkerPriority::Normal, &auto())
                 .contains("16.0 MiB from LARP_DSTORAGE_STAGING_MB")
         );
     }
@@ -1309,14 +1345,56 @@ mod line_tests {
     /// release log can carry, since `SetThreadPriority` has none.
     #[test]
     fn the_start_line_names_the_priority_the_pool_applied() {
-        let normal = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal);
-        let below = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Below);
+        let normal = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &auto());
+        let below = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Below, &auto());
         assert!(normal.contains("; priority normal (LARP_DSTORAGE_PRIORITY)"), "{normal}");
         assert!(below.contains("; priority below (LARP_DSTORAGE_PRIORITY)"), "{below}");
         // One line, and the priority is the only difference: a second line,
         // or a word that moved with something else, is a different finding.
         assert_eq!(normal.lines().count(), 1, "{normal}");
         assert_eq!(normal.replace("priority normal", "priority below"), below);
+    }
+
+    /// The start line names the read-handle arm the files were given, and the
+    /// three arms are three different strings: `auto` and `seek` both keep one
+    /// handle but say which asked for it, `none` says a handle per worker, and
+    /// a word the switch refused is named rather than printed as an arm — so a
+    /// run cannot read as the arm a typo meant.
+    #[test]
+    fn the_start_line_names_the_read_handle_arm_and_the_word_it_refused() {
+        let line = |switch: SeekSwitch| {
+            start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &switch)
+        };
+        let auto_line = line(auto());
+        assert!(
+            auto_line.ends_with("; seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"),
+            "{auto_line}"
+        );
+        let none = line(seek_switch(Some("none")));
+        assert!(
+            none.ends_with(
+                "; seek penalty none, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY)"
+            ),
+            "{none}"
+        );
+        let seek = line(seek_switch(Some("seek")));
+        assert!(
+            seek.ends_with(
+                "; seek penalty seek, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY)"
+            ),
+            "{seek}"
+        );
+        // Refused: the word as given, the words it could have been, and the
+        // arm the run actually took.
+        let refused = line(seek_switch(Some("nnoe")));
+        assert!(
+            refused.ends_with(
+                "; seek penalty auto, \"nnoe\" refused: none of auto, none, seek, one handle for the pool \
+                 (LARP_DSTORAGE_SEEK_PENALTY)"
+            ),
+            "{refused}"
+        );
+        assert_eq!(SeekArm::Auto.word(), "auto", "the refused arm prints as itself");
     }
 
     /// A request for the calls that take one. Nothing these counters keep
@@ -1555,31 +1633,32 @@ mod line_tests {
     #[test]
     fn the_start_line_is_printed_again_only_when_the_staging_changes() {
         assert_eq!(
-            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
+            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &auto()),
             Some(
                 "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the title set \
-                 none); 10 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY)"
+                 none); 10 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
+                 seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
                     .to_string()
             ),
             "the first tick prints the start, and the pool's own description"
         );
         assert_eq!(
-            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
+            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &auto()),
             None,
             "nothing changed: no second line"
         );
         assert_eq!(
-            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
+            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal, &auto()),
             Some("dstorage staging changed after the pool started: 64.0 MiB from the title's request".to_string()),
             "the title's request after the first tick is a second line, naming the new source"
         );
         assert_eq!(
-            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
+            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal, &auto()),
             None,
             "the same request again is no change"
         );
         assert_eq!(
-            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
+            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal, &auto()),
             Some("dstorage staging changed after the pool started: 128.0 MiB from the title's request".to_string()),
             "a title that asks twice gets two lines"
         );
@@ -1587,7 +1666,7 @@ mod line_tests {
         // pool's construction, so a title's request under an override is the
         // same description as before and prints nothing.
         assert_eq!(
-            start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true, WorkerPriority::Normal),
+            start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true, WorkerPriority::Normal, &auto()),
             None
         );
     }
