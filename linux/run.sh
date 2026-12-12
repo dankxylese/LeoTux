@@ -285,13 +285,15 @@ RUN_ARGS+=("${PASS_ARGS[@]}")
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   # The name is shown only when it is in force: a refused one is warned about once on
   # stderr (larp_run_log_path), and printing it beside a LOG_WIN that names play.log
-  # would read as if this run used it.
+  # would read as if this run used it. `printf -v` with %q for the refused name, because
+  # the value came from the environment and may hold a newline: one name, one line.
   RUN_NAME_SHOWN=""
   if [[ -n "${LARP_RUN_NAME:-}" ]]; then
     if larp_run_log_name "$LARP_RUN_NAME"; then
-      RUN_NAME_SHOWN="$LARP_RUN_NAME"
+      printf -v RUN_NAME_SHOWN '%s' "$LARP_RUN_NAME"
     else
-      RUN_NAME_SHOWN="$LARP_RUN_NAME (refused: not a file name; this run writes ${LARP_LINUX_LOG##*/})"
+      printf -v RUN_NAME_SHOWN '%q (refused: not a file name; this run writes %s)' \
+        "$LARP_RUN_NAME" "${LARP_LINUX_LOG##*/}"
     fi
   fi
   cat <<EOF
