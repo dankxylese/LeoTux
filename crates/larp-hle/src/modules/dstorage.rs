@@ -2278,7 +2278,7 @@ mod seek_tests {
         }
         // Refused: the arm is the one that changes nothing, and the word is
         // kept exactly as given, for the line that has to say so.
-        for word in ["nnoe", "1", "0", "off", "nos", "seek ", "auto1"] {
+        for word in ["nnoe", "1", "0", "off", "nos", "seekk", "auto1"] {
             let switch = seek_switch(Some(word));
             assert_eq!(switch.arm, SeekArm::Auto, "{word:?} is no arm: the read path as it was");
             assert_eq!(switch.refused.as_deref(), Some(word), "{word:?} is named as refused");

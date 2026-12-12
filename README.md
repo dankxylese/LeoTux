@@ -12,32 +12,32 @@ cherry-picks, never a base move; the imports are listed in
 No game files are in this repository and none are accepted into it; you need your own copy of the
 game.
 
-## Status (2026-12-11)
+## Status (2026-12-12)
 
-One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), GE-Proton 11-14 through
+One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), Proton Experimental through
 umu-launcher. In-world, `series-x` 3840×2160, the title's own upscaler, ray tracing on, frame
-generation off, 60 fps cap not binding, alias sharing on — the four-hour run, 1,379 five-second
-samples:
+generation off, 60 fps cap not binding, alias sharing on. The best run on this fork — two hours,
+1,511 printed samples (`alloc-fix-1`, master `b89d7b8f`):
 
 | | |
 |---|---|
-| Frame | **28.2 ms / 35.5 fps** (median); p90 35.2 ms |
-| Frames over 60 ms | **none** — no sample and no interval; worst 435.5 ms |
-| Draws | 5,375 a frame (median) |
-| Layer split | preparing 5.0 ms · copies **0.1 ms / 0.3 MB** · GPU 0.4 ms · copy-back 0.0 ms |
-| VRAM | 13.15 GB of 15.15 GB, flat for the run |
+| Frame | **31.0 ms / 32.2 fps** (median); p90 42.2 ms; p1 17.6 fps |
+| Frames over 60 ms | 9 of 1,511 samples; worst 3,110 ms |
+| Draws | 5,795 a frame (median) |
+| Layer split | preparing 5.1 ms · copies 0.2 ms / 0.2 MB · GPU 0.1 ms · copy-back 0.0 ms |
+| GPU | **95–98 % busy** in-world: the floor is pixels, not the layer |
+| Memory | 7.0 GB host in-world (RSS + swap), 13.7 GB VRAM |
 
-The owner's save sits at the top of that band (30–35 fps, about 32 ms). Two stutter classes are the
-current work: a burst inside the submit path at a car entry (`texture_send`'s parts, 0.1–0.5 s each,
-with one 4.4 s burst), and a load-period slowdown where the title waits on its own streaming. The
-instruments that measure them are `LARP_STALL_S`, `LARP_CARD_TIMES` and `LARP_STALL_STACKS`; the
-layer's test suites are 602 (`larp-gpu`) and 328 (`larp-hle`). Every run, with its conditions,
-statistics and verdict, is in
+The record to beat is `f3-long-run` (2026-12-10): 28.2 ms / 35.5 fps median over 4 h 17 m at the same
+draw count. The stutter worked since then is one host call — a command-pool reset that waits for the
+card to drain, 1–2 s when it lands; it is now rare (one 1.36 s event in two hours) and measured,
+and the job ahead is to size the pool supply so it never waits. Instruments: `LARP_CARD_TIMES`,
+`LARP_STALL_S`, `LARP_STORE_STATS`. Every run, with its conditions, statistics and verdict, is in
 [docs/knowledge-base/run-performance-tracker.md](docs/knowledge-base/run-performance-tracker.md).
 
 ## Requirements
 
-- Your own Xbox Series copy of as game that you legally obtained
+- Your own Xbox Series copy of the game, legally obtained
 - Proton through umu-launcher, and RADV/Mesa on an RDNA 2 or newer card. Ray tracing needs a device
   at DXR tier 1.1 and mesh shaders at shader model 6.6; the layer refuses to start without them.
 - `rustup` with the toolchain in `rust-toolchain.toml`, `cargo-xwin`, `clang-cl`, `lld-link` and
@@ -88,6 +88,7 @@ which does not answer `D3D12_OPTIONS5`, and ray tracing is part of the series-x 
   the first in-world interval is the run's worst frame (0.24–0.93 s warm here).
   `LARP_KEEP_WORLD_LOAD=1` keeps the pipelines the world's load creates resident and removes the
   outlier; the launcher does not set it yet.
+- **A rare one-to-two-second freeze.** A command-pool reset can wait for the card to drain and hold the title's own worker with it (audio goes with it). One event in two hours on the current build; the allocator supply is the open work.
 - **End-of-intro streaming.** Textures arrive slowly and characters are briefly low-poly after the
   intro. The layer is idle there; the title's own streamer sits at its VRAM budget.
 - **Frame generation** works, FSR included, but shows artifacts on quick camera moves, so it stays

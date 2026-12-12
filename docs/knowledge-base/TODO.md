@@ -15,6 +15,18 @@ this tree, 30.7 ms at 3,318 draws (copies 0.1 ms, copy-back 0.0). Decision recor
   the owner decisions — with its evidence, artefact and status, plus the order to run them in. This file
   stays the narrative and the detail; that one is the checklist.
 
+- **N3 — the allocator supply (next session's main work, 2026-12-12).** A command-pool reset can still
+  land on a pool whose command stream is on the card: `alloc-fix-1`'s own line reads **218 of 230
+  opens a frame** doing exactly that, and that wait is the record's 1–2 s freeze. The choice is to size
+  the supply to the demand (allocate on landing, recycle on landing, with a measured memory ceiling:
+  ~230 lists a frame, two to three frames in flight, hundreds alive) or to attack the 230-list demand
+  itself. The session's runs, the mechanism and the closed questions are
+  `logs/2026-12-12-entry-reset-and-allocators.md`.
+- **N4 — one log a run.** `linux/run.sh` truncates `home/play.log` at every launch, so a run's only
+  evidence is whatever was copied before the next one started. Three rows in the tracker are marked
+  *not recorded* for that reason. Copy the log to `<run>.play.log` at exit (the launcher or the
+  harness) before the next run can overwrite it.
+
 - **N0 — Launcher (done).** `play.sh`: menu and flags, settings in
   `~/.config/leotux/play.conf`; composes the `LARP_*` environment and runs `linux/run.sh`.
   Game path, console, resolution, gpu, upscaler/scale, frame generation/generator, overlay, cap
