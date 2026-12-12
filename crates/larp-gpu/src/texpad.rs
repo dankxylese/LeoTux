@@ -37,6 +37,13 @@
 //! read and tested without a run. What one run laid out is
 //! `crate::texsend`'s line, which prints the driver's bytes against the
 //! levels' own (`crate::texsend::text`).
+//!
+//! Two of the three sites that stage a copy keep their own figures: the
+//! footprints and their offsets are the driver's (`GetCopyableFootprints`,
+//! `n` and `Offset`), and only the levels' own bytes — which it does not
+//! return — are taken from [`Level::tight`]. [`plan`] and the rest of the
+//! model are a *check* on those two walks, which is why nothing in a build
+//! calls them: the tests are the proof, and a run is the figure.
 
 /// `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`: a placed footprint's `RowPitch` is a
 /// level's row bytes rounded up to this.
@@ -59,11 +66,13 @@ pub(crate) struct Level {
 impl Level {
     /// The pitch the driver lays the level's rows at: the row rounded up to
     /// [`PITCH`], and never less than one row.
+    #[allow(dead_code)] // the model: `plan` and the tests read it
     pub(crate) fn pitch(&self) -> u64 {
         self.row_bytes.next_multiple_of(PITCH).max(PITCH)
     }
 
     /// The bytes the copy lays out for it: its pitch, its rows, its depth.
+    #[allow(dead_code)] // the model: `plan` and the tests read it
     pub(crate) fn laid(&self) -> u64 {
         self.pitch() * u64::from(self.rows) * u64::from(self.depth)
     }
@@ -74,12 +83,14 @@ impl Level {
     }
 
     /// The bytes it pays and needs nothing for: its pitch padding.
+    #[allow(dead_code)] // the model the tests and the record read; the sites use the driver's own numbers
     pub(crate) fn pad(&self) -> u64 {
         self.laid() - self.tight()
     }
 
     /// Whether its rows are already the driver's pitch: a level whose row is
     /// a multiple of [`PITCH`] is laid out exactly as it lies.
+    #[allow(dead_code)] // as `pad` above
     pub(crate) fn exact(&self) -> bool {
         self.row_bytes % PITCH == 0
     }
@@ -88,6 +99,7 @@ impl Level {
 /// Where the levels of one staging buffer go: each footprint's start, the
 /// buffer's bytes as the driver lays them out, and the levels' own.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // the model: the tests and the record read it (the sites use the driver's numbers)
 pub(crate) struct Plan {
     pub(crate) offsets: Vec<u64>,
     pub(crate) laid: u64,
@@ -96,6 +108,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// The bytes laid out for each byte of levels: 1.0 pads nothing.
+    #[allow(dead_code)] // as `Level::pad`: `crate::texsend` divides the line's own two counts
     pub(crate) fn per_tight(&self) -> f64 {
         laid_per_tight(self.laid, self.tight)
     }
@@ -104,6 +117,7 @@ impl Plan {
 /// The walk `crate::mips::detile` and `crate::texevents`' footprints make when
 /// they cut one staging buffer into per-subresource footprints: each level on
 /// [`PLACEMENT`], the first at 0.
+#[allow(dead_code)] // as `Plan`: a check on the two staging sites, not a second implementation of them
 pub(crate) fn plan(levels: &[Level]) -> Plan {
     let mut plan = Plan { offsets: Vec::with_capacity(levels.len()), laid: 0, tight: 0 };
     for level in levels {

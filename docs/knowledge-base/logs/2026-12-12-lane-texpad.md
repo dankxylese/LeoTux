@@ -25,7 +25,8 @@ held for it. This lane is read, edit, `rustfmt` (parse only, output discarded) a
 | `e5205c50` | `perf(larp-gpu)`: the arithmetic — `Level`, `plan`, `laid_per_tight`, `superseded` |
 | `5af33e28` | `instrument(larp-gpu)`: `texsend` counts the copies and the levels' own bytes, and the line prints laid-out-per-level-byte |
 | `9470f187` | `perf(larp-gpu)`: `LARP_TEX_DEDUPE` — a drain records no copy a later upload of the same texture in the same drain covers whole; the `docs/environment-variables.md` row |
-| this file's commit | `docs(knowledge-base)`: the record |
+| `3efdfb79` | `docs(knowledge-base)`: the record |
+| its follow-up | `chore(larp-gpu)`: `texpad`'s model declares its readers — `#[allow(dead_code)]` with the reason on the five items a build does not call, and the module comment saying the two staging sites keep the driver's numbers while the model is a check on them |
 
 ## 1. The 3.7× is not the driver's padding. It cannot be.
 
