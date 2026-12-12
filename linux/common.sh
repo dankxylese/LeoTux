@@ -41,6 +41,49 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+# What the device under a path is, asked on the host because the guest cannot
+# ask it: under Wine the volume's seek-penalty ioctl fails with
+# `ERROR_NOT_SUPPORTED`, and a file handle cannot be followed to a block
+# device from inside the prefix. This is the same question read off
+# `/sys/block/<dev>/queue/rotational` (0: the device does not pay for seeks)
+# and answered as `ssd`, `hdd` or `unknown`, which `linux/run.sh` hands to the
+# layer as `LARP_DSTORAGE_DEVICE` — the host's answer that
+# `LARP_DSTORAGE_SEEK_PENALTY=auto` acts on.
+#
+# Never fails and never guesses: a path on tmpfs, an overlay or a network
+# mount has no block device to ask, and `unknown` leaves the layer on the
+# volume's own answer (then on its own default). The caller runs under `set
+# -e`, so every step here returns 0.
+larp_device_class() {
+  local path="${1:-}" src="" disk="" rota=""
+  [ -n "$path" ] || { printf 'unknown\n'; return 0; }
+  if command -v findmnt >/dev/null 2>&1; then
+    src="$(findmnt -no SOURCE -T "$path" 2>/dev/null || true)"
+  fi
+  # Only a block device behind the path can be asked; anything else is no
+  # answer rather than a guess.
+  case "$src" in
+    /dev/*) ;;
+    *) printf 'unknown\n'; return 0 ;;
+  esac
+  # A partition's bit is its disk's: sysfs keeps it under the disk's name.
+  if command -v lsblk >/dev/null 2>&1; then
+    disk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1 || true)"
+  fi
+  [ -n "$disk" ] || disk="$(basename "$src")"
+  if [ -r "/sys/block/$disk/queue/rotational" ]; then
+    read -r rota <"/sys/block/$disk/queue/rotational" || rota=""
+  elif command -v lsblk >/dev/null 2>&1; then
+    rota="$(lsblk -nodn -o ROTA "$src" 2>/dev/null | head -n 1 || true)"
+  fi
+  case "$rota" in
+    0) printf 'ssd\n' ;;
+    1) printf 'hdd\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+  return 0
+}
+
 larp_load_config() {
   local repo_root="$1"
   local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"

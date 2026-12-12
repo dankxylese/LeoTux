@@ -166,31 +166,96 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     }
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    // What the volume answers, printed and not obeyed: the arm is the
-    // switch's (`SeekArm`). A file's first open says it in a release log,
-    // because "no seek penalty" is what upstream's guard would act on and
-    // what would retire `LARP_DSTORAGE_SEEK_PENALTY`.
-    let seeks = seek_penalty(&file);
-    let arm = applied_seek_switch().arm;
-    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, arm = arm.word(), "dstorage: file opened");
+    // What the volume answers, and — with the host's device class — what the
+    // arm comes to. A failed query is not an answer: `auto` takes a handle
+    // per worker then, unless the host said the device is spinning.
+    let answer = seek_penalty(&file);
+    let switch = applied_seek_switch();
+    let (resolved, first_reader) = resolution_for(&file, switch.arm, answer);
+    tracing::debug!(
+        path = name,
+        iid = iid_text(iid),
+        seek_penalty = ?answer,
+        handles = ?resolved.handles,
+        "dstorage: file opened"
+    );
     if !FIRST_OPEN.swap(true, Ordering::Relaxed) {
-        let answer = match seeks {
-            Some(false) => "reports no seek penalty",
-            Some(true) => "reports a seek penalty",
-            None => "could not be asked whether it pays for seeks (the ioctl failed)",
-        };
-        let reads = match arm {
-            SeekArm::NoSeek => "each worker reads through a handle of its own",
-            SeekArm::Auto | SeekArm::Seek => "the pool reads through the one handle",
+        let asked = match answer {
+            Some(false) => "reports no seek penalty".to_string(),
+            Some(true) => "reports a seek penalty".to_string(),
+            None => "could not be asked whether it pays for seeks (the ioctl failed)".to_string(),
         };
         tracing::info!(
-            "dstorage read handles: the volume under {name} {answer}; {reads} (LARP_DSTORAGE_SEEK_PENALTY={})",
-            arm.word()
+            "dstorage read handles: the volume under {name} {asked}; the host's device class is {}; {}",
+            applied_device_class().word(),
+            stats::seek_clause(switch, resolved)
         );
     }
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, arm, id));
+    let state = File::new(file, resolved.handles, id);
+    // The handle the resolution probed is the pool's first reader, so the
+    // proof that one can be opened is not thrown away.
+    if let Some(reader) = first_reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
+}
+
+/// The arm the pool's first file settles, and the handle that settled it (a
+/// handle per worker is the only arm whose feasibility the host decides, so
+/// it is the only one probed). Every later file is given the same arm, which
+/// is what makes the start line's clause the pool's and not one file's.
+///
+/// A probe that is refused is not an error: the file keeps the handle it has,
+/// a warning names the limit, and — for `auto`, whose arm this open decided —
+/// the start line says the pool is on one handle and why. `none` keeps its
+/// per-file fallback, so the line still says the arm it forced. Nothing here
+/// can fail an open.
+fn resolution_for(
+    file: &std::fs::File,
+    arm: SeekArm,
+    answer: Option<bool>,
+) -> (ResolvedSeek, Option<std::fs::File>) {
+    if let Some(resolved) = RESOLVED.get() {
+        return (*resolved, None);
+    }
+    let device = applied_device_class();
+    // The intent first, so a handle is only probed for where it would be used:
+    // `seek` and `auto`-on-a-spinning-disk never pay for one.
+    let intent = resolve_seek(arm, answer, device, ReaderProbe::NotProbed);
+    let probe = if intent.handles == Handles::PerWorker { reopen(file) } else { None };
+    let probed = match &probe {
+        Some(_) => ReaderProbe::Opened,
+        None if intent.handles == Handles::PerWorker => ReaderProbe::Refused,
+        None => ReaderProbe::NotProbed,
+    };
+    let resolved = resolve_seek(arm, answer, device, probed);
+    if resolved.why == SeekWhy::ReaderLimit {
+        // A warning and not a debug line: an arm that asked for a handle per
+        // worker and got one handle is a result, and a release log keeps
+        // warnings. It names the reason, because the limit is the host's.
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "dstorage: a handle per worker could not be opened for a file (the host's open-handle \
+             limit); its reads go through the one handle, and the start line names the pool's arm"
+        );
+    }
+    // `none` keeps the per-file fallback it has always had: the file whose
+    // handle was refused reads through its one handle (`File::new` above),
+    // and the next file tries again — so a refusal that was about one file
+    // costs that file and nothing else, and the start line still says the arm
+    // the switch forced. `auto` settles the pool instead: its arm was a
+    // decision this open made, and the line has to say what it came to.
+    let settled = if arm == SeekArm::NoSeek && resolved.why == SeekWhy::ReaderLimit {
+        ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::Forced }
+    } else {
+        resolved
+    };
+    // Set once, by the first file: a later open does not move the arm the
+    // line has already described.
+    let _ = RESOLVED.set(settled);
+    (resolved, probe)
 }
 
 /// Whether the first file has been opened: one line a run, naming the volume's
@@ -375,26 +440,33 @@ fn applied_priority() -> WorkerPriority {
 /// others' reads. Upstream measured what that costs (`larpcity/larp`
 /// 447b9cb1, on NVMe, four cold-cache runs an arm): 0.54 → 0.12 ms per
 /// request, Submit-to-completion p99 329 → 89 ms, inflate unchanged. Its
-/// guard was the volume's own answer to whether it pays for seeks, and that
-/// is where this tree closed the port on 2026-12-09: under Wine the ioctl
-/// fails with `ERROR_NOT_SUPPORTED`, so `seek_penalty` was `None`, nothing
-/// opened a reader, and the port read as inert. The switch makes each arm
-/// reachable without the volume's answer, so the mechanism can be measured
-/// here; the answer is still asked for and printed, and it is what would
-/// retire the switch.
+/// guard was the volume's own answer to whether it pays for seeks, and under
+/// Wine that ioctl fails with `ERROR_NOT_SUPPORTED` (measured 2026-12-09),
+/// which is where this tree closed the port: `seek_penalty` was `None`,
+/// nothing opened a reader, and the port read as inert.
+///
+/// [`SeekArm::Auto`] no longer takes that failure for an answer. A volume
+/// that could not be asked is not a volume that pays for seeks: one handle
+/// for the pool is the arm a device that does *not* pay for seeks cannot
+/// afford (this tree's own comment on `File::readers`, and 19.9 ms a pread
+/// against a 0.3 ms floor in the 2026-12-12 dig), so [`resolve_seek`] takes
+/// a handle per worker unless something answers that the device is
+/// rotational. Two things can: `LARP_DSTORAGE_DEVICE`, which the launcher
+/// reads off `/sys/block/<dev>/queue/rotational` on the host — the same
+/// question, asked where Wine cannot lose the call — and the volume's own
+/// property where a host answers it. The switch stays the A/B lever over
+/// both, and the pool's start line prints which arm it got and why.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SeekArm {
-    /// The read path exactly as it was: one handle for the pool. The
-    /// volume's answer is logged and not acted on — a Wine that started
-    /// answering would otherwise move the read path with no run recording
-    /// it, and the answer under this host is the thing that has already been
-    /// measured and found unusable.
+    /// Whichever arm fits the device: the host's device class first, the
+    /// volume's answer where the host gave none, and a handle per worker
+    /// where neither answered (see [`resolve_seek`]).
     Auto,
     /// A handle per worker, whatever the volume answers: the arm under
     /// measurement.
     NoSeek,
     /// One handle for the pool, whatever the volume answers: the negative
-    /// control, and what [`SeekArm::Auto`] does here.
+    /// control, and what `auto` used to do here.
     Seek,
 }
 
@@ -410,12 +482,179 @@ impl SeekArm {
             SeekArm::Seek => "seek",
         }
     }
+}
 
-    /// Whether a file's workers may read through handles of their own: only
-    /// the forced arm opens one.
-    const fn opens_readers(self) -> bool {
-        matches!(self, SeekArm::NoSeek)
+/// The handles a file's workers read through: the one the file was opened
+/// with, or one each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Handles {
+    One,
+    PerWorker,
+}
+
+/// What the host says the device the store lives on is, asked where the
+/// question is free: `/sys/block/<dev>/queue/rotational`, read by the
+/// launcher at launch and handed in as `LARP_DSTORAGE_DEVICE`. Under Wine
+/// there is no other honest way to ask — the volume's own property is the
+/// ioctl Wine refuses (`seek_penalty`), and a file handle cannot be followed
+/// to a block device from inside the guest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeviceClass {
+    /// The host was not asked, or would not say.
+    Unknown,
+    /// A spinning disk: reads side by side pay for seeks.
+    Rotational,
+    /// Solid state: nothing to pay for; a handle per worker is free.
+    SolidState,
+}
+
+impl DeviceClass {
+    /// The word `LARP_DSTORAGE_DEVICE` carries, as the launcher writes it.
+    fn from_word(word: Option<&str>) -> Self {
+        match word.map(str::trim) {
+            Some(word) if word.eq_ignore_ascii_case("ssd") => DeviceClass::SolidState,
+            Some(word) if word.eq_ignore_ascii_case("hdd") => DeviceClass::Rotational,
+            _ => DeviceClass::Unknown,
+        }
     }
+
+    /// What the start line calls it when it says the host answered.
+    const fn word(self) -> &'static str {
+        match self {
+            DeviceClass::Unknown => "unknown",
+            DeviceClass::Rotational => "hdd",
+            DeviceClass::SolidState => "ssd",
+        }
+    }
+}
+
+/// Whether a handle of its own could be opened for a worker: the one part of
+/// the arm the host decides rather than the switch. A pool at its open-handle
+/// limit cannot have one, and a run must not fail to start over it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReaderProbe {
+    /// Not asked — the arm would not use a handle, or no file was opened yet.
+    NotProbed,
+    /// One opened, and it is the pool's first reader.
+    Opened,
+    /// The host refused one.
+    Refused,
+}
+
+/// Why the files got the handles they got: a value, not a string, so the
+/// reason is decided with the arm and the line that prints it cannot drift
+/// from it. `stats::seek_clause` is the only place it becomes words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SeekWhy {
+    /// `none` or `seek`: the switch named the arm.
+    Forced,
+    /// The volume answered that it pays for seeks.
+    VolumeSeekPenalty,
+    /// The volume answered that it does not.
+    VolumeNoSeekPenalty,
+    /// The host's device class says the device is spinning.
+    DeviceRotational,
+    /// The host's device class says the device is solid state.
+    DeviceSolidState,
+    /// The volume could not be asked and the host did not say: a handle per
+    /// worker, the arm a failed query does not argue against.
+    QueryFailed,
+    /// A handle per worker would not open (the host's handle limit): one
+    /// handle, so the run starts.
+    ReaderLimit,
+    /// No file had been opened when the line was printed, so nothing was
+    /// asked yet. The arm is still a handle per worker: the one a file that
+    /// opens later is given.
+    NotAskedYet,
+}
+
+/// The arm as resolved, and why.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ResolvedSeek {
+    handles: Handles,
+    why: SeekWhy,
+}
+
+/// What the switch and the device came to: a pure function of the arm, what
+/// the volume answered, what the host says the device is, and whether a
+/// handle of its own could be opened.
+///
+/// Pure because the files are the title's: a decision tested only by a run is
+/// a decision tested by nothing until the run, and this one changes the read
+/// path of every archive the title streams.
+///
+/// `auto` asks the host's device class first — it is the question the ioctl
+/// was trying to ask, answered off sysfs where Wine cannot refuse the call —
+/// then the volume's own property, and then takes a handle per worker: a
+/// failed query says nothing about the device, and the arm a failed query
+/// must not leave behind is the one that serialises ten workers on an SSD.
+/// `none` and `seek` are the forced arms: the device neither moves nor
+/// silences them, and a handle that will not open leaves `none` on one
+/// handle with the reason recorded rather than the run failed.
+fn resolve_seek(arm: SeekArm, answer: Option<bool>, device: DeviceClass, probe: ReaderProbe) -> ResolvedSeek {
+    let (handles, why) = match arm {
+        SeekArm::NoSeek => (Handles::PerWorker, SeekWhy::Forced),
+        SeekArm::Seek => (Handles::One, SeekWhy::Forced),
+        SeekArm::Auto => match device {
+            DeviceClass::SolidState => (Handles::PerWorker, SeekWhy::DeviceSolidState),
+            DeviceClass::Rotational => (Handles::One, SeekWhy::DeviceRotational),
+            DeviceClass::Unknown => match answer {
+                Some(true) => (Handles::One, SeekWhy::VolumeSeekPenalty),
+                Some(false) => (Handles::PerWorker, SeekWhy::VolumeNoSeekPenalty),
+                None => (Handles::PerWorker, SeekWhy::QueryFailed),
+            },
+        },
+    };
+    // Fail closed, and never fail the run: an arm that wanted a handle per
+    // worker but could not open one keeps the handle the file already has.
+    if handles == Handles::PerWorker && probe == ReaderProbe::Refused {
+        return ResolvedSeek { handles: Handles::One, why: SeekWhy::ReaderLimit };
+    }
+    ResolvedSeek { handles, why }
+}
+
+/// `LARP_DSTORAGE_DEVICE`: the host's answer to what the store's device is,
+/// read once. Unset is [`DeviceClass::Unknown`] and is not a fault — a host
+/// that did not say leaves `auto` on the volume's property, and then on its
+/// own default.
+fn applied_device_class() -> DeviceClass {
+    static APPLIED: OnceLock<DeviceClass> = OnceLock::new();
+    *APPLIED.get_or_init(|| {
+        let word = std::env::var("LARP_DSTORAGE_DEVICE").ok();
+        let device = DeviceClass::from_word(word.as_deref());
+        if device == DeviceClass::Unknown && word.as_deref().is_some_and(|word| !word.trim().is_empty()) {
+            // Loud once, and in a release log: the start line's reason reads
+            // the same either way ("the host did not say"), and a run whose
+            // launcher meant to say something should not read as one that
+            // said nothing.
+            tracing::warn!(
+                word = ?word,
+                "LARP_DSTORAGE_DEVICE: none of ssd, hdd; the store's device class is not known here"
+            );
+        }
+        device
+    })
+}
+
+/// What the first file's open settled, and what every later file is given:
+/// one arm a pool, decided once, so the start line's clause is the arm the
+/// files read through and not one file's.
+static RESOLVED: OnceLock<ResolvedSeek> = OnceLock::new();
+
+/// The arm the files were given, or — before any file is opened — the arm
+/// one would be given: nothing is asked of a volume with no file, so that
+/// case says so ([`SeekWhy::NotAskedYet`]) instead of claiming a query
+/// failed.
+fn resolved_seek() -> ResolvedSeek {
+    if let Some(resolved) = RESOLVED.get() {
+        return *resolved;
+    }
+    let arm = applied_seek_switch().arm;
+    let device = applied_device_class();
+    if arm == SeekArm::Auto && device == DeviceClass::Unknown {
+        return ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::NotAskedYet };
+    }
+    resolve_seek(arm, None, device, ReaderProbe::NotProbed)
 }
 
 /// `LARP_DSTORAGE_SEEK_PENALTY`'s word and what it came to: the arm, and the
@@ -424,17 +663,16 @@ impl SeekArm {
 struct SeekSwitch {
     arm: SeekArm,
     /// The value as given, when it named no arm (`None`: unset, empty, or one
-    /// of the three). The arm is [`SeekArm::Auto`] then — the read path as it
-    /// was — and the pool's start line names the refusal, so a run says which
-    /// word it could not use.
+    /// of the three). The arm is [`SeekArm::Auto`] then, and the pool's start
+    /// line names the refusal, so a run says which word it could not use.
     refused: Option<String>,
 }
 
 /// `LARP_DSTORAGE_SEEK_PENALTY`'s word to the arm: `none` and `seek` (any
 /// case, trimmed) are the forced arms; `auto`, an unset or empty value are
-/// the read path as it was; every other word is refused — the read path as it
-/// was, never an arm under measurement — and the refusal is kept for the
-/// start line.
+/// the arm that fits the device; every other word is refused — `auto` with
+/// the refusal kept for the start line — so a typo never enters an arm under
+/// measurement.
 ///
 /// Pure, so the switch's grammar is tested off the device; the files that act
 /// on it are opened by the title and are not.
@@ -546,10 +784,10 @@ struct File {
 
 impl File {
     /// A file's reads go through a handle of their own per worker only where
-    /// the switch forces that arm (`SeekArm::opens_readers`); otherwise the
-    /// one handle is kept, and the read path is the one it always was.
-    fn new(file: std::fs::File, arm: SeekArm, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(!arm.opens_readers()), id }
+    /// the arm resolved to that ([`ResolvedSeek`]); otherwise the one handle
+    /// is kept, and the read path is the one it always was.
+    fn new(file: std::fs::File, handles: Handles, id: Option<store::FileId>) -> Self {
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(handles == Handles::One), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -564,25 +802,39 @@ impl File {
         if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Some(reader);
         }
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
-        const GENERIC_READ: u32 = 0x8000_0000;
-        // SAFETY: `file` is an open handle; the new one is ours alone.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            if !self.no_readers.swap(true, Ordering::Relaxed) {
-                // A warning and not a debug line: a forced arm that fell back
-                // to one handle is a result, and a release log keeps warnings.
-                tracing::warn!(
-                    error = %std::io::Error::last_os_error(),
-                    "dstorage: reopening a file for a worker failed; its reads go through the one handle from now on"
-                );
+        match reopen(&self.file) {
+            Some(reader) => Some(reader),
+            None => {
+                if !self.no_readers.swap(true, Ordering::Relaxed) {
+                    // A warning and not a debug line: a forced arm that fell back
+                    // to one handle is a result, and a release log keeps warnings.
+                    tracing::warn!(
+                        error = %std::io::Error::last_os_error(),
+                        "dstorage: reopening a file for a worker failed; its reads go through the one handle from now on"
+                    );
+                }
+                None
             }
-            return None;
         }
-        // SAFETY: a handle we just opened and nobody else owns.
-        Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
+}
+
+/// A handle of its own for one read: `file` reopened read-only. `None` where
+/// the host refuses one — an open-handle limit, a share mode, a file that
+/// moved — and the caller reads through the handle it already has. Shared by
+/// the arm's probe (`resolution_for`) and the read path (`File::reader`), so
+/// what the probe proves is what the reads get.
+fn reopen(file: &std::fs::File) -> Option<std::fs::File> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    // SAFETY: `file` is an open handle; the new one is ours alone.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
 /// Whether the drive under `file` pays for seeks (a spinning disk), where
@@ -590,9 +842,12 @@ impl File {
 /// host can't tell — under Wine it can't: the ioctl fails with
 /// `ERROR_NOT_SUPPORTED` (measured 2026-12-09, `docs/knowledge-base/TODO.md`).
 ///
-/// Asked at every open and printed, but it decides nothing: the arm is
-/// `LARP_DSTORAGE_SEEK_PENALTY`'s (`SeekArm`). It is kept because the answer
-/// is what would make upstream's guard usable here and retire the switch.
+/// One of the two answers `auto` may act on, and the one Wine never gives:
+/// the host's device class (`LARP_DSTORAGE_DEVICE`, read off
+/// `/sys/block/<dev>/queue/rotational` by the launcher) is asked first, and
+/// this only where the host said nothing (`resolve_seek`). It is kept as the
+/// primary answer on a host that answers it natively, and because an answer
+/// that disagreed with the host's would be a finding.
 fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1021,6 +1276,7 @@ fn store_report() {
             WORKERS_FROM_ENV.load(Ordering::Relaxed),
             priority,
             applied_seek_switch(),
+            resolved_seek(),
         );
         let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
         let lines = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
@@ -2258,12 +2514,14 @@ mod priority_tests {
 
 #[cfg(test)]
 mod seek_tests {
-    use super::{SeekArm, SeekSwitch, seek_switch};
+    use super::{
+        DeviceClass, Handles, ReaderProbe, ResolvedSeek, SeekArm, SeekSwitch, SeekWhy, resolve_seek, seek_switch,
+    };
 
     /// The switch's grammar: `none` and `seek` force an arm, `auto`, an unset
-    /// or empty value are the read path as it was, and every other word is
-    /// refused — the read path as it was, with the word kept for the start
-    /// line. No typo enters an arm under measurement.
+    /// or empty value are the arm that fits the device, and every other word
+    /// is refused — `auto`, with the word kept for the start line. No typo
+    /// enters an arm under measurement.
     #[test]
     fn the_seek_switch_reads_its_three_words_and_refuses_the_rest() {
         assert_eq!(seek_switch(None).arm, SeekArm::Auto, "unset is the read path as it was");
@@ -2290,14 +2548,108 @@ mod seek_tests {
         );
     }
 
-    /// Only the forced arm opens a handle per worker: the default keeps one
-    /// handle, which is the read path this tree has always had, and so does
-    /// the negative control.
+    /// The resolution, purely: the arm `auto` takes out of every answer the
+    /// device can give, and why it took it. The four answers a run can meet —
+    /// the volume says it pays for seeks, says it does not, does not answer
+    /// at all (Wine's ioctl), and a handle per worker that will not open —
+    /// are the table; the host's device class and the probe are the axes.
+    ///
+    /// This is the whole of the change tested off the device: the files are
+    /// the title's, so a resolution proved only by a run is proved by nothing
+    /// until that run.
     #[test]
-    fn only_the_forced_arm_opens_a_handle_per_worker() {
-        assert!(!SeekArm::Auto.opens_readers(), "auto is the read path as it was");
-        assert!(!SeekArm::Seek.opens_readers(), "the control keeps one handle");
-        assert!(SeekArm::NoSeek.opens_readers(), "and only the arm under measurement opens them");
+    fn auto_resolves_to_the_arm_the_device_answers_for() {
+        // The volume answered: its property decides, either way.
+        assert_eq!(
+            resolve_seek(SeekArm::Auto, Some(true), DeviceClass::Unknown, ReaderProbe::NotProbed),
+            ResolvedSeek { handles: Handles::One, why: SeekWhy::VolumeSeekPenalty }
+        );
+        assert_eq!(
+            resolve_seek(SeekArm::Auto, Some(false), DeviceClass::Unknown, ReaderProbe::NotProbed),
+            ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::VolumeNoSeekPenalty }
+        );
+        // No answer — the ioctl Wine refuses — is not "pays for seeks": the
+        // arm is a handle per worker, and the line says the query failed
+        // rather than reading as a choice the device made.
+        for probe in [ReaderProbe::NotProbed, ReaderProbe::Opened] {
+            assert_eq!(
+                resolve_seek(SeekArm::Auto, None, DeviceClass::Unknown, probe),
+                ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::QueryFailed },
+                "a volume that could not be asked is not one that pays for seeks"
+            );
+        }
+        // The host's device class decides first, and the volume's answer does
+        // not move it: it is the same fact, asked where Wine cannot lose the
+        // call.
+        for answer in [None, Some(true), Some(false)] {
+            assert_eq!(
+                resolve_seek(SeekArm::Auto, answer, DeviceClass::SolidState, ReaderProbe::Opened),
+                ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::DeviceSolidState },
+                "an SSD is a handle per worker whatever the ioctl said ({answer:?})"
+            );
+            assert_eq!(
+                resolve_seek(SeekArm::Auto, answer, DeviceClass::Rotational, ReaderProbe::NotProbed),
+                ResolvedSeek { handles: Handles::One, why: SeekWhy::DeviceRotational },
+                "a spinning disk keeps one handle whatever the ioctl said ({answer:?})"
+            );
+        }
+        // Fail closed: an arm that wanted a handle per worker gets one handle
+        // when the host will not open one, the reason names the limit, and
+        // the run starts.
+        for (answer, device) in
+            [(None, DeviceClass::Unknown), (Some(false), DeviceClass::Unknown), (None, DeviceClass::SolidState)]
+        {
+            assert_eq!(
+                resolve_seek(SeekArm::Auto, answer, device, ReaderProbe::Refused),
+                ResolvedSeek { handles: Handles::One, why: SeekWhy::ReaderLimit },
+                "a refused handle is one handle, not a failed run ({answer:?}, {device:?})"
+            );
+        }
+    }
+
+    /// `seek` and `none` behave exactly as they did: the switch names the
+    /// arm, and neither the volume nor the host's device class moves it. Only
+    /// a handle that will not open turns `none` into one handle — recorded as
+    /// the reason, never as a failed run.
+    #[test]
+    fn the_forced_arms_ignore_the_device() {
+        for answer in [None, Some(true), Some(false)] {
+            for device in [DeviceClass::Unknown, DeviceClass::Rotational, DeviceClass::SolidState] {
+                assert_eq!(
+                    resolve_seek(SeekArm::Seek, answer, device, ReaderProbe::NotProbed),
+                    ResolvedSeek { handles: Handles::One, why: SeekWhy::Forced },
+                    "seek is the control: one handle ({answer:?}, {device:?})"
+                );
+                assert_eq!(
+                    resolve_seek(SeekArm::NoSeek, answer, device, ReaderProbe::Opened),
+                    ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::Forced },
+                    "none is a handle per worker ({answer:?}, {device:?})"
+                );
+            }
+        }
+        assert_eq!(
+            resolve_seek(SeekArm::NoSeek, None, DeviceClass::Unknown, ReaderProbe::Refused),
+            ResolvedSeek { handles: Handles::One, why: SeekWhy::ReaderLimit },
+            "a forced arm with no handle to open keeps the one it has"
+        );
+    }
+
+    /// `LARP_DSTORAGE_DEVICE`'s two words and nothing else: a host that says
+    /// neither is a host that did not answer, and the resolution falls
+    /// through to the volume's property — not to a guess at a typo's meaning.
+    #[test]
+    fn the_device_class_reads_two_words_and_no_others() {
+        for word in ["ssd", "SSD", " ssd\n"] {
+            assert_eq!(DeviceClass::from_word(Some(word)), DeviceClass::SolidState, "{word:?}");
+        }
+        for word in ["hdd", "HDD", " hdd "] {
+            assert_eq!(DeviceClass::from_word(Some(word)), DeviceClass::Rotational, "{word:?}");
+        }
+        for word in [None, Some(""), Some("   "), Some("rotational"), Some("0"), Some("1"), Some("nvme")] {
+            assert_eq!(DeviceClass::from_word(word), DeviceClass::Unknown, "{word:?} is no answer");
+        }
+        assert_eq!(DeviceClass::SolidState.word(), "ssd", "the word the line quotes back");
+        assert_eq!(DeviceClass::Rotational.word(), "hdd");
     }
 
     /// Each arm prints the word the switch reads, so the start line cannot
@@ -2467,7 +2819,7 @@ mod queue_tests {
     #[test]
     fn concurrent_reads_of_a_file_take_handles_of_their_own() {
         let (path, bytes) = reading_file("readers");
-        let state = File::new(std::fs::File::open(&path).unwrap(), SeekArm::NoSeek, None);
+        let state = File::new(std::fs::File::open(&path).unwrap(), Handles::PerWorker, None);
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
         assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
@@ -2490,42 +2842,40 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// Only the forced arm opens a handle per worker: `auto` keeps the one
-    /// handle even where the volume would answer "no seek penalty", and so
-    /// does `seek`, the control. Each still reads the right bytes, and a
-    /// reopened handle is kept for the next read while none is opened
-    /// otherwise.
+    /// The resolved arm is the arm the file gets: one handle where the arm
+    /// says one, a handle per worker where it says that, each reading the
+    /// right bytes, and a reopened handle is kept for the next read while
+    /// none is opened otherwise.
     #[test]
-    fn only_the_forced_arm_reads_side_by_side() {
+    fn the_resolved_arm_is_the_arm_the_file_reads_through() {
         let (path, bytes) = reading_file("seeks");
-        for (arm, side_by_side) in [(SeekArm::Auto, false), (SeekArm::Seek, false), (SeekArm::NoSeek, true)] {
-            let state = File::new(std::fs::File::open(&path).unwrap(), arm, None);
-            assert_eq!(state.reader().is_some(), side_by_side, "{}", arm.word());
+        for (handles, side_by_side) in [(Handles::One, false), (Handles::PerWorker, true)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), handles, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{handles:?}");
             let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&read_request(file.cast_const(), 8, 16), &mut out), Ok(()), "{}", arm.word());
+            assert_eq!(read_from(&read_request(file.cast_const(), 8, 16), &mut out), Ok(()), "{handles:?}");
             assert_eq!(out[..], bytes[8..24]);
             // SAFETY: created above and not shared.
             let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
-            assert_eq!(kept, usize::from(side_by_side), "a reopened handle is kept, and none is opened at {}", arm.word());
+            assert_eq!(kept, usize::from(side_by_side), "a reopened handle is kept, and none is opened at {handles:?}");
             release::<File>(file.cast());
         }
 
-        // The real path through `open_file`: a file starts on the arm the
-        // switch applied, and the volume's own answer — asked here, printed
-        // by the open — does not move it.
+        // The real path through `open_file`: the file starts on the arm the
+        // resolution settled, which is the arm the start line prints — so the
+        // line and the read path cannot disagree.
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut raw = std::ptr::null_mut();
         assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), S_OK);
         // SAFETY: just created and not shared.
         let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
-        let arm = applied_seek_switch().arm;
         assert_eq!(
             state.no_readers.load(Ordering::Relaxed),
-            !arm.opens_readers(),
-            "the arm the switch's start line names ({})",
-            arm.word()
+            resolved_seek().handles == Handles::One,
+            "the arm resolved_seek names ({:?})",
+            resolved_seek()
         );
         assert_eq!(seek_penalty(&state.file), seek_penalty(&state.file), "the volume's answer is not a coin");
         release::<File>(raw.cast());
@@ -2541,7 +2891,7 @@ mod queue_tests {
     fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
         let (path, bytes) = reading_file("unshared");
         let moved = path.with_extension("moved");
-        let state = File::new(std::fs::File::open(&path).unwrap(), SeekArm::NoSeek, None);
+        let state = File::new(std::fs::File::open(&path).unwrap(), Handles::PerWorker, None);
         std::fs::rename(&path, &moved).unwrap();
         assert!(state.reader().is_none(), "a handle that cannot be reopened is none");
         assert!(state.no_readers.load(Ordering::Relaxed), "and it is not tried again");
@@ -3169,7 +3519,7 @@ mod queue_tests {
     }
 
     fn file_for_test(path: &std::path::Path) -> *mut c_void {
-        let state = File::new(std::fs::File::open(path).unwrap(), SeekArm::Auto, None);
+        let state = File::new(std::fs::File::open(path).unwrap(), Handles::One, None);
         Instance::create(Object::new("dstorage file", &FILE_VTABLE), state)
     }
 
@@ -3460,6 +3810,7 @@ mod start_line_tests {
             WORKERS_FROM_ENV.load(Ordering::Relaxed),
             applied_priority(),
             applied_seek_switch(),
+            resolved_seek(),
         );
 
         let lines = captured(store_report);

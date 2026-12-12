@@ -37,7 +37,7 @@
 //! figure that separates them, once a second, and it costs the read path
 //! nothing at all.
 
-use super::{SeekArm, SeekSwitch, StagingFrom, WorkerPriority};
+use super::{Handles, ResolvedSeek, SeekArm, SeekSwitch, SeekWhy, StagingFrom, WorkerPriority};
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -703,17 +703,21 @@ pub(super) fn store_line(
 /// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
 /// not): the staging buffer it runs with and where that size came from, the
 /// workers it started and whether the arm set them, the priority the workers
-/// run at, and the read-handle arm — each switch's applied value, which is
-/// the one thing about them a release log can carry (`SetThreadPriority` has
-/// no line of its own, and a handle per worker is opened by the title's own
-/// file, not by a call with a name).
+/// run at, and the read-handle arm *as resolved* — which handles the files
+/// were given and the answer that chose them — which is the one thing about
+/// them a release log can carry (`SetThreadPriority` has no line of its own,
+/// and a handle per worker is opened by the title's own file, not by a call
+/// with a name).
 ///
 /// The two staging arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
 /// was applied and logged at **debug** only — and logged as what the title
 /// asked for, not what was in force — and `LARP_DSTORAGE_WORKERS` was on no
 /// line at all, so a release A/B could not say whether either took.
 /// `LARP_DSTORAGE_SEEK_PENALTY` is on it for the same reason: an arm whose
-/// switch the log cannot show is not a measurement.
+/// switch the log cannot show is not a measurement. The why is on it because
+/// `auto` is two arms: a run that printed only the switch's word could not
+/// say whether the device was asked, what it answered, or which arm a failed
+/// query fell back to.
 pub(super) fn start_line(
     staging: u64,
     from: StagingFrom,
@@ -721,6 +725,7 @@ pub(super) fn start_line(
     workers_from_env: bool,
     priority: WorkerPriority,
     seek: &SeekSwitch,
+    resolved: ResolvedSeek,
 ) -> String {
     let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
     format!(
@@ -729,28 +734,42 @@ pub(super) fn start_line(
         staging as f64 / 1_048_576.0,
         staging_source(from),
         priority.word(),
-        seek_source(seek)
+        seek_clause(seek, resolved)
     )
 }
 
 /// The start line's clause for the read-handle arm: which one the files were
-/// given, what it does, and the word it refused if it refused one — so a
-/// release log proves which arm ran, and a typo reads as a refusal rather
-/// than as the arm meant.
-fn seek_source(seek: &SeekSwitch) -> String {
+/// given, *why* it was given (the answer it was chosen on), and the word it
+/// refused if it refused one — so a release log proves which arm ran, and
+/// why, without a second line. A typo reads as a refusal rather than as the
+/// arm meant, and an `auto` that could not ask the volume says so instead of
+/// reading as a choice nobody made.
+pub(super) fn seek_clause(seek: &SeekSwitch, resolved: ResolvedSeek) -> String {
     let arm = seek.arm.word();
-    match (seek.refused.as_deref(), seek.arm) {
+    let handles = match resolved.handles {
+        Handles::One => "one handle for the pool",
+        Handles::PerWorker => "a handle per worker",
+    };
+    let why = match resolved.why {
+        SeekWhy::Forced => "forced",
+        SeekWhy::VolumeSeekPenalty => "the volume reports a seek penalty",
+        SeekWhy::VolumeNoSeekPenalty => "the volume reports no seek penalty",
+        SeekWhy::DeviceRotational => "LARP_DSTORAGE_DEVICE says the store is on a spinning disk",
+        SeekWhy::DeviceSolidState => "LARP_DSTORAGE_DEVICE says the store is on an SSD",
+        SeekWhy::QueryFailed => "query failed",
+        SeekWhy::ReaderLimit => "a handle per worker would not open (the host's handle limit)",
+        SeekWhy::NotAskedYet => "no file was opened yet to ask",
+    };
+    match (seek.refused.as_deref(), resolved.why) {
         (Some(refused), _) => format!(
-            "seek penalty {arm}, {refused:?} refused: none of auto, none, seek, one handle for the pool \
+            "seek penalty {arm}, {refused:?} refused: none of auto, none, seek; {handles}, {why} \
              (LARP_DSTORAGE_SEEK_PENALTY)"
         ),
-        (None, SeekArm::NoSeek) => {
-            format!("seek penalty {arm}, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY)")
+        (None, SeekWhy::Forced) if seek.arm == SeekArm::Seek => {
+            format!("seek penalty {arm}, forced: {handles}, the control (LARP_DSTORAGE_SEEK_PENALTY)")
         }
-        (None, SeekArm::Seek) => {
-            format!("seek penalty {arm}, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY)")
-        }
-        (None, SeekArm::Auto) => format!("seek penalty {arm}: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"),
+        (None, SeekWhy::Forced) => format!("seek penalty {arm}, forced: {handles} (LARP_DSTORAGE_SEEK_PENALTY)"),
+        (None, _) => format!("seek penalty {arm}: {handles}, {why} (LARP_DSTORAGE_SEEK_PENALTY)"),
     }
 }
 
@@ -793,9 +812,10 @@ pub(super) fn start_line_for(
     workers_from_env: bool,
     priority: WorkerPriority,
     seek: &SeekSwitch,
+    resolved: ResolvedSeek,
 ) -> Option<String> {
     match printed {
-        None => Some(start_line(staging, from, workers, workers_from_env, priority, seek)),
+        None => Some(start_line(staging, from, workers, workers_from_env, priority, seek, resolved)),
         Some(printed) if printed == generation => None,
         Some(_) => Some(staging_line(staging, from)),
     }
@@ -1153,7 +1173,10 @@ mod on {
 mod line_tests {
     use std::time::{Duration, Instant};
 
-    use super::super::{Request, SeekArm, SeekSwitch, StagingFrom, WorkerPriority, seek_switch};
+    use super::super::{
+        DeviceClass, ReaderProbe, Request, ResolvedSeek, SeekArm, SeekSwitch, StagingFrom, WorkerPriority,
+        resolve_seek, seek_switch,
+    };
     use super::{
         Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
         split_line, start_line, start_line_for, store_line, store_stats, timed,
@@ -1164,6 +1187,42 @@ mod line_tests {
     /// another (`LARP_DSTORAGE_SEEK_PENALTY`).
     fn auto() -> SeekSwitch {
         seek_switch(None)
+    }
+
+    /// The arm that switch resolves to when nothing answered — Wine's ioctl
+    /// failing, no device class — which is the shape every line below is
+    /// built with. The clause's own cases are the axis of
+    /// `the_start_line_names_the_read_handle_arm_and_why_it_took_it`.
+    fn resolved(switch: &SeekSwitch) -> ResolvedSeek {
+        resolve_seek(switch.arm, None, DeviceClass::Unknown, ReaderProbe::NotProbed)
+    }
+
+    /// `start_line` on this host's arm: a test about the staging, the workers
+    /// or the priority says nothing about the handles twice.
+    fn started(staging: u64, from: StagingFrom, workers: u64, env: bool, priority: WorkerPriority) -> String {
+        start_line(staging, from, workers, env, priority, &auto(), resolved(&auto()))
+    }
+
+    /// `start_line_for` with the same pair, at the default priority.
+    fn tick(
+        printed: Option<u64>,
+        generation: u64,
+        staging: u64,
+        from: StagingFrom,
+        workers: u64,
+        env: bool,
+    ) -> Option<String> {
+        start_line_for(
+            printed,
+            generation,
+            staging,
+            from,
+            workers,
+            env,
+            WorkerPriority::Normal,
+            &auto(),
+            resolved(&auto()),
+        )
     }
 
     /// Nothing to divide by: a report with no elapsed time, no bytes read or
@@ -1313,27 +1372,27 @@ mod line_tests {
     #[test]
     fn the_start_line_names_the_staging_its_source_and_the_workers() {
         assert_eq!(
-            start_line(128 << 20, StagingFrom::Environment, 16, true, WorkerPriority::Normal, &auto()),
+            started(128 << 20, StagingFrom::Environment, 16, true, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB; \
              16 workers from LARP_DSTORAGE_WORKERS; priority normal (LARP_DSTORAGE_PRIORITY); \
-             seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
+             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
         );
         assert_eq!(
-            start_line(32 << 20, StagingFrom::Title, 12, false, WorkerPriority::Normal, &auto()),
+            started(32 << 20, StagingFrom::Title, 12, false, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 32.0 MiB from the title's request; \
              12 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
-             seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
+             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
         );
         assert_eq!(
-            start_line(32 << 20, StagingFrom::Default, 8, false, WorkerPriority::Normal, &auto()),
+            started(32 << 20, StagingFrom::Default, 8, false, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the \
              title set none); 8 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
-             seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
+             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
         );
         // The override wins wherever the title asks: the title's 32 MiB is not
         // what the pool runs with, and the line says which did.
         assert!(
-            start_line(16 << 20, StagingFrom::Environment, 1, false, WorkerPriority::Normal, &auto())
+            started(16 << 20, StagingFrom::Environment, 1, false, WorkerPriority::Normal)
                 .contains("16.0 MiB from LARP_DSTORAGE_STAGING_MB")
         );
     }
@@ -1345,8 +1404,8 @@ mod line_tests {
     /// release log can carry, since `SetThreadPriority` has none.
     #[test]
     fn the_start_line_names_the_priority_the_pool_applied() {
-        let normal = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &auto());
-        let below = start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Below, &auto());
+        let normal = started(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal);
+        let below = started(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Below);
         assert!(normal.contains("; priority normal (LARP_DSTORAGE_PRIORITY)"), "{normal}");
         assert!(below.contains("; priority below (LARP_DSTORAGE_PRIORITY)"), "{below}");
         // One line, and the priority is the only difference: a second line,
@@ -1355,29 +1414,65 @@ mod line_tests {
         assert_eq!(normal.replace("priority normal", "priority below"), below);
     }
 
-    /// The start line names the read-handle arm the files were given, and the
-    /// three arms are three different strings: `auto` and `seek` both keep one
-    /// handle but say which asked for it, `none` says a handle per worker, and
-    /// a word the switch refused is named rather than printed as an arm — so a
-    /// run cannot read as the arm a typo meant.
+    /// The start line names the read-handle arm the files were given, *why*,
+    /// and the word a bad switch refused — so a run reads which arm it got
+    /// and on whose answer, and `auto` cannot print as a choice nobody made.
+    /// The three arms are three different strings, and `auto`'s clause is
+    /// different for each answer it could have had.
     #[test]
-    fn the_start_line_names_the_read_handle_arm_and_the_word_it_refused() {
-        let line = |switch: SeekSwitch| {
-            start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &switch)
+    fn the_start_line_names_the_read_handle_arm_and_why_it_took_it() {
+        let line = |switch: SeekSwitch, resolved: ResolvedSeek| {
+            start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &switch, resolved)
         };
-        let auto_line = line(auto());
+        // The arm this host gets: the ioctl failed, nothing else answered.
+        let auto_line = line(auto(), resolved(&auto()));
         assert!(
-            auto_line.ends_with("; seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"),
+            auto_line.ends_with("; seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"),
             "{auto_line}"
         );
-        let none = line(seek_switch(Some("none")));
-        assert!(
-            none.ends_with(
-                "; seek penalty none, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY)"
+        // The three answers `auto` can act on, each its own reason: the
+        // volume's property both ways, and the host's device class where the
+        // volume did not answer.
+        for (case, expected) in [
+            (
+                resolve_seek(SeekArm::Auto, Some(true), DeviceClass::Unknown, ReaderProbe::NotProbed),
+                "; seek penalty auto: one handle for the pool, the volume reports a seek penalty \
+                 (LARP_DSTORAGE_SEEK_PENALTY)",
             ),
+            (
+                resolve_seek(SeekArm::Auto, Some(false), DeviceClass::Unknown, ReaderProbe::NotProbed),
+                "; seek penalty auto: a handle per worker, the volume reports no seek penalty \
+                 (LARP_DSTORAGE_SEEK_PENALTY)",
+            ),
+            (
+                resolve_seek(SeekArm::Auto, None, DeviceClass::SolidState, ReaderProbe::Opened),
+                "; seek penalty auto: a handle per worker, LARP_DSTORAGE_DEVICE says the store is on an SSD \
+                 (LARP_DSTORAGE_SEEK_PENALTY)",
+            ),
+            (
+                resolve_seek(SeekArm::Auto, None, DeviceClass::Rotational, ReaderProbe::NotProbed),
+                "; seek penalty auto: one handle for the pool, LARP_DSTORAGE_DEVICE says the store is on a \
+                 spinning disk (LARP_DSTORAGE_SEEK_PENALTY)",
+            ),
+            (
+                resolve_seek(SeekArm::Auto, None, DeviceClass::Unknown, ReaderProbe::Refused),
+                "; seek penalty auto: one handle for the pool, a handle per worker would not open (the host's \
+                 handle limit) (LARP_DSTORAGE_SEEK_PENALTY)",
+            ),
+        ] {
+            let text = line(auto(), case);
+            assert!(text.ends_with(expected), "expected {expected:?} at the end of {text:?}");
+        }
+        let none_switch = seek_switch(Some("none"));
+        let none_resolved = resolve_seek(SeekArm::NoSeek, None, DeviceClass::Unknown, ReaderProbe::Opened);
+        let none = line(none_switch, none_resolved);
+        assert!(
+            none.ends_with("; seek penalty none, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY)"),
             "{none}"
         );
-        let seek = line(seek_switch(Some("seek")));
+        let seek_switch_word = seek_switch(Some("seek"));
+        let seek_resolved = resolve_seek(SeekArm::Seek, None, DeviceClass::Unknown, ReaderProbe::NotProbed);
+        let seek = line(seek_switch_word, seek_resolved);
         assert!(
             seek.ends_with(
                 "; seek penalty seek, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY)"
@@ -1386,11 +1481,13 @@ mod line_tests {
         );
         // Refused: the word as given, the words it could have been, and the
         // arm the run actually took.
-        let refused = line(seek_switch(Some("nnoe")));
+        let refused_switch = seek_switch(Some("nnoe"));
+        let refused_resolved = resolved(&refused_switch);
+        let refused = line(refused_switch, refused_resolved);
         assert!(
             refused.ends_with(
-                "; seek penalty auto, \"nnoe\" refused: none of auto, none, seek, one handle for the pool \
-                 (LARP_DSTORAGE_SEEK_PENALTY)"
+                "; seek penalty auto, \"nnoe\" refused: none of auto, none, seek; a handle per worker, query \
+                 failed (LARP_DSTORAGE_SEEK_PENALTY)"
             ),
             "{refused}"
         );
@@ -1633,32 +1730,32 @@ mod line_tests {
     #[test]
     fn the_start_line_is_printed_again_only_when_the_staging_changes() {
         assert_eq!(
-            start_line_for(None, 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &auto()),
+            tick(None, 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
             Some(
                 "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the title set \
                  none); 10 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
-                 seek penalty auto: one handle for the pool (LARP_DSTORAGE_SEEK_PENALTY)"
+                 seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
                     .to_string()
             ),
             "the first tick prints the start, and the pool's own description"
         );
         assert_eq!(
-            start_line_for(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &auto()),
+            tick(Some(0), 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
             None,
             "nothing changed: no second line"
         );
         assert_eq!(
-            start_line_for(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal, &auto()),
+            tick(Some(0), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
             Some("dstorage staging changed after the pool started: 64.0 MiB from the title's request".to_string()),
             "the title's request after the first tick is a second line, naming the new source"
         );
         assert_eq!(
-            start_line_for(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal, &auto()),
+            tick(Some(1), 1, 64 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
             None,
             "the same request again is no change"
         );
         assert_eq!(
-            start_line_for(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal, &auto()),
+            tick(Some(1), 2, 128 << 20, StagingFrom::Title, 10, false, WorkerPriority::Normal),
             Some("dstorage staging changed after the pool started: 128.0 MiB from the title's request".to_string()),
             "a title that asks twice gets two lines"
         );
@@ -1666,7 +1763,7 @@ mod line_tests {
         // pool's construction, so a title's request under an override is the
         // same description as before and prints nothing.
         assert_eq!(
-            start_line_for(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true, WorkerPriority::Normal, &auto()),
+            tick(Some(2), 2, 128 << 20, StagingFrom::Environment, 10, true, WorkerPriority::Normal),
             None
         );
     }
