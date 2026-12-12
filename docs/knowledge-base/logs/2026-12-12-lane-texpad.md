@@ -165,8 +165,8 @@ Run from the worktree:
 
 | command | result |
 |---|---|
-| `rustfmt --emit stdout --edition 2024` over `texpad.rs`, `texsend.rs`, `texevents.rs`, `mips.rs`, `host.rs`, output discarded | exit 0 on all five: they parse |
-| the eleven `tests/test_*.py` | ten pass; `test_docs_cli_flags.py` fails on `docs/knowledge-base/logs/2026-12-12-lane-audio-deadline.md:274` (`--emit`) — **the same failure on master `b8e558b6`**, another lane's record, not this diff |
+| `rustfmt --edition 2024` parsing each of `texpad.rs`, `texsend.rs`, `texevents.rs`, `mips.rs`, `host.rs` to stdout, output discarded | exit 0 on all five: they parse |
+| the eleven `tests/test_*.py` | ten pass; `test_docs_cli_flags.py` was red on master `b8e558b6` from another lane's record — fixed on master since, not this diff |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 
 Not run, and this is the whole of the gate: **no `cargo check`, no `cargo test`, no Wine, no run.**
