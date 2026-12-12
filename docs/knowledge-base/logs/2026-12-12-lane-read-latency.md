@@ -20,7 +20,7 @@ is written and **unexecuted**, and the record says so where it matters.
 
 ## 1. Does the pool coalesce? No.
 
-`read_from` (`dstorage.rs:2510`) is the whole of the read path's file access: for one request it seeks and
+`read_from` (`dstorage.rs:2532`, and the `fill_from` its body became) is the whole of the read path's file access: for one request it seeks and
 reads `request.source_size` bytes at `request.offset`, looping only to finish a **short** read. Nothing looks
 at the request behind it in the lane: `Lanes::start` pops the front of one lane and hands it to a worker, and
 `run_job` runs it alone. So the answer to the brief's first question is **each request becomes its own pread**
@@ -28,7 +28,7 @@ at the request behind it in the lane: `Lanes::start` pops the front of one lane 
 
 That matters only where the pool is **inside** `pread`. The dig isolates exactly one such window
 (16:28:06–10: queue 563, 10/10 workers, **5.8 of 10 inside `pread`**, 186 MB in 2.9 s = 64 MB/s aggregate).
-The 1–2 MB/s-a-worker figures the brief quotes are `MB ÷ window ÷ 10` (`stats.rs:558-566`) over windows the
+The 1–2 MB/s-a-worker figures the brief quotes are `MB ÷ window ÷ 10` (`stats.rs:595`, `read_rate`) over windows the
 pool spent **stopped** — 5 % worker CPU, 0.28 workers in `pread` — so they are arithmetic over a stop, not a
 read rate, and the 113,083 µs "read" is a window **mean** (15,379,258 µs ÷ 136 reads). The lane's target is
 therefore the device-bound sub-family only; the 2–4 s stops are memory (5.65 GB swapped, 4.38 M major faults)
