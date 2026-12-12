@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod texpad;
 mod texsend;
 /// The host calls a submission makes — the allocators a list is opened on, its
 /// `Reset`, its `Close` and the `ExecuteCommandLists` on a host queue — timed
