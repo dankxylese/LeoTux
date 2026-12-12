@@ -271,7 +271,7 @@ the one call where the layer can see the mixer's clock directly, so the instrume
 - `cargo check`, `cargo check --tests`, `cargo check --features diagnostics`, the Wine test gate for
   `larp-hle` and `larp-gpu`: **not run — orchestrator's**. No cargo, make, test binary, Wine or game
   was launched from this lane (a game run may be live; the owner's rule).
-- Cheap host checks: the three above; plus `rustfmt --edition 2024 --emit stdout` on
+- Cheap host checks: the three above; plus `rustfmt --edition 2024` parsing to stdout on
   `crates/larp-hle/src/modules/audio.rs`, `crates/larp-gpu/src/host.rs` and
   `crates/larp-gpu/src/lib.rs` → each parses, exit 0 (a syntax check only, not a type check).
 
