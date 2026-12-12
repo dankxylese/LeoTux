@@ -3951,6 +3951,14 @@ mod take_tests {
         assert_eq!(key_prefix(""), 0);
     }
 
+    /// Whether `text` carries a `0x…` word. The stall line prints the frame
+    /// it notes that way (`0x10dd7`), a word that is not an object; the
+    /// takes' line names the pipeline by its key and prints the frame in
+    /// decimal, so no word of it may begin `0x`.
+    fn hex_word(text: &str) -> bool {
+        text.split_whitespace().any(|word| word.starts_with("0x"))
+    }
+
     #[test]
     fn the_line_says_the_split_and_never_the_hex_word_the_stall_carries() {
         let stage = |mean: u64, longest: u64| [mean, longest];
@@ -3968,7 +3976,10 @@ mod take_tests {
             no_create: 0,
             in_flight: 0,
             shortest_us: 1_045_000,
-            median_us: Some(2_000),
+            // The bucket that holds half of a 1,045.0–1,053.0 ms window ends
+            // at 2,000 (the edges double above a millisecond), so the line
+            // says a bound and not a time.
+            median_us: Some(2_000_000),
             longest_us: 1_053_000,
             stages: [
                 stage(100, 200),
@@ -3997,8 +4008,12 @@ mod take_tests {
             "{text}"
         );
         // The stall line's `0x10dd7` is the frame in hex, not an object: this
-        // one names the pipeline, and says the frame in decimal.
-        assert!(!text.contains("0x"), "{text}");
+        // one names the pipeline by its key and says the frame in decimal.
+        // The predicate is proved on the form it forbids before it is
+        // trusted to be quiet here.
+        assert!(hex_word("thread 740 \"\": PipelineWait at 0x10dd7 for 1101 ms"));
+        assert!(!hex_word(&text), "{text}");
+        assert!(text.contains("in frame 69079"), "{text}");
         // Nothing taken and nothing in flight: no line.
         let quiet = Window {
             taken: 0,
