@@ -4,14 +4,21 @@ Lane `lane/alloc-demand`, worktree `worktrees/alloc-demand`, from master `2f7cdc
 lane was given: serve the same draws, barriers and writes in materially fewer host command lists, and if
 that cannot be done, say so with evidence rather than build something speculative.
 
-**Verdict: it cannot be done in this tree, and the reason is a rule of the API, not a gap in the layer.**
-A frame's ~230 opens are ~95 % the title's own command lists, one host list each; a closed D3D12 command
-list cannot be concatenated with another, and the layer cannot know at recording time which of the
-title's lists a later `ExecuteCommandLists` will group — so the only way to fewer host lists is to record
-several title lists into one, which needs the grouping *before* the recording. The two mechanisms that
-were real were priced and are not material (§6). The one thing this lane did build is the instrument that
-makes the split a measurement instead of arithmetic (§7), because the split is what decides the next
-lane and no release line could show it.
+**Verdict: the demand cannot be materially reduced by merging, and no merge mechanism is real.** A frame's
+~230 opens are ~96 % the title's own command lists, one host list each; a closed D3D12 command list cannot
+be concatenated with another, and the layer cannot know at recording time which of the title's lists a later
+`ExecuteCommandLists` will group — so fewer host lists would mean recording several title lists into one,
+which needs the grouping *before* the recording (§4, §5).
+
+The one real lever on this lane's own metric is **not a merge**: 38.1 of 226.5 opens a frame (16.8 %) are
+for title lists that record nothing, and those opens can be taken away by opening a host list at its first
+record instead of at the title's `Reset`. That is a real mechanism with a real yield (~0.47 ms a frame and
+~16 % fewer chances at the 1.2 s reset) whose cost is a compiler-enforced refactor of 111 sites across 13
+modules — **deferred, not refused** (§6(a), §8). The second mechanism that was real (an untouched list's
+lease given back early) is provable and immaterial (§6(b)).
+
+What this lane built is the instrument that makes the split a measurement instead of arithmetic (§7),
+because the split is what decides the next lane and no release line could show it.
 
 ---
 
@@ -19,9 +26,10 @@ lane and no release line could show it.
 
 | commit | what |
 |---|---|
-| `b7ec93b9` | **test(gpu/submit)**: the three RED tests for the split, alone. Does not compile. |
+| `b7ec93b9` | **test(gpu/submit)**: the three RED tests for the split, alone. Does not compile. (A fourth — the rounding clause — came with the verifier's findings.) |
 | `75a02bbc` | **feat(gpu/submit)**: `Opened` + the counters + `split()` + the line; every place that opens a list now says which kind it is. |
 | `05ce646e` + its follow-up | **docs(knowledge-base)**: this record (the follow-up corrects the split's arithmetic and the logged lines it quotes; this tree does not rewrite a commit). |
+| the verifier's commit | **feat(gpu/submit)** + **docs(knowledge-base)**: the fresh-context verifier's findings — the lazy open's real reason, the rounding clause and its test, the kind tripwire, and the corrections below (§11). |
 
 The test commit's message lost two backticked identifiers to shell quoting; the predicted failure, in
 full, was:
@@ -49,7 +57,7 @@ Seven places make one, and they are the whole of the demand:
 | `crate::host`'s `record_behind` → `open_side(LEASE_BEHIND)` | the **list behind a submission**: copies back into the textures and readback objects the title reads | ≤ 1 a submission |
 | `crate::host`'s `small_list` | a **list of ours sent ahead**: readback objects' bytes up, a title list's waits recorded again | ~0 |
 | `crate::host`'s `copy_list` | a **copy-queue list**, one a send | 8.0–8.4 |
-| `crate::host`'s `make_list(open)` → `allocators::create` | a host **list made open** (the layer's own: `crate::rt`, a capture, a probe, the present's copy) | 0.0 |
+| `crate::host`'s `make_list(open)` → `allocators::create` | a host **list made open** (the layer's own: a title list's creation, `crate::rt`, a capture, a probe, the present's copy, the pass recorder's list, and a part of a cut list with no idle one to take) | 0.0 in world; one per host list made — a burst at a load screen |
 
 Two things follow. First, the layer does **not** multiply the title's lists: the title's `ExecuteCommandLists`
 grouping is not a factor at all, because the host lists are cut at record time and sent as one
@@ -149,41 +157,66 @@ into one host list and close it at the submission. That is measurable, and it is
 change the verdict (§8).
 
 It is also a different layer: the layer's deferred steps (`run_deferred`, the fills, the copies) are
-recorded **at submission**, into a list that is already closed for recording, which is why a host list is
-kept open from its reset to its submission. A recording buffer would have to re-target all of it, and
-`HostList::list` is a crate-visible field recorded directly from five modules — 92 occurrences of `.list.`
-in the tree, most of them recording — so there is no single place a lazy open could be made.
+**replayed at submission**, before the list it belongs to is closed and sent — onto lists the layer makes
+then (a prelude, a list behind, a copy-queue run, a card-copy pair) or on the CPU into a mapping, never into
+the title's own closed host list. A recording buffer would have to re-target all of that, and
+`HostList.list` is a crate-visible field named directly at 111 recording sites in 13 modules (119 `.list.`
+matches in `larp-gpu`, 123 across the crates, casts and reads included).
 
-## 6. The two mechanisms that were real, and why neither is material
+## 6. The two mechanisms that were real, and what each is worth
 
-**(a) Do not open a list that records nothing.** 38.1 of 226.5 opens a frame (`16.8 %`) are for title
-lists that record no draw, dispatch, copy, clear, texture state, barrier or bottom-of-pipe write: the
-layer opens the list at the title's `Reset`, the title records nothing, and the submission skips it
-(`skippable_after_steps`). Those opens are pure demand, and each one is a command buffer taken from a pool
-whose command stream the card may still be reading.
+**(a) Do not open a list that records nothing — real, material, and deferred for audit risk.** 38.1 of
+226.5 opens a frame (`16.8 %`) are for title lists that record no draw, dispatch, copy, clear, texture
+state, barrier or bottom-of-pipe write: the layer opens the list at the title's `Reset`, the title records
+nothing, and the submission skips it (`skippable_after_steps`). Each of those opens is a command buffer
+taken from a pool whose command stream the card may still be reading, and it is demand the layer chose.
 
-*Why it is not done here:* D3D12 requires `Reset` before the first command, so the open has to happen at
-the first record, and the record path has no choke point — `HostList.list` is recorded directly from five
-modules, 92 places name it. One missed site records into a closed list. That is not a change this lane can
-prove equivalent without a compiler and a run, and "a merge that cannot be proven equivalent must not
-happen". The instrument in §7 is what a later lane needs to size it in one run.
+*What it is worth:* at 12.2 µs a list, `0.47 ms` of the submitting thread a frame; and — the figure that
+matters for the stall — **16 % fewer opens**, i.e. 16 % fewer resets that can land on a pool the card is
+still reading, and so 16 % fewer chances at the 1.2 s one.
+
+*The proof is the compiler's, not an audit's.* `HostList.list` is a single field (`host.rs:3469`); making it
+private turns every place that names it into a compile error, so no site can be missed. The reason it is not
+done here is the other half of that field: an accessor that opens on **any** access would also open on
+**inspect-only** uses — the casts to `list7`/`list4`, the `as_raw` a name is made from (`list.rs`'s
+`host_parts`, `rt.rs`), every read for a diagnostic — so the accessor has to be split into `record(…)` and
+`inspect(…)` and the classification of 111 recording sites in 13 modules has to be got right before the
+field can go private. That is breadth and audit risk with a good failure mode (a compile error), not an
+impossibility; it is deferred, and it is the first follow-up in §8. The split built in §7 is how its size is
+read in a run before and after: the difference in `of the opens: a title list`.
 
 **(b) Give an untouched list's lease back at the submission that skips it.** Provable (a list with nothing
-recorded puts nothing on the card, so its allocator holds nothing of it) and cheap — but **not material**:
-the pools hold ~10 lists out each in the run above, so returning 38 leases spread over 81 allocators moves
-none of them to `leases == 0`, which is the figure `choose` needs to prefer a landed pool. The sharing
-rate — 234.5 of 247.9 — would not move, and the stall this lane is about is the sharing rate.
+recorded puts nothing on the card, so its allocator holds nothing of it) and cheap — but **not material**.
+The 38.1 untouched opens are `stutter-s3-diag`'s, in a second whose 226.5 opens were spread over the 12
+allocators that recorded it (18.8 opens each): returning those leases is ~3.2 a pool, and a pool is only
+offered as "landed" at `leases == 0`. The per-pool `out` count a reader needs is the one the line already
+prints for its longest share ("with N of its lists out", `10` in `play-1212h`'s second); the `~19 out a
+pool` this record worked from earlier is that figure **inferred** across the run's 226.5 opens and 12
+allocators, and it is the number to check in a run rather than to trust — a run whose `onto one whose lists
+had all landed` stays at ~1 while `made` stays 0 after this mechanism would settle it. On the figures there
+are, the sharing rate (234.5 of 247.9) would not move, and the sharing rate is what the stall is.
 
 ## 7. The instrument, and the reading that proves or voids the split
 
-With `LARP_CARD_TIMES`, the allocators' line now carries the split, and it sums to the line's own opens by
-construction (the counter is bumped in `open_with` beside `COUNTS[LISTS]`; `split()` says so when they
-disagree):
+With `LARP_CARD_TIMES`, the allocators' line now carries the split. Its counts are bumped in `open_with`
+beside `COUNTS[LISTS]`, so the parts and the line's own opens are the same opens by construction; the text
+says so when they are not:
 
 ```
 … (expected 0); of the opens: a title list 237.4, a part of a cut one 1.0, a prelude 0.0, the list behind
-a submission 1.0, a list of ours sent ahead 0.0, a copy queue list 8.4, a list made 0.0; 81 alive, …
+a submission 1.0, a list of ours sent ahead 0.0, a copy queue list 8.4, a list made 0.0 (each rounded:
+they add to 247.8); 81 alive, …
 ```
+
+Two clauses, and they are different findings:
+
+* **`(its parts make N of the M opens)`** — the raw counts disagree. The choice of an allocator and the kind
+  of list are two separate swaps, so a line that falls between them sees one and not the other: **a few
+  counts across a second boundary are expected**, and a figure much larger than a few is a path that opens a
+  list without saying what it is.
+* **`(each rounded: they add to X.Y)`** — the counts agree and the printed figures do not add up, because
+  each was rounded on its own (247.8 against 247.9 above). The note prints what they add to; a reader should
+  never have to discover this.
 
 **What a run must read**, in an in-world second of the same class as `play-1212h`'s: `of the opens: a title
 list` is ~95 % of the opens, the copy queue's 8.0–8.4, a part ~1, a prelude 0, and nothing made. **The
@@ -193,15 +226,31 @@ new figure, not from this record.
 **What the split cannot tell apart, and where that lives instead:** a title list that records nothing is
 still opened at its `Reset` (`Opened::Title`), because at that moment nobody knows. Its count stays the
 diagnostics build's `host lists skipped as untouched` (38.1 in `stutter-s3-diag`); the split's title figure
-is *touched + untouched*.
+is *touched + untouched*. `Opened::Part` likewise covers only the parts that took an idle host list: a part
+that finds the pool empty (or runs with `LARP_OPT_LIST_REUSE=0`, which never refills it) is made open and
+lands in `Opened::Made`, so `Made` above 0 in world is not only the layer's own lists.
 
-## 8. The experiment that would change the verdict
+**The kind is pinned by the code, not by the reader:** `open_side` carries a `debug_assert!` that the side
+and the kind agree (a title's list or a part on `LEASE_LIST`, a prelude on `LEASE_PRELUDE`, the list behind
+on `LEASE_BEHIND`), so a wrong kind trips the Wine gate's debug build rather than reading plausibly in a
+release line.
 
-Instrument `Reset`, `Close` and `ExecuteCommandLists` and count, per `ExecuteCommandLists` call: how many
-of its lists were recorded by one thread, consecutively, with no other list's reset between them, and in
-that order. If nearly every call is such a run — the title records a batch and submits it — a per-thread
-recording buffer becomes sound for that majority, with the exceptions (early submissions, interleaved
-threads) taking a host list of their own and staying as they are today.
+## 8. What a later lane should do, in order
+
+**1. The lazy open (§6(a)) — first, and the only one of these with a measured yield.** 16.8 % of a frame's
+opens go to lists that record nothing. The work is: make `HostList.list` private; split the accessor into
+`record(…)` (opens if needed) and `inspect(…)` (never opens); convert the 111 sites in 13 modules, letting
+the compiler name every one; then delete the open from `HostList::reset` and open at the first record. The
+gate is the compiler plus the Wine tests, and the run reads the change as `of the opens: a title list`
+falling by ~38 while `copy queue list` and the rest hold. Nothing in this lane blocks it: the split's kinds
+and the `debug_assert!` in `open_side` are what will keep it honest.
+
+**2. The recording buffer — the experiment that would change the merge verdict.** Instrument `Reset`,
+`Close` and `ExecuteCommandLists` and count, per `ExecuteCommandLists` call: how many of its lists were
+recorded by one thread, consecutively, with no other list's reset between them, and in that order. If nearly
+every call is such a run — the title records a batch and submits it — a per-thread recording buffer becomes
+sound for that majority, with the exceptions (early submissions, interleaved threads) taking a host list of
+their own and staying as they are today.
 
 Its cost, honestly: the recording buffer is a re-target of the deferred steps (§5), a fallback path for
 every list that does not fit the pattern, and a new cut rule for the waits inside it. It is a design of its
@@ -212,13 +261,18 @@ own, not a lane's afternoon, and it should not start before the count says the m
 1. **That the crate compiles.** This lane may not run cargo. The changed files were read line by line;
    the places I would look first if `cargo check` fails are the two `create`/`open` signatures (three
    params now) and `crate::allocators::Opened` reached from `list.rs` and `passrec.rs`.
-2. **That the three tests pass.** They are pure — `split()` over synthetic counts — and their expected
-   text was read against the format string by hand, but they have never been run.
-3. **The split's own figures in a release run.** The numbers in §7's example are the diag run's and the
+2. **That the tests pass.** They are pure — `split()` over synthetic counts, four of them now (the split's
+   text and figures, the count disagreement, the rounding clause, and every kind named) — and their expected
+   text was read against the format string by hand, but they have never been run. The rounding one is the
+   one I would look at first: it depends on the exact tenths `{:.1}` prints for `100/3`, `1/3` and `103/3`.
+3. **That the `debug_assert!` in `open_side` holds for every path.** It is written from the three sides'
+   callers (a title's reset and a part on `LEASE_LIST`, a prelude, the list behind); a side opened with a
+   kind I did not expect would trip in the Wine gate's debug build, which is the point, but it has not run.
+4. **The split's own figures in a release run.** The numbers in §7's example are the diag run's and the
    release run's added up; the instrument has not produced a line yet.
-4. **Whether the title's untouched lists can be counted at `Reset`** (mechanism (a)): nothing in the tree
+5. **Whether the title's untouched lists can be counted at `Reset`** (mechanism (a)): nothing in the tree
    says what the title will record, and a probe would have to be inside the record path itself.
-5. **The one figure this lane still infers:** the number of the title's lists per `ExecuteCommandLists`
+6. **The one figure this lane still infers:** the number of the title's lists per `ExecuteCommandLists`
    call (16.2 on the direct queue) is opens divided by calls, not a counted figure. The counts the title
    makes are `10.0 submissions` a frame in `stutter-s3-diag`; the rest of the arithmetic follows from the
    two.
@@ -236,3 +290,23 @@ own, not a lane's afternoon, and it should not start before the count says the m
 
 No game data in this record: the figures quoted are the layer's own counters and the run names, nothing
 the title produced.
+
+## 11. The verifier's findings, and what changed
+
+A fresh-context verifier read the diff and this record and returned **pass with notes**. The verdict on the
+merge holds (each title list is reset, recorded and closed on a host list of its own; nothing defers title
+recording; the 96 % attribution is right; no missed merge mechanism). One finding was a false claim in the
+reasoning and is corrected above:
+
+| finding | what changed |
+|---|---|
+| **MAJOR** — §6(a) refused the lazy open with "no choke point … one missed site records into a closed list", which is not true: `HostList.list` is one field, and privatising it makes every unconverted site a compile error. The real obstacle is the record-vs-inspect split (an accessor that opens on any access also opens on casts and `as_raw`), audited across 111 sites in 13 modules — breadth, not impossibility. It is also the only refused mechanism that moves this lane's metric. | §6(a) rewritten: the proof is the compiler's, the obstacle is the audit, the yield is stated (16.8 %, ~0.47 ms a frame, ~16 % fewer chances at the reset), and the work is the first follow-up in §8 — **deferred, not refused**. The "one missed site" sentence is gone. |
+| **MINOR** — `fresh_list`'s `None` arm makes the list through `new_list()` → `create(…, Opened::Made)`, so with `LARP_OPT_LIST_REUSE=0` (or an empty pool) every part is `Made`, and the comment saying `Part` is the only place a title list becomes more than one host list was false. | `list.rs`'s comment now says the `None` arm lands in `Made`; §7 says `Part` covers only the parts that took an idle list, so `Made` above 0 in world is not only the layer's own lists. |
+| **MINOR** — §6(b) mixed two runs (38.1 untouched from `stutter-s3-diag`, 81 alive from the release run) and used a per-allocator figure no quoted line contains. | §6(b) restated on one second: 12 allocators, 18.8 opens each, ~3.2 leases returned a pool; the "~19 out a pool" is marked **inferred**, the line's "with N of its lists out" is named as the figure that settles it, and an observation that would settle it is written down. |
+| **MINOR** — the split's parts round independently and need not add up to the whole while the disagreement clause compares raw counts. | `split()` now prints `(each rounded: they add to X.Y)` when the printed tenths do not add up, with a test for it; §7 says which clause means what, and that a few counts across a second boundary are expected because the choice and the kind are two separate swaps. |
+| **MINOR** — nothing pinned site→kind. | `open_side` carries a `debug_assert!` that the side and the kind agree (trips the Wine gate's debug build); the test's names are one `NAMES` const whose length is checked against `OPENED`. |
+| **MINOR** — §5 said the deferred steps are recorded "into a list that is already closed for recording"; it is the opposite. | §5 rewritten: they are replayed at submission, before the list is closed and sent, onto lists the layer makes then (or on the CPU), never into the title's closed host list. |
+| **MINOR** — the site counts flattered the argument (`92 occurrences, five modules`). | §2's `Made` row and §5/§6(a) now carry 111 recording sites in 13 modules (119 `.list.` matches in `larp-gpu`, 123 across the crates), and the `Made` row names a title list's creation and the pass recorder's list. |
+
+Nothing in the diff was reverted; nothing new was implemented beyond the rounding clause, its test, the
+`NAMES` const and the `debug_assert!`.
