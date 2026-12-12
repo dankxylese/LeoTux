@@ -83,23 +83,48 @@
 //! buffers — the driver allocation the 1,236 ms waited in. So a pool serves
 //! one list, sits out the 2–3 frames that list is in flight, and serves the
 //! next only once it has landed: the supply a frame needs is the frame's
-//! lists times the frames in flight. The two figures are measured, not
-//! chosen: 230.1 lists opened a frame over the 7,623 one-second windows of
-//! the 2026-12-12 run and 297.9 in its busiest (the `allocators` line of
-//! `run-dirs/leotux-645cc19/play-1212h.stdout`), and a list's lease comes
-//! back 2–3 frames after it was taken. [`MOST_ALIVE`] is 300 × 3 = 900 for
-//! the direct kind and 16 × 3 = 48 for the copy queue's (its own line reads
-//! 8.04 a frame on average and 10.7 at its most), per kind because a copy list
+//! lists times the frames in flight. Both figures are measured, not chosen:
+//! **588** lists opened in the busiest frame of the merged tree's first run —
+//! the figure its own line printed, `the most opens in one frame 588 of 300
+//! direct`, over 2,512 one-second windows and 81,523 frames that read a mean
+//! of 226.1 opens a frame
+//! (`run-dirs/leotux-645cc19/home/fourlanes-2.play.log`) — and a list's lease
+//! comes back 2–3 frames after it was taken. [`MOST_ALIVE`] is 588 × 3 =
+//! **1,764** for the direct kind and 16 × 3 = 48 for the copy queue's (its own
+//! line reads 8.04 lists a frame on average, 10.7 at its most, and its
+//! per-frame peak in the merged run 11 of 16), per kind because a copy list
 //! cannot use a direct allocator: one allowance shared by both let a full
 //! copy queue spend the direct lists' supply, and the 2026-12-12 run shows
 //! exactly that — 81 alive over a cap of 64, after which no open could grow
 //! again for the rest of the run and 218 opens a frame took the share path.
 //!
+//! **The 300 that preceded this was a window mean, and the merged run
+//! falsified it.** A window's `opens a frame` is the mean of the 30–60 frames
+//! inside it, so a frame above it is the ordinary case rather than a
+//! contradiction — the previous derivation read 297.9 as the maximum and took
+//! 300, which was 0.7% of headroom over a figure that never bounded a frame.
+//! The merged run printed the bound, and the supply under it: 588 in one
+//! frame, 152 of its 2,512 windows holding a frame over 300, `alive` at 1,007
+//! of 900 direct (1,022 of 948 with the copy queue's) — 74 pools the forced
+//! path had to make *past* the ceiling, because nothing of the thread's could
+//! be shared — and the share path at 2 opens a frame in 2,149 of the windows.
+//! A mean is the wrong figure for a supply for a reason the run states
+//! itself: **0 of its 2,512 windows paired
+//! a share with an `alive` below the ceiling** — a share is chosen only when
+//! there is no room to grow ([`choose`]), so a ceiling under the demand is the
+//! share path in every burst, and a ceiling over it is zero.
+//!
 //! The ceiling is a count, not bytes: the layer cannot read a pool's
 //! command-stream memory (`crate::made::at(…, 0)` charges it nothing), and a
 //! pool's memory is proportional to the lists recorded into it — so the pools
 //! alive are what bounds the total, and the ceiling is stated with its
-//! arithmetic. It is exact up to the ceiling: the count is taken before an
+//! arithmetic. **In bytes, as the estimate it is:** at 64 KiB a pool — a RADV
+//! command pool's order of magnitude, which this layer cannot read —
+//! 1,812 pools (1,764 direct + 48 copy) is **≈113 MiB**, against a process the
+//! merged run read at 8,979 MB and a mip store at 1,736 of its 2,048 MiB. And
+//! it is a bound, not a reservation: the run that spent the old ceiling had
+//! 1,022 pools alive, ≈64 MiB, because a pool is made only as the working set
+//! reaches it. It is exact up to the ceiling: the count is taken before an
 //! allocator is made ([`reserve_alive`]) and given back if the driver refuses
 //! it, so the line's figure is a bound rather than an estimate — past the
 //! ceiling only the forced path grows, and the line counts that overshoot as
@@ -171,29 +196,42 @@ const OPENED: usize = 7;
 /// the parts and the line's own `opens` figure are the same opens.
 static OPENED_BY: [AtomicU64; OPENED] = [const { AtomicU64::new(0) }; OPENED];
 
-/// The lists the title records a frame **in its busiest second**: 7,623
-/// one-second windows of the 2026-12-12 run read a mean of 230.1 a frame, a
-/// median of 230.6, a 99th percentile of 286.0, and a **maximum of 297.9**
-/// (`allocators`' own line, `run-dirs/leotux-645cc19/play-1212h.stdout`), and
-/// none read over 300. So 300: the ceiling is the demand no second of the run
-/// exceeded, not the average one.
+/// The lists the title opens **in one frame**: 588, the most any frame of the
+/// merged tree's first run opened — the run printed it beside this constant,
+/// `the most opens in one frame 588 of 300 direct`
+/// (`run-dirs/leotux-645cc19/home/fourlanes-2.play.log`: 2,512 one-second
+/// windows over 81,523 frames, 18,435,989 opens, a mean of 226.1 a frame). So
+/// 588: the ceiling is the demand no frame of a measured run exceeded, not the
+/// average one and **not a window's mean**.
 ///
-/// **What it is not**: a per-frame peak. That figure is a mean over the frames
-/// of a window (~61 to a second at 60 Hz), so a frame inside the second can be
-/// above it, and 300 is only 0.7% over the busiest window measured. The
-/// frame-level figure is what a run prints beside it now (`the most opens in
-/// one frame`, [`note_open`]): the next run reads it, and it is the figure that
-/// would falsify this constant rather than confirm it.
-const LISTS_A_FRAME: usize = 300;
+/// **Why the 300 it replaced was wrong, since the way it was wrong is the
+/// lesson.** 300 came from a window mean — the busiest of 7,623 one-second
+/// windows read 297.9 opens a frame — and a window's rate is the mean of the
+/// 30–60 frames inside it, so a frame above it was never a contradiction. The
+/// next run printed the figure the doc predicted would falsify the constant,
+/// and it fired: 588, roughly twice 300, with 152 of the run's 2,512 windows
+/// holding a frame over 300. A frame's lists are what an allocator supply has
+/// to cover, so the peak is the figure the arithmetic is built on; the mean is
+/// printed and is not.
+///
+/// **What it is not**: a bound on a future run's frames. A frame over 588
+/// reaches the ceiling and shares ([`Where::Shared`], counted, named and
+/// timed) or, when nothing of the thread's can be shared, grows past it
+/// ([`Where::Forced`], counted apart) — it does not reset a pool a list may be
+/// live on, so the instrument for the next run is the same clause: `the most
+/// opens in one frame N of 588 direct`, and an `N` above the constant is the
+/// figure that re-derives it.
+const LISTS_A_FRAME: usize = 588;
 
-/// The copy queue's lists a frame, measured the same way and from its own line:
-/// `host`'s "the copy queue per frame" reads a mean of 8.04 and a most of 10.7
-/// lists a frame over the same run's 7,622 windows, and none over 16.
-///
-/// **10.7 is a window's most, not the most in one frame** — the distinction
-/// [`LISTS_A_FRAME`] draws, and the reason the per-frame peak is printed beside
-/// this figure as well as beside that one: 16 is a window's maximum rounded up,
-/// not a frame's.
+/// The copy queue's lists a frame: 16, and the merged run's own per-frame peak
+/// read **11 of 16** (`the most opens in one frame … 11 of 16 copy`, and the
+/// run's figure `the run's 588 and 11`), so the constant holds rather than
+/// being re-derived — 11 × 3 = 33 of its 48 allocators. Its window figures are
+/// below that peak as well (`host`'s "the copy queue per frame" reads a mean
+/// of 8.04 and a most of 10.7 over the earlier run's 7,622 windows), so both
+/// instruments put the copy queue an order of magnitude under the direct one.
+/// It is not lowered to 11: a ceiling bounds the runs measured, and one scene's
+/// copy demand is not all of them.
 const COPIES_A_FRAME: usize = 16;
 
 /// The frames between a list's opening and the landing of its flight, as the
@@ -202,8 +240,29 @@ const COPIES_A_FRAME: usize = 16;
 const FRAMES_IN_FLIGHT: usize = 3;
 
 /// The allocators alive at once, per kind: **the supply**, one allocator a
-/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = 900 direct, and for the
-/// copy queue `COPIES_A_FRAME × FRAMES_IN_FLIGHT` = 48.
+/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = **1,764 direct**, and
+/// for the copy queue `COPIES_A_FRAME × FRAMES_IN_FLIGHT` = 48.
+///
+/// Why the peak frame times the frames in flight, and not fewer: the pools a
+/// frame needs are those of every list still in flight — its own, plus those of
+/// the two frames before it — so it is a three-frame sum the supply has to
+/// hold, and the instrument measures one frame. A sum of three frames, none of
+/// which is above the peak, is at most the peak times three: 1,764 is the
+/// tightest bound on the sum the measured figure implies, not a margin over it.
+/// The run's own numbers say the bound is not slack: `alive` reached 1,022 of
+/// 948 — what a mean-sized ceiling does in the bursts, since it is spent, the
+/// forced path makes the pools sharing cannot ([`Where::Forced`], 74 here), and
+/// the share path is the residual (2 opens a frame, in 2,149 of 2,512 windows)
+/// — and a 503-open frame inside a window of 286 a frame implies a three-frame
+/// sum near 1,075 if its neighbours were that window's mean.
+///
+/// The bound survives the per-thread affinity of [`Home`]: a thread can only
+/// use the pools it created, so what matters is each thread's own three-frame
+/// sum — and the sum of those, over the threads, is bounded by the peak frame's
+/// opens times three, because in every frame the threads' opens add up to the
+/// frame's own count. The run says the bound is not theoretical: the frame that
+/// opened 588 was one thread's (its set reached 586), so one thread's own
+/// three-frame sum — 1,758 — is within a handful of pools of the whole ceiling.
 ///
 /// One a list, because a pool a list has closed on cannot be reset until that
 /// list has landed (the [`Lease`] rule), and a pool not reset hands the next
@@ -219,21 +278,38 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// apart, a full copy queue cannot spend the direct lists' supply.
 ///
 /// A bound, not a reservation: allocators are made as the working set reaches
-/// them (900 only in a second as busy as the busiest the run measured) and
-/// then kept, so the memory spent is the lists actually in flight.
+/// them (1,764 only if three consecutive frames each open their peak) and
+/// then kept, so the memory spent is the lists actually in flight — 1,022
+/// pools at this run's high-water, ≈64 MiB at the estimate the module doc
+/// states.
+///
+/// **If a run still shares with `alive` at 1,764, the frames in flight are
+/// four, not three** — a pool claimed in a frame whose list lands at the far
+/// end of its flight is returned at the frame after that landing, which is one
+/// more than [`FRAMES_IN_FLIGHT`] counts — and the constant is 588 × 4 = 2,352
+/// on that reading. This run cannot say which: its ceiling was spent for all
+/// but 77 of its windows, so its `alive` is the ceiling's own figure plus what
+/// the forced path had to add, not a measurement of the demand. The next run's
+/// line decides it, and the residue named above is the reading that does.
 const MOST_ALIVE: [u64; 2] = [
     (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64,
     (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64,
 ];
 
 // The ceiling under the measured demand is the share path in the steady
-// state, and this is the build refusing to be that: the busiest second of the
-// 2026-12-12 run read 297.9 lists a frame, and 298 × 3 frames in flight is
-// the floor. It is checked at compile time because a run is too expensive to
-// be the first reader of an arithmetic error.
+// state, and this is the build refusing to be that: the merged run's own line
+// read a peak frame of 588 direct opens and 11 copy ones, and the arithmetic
+// below is the floor. The literals are the point — they are the measurement,
+// not the constant, so lowering either constant under what a run printed fails
+// the build. It is checked at compile time because a run is too expensive to be
+// the first reader of an arithmetic error.
 const _: () = assert!(
-    MOST_ALIVE[DIRECT] >= (298 * FRAMES_IN_FLIGHT) as u64,
+    MOST_ALIVE[DIRECT] >= (588 * FRAMES_IN_FLIGHT) as u64,
     "the ceiling is under the measured demand: opens will share in the steady state"
+);
+const _: () = assert!(
+    MOST_ALIVE[COPY] >= (11 * FRAMES_IN_FLIGHT) as u64,
+    "the copy ceiling is under the measured demand: copy opens will share in the steady state"
 );
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse): the
@@ -465,8 +541,42 @@ mod tests {
 
     use super::{
         COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LABELS, LISTS_A_FRAME, MOST_ALIVE,
-        NO_SET, OPENED, Opened, Seen, State, after_a_kept_miss, choose, drain_preserving_capacity,
-        may_reset, release, reserve, split,
+        NO_SET, OPENED, OPENS, OPENS_AT, OPENS_MOST, OPENS_MOST_RUN, Opened, Seen, State, after_a_kept_miss,
+        advances, choose, drain_preserving_capacity, may_reset, note_open, release, reserve, split,
+    };
+
+    /// The demand the ceiling is sized on, as the run's own `allocators` line
+    /// reads it: **the first run of the merged four-lane tree** (2026-12-12,
+    /// `run-dirs/leotux-645cc19/home/fourlanes-2.play.log`) — 2,512 one-second
+    /// windows over 81,523 frames and 18,435,989 opens, which is `mean`.
+    ///
+    /// Written here rather than only in the constant's doc because the figures
+    /// are the derivation: a later lane that re-derives the constant reads them
+    /// beside the arithmetic, and one that re-derives it from a mean breaks
+    /// `the_ceiling_is_the_peak_frame_and_not_a_window_mean`.
+    struct Demand {
+        /// Opens a frame over the whole run: 18,435,989 / 81,523 frames.
+        mean: f64,
+        /// The one-second windows' own means (`opens a frame`): their median
+        /// and their maximum, which is the figure 300 was derived from.
+        window_median: f64,
+        window_max: f64,
+        /// `the most opens in one frame`, direct and copy — the run's peak.
+        peak: usize,
+        peak_copy: usize,
+        /// The windows whose busiest frame opened more than 300 lists.
+        windows_over_300: usize,
+        windows: usize,
+    }
+
+    const MERGED_RUN: Demand = Demand {
+        mean: 226.1,
+        window_median: 245.0,
+        window_max: 332.0,
+        peak: 588,
+        peak_copy: 11,
+        windows_over_300: 152,
+        windows: 2_512,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -721,28 +831,104 @@ mod tests {
     #[test]
     fn the_supply_is_the_lists_in_flight() {
         // The ceiling's arithmetic, in the two measured figures: the lists the
-        // title records in its busiest second (7,623 one-second windows of the
-        // 2026-12-12 run: mean 230.1 a frame, 99th percentile 286.0, maximum
-        // 297.9, `run-dirs/leotux-645cc19/play-1212h.stdout`), times the frames
-        // between a list's opening and its landing (2–3). One allocator to a
-        // list, because an allocator a list has closed on cannot be reset — and
-        // so cannot serve another list without the driver allocating in a pool
-        // the card may still be working on — until that list has landed. Any
-        // ceiling under the product is the counted share path in the steady
-        // state, which is what this is for.
-        assert_eq!(LISTS_A_FRAME, 300, "no second of the run read over 300 lists a frame");
+        // title opens **in one frame** — the peak the merged run's own line
+        // printed, 588 of 300 direct at the constant that run falsified — times
+        // the frames between a list's opening and its landing (2–3, `alive`
+        // evidence in the record). One allocator to a list, because an
+        // allocator a list has closed on cannot be reset — and so cannot serve
+        // another list without the driver allocating in a pool the card may
+        // still be working on — until that list has landed. Any ceiling under
+        // the product is the counted share path in the steady state, which is
+        // what this is for.
+        assert_eq!(LISTS_A_FRAME, MERGED_RUN.peak, "the most opens in one frame the merged run printed");
+        assert_eq!(LISTS_A_FRAME, 588, "no frame of the merged run opened over 588 lists");
         assert_eq!(FRAMES_IN_FLIGHT, 3, "a list lands 2–3 frames after its opening");
         assert_eq!(MOST_ALIVE[DIRECT], (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64);
-        assert_eq!(MOST_ALIVE[DIRECT], 900);
-        assert!(MOST_ALIVE[DIRECT] >= 298 * FRAMES_IN_FLIGHT as u64, "the busiest second, 297.9");
+        assert_eq!(MOST_ALIVE[DIRECT], 1_764);
+        assert!(MOST_ALIVE[DIRECT] >= 588 * FRAMES_IN_FLIGHT as u64, "the peak frame, 588");
+        // …and above the pools the run held at once: 1,007 direct alive over a
+        // ceiling of 900, of which the forced path made the ones sharing could
+        // not — the ceiling was not merely reached, it had to be exceeded.
+        assert!(MOST_ALIVE[DIRECT] > 1_007, "the run's direct alive, 1,007 of 900");
         // The copy queue's supply is its own measurement, not a fraction of the
         // direct one: its line reads 8.04 lists a frame on average and 10.7 at
-        // its most, so 16 x 3. The two are counted apart because a copy list
-        // cannot use a direct allocator, and one allowance shared by both kinds
-        // is a ceiling a full copy queue can spend.
-        assert_eq!(COPIES_A_FRAME, 16, "the copy queue's most was 10.7 a frame");
+        // its most, and the merged run's per-frame peak read 11 of 16, so 16 x 3
+        // stands. The two are counted apart because a copy list cannot use a
+        // direct allocator, and one allowance shared by both kinds is a ceiling
+        // a full copy queue can spend.
+        assert_eq!(COPIES_A_FRAME, 16, "the copy queue's most in one frame was 11 of 16");
+        assert!(COPIES_A_FRAME >= MERGED_RUN.peak_copy, "11 of 16");
         assert_eq!(MOST_ALIVE[COPY], (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64);
         assert_eq!(MOST_ALIVE[COPY], 48);
+    }
+
+    /// The ceiling is the **peak frame**, and the constant that preceded this
+    /// one was derived from a window mean — which is why it was under the
+    /// demand and why the run printed the figure that falsified it. A window's
+    /// `opens a frame` is the mean of the ~30–60 frames inside it, so a frame
+    /// above it is the ordinary case, not a contradiction: the merged run's
+    /// windows read a mean of 237.6 (median 245.0, maximum 332.0) while one of
+    /// its frames opened 588 lists, and 152 of its 2,512 windows held a frame
+    /// over 300.
+    #[test]
+    fn the_ceiling_is_the_peak_frame_and_not_a_window_mean() {
+        assert!(
+            MERGED_RUN.window_max < LISTS_A_FRAME as f64,
+            "the busiest window's mean ({}) is not the demand: the peak frame is",
+            MERGED_RUN.window_max
+        );
+        assert!(MERGED_RUN.window_median < MERGED_RUN.window_max, "245.0 of 332.0");
+        assert!(MERGED_RUN.mean < MERGED_RUN.window_median, "226.1 of 245.0");
+        assert_eq!(MERGED_RUN.windows_over_300, 152, "of the run's 2,512 windows");
+        assert!(MERGED_RUN.windows_over_300 > 0, "the old constant was exceeded inside the run it came from");
+        assert!(MERGED_RUN.windows_over_300 * 4 < MERGED_RUN.windows, "a burst, not the steady state");
+    }
+
+    /// **Advance only**, and it is this constant's own instrument now: the peak
+    /// the supply is sized on is this bucket's maximum, so a bucket that could
+    /// move backwards would read the demand **low** — the one direction that
+    /// hides a ceiling too small. A stale open (a thread that read an older
+    /// frame and reached here after another moved on — the ordinary case on the
+    /// allocator path this module is about) is counted into the frame that is
+    /// current: the bucket is never restarted, and no open is lost.
+    ///
+    /// The last half drives the real counters. It is the only test that does,
+    /// and the states it leaves (`OPENS_AT` on `base + 1`, one open recorded
+    /// there) are read by `line` alone, which no test calls; a later test that
+    /// drives `note_open` must take its own `base`.
+    #[test]
+    fn a_stale_open_is_counted_into_the_frame_that_is_current_and_no_bucket_is_restarted() {
+        assert!(advances(u64::MAX, 1), "the first open of a run moves the bucket on");
+        assert!(advances(7, 8), "a later frame moves the bucket on");
+        assert!(!advances(7, 7), "the frame being recorded does not restart its own bucket");
+        assert!(!advances(7, 6), "a stale open does not move the bucket back");
+
+        // Two opens of a frame, one open from an older frame, then a frame that
+        // moves the bucket on: the three go into the frame being recorded, so
+        // the fold reads 3. The rule this replaced (`at != frame`) read 2 —
+        // it folded the bucket early and restarted it on the stale open.
+        let base = 1_000_000;
+        note_open(COPY, base);
+        note_open(COPY, base);
+        note_open(COPY, base - 1);
+        note_open(DIRECT, base + 1);
+        assert_eq!(OPENS_MOST[COPY].load(Relaxed), 3, "the stale open was counted into the frame it reached");
+        assert!(OPENS_MOST_RUN[COPY].load(Relaxed) >= 3, "and the run's peak kept it");
+        assert_eq!(OPENS_AT.load(Relaxed), base + 1, "the bucket is now the frame that is current");
+        assert_eq!(OPENS[DIRECT].load(Relaxed), 1, "and the new frame counts its own open");
+    }
+
+    /// The ceiling in pools, and the bytes that is at 64 KiB a pool — the
+    /// figure the record states, so a change to either constant is read as the
+    /// memory it may cost before it is made. It is an **estimate**: the layer
+    /// charges a pool nothing (`crate::made::at(…, 0)`), so `cardmem` is where a
+    /// pool's bytes become a measurement, and the number here is the one the
+    /// record labels as an estimate rather than a reading.
+    #[test]
+    fn the_ceiling_in_pools_is_the_memory_the_record_states() {
+        let pools = MOST_ALIVE[DIRECT] + MOST_ALIVE[COPY];
+        assert_eq!(pools, 1_812, "1,764 direct + 48 copy");
+        assert_eq!(pools * 64 * 1024 / (1024 * 1024), 113, "~113 MiB at 64 KiB a pool");
     }
 
     #[test]
@@ -1205,9 +1391,14 @@ fn after_a_kept_miss(set: &[Seen]) -> Choice {
 /// The last resort with the ceiling reached: the thread's allocator with the
 /// fewest lists out — the one most likely to have landed what it holds. This is
 /// the only open that can wait for the card, it is counted and named for it
-/// ([`Where::Shared`], [`line`]), and it is where the lane's figure of 218 of
-/// 230 opens a frame has to go to zero: it is reached only when the ceiling is
-/// genuinely spent and the thread has no allocator whose lists have all landed.
+/// ([`Where::Shared`], [`line`]), and it is where the lane's 218 of 230 opens a
+/// frame went to zero when the supply first covered the demand, and where the
+/// merged run's residual — 2 a frame in 2,149 of its 2,512 windows, up to 9.3 —
+/// goes to zero as the ceiling covers the peak: it is reached only when the
+/// ceiling is genuinely spent and the thread has no allocator whose lists have
+/// all landed. That is a rule of the code, not a hope: [`choose`] takes this
+/// path only when there is no room to grow, and the run's 2,512 lines never
+/// paired a share with an `alive` below the ceiling.
 ///
 /// Past that — no allocator of the thread's can be shared, so that a share
 /// would be the one thing the single-recorder rule forbids — one is made
@@ -1478,32 +1669,45 @@ static ALIVE_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The supply argument is per frame — a frame's lists are what its allocators
 /// have to cover — and the `allocators` line's "opens a frame" is a window
 /// mean, so it does not bound the busiest frame inside the window. This does,
-/// and per kind, because the two ceilings are per kind: one bucket for both
-/// would over-state the direct peak by the copy queue's eight a frame against a
-/// headroom of about two opens, and could not falsify `COPIES_A_FRAME` at all.
+/// and per kind, because the two ceilings are per kind and the constant is now
+/// the peak itself: one bucket for both would over-state the direct peak by the
+/// copy queue's eleven a frame — with **no** headroom left to absorb it, since
+/// the ceiling is the measured peak times the frames in flight, so a shared
+/// bucket would fire the falsifier on the copy queue's opens — and it could not
+/// falsify `COPIES_A_FRAME` at all.
 static OPENS_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 static OPENS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static OPENS_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static OPENS_MOST_RUN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether an open in `frame` moves the peak's bucket on: **advance only** —
+/// the sentinel (no frame recorded yet) or a frame later than the one the
+/// bucket holds. A stale open never does: it is counted into the frame that is
+/// current. One predicate, because it is the instrument the supply is sized on
+/// (`LISTS_A_FRAME` is this bucket's maximum) and a test drives it.
+fn advances(at: u64, frame: u64) -> bool {
+    at == u64::MAX || frame > at
+}
+
 /// Counts one open of `kind` made in `frame`; a frame that has moved on
 /// publishes what the last one reached, for both kinds.
 ///
-/// **Advance only.** A stale open is the ordinary case in this module: a thread
-/// reads the frame, is held up on the allocator path — the waits this lane is
-/// about, up to 1.2 s — and reaches here after another thread has moved on. If
-/// that put the bucket back, the live frame's partial count would be swapped out
-/// and folded as a frame of its own, and the peak would read **low** — the one
-/// direction that cannot falsify a ceiling whose headroom is two opens. So
-/// `frame > at` (or the sentinel) is the only way in, and a stale open falls
-/// through to the count of the frame that is current. The exact property: no
-/// open is lost and no bucket is ever restarted. An open that straddles a
+/// **Advance only** ([`advances`]). A stale open is the ordinary case in this
+/// module: a thread reads the frame, is held up on the allocator path — the
+/// waits this lane is about, up to 1.2 s — and reaches here after another
+/// thread has moved on. If that put the bucket back, the live frame's partial
+/// count would be swapped out and folded as a frame of its own, and the peak
+/// would read **low** — the one direction that cannot falsify a ceiling sized
+/// on it. So `frame > at` (or the sentinel) is the only way in, and a stale open
+/// falls through to the count of the frame that is current. The exact property:
+/// no open is lost and no bucket is ever restarted. An open that straddles a
 /// boundary is counted into the frame that is current, so the frame that loses
 /// it can read low by at most the opens in flight at that instant — an open or
-/// two — and the frame that gains it reads high by the same.
+/// two — and the frame that gains it reads high by the same, which is why the
+/// constant the peak sizes is the measurement and not a figure to subtract from.
 fn note_open(kind: usize, frame: u64) {
     let at = OPENS_AT.load(Relaxed);
-    if (at == u64::MAX || frame > at) && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
+    if advances(at, frame) && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
         for each in [DIRECT, COPY] {
             let done = OPENS[each].swap(0, Relaxed);
             OPENS_MOST[each].fetch_max(done, Relaxed);
