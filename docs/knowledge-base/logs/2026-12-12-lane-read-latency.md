@@ -17,6 +17,8 @@ is written and **unexecuted**, and the record says so where it matters.
 | `1450fc8c` | `perf(dstorage)`: one read for a queue's contiguous requests, behind `LARP_DSTORAGE_COALESCE` |
 | this file's commit | `docs(knowledge-base)`: the record |
 | its follow-up | the gate table's `tests/test_*.py` row names the one pre-existing failure it ran into, and the pending count is the 11 tests actually written |
+| its line-number follow-up | the record's two code citations are the tree's after the change |
+| `24daab5e` (on master `d8148d6c`) | `fix(dstorage)`: the merged group's worker takes the pool's lock once a read — **the gate's 30-minute hang, and it was the code** — with the test's deadline and a line-test unit fix; see §8 |
 
 ## 1. Does the pool coalesce? No.
 
@@ -134,6 +136,9 @@ The shapes most likely to need a fix at the gate: the `for<'a>` on the `Execute`
 `&mut` pop after a `&` front), and `Store::ended`'s move out of `finished` (three test call sites were rewritten
 to match).
 
+**→ §8 supersedes this section.** The gate ran on the integrated tree, my test hung it for the full 30
+minutes, and the cause was the production path (a self-deadlock), not a compile shape.
+
 ## 5. What a run reads to confirm each half
 
 **Coalescing** — one arm, `LARP_STORE_STATS=1 LARP_DSTORAGE_COALESCE=1` (paired with the end-of-session
@@ -180,9 +185,76 @@ title's own pages (swap), not the store file's.
 
 ## 7. Pending
 
-- The `cargo check` pair (`--tests`, and with `--features diagnostics`) and the Wine gate's `larp-hle` tests
-  — 367 passed / 8 ignored at the gate before this lane, and 11 new `#[test]`s unexecuted (378 expected).
+- ~~The `cargo check` pair and the Wine gate's `larp-hle` tests.~~ **Done — see §8:** `larp-hle` 399 passed /
+  0 failed / 8 ignored in 4.29 s on the integrated tree, after the hang's fix. The `--features diagnostics`
+  compile is still the orchestrator's.
 - One coalescing run at the same spot with the dig's 1 Hz sampler, read as §5 says. If `R ≈ 1.00` in the
   device-bound window the switch is a negative and belongs in the register as one.
 - The `LD_PRELOAD` fadvise shim, in whichever lane can build on the Linux side — the evidence, the design and
   its falsifier are in §3 and §5, and nothing of it is in this tree.
+
+## 8. The gate: the merged read hung, and the mechanism was the pool's own lock
+
+The integrated gate printed this test's name and never finished; the suite sat for its full 30-minute timeout
+and was killed (`modules::dstorage::queue_tests::a_lane_of_contiguous_reads_is_read_once`, every earlier test
+green). It was **the code**, and this is the mechanism.
+
+`run_one` returns the pool's `MutexGuard` — the lock `finish` leaves held, which `work` takes its next start
+under. `run_job` ran the head through `run_one` and then looped over the group's members **still holding that
+guard**:
+
+```rust
+let mut lanes = run_one(scheduler, head, …);            // the mutex is held from here
+for member in behind {
+    lanes = run_one(scheduler, member, …);              // run_one locks it again — deadlock
+}
+```
+
+`std::sync::Mutex` is not reentrant, so the worker blocked on itself on the way to its second member. That is
+**deterministic**, not interleaving-dependent: any group of two or more, i.e. the first time a merge ever
+happened — on Windows as much as under Wine, and it would have hung a real run's pool on its first merged pair
+rather than merely a test. The lane's fail-closed claim was wrong in the worst direction: a read that cannot
+finish once a merge is made, needing no bad input at all.
+
+Evidence, and the process was the test's own:
+
+| run | tree | result |
+|---|---|---|
+| the gate | integrated master | name printed, no result, killed at 30 min |
+| reproduction | the same binary, single test, `timeout 240` | still running at 25 s; both of the process's threads in `futex_wait`, state `S` — blocked, not spinning, not in a read |
+| mutation: the guard held (`let _ = &lanes;` in place of `drop(lanes)`) | my worktree | **fails in 20.04 s** on the deadline below: `no merged read came back in 20 s: a group of contiguous requests started and never finished, so the read of it is blocked — the pool's lock taken twice by one worker, or a file read that never returns` |
+| the fix: `drop(lanes)` before each member | my worktree | **ok, 0.05 s** |
+
+### The fix
+
+`run_job` drops the guard before each member's read (`drop(lanes)`), and the next `run_one` takes the lock
+again; the last member's `finish` returns it, which is all `work` needs. No read runs under a lock another
+read will take — the shape the single-read path always had, since `work` already drops before `run_job`.
+
+### The bound, so a hang can never cost the suite again
+
+The test's read now runs on its own thread and the test waits with `recv_timeout(20 s)`, panicking with a
+message that names what never arrived and the two mechanisms that produce it (the lock taken twice, a read
+that never returns). On the failure path the thread is deliberately **not** joined: it is blocked, and joining
+it would wait on the very thing the deadline exists to stop waiting for. That is the same lesson as the
+allocators lane's spin (a bounded loop instead of "until empty") and the same shape as `xasync`'s tests
+(`recv_timeout` on a channel), which is why it is this form and not a bare `join`.
+
+### The gate, measured (this box, no game run active)
+
+```
+WINEPREFIX=…/victory-proton/pfx WINEDLLOVERRIDES='d3d12,d3d12core=n' WINEDEBUG=-all \
+VKD3D_CONFIG=ignore_shared_fence DISPLAY=:0 XAUTHORITY=/run/user/1000/xauth_RrhzuD \
+wine target/x86_64-pc-windows-msvc/debug/deps/larp_hle-547fd98e03f74937.exe --test-threads=1
+```
+
+- the single test: `1 passed; 0 failed; 0 ignored; 406 filtered out; finished in 0.05s`;
+- the whole `larp-hle` suite: **399 passed, 0 failed, 8 ignored** in 4.29 s, exit 0 — exe `larp_hle-547fd98e03f74937.exe`,
+  `sha256 bfb62bf3507fd392f35e3c1fdcb5e7b1178e1912adb4b846056b96af5d2bcb98`, rebuilt from this commit;
+- one more red the gate had not reached, fixed here: `the_store_line_names_what_coalescing_paid_beside_the_per_read_figures`
+  asserted `54 MB at 1 MB/s per worker` for 54 MB over 1.0 s on 10 workers — 5 MB/s is the right figure and
+  the formatter was right; the fixture's unit was wrong (the "switch off" trap from the gate skill, in the
+  opposite direction: the fixture, not the counter).
+
+What this does **not** say: nothing about whether the merge is worth its bytes — that is still §5's run, and
+the counters are still the instrument. It says the merge can now complete at all.
