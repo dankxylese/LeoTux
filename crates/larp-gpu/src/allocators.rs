@@ -390,17 +390,98 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LISTS_A_FRAME, MOST_ALIVE, Seen, State, choose,
-        drain_preserving_capacity, may_reset,
+        COPY, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LISTS_A_FRAME, MOST_ALIVE, NO_SET, Seen, State,
+        choose, drain_preserving_capacity, may_reset, release, reserve,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
     /// lists still on the card, and whether a list is recording on it.
     fn seen(recording: bool, out: u32) -> Seen {
         Seen { recording, out }
+    }
+
+    #[test]
+    fn the_supply_count_is_taken_before_the_allocator_and_given_back_when_it_is_not_made() {
+        // `reserve`/`release` are `reserve_alive`'s arithmetic without a
+        // device, which is the half that can be wrong on its own: the count is
+        // taken **before** the allocator exists and given back when the driver
+        // refuses to make it, so a refusal leaves the figure exactly where it
+        // was. That is what makes the line's `alive` a bound rather than an
+        // estimate — the 2026-12-12 run read 81 alive over a cap of 64.
+        let count = AtomicU64::new(0);
+        assert!(reserve(&count, 2), "an empty count has room");
+        assert!(reserve(&count, 2), "the second of two");
+        assert!(!reserve(&count, 2), "a third past a ceiling of two");
+        assert_eq!(count.load(Relaxed), 2, "a refusal must not move the count");
+        release(&count);
+        assert_eq!(count.load(Relaxed), 1, "a refused allocator gives its count back");
+        assert!(reserve(&count, 2), "and the room it gave back is room again");
+        release(&count);
+        release(&count);
+        assert_eq!(count.load(Relaxed), 0, "the count returns to nothing, not below it");
+        assert!(!reserve(&count, 0), "a ceiling of nothing has no room");
+        assert_eq!(count.load(Relaxed), 0, "and it took nothing to say so");
+    }
+
+    #[test]
+    fn a_kept_allocator_that_cannot_be_claimed_falls_to_the_share_path_not_a_growth() {
+        // What `settle` asks for when a pop from the kept stock cannot be
+        // claimed: the share path's choice, with no room asked for. So the
+        // next rule is the member with the fewest lists out, and past that one
+        // made whatever the ceiling says — never a growth. An allocator that
+        // failed the kept rule is not replaced with a new one: the ceiling
+        // would be paying for a pool the layer already had.
+        assert_eq!(
+            choose(false, &[seen(false, 6), seen(false, 2)], false),
+            Choice::Take { at: 1, landed: false }
+        );
+        assert_eq!(choose(false, &[seen(true, 6)], false), Choice::Grow { forced: true });
+        assert_eq!(choose(false, NO_SET, false), Choice::Grow { forced: true });
+    }
+
+    #[test]
+    fn a_home_counts_exactly_what_it_holds() {
+        // The figure `has` answers an open from and the vectors it stands for
+        // cannot disagree, through pushes, pops and a drain. (`has` is read
+        // without the lock, so the count is what keeps a landing from taking
+        // the fast path to nothing — or from claiming stock that is not
+        // there, which would be the share path for every open.)
+        let free_count = AtomicUsize::new(0);
+        let home = Arc::new(Home::new());
+        let agree = |home: &Home<u8>, total: usize| {
+            let by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+            for kind in [DIRECT, COPY] {
+                assert_eq!(
+                    home.free[kind].load(Relaxed),
+                    by_kind[kind].len(),
+                    "a home's count and its vector, kind {kind}"
+                );
+            }
+            assert_eq!(
+                total,
+                by_kind[DIRECT].len() + by_kind[COPY].len(),
+                "the shared free figure and the two vectors"
+            );
+        };
+
+        agree(&home, 0);
+        home.push(DIRECT, 1, &free_count);
+        home.push(COPY, 2, &free_count);
+        home.push(DIRECT, 3, &free_count);
+        assert_eq!(free_count.load(Relaxed), 3);
+        agree(&home, 3);
+        assert_eq!(home.pop(DIRECT, &free_count), Some(3));
+        agree(&home, 2);
+        assert_eq!(home.pop(COPY, &free_count), Some(2));
+        assert_eq!(home.pop(COPY, &free_count), None);
+        agree(&home, 1);
+        let drained = home.drain_all(&free_count);
+        assert_eq!(drained, [1]);
+        agree(&home, 0);
+        assert_eq!(free_count.load(Relaxed), 0);
     }
 
     #[test]
@@ -455,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_with_no_landed_allocator_grows_while_the_caps_leave_room() {
+    fn a_thread_with_no_landed_allocator_grows_while_the_ceiling_leaves_room() {
         // Nothing of the thread's has landed: one is taken for this open
         // alone rather than a pool whose lists are still out being reset.
         assert_eq!(choose(false, &[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
@@ -463,8 +544,8 @@ mod tests {
     }
 
     #[test]
-    fn at_the_cap_an_open_shares_the_allocator_with_the_fewest_lists_out() {
-        // Both caps reached: the one wait left, taken on the allocator with
+    fn at_the_ceiling_an_open_shares_the_allocator_with_the_fewest_lists_out() {
+        // The ceiling reached: the one wait left, taken on the allocator with
         // the least on the card — the one most likely to have landed what it
         // holds. It is counted and named, so a run says whether it happened.
         assert_eq!(
