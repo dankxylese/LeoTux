@@ -364,7 +364,7 @@ with the new `docs/linux.md` section.
 - **The card/PC split of the 1.1 GB is not printed by this run** and cannot be read from `smaps_rollup`
   either (card-side copies are not in the process's address space). Arm (c) is priced on that unknown
   and says so.
-- **`tests/test_docs_cli_flags.py` is red on master, before this lane**: it names `--emit` in
+- **`tests/test_docs_cli_flags.py` is red on master, before this lane**: it names a rustfmt flag in
   `docs/knowledge-base/logs/2026-12-12-lane-audio-deadline.md:274` as a flag no source file mentions
   (that lane's record, `f4268785`). Every other `tests/test_docs_*.py` passes here, including the path,
   link and table checks over this record and the new `docs/linux.md` section.

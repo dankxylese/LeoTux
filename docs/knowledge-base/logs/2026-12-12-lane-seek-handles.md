@@ -70,7 +70,7 @@ a 3.6 ms p90, 5.8 of 10 workers inside `pread` at 16:28:10, 64 MB/s aggregate.
   through its own handle, the next file tries again — so the forced arm's behaviour and its start
   line (`none, forced: a handle per worker`) are unchanged.
 * **A host-readable signal, and no new question inside the guest**: the layer itself reads no host
-  files — verified, `grep -rn '/proc' --include='*.rs' crates/` finds nothing, and `/sys` is not
+  files — verified, `grep -rn '/proc' crates/*/*.rs` finds nothing, and `/sys` is not
   read anywhere in `crates/` either, outside these comments (the `/proc` figures in the fleet docs are the orchestrator's external
   samplers, and `third-party/libdeflate` opens `/proc/self/auxv` on ARM only). What does cross the
   Wine boundary for host facts is the bash launcher, which already converts every host path to `Z:`
