@@ -184,7 +184,7 @@ green — see C3 below.)
 ## Gate (the orchestrator's)
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/i2-nullskip
+cd $PROJECT/LeoTux/worktrees/i2-nullskip
 export PATH="$HOME/.cargo/bin:$PATH"
 export CC_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"
 export CXX_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"

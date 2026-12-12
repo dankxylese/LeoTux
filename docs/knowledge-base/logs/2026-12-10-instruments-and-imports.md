@@ -92,7 +92,7 @@ so the scene is part of it; the A/B's band table is the arbiter and is not yet c
 - **The session's home is pinned in the launcher harness.** Saves live under `LARP_HOME/data/<title
   id>/saves`, not in the Wine prefix; `launch-run.sh` now exports the session's home and prefix so a
   run cannot silently start from scratch. The owner's saves were restored into the default location
-  too, with a backup of the fresh slot, and a copy sits at `~/GTA-Saves`.
+  too, with a backup of the fresh slot, and a copy sits at `~/title-saves`.
 - **`linux/build.sh` has a false dependency check** (`cargo-xwin` as a subcommand, which this box does
   not have, while the AGENTS.md recipe builds fine): noted, not fixed.
 

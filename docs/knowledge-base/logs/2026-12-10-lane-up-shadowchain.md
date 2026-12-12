@@ -198,7 +198,7 @@ behavioural test can see.
 ## Gate
 
 ```
-systemctl list-units 'gta6-*'      # in the user session: nothing running before every check
+systemctl list-units 'the launcher's unit'      # in the user session: nothing running before every check
 cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc                        # clean
 cargo check … -p larp-gpu --features diagnostics                                        # clean
 cargo check … -p larp-gpu --tests                                                       # clean (compiles only)

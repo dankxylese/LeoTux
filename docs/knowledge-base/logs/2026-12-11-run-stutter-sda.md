@@ -3,7 +3,7 @@
 Same candidate as `stutter-cpu2` (master `cdfc16b0`, `larp.exe` `9be062a2…`), same switches
 (`LARP_STORE_STATS=1 LARP_STALL_S=1 LARP_CARD_TIMES=1`), same save and route. **The one change is
 outside the tree**: the title's data was copied to the SanDisk SSD and the launcher pointed at it
-(`./play.sh --game /run/media/manse/Misiats/GTA6.Xbox.v1.0.2.1-CYBERLEEK`), so the 209 GB dump no longer
+(`./play.sh --game /run/media/manse/Misiats/the-title-dump`), so the 209 GB dump no longer
 shares `sdd` with root and the 13–17 GB of swap. Log `stutter-sda.stdout`, probe
 `threads-stutter-sda.log`; `/proc/diskstats` sampling missed the bursts (started after them) and is not
 used below.

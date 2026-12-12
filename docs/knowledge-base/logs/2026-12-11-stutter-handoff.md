@@ -108,7 +108,7 @@ saturated (the S3 dig's cut finding, never measured in gameplay).
 ## Operational facts to keep
 
 - Saves: `LARP_HOME/data/7952987A/saves` in the session home; `launch-run.sh` now exports the session
-  home and prefix, so runs do not start from scratch. Backups: `~/GTA-Saves` and
+  home and prefix, so runs do not start from scratch. Backups: `~/title-saves` and
   `…/0009000000000001.bak-20261210`.
 - The diagnostics build is **not playable** (64 MB of log in 25 min, seconds-long frames at the menu):
   release-visible instruments only. Input injection (`xte`) is blocked by the desktop's permission

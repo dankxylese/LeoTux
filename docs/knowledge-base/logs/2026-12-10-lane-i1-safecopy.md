@@ -182,7 +182,7 @@ pre-existing is gone and `test_docs_cli_flags.py` passes).
 none is run under Wine by this lane's owner:
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/i1-safecopy
+cd $PROJECT/LeoTux/worktrees/i1-safecopy
 … xwin environment …
 WINEPREFIX=… CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \
   rustup run 1.98.1-x86_64-unknown-linux-gnu cargo test --locked -p larp-gpu --lib \

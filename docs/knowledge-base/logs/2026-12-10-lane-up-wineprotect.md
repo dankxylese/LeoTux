@@ -116,8 +116,8 @@ root with the brief's `CC_/CXX_/AR_/LINKER/LIB` exports and `CARGO_BUILD_JOBS=2 
 | `cargo check -p larp-gpu --features diagnostics` | `Finished` in 15.09 s, no warnings |
 | `cargo check -p larp-gpu --tests --features diagnostics` | `Finished` in 16.66 s, no warnings |
 
-No `Cargo.toml` change, no new dependency, `--locked` throughout, no cargo while a `gta6-*` unit was
-running (`systemctl --user list-units 'gta6-*' --state=running --no-legend` printed nothing before
+No `Cargo.toml` change, no new dependency, `--locked` throughout, no cargo while a `the launcher's unit` unit was
+running (`systemctl --user list-units 'the launcher's unit' --state=running --no-legend` printed nothing before
 each run). `rustfmt` was not used as a gate: this file is not rustfmt-clean upstream either (732
 diff lines for `--check` on upstream's own post-commit file), so the added lines follow the file's
 hand-wrapping like `14f5212c`'s do.
@@ -130,7 +130,7 @@ fix; merging picks it up. Every other docs gate and `scripts/check_no_game_data.
 **The orchestrator's test gate** (a Windows binary runs only under Wine, and only they run it):
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-wineprotect
+cd $PROJECT/LeoTux/worktrees/up-wineprotect
 … # the brief's exports, plus the vkd3d-proton prefix/runners used by the lane gates
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \
 rustup run 1.98.1-x86_64-unknown-linux-gnu cargo test --locked -p larp-gpu --lib \

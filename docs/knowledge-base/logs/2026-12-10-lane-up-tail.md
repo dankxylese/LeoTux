@@ -82,7 +82,7 @@ The row is an escape hatch beside `LARP_RADV_TRANSFER_QUEUE=1`, and nothing sets
 
 ## Gates
 
-`gta6-*` running units: none, checked before the build and after.
+`the launcher's unit` running units: none, checked before the build and after.
 
 - `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc` — clean.
 - `cargo check --locked -p larp-gpu --all-targets --target x86_64-pc-windows-msvc` — clean, 14.67 s
@@ -182,7 +182,7 @@ calls the dispatch — pinning any of them means mutating the process environmen
 argument to the parser; the rule it feeds is tested at every boundary above. Treat the wiring as
 review-only, not as covered.
 
-Gates for the three commits (`gta6-*` running units: none):
+Gates for the three commits (`the launcher's unit` running units: none):
 
 - `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc` — clean, 5.18 s.
 - `cargo check --locked -p larp-gpu --all-targets --target x86_64-pc-windows-msvc` — clean, 7.05 s

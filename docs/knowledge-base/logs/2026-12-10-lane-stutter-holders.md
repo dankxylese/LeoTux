@@ -61,7 +61,7 @@ exercised on the host from verbatim copies of the formatters (all 13 assertions'
 `xwin` env of AGENTS.md: clean, no warnings, in all four shapes — `-p larp-gpu -p larp-loader
 -p larp`, the same with `--features larp/diagnostics`, and `--tests` for the two crates with and
 without `larp-gpu/diagnostics,larp-loader/diagnostics`. No game unit ran during any of them
-(`pgrep -af 'gta6|larp\.exe'` before each). Docs: the nine `tests/test_docs_*.py`,
+(`pgrep -af 'larp\.exe'` before each). Docs: the nine `tests/test_docs_*.py`,
 `tests/test_check_no_game_data.py`, `scripts/tests/test_larp_run.py` and
 `scripts/check_no_game_data.py` all pass.
 

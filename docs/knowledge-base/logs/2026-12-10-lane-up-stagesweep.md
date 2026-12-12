@@ -120,7 +120,7 @@ cut-down copy, and nothing here compiled `larp-gpu` itself.
 The `larp-gpu` lib suite under the vkd3d-proton prefix, serial:
 
 ```sh
-cd /home/manse/A.Projects/GTA6-Emulation/LeoTux/worktrees/up-stagesweep
+cd $PROJECT/LeoTux/worktrees/up-stagesweep
 export PATH="$HOME/.cargo/bin:$PATH"
 export CC_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"
 export CXX_x86_64_pc_windows_msvc="$PWD/scripts/clang-cl-xwin"
@@ -128,10 +128,10 @@ export AR_x86_64_pc_windows_msvc=llvm-lib
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
 X="$HOME/.cache/cargo-xwin/xwin"
 export LIB="$X/crt/lib/x86_64;$X/sdk/lib/ucrt/x86_64;$X/sdk/lib/um/x86_64"
-WINEPREFIX=/home/manse/A.Projects/GTA6-Emulation/victory-proton/pfx \
+WINEPREFIX=$PROJECT/victory-proton/pfx \
 WINEDLLOVERRIDES='d3d12,d3d12core=n' WINEDEBUG=-all \
 MESA_VK_DEVICE_SELECT=1002:747e DRI_PRIME=1 VKD3D_CONFIG=ignore_shared_fence \
-MESA_SHADER_CACHE_DIR=/home/manse/A.Projects/GTA6-Emulation/mesa-cache \
+MESA_SHADER_CACHE_DIR=$PROJECT/mesa-cache \
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \
 rustup run 1.98.1-x86_64-unknown-linux-gnu cargo test --locked -p larp-gpu --lib \
     --target x86_64-pc-windows-msvc -- --test-threads=1

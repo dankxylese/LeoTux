@@ -120,10 +120,10 @@ Whole library, serial (the shared `target/` keeps this to a couple of minutes):
 
 ```sh
 cd <repo>/worktrees/up-slots && export PATH="$HOME/.cargo/bin:$PATH" && \
-WINEPREFIX=/home/manse/A.Projects/GTA6-Emulation/victory-proton/pfx \
+WINEPREFIX=$PROJECT/victory-proton/pfx \
 WINEDLLOVERRIDES='d3d12,d3d12core=n' WINEDEBUG=-all \
 MESA_VK_DEVICE_SELECT=1002:747e DRI_PRIME=1 VKD3D_CONFIG=ignore_shared_fence \
-MESA_SHADER_CACHE_DIR=/home/manse/A.Projects/GTA6-Emulation/mesa-cache \
+MESA_SHADER_CACHE_DIR=$PROJECT/mesa-cache \
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine CARGO_BUILD_JOBS=2 nice -n 19 \
 cargo test --locked -p larp-gpu --lib --target x86_64-pc-windows-msvc -- --test-threads=1
 ```
