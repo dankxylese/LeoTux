@@ -192,6 +192,15 @@ class RunLogTest(unittest.TestCase):
         self.assertEqual(previous.stat().st_size, 64 * 1024 * 1024)
         self.assertIn("synthetic launch big-run", self.read(self.data / "big-run.play.log"))
 
+    def test_a_named_log_that_cannot_be_opened_falls_back_and_says_so(self):
+        # "Never fails a run": the named file cannot be opened here (a directory sits where it
+        # should be), so the run writes the unnamed log and the warning says which.
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "blocked-run.play.log").mkdir()
+        result = self.launched("blocked-run")
+        self.assertIn("cannot be written", result.stderr)
+        self.assertIn("synthetic launch blocked-run", self.read(self.data / "play.log"))
+
     def test_print_env_names_the_log_the_run_will_write(self):
         # A run directory captures `linux/run.sh --print-env` before the launch; it has to say
         # which file this run writes, or the capture records the wrong path. No
