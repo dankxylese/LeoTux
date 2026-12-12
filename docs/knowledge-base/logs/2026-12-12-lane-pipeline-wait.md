@@ -68,11 +68,22 @@ of `docs/environment-variables.md` and `play.sh --show`'s budget text say so now
 **Counting, in release.** Two `AtomicU64`s in `make.rs` (`DROPPED_UNMADE`, `DROPPED_FAILED`) and a
 high-water mark (`LONGEST_WAIT_US`), fed by `make::note_missing(&Pending)`, which reads `made` and adds
 one to the right counter — no lock, no allocation, two relaxed adds. `crate::pipeline::note_missing_pipeline`
-is called where a draw, mesh dispatch or indirect record found no host pipeline: `draw::State::prepare_for`
-(one call per attempt, which is the funnel every draw, mesh dispatch and indirect draw record goes
-through) and `draw::State::dispatch`. `run_with_frame_budget` now returns what the wait took, and
-`wait_budgeted` keeps it with `fetch_max` — the longest ask of the window, which is the figure that says
-whether the switch held.
+is called at the three places a draw, mesh dispatch or indirect execution finds no host pipeline:
+`draw::State::prepare_for` (one call per attempt — the funnel for **draws and mesh dispatches**, and for
+the indirect records that reach `prepare`), `draw::State::dispatch`, and `draw::State::execute_indirect`
+at its own `host_pipeline` ask. That third one is where **every** indirect execution dropped for want
+of a pipeline happens, and it is the only one that can: `made` is a `OnceLock`, so a pipeline found
+there is found again at `prepare`, and a pipeline missing there never reaches `prepare` at all. (It was
+found by review after this lane's first pass, which counted only the other two.) `run_with_frame_budget`
+now returns what the wait took, and `wait_budgeted` keeps it with `fetch_max` — the longest ask of the
+window, which is the figure that says whether the switch held.
+
+**A drop is never lost to the read's timing.** `note_missing` looks at `made` a second time, after the
+ask was decided, so a make landing in between would fall out of `missing_of` (`Made::Yes` → `None`) and
+the drop would vanish from the counters while the frame line's own total still counted it. It goes
+through `counted_as` instead: `Made::No` → failed, `Made::Making` *and* `Made::Yes` → in flight, since a
+pipeline that was not there when the draw was dropped belongs in a count even if it arrived since. Only
+the split can be wrong in that nanosecond, never the total.
 
 **The frame line**, per window (five seconds of seconds, printed in release), now reads:
 
@@ -106,6 +117,19 @@ is the wrong trade is work whose loss outlives the frame — compute results lat
 title's decoration bake — and that class keeps the unbounded wait (`Pending::lasting`). If a run shows a
 lasting pipeline's wait mattering at entry, that is a separate change with its own measurement.
 
+**The exception, stated rather than fixed.** "~40 frames" assumes the make completes. It is not
+guaranteed: `Pending::make` has no panic guard, and a panic out of it (or out of `HostPipeline::new`)
+leaves that pipeline with `queue_state = MAKING` and `made` unset. Its `Pending` may still sit in one of
+the queue's deques, where a worker's `Queue::pop` discards it on the way past (it pops until it finds a
+`QUEUED`/`REQUESTED` one), and `Queue::push` refuses every later ask for it — `prev >= priority`, with
+`MAKING` the highest state. So the pipeline can never be queued again: the effect is then missing for
+the rest of the run, not for 40 frames, and nothing on the frame line tells that apart from a slow
+compile. This lane does **not** revive it: a title thread's `claim` also sets `MAKING` with `maker == 0`,
+so "re-arm a `MAKING` pipeline with no maker" would re-queue pipelines a title thread is legitimately
+making, and a real fix has to tell the two apart where the make ends (a drop guard on `make`, or a mark
+written when it starts) — a change of its own, on the maker's own state, which is why it is written down
+here instead. The panic would also unwind a worker thread, which the run's log would show.
+
 ## 3. Commits
 
 | commit | what |
@@ -113,7 +137,8 @@ lasting pipeline's wait mattering at entry, that is a separate change with its o
 | `081a01f5` | `test(gpu/pipelines)`: `mod ask_tests` alone — the table, the second-and-third-ask regression, fail-closed, the no-budget A/B. Nothing else. Predicted RED in §4. |
 | `75525b08` | `feat(gpu/pipelines)`: `Made`/`Ask`/`Missing`, `made_of`/`ask_of`/`wait_of`/`missing_of`, `dropped_once` removed, the two drop counters and the longest wait, the two `note_missing_pipeline` call sites, and the two older tests rewritten to the table. |
 | `5b0136ec` | `feat(gpu)`: the frame line's three figures (and the `Meter` fields that carry them), `docs/environment-variables.md`'s two `LARP_PIPELINE_WAIT_MS` rows, `play.sh`'s budget text. |
-| this file's commit | `docs(knowledge-base)`: the record (it cannot name itself). |
+| `21cefa5a` | `fix(gpu/pipelines)`: the third drop site (`execute_indirect`), `counted_as` so a drop is never lost to the note's own read, the counter test, and `Ask::Skip`'s two routes named. |
+| this file's commit | `docs(knowledge-base)`: the record (it cannot name itself), and the review's findings folded in. |
 
 ## 4. The predicted RED, and what was not measured
 
@@ -127,8 +152,9 @@ What the gate must show, and this lane could not (a run was live, `AGENTS.md`: a
 while a game unit is active):
 
 - `cargo check … --tests` green on the default arm **and** `--features diagnostics`;
-- the `larp-gpu` Wine suite green, and `pipeline::make::ask_tests` = 5 passed, `pipeline::make::tests`
-  still green with the two rewritten tests, `pipeline::make::take_tests` untouched;
+- the `larp-gpu` Wine suite green, and `pipeline::make::ask_tests` = 6 passed (the five of §4 and
+  `a_drop_is_counted_once_and_the_read_clears_it`), `pipeline::make::tests` still green with the two
+  rewritten tests, `pipeline::make::take_tests` untouched;
 - the release build, so the frame line's new clause is actually in the binary a run reads.
 
 ## 5. What a run must read
@@ -157,10 +183,15 @@ into a scene the pipeline blob cache holds and `created-pipelines.bin` does not 
 - **The figures are a prediction.** Nothing here has been compiled or run. The tests are written and
   parsed, not executed.
 - **`U` and `F` are not exactly the frame line's `N`.** They are counted where a draw, mesh dispatch or
-  indirect draw record found no host pipeline. An **indirect** record's drop counts as an indirect
-  execution in the frame line's own total, not as a dropped draw, so in an indirect-heavy second `U` can
-  exceed `N`. Nothing is counted twice and nothing is under-counted; the two totals answer different
-  questions.
+  indirect execution found no host pipeline — the three sites in §1 — and every indirect one is counted
+  at `execute_indirect`'s own ask, since `made` is a `OnceLock` and such an execution never reaches
+  `prepare`. Its drop is an indirect execution in the frame line's own total, not a dropped draw, so in
+  an indirect-heavy second `U` can exceed `N`. Nothing is counted twice, no drop is lost, and the two
+  totals answer different questions.
+- **The split, not the total, is what the note's own read can blur.** `note_missing` looks at `made`
+  after the ask; `counted_as` books a pipeline that landed in between as in flight rather than dropping
+  it out of the count. In that nanosecond a failed make could read as in flight if it landed as `Yes`
+  first — the two are one `OnceLock` write, so the window is a store and a load apart.
 - **`LONGEST_WAIT_US` is the longest single ask, not the sum.** A frame that spent 8 ms on forty asks
   reads as 8.2 ms, which is the point (the switch bounds one ask) — the summed cost is `BLOCKED_US`
   and the existing `blocked_ms_total` on the in-play line.
