@@ -43,6 +43,17 @@
 //! reset that blocked on the submitting thread and one that blocked on a worker
 //! are different findings, and the line tells them apart.
 //!
+//! And an open is named with the path it took (`crate::allocators::Where`):
+//! the object says which allocator the call was made on, the path says which
+//! kind of pool it came from, and the two are different findings. An open onto
+//! a pool whose lists had all landed has been reset (as far as this build can
+//! tell — the allocators module says why it may only have been *asked* to be),
+//! so it should cost the driver nothing; one onto a pool whose lists may still
+//! be on the card is the wait the policy leaves; one taken for the open or past
+//! the ceiling is a fresh pool. The window also counts its slow opens by path,
+//! so a second's slow ones are split by where they came from and not only the
+//! longest of them.
+//!
 //! And the stall line. A call in flight is published at its start and cleared
 //! when it is made ([`in_flight`]), so `LARP_STALL_S`'s report — through
 //! `crate::host::submitting_now`, the line that says what the submitting thread
@@ -64,6 +75,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use windows::core::Interface;
+
+use crate::allocators::Where;
 
 /// The host calls timed here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,7 +211,8 @@ pub(crate) struct Nested {
 }
 
 /// The slow call of a window, with what a reader needs to act on it: which
-/// call it was, what it was made on, and the thread that made it.
+/// call it was, what it was made on, the thread that made it, and — for an
+/// open — the path the open took.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Slow {
     /// Its microseconds — the reset's, where an open spent its time in one.
@@ -212,6 +226,10 @@ struct Slow {
     /// That thread held the submission lock when the call returned
     /// (`crate::host::submitting_tid`), as the submission's own work does.
     holder: bool,
+    /// Where an open's allocator came from (`crate::allocators::Where`):
+    /// `None` for a call that is not an open — a close or an
+    /// `ExecuteCommandLists` is made on an object, not taken from a pool.
+    path: Option<Where>,
 }
 
 /// One line's counts: every kind's four figures, the opens a slow reset was
@@ -234,6 +252,10 @@ pub(crate) struct Window {
     /// The opens whose own part was under the bar with a reset that was over
     /// it: one wait, counted as the reset, in count and microseconds.
     contained: [u64; 2],
+    /// The window's slow opens by the path each took (`Where::place`): the
+    /// split of the slow ones, so a second says which kind of pool its slow
+    /// opens came from and not only which one was the longest.
+    slow_opens: [u64; Where::PLACES],
     longest: Option<Slow>,
 }
 
@@ -243,6 +265,7 @@ pub(crate) struct Window {
 static WINDOW: Mutex<Window> = Mutex::new(Window {
     calls: [[0; FIELDS]; KINDS],
     contained: [0; 2],
+    slow_opens: [0; Where::PLACES],
     longest: None,
 });
 
@@ -346,16 +369,25 @@ pub(crate) fn timed<T>(call: Call, on: On, f: impl FnOnce() -> T) -> T {
     let r = f();
     let us = crate::host::now_us().saturating_sub(began);
     drop(flying);
-    counted(call, on, us, Nested::default());
+    counted(call, on, us, Nested::default(), None);
     r
 }
 
 /// [`timed`] for an `allocators::open`: the `Reset` it makes inside it is a
 /// call of its own ([`timed_inner`]), and the open is not charged a second time
 /// for what that reset took — nor is the reset's identity left unsaid, because
-/// the open names it where the reset is where its time went.
+/// the open names it where the reset is where its time went. `path` is where
+/// the open's allocator came from (`crate::allocators::Where`): the open fills
+/// the cell as it resolves its choice, and the slow call is named with it. One
+/// word written with the switch on and nothing read with it off.
 #[inline]
-pub(crate) fn timed_open<T>(call: Call, on: On, nested: &Cell<Nested>, f: impl FnOnce() -> T) -> T {
+pub(crate) fn timed_open<T>(
+    call: Call,
+    on: On,
+    nested: &Cell<Nested>,
+    path: &Cell<Option<Where>>,
+    f: impl FnOnce() -> T,
+) -> T {
     if !metered() {
         return f();
     }
@@ -365,7 +397,7 @@ pub(crate) fn timed_open<T>(call: Call, on: On, nested: &Cell<Nested>, f: impl F
     let r = f();
     let us = crate::host::now_us().saturating_sub(began);
     drop(flying);
-    counted(call, on, us, nested.take());
+    counted(call, on, us, nested.take(), path.take());
     r
 }
 
@@ -384,7 +416,7 @@ pub(crate) fn timed_inner<T>(call: Call, on: On, outer: &Cell<Nested>, f: impl F
     drop(flying);
     let taken = outer.get();
     outer.set(Nested { us: taken.us.saturating_add(us), on });
-    counted(call, on, us, Nested::default());
+    counted(call, on, us, Nested::default(), None);
     r
 }
 
@@ -421,12 +453,14 @@ pub(crate) fn execute(
 /// kind's calls and microseconds, a call of [`SLOW_US`] or more in its slow
 /// ones too, and the slow call of the window — the `Reset` an open spent its
 /// time in where that is what it did, the call itself otherwise — with what it
-/// was made on and the thread that made it.
+/// was made on, its thread, and (an open) the path it took.
 ///
 /// `nested` is what a call inside this one took ([`timed_inner`]): it is not
 /// charged to this call's slow count as a second wait, and where this call is
 /// an open, the reset's microseconds and its allocator are what the line names.
-fn counted(call: Call, on: On, us: u64, nested: Nested) {
+/// `path` is the open's own ([`timed_open`]): a slow open is counted under the
+/// path it took, and the window's slow call is named with it.
+fn counted(call: Call, on: On, us: u64, nested: Nested, path: Option<Where>) {
     let thread = crate::host::thread_id();
     let holder = crate::host::submitting_tid() == thread;
     let slow = us >= SLOW_US;
@@ -441,6 +475,15 @@ fn counted(call: Call, on: On, us: u64, nested: Nested) {
         row[3] = row[3].saturating_add(us);
     }
     window.calls[call as usize] = row;
+    if call == Call::Open
+        && slow
+        && let Some(path) = path
+    {
+        // The paths a second's slow opens came from, so a run that reads one
+        // slow landed open in the longest figure knows whether it was the only
+        // one and which pool it was: four adds, no allocation.
+        window.slow_opens[path.place()] = window.slow_opens[path.place()].wrapping_add(1);
+    }
     if call == Call::Open && slow && nested.us >= SLOW_US && own < SLOW_US {
         // One wait, one slow call: the open's own part was under the bar and
         // the reset inside it was not, so the reset is that call — where the
@@ -460,7 +503,10 @@ fn counted(call: Call, on: On, us: u64, nested: Nested) {
     };
     let (us, call, on) = named;
     if window.longest.is_none_or(|longest| us > longest.us) {
-        window.longest = Some(Slow { us, call, on, thread, holder });
+        // The path belongs to the open, and it outlives the name: a reset that
+        // speaks for the open still says which pool it was made on, and a close
+        // or an `ExecuteCommandLists` has none.
+        window.longest = Some(Slow { us, call, on, thread, holder, path });
     }
 }
 
@@ -555,6 +601,29 @@ fn in_the_totals(call: usize) -> bool {
     call != Call::Reset as usize
 }
 
+/// The window's slow opens by the path each took ([`Where::place`]), as the
+/// line says them, with a leading `; `: only the paths that had one, in the
+/// order the policy tries them, or nothing when no open of the window was slow.
+/// Pure, so the split's text is a function a test reads.
+fn slow_paths(by: &[u64; Where::PLACES]) -> String {
+    let paths: Vec<String> = [
+        Where::Landed,
+        Where::Grown,
+        Where::Shared { out: 0 },
+        Where::Forced,
+    ]
+    .into_iter()
+    .zip(by)
+    .filter(|(_, n)| **n > 0)
+    .map(|(path, n)| format!("{n} from {}", path.said()))
+    .collect();
+    if paths.is_empty() {
+        String::new()
+    } else {
+        format!("; of the slow opens: {}", paths.join(", "))
+    }
+}
+
 /// The line [`line`] prints, or nothing when no call was made. Pure in its
 /// figures — the slow call's thread is named as the log names threads, which
 /// reads a description and holds nothing.
@@ -565,9 +634,12 @@ fn in_the_totals(call: usize) -> bool {
 /// measurement, not a missing one, and a window with nothing slow still says
 /// how many calls there were. Every kind that was called has a row, with the
 /// count of its own calls that crossed the bar. The slow call is named with the
-/// kind it was, what it was made on, its thread, and whether that thread held
+/// kind it was, what it was made on, the path an open took (which pool it came
+/// from: `crate::allocators::Where`), its thread, and whether that thread held
 /// the submission lock: one call that took the second is the figure a stall
-/// line and this line have to agree on.
+/// line and this line have to agree on. The window's slow opens are split by
+/// their paths beside it, so a second in which several landed opens were slow
+/// says so and not only the longest.
 pub(crate) fn text(frames: f64, frame: u64, window: &Window) -> String {
     let calls = &window.calls;
     if calls.iter().all(|c| c[0] == 0) {
@@ -581,14 +653,21 @@ pub(crate) fn text(frames: f64, frame: u64, window: &Window) -> String {
     let ms = |n: u64| n as f64 / 1e3 / frames;
     let longest = match window.longest {
         Some(slow) => format!(
-            "the longest {:.1} ms ({}){}, made by {}",
+            "the longest {:.1} ms ({}){}{}, made by {}",
             slow.us as f64 / 1e3,
             NAMES[slow.call as usize],
             slow.on.said(),
+            match slow.path {
+                // Where the pool the open was made on came from: the object
+                // says which allocator, this says which kind of pool.
+                Some(path) => format!(", from {}", path.said()),
+                None => String::new(),
+            },
             thread_said(slow.thread, slow.holder),
         ),
         None => "the longest none".to_owned(),
     };
+    let paths = slow_paths(&window.slow_opens);
     let rows: Vec<String> = calls
         .iter()
         .enumerate()
@@ -602,7 +681,7 @@ pub(crate) fn text(frames: f64, frame: u64, window: &Window) -> String {
         "the host calls on our lists and queues (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
          {:.1} calls, {:.2} ms a frame, list.Reset counted as a call with its time in its open's; an open whose reset \
          was slow is that one slow call, not two; \
-         {slow} slow of {total} calls at {} ms or more ({:.2} ms a frame), {longest}; {}",
+         {slow} slow of {total} calls at {} ms or more ({:.2} ms a frame), {longest}{paths}; {}",
         per(total),
         ms(micros),
         SLOW_US / 1000,
@@ -617,8 +696,9 @@ mod tests {
 
     /// A window built directly: its kind rows, the opens a slow reset was slow
     /// in too, and the slow call it holds (`None`: no call of it was timed).
+    /// The slow opens by path are none unless a test sets them.
     fn held(calls: [[u64; 4]; KINDS], contained: [u64; 2], longest: Option<Slow>) -> Window {
-        Window { calls, contained, longest }
+        Window { calls, contained, slow_opens: [0; Where::PLACES], longest }
     }
 
     /// The slow call a window holds, as the figures a test compares.
@@ -628,7 +708,13 @@ mod tests {
 
     /// A call charged the way a timer charges one, without a clock.
     fn charged(call: Call, us: u64) {
-        counted(call, On::Nobody, us, Nested::default());
+        counted(call, On::Nobody, us, Nested::default(), None);
+    }
+
+    /// An open charged with the path it took: the pair `crate::allocators`
+    /// hands the timer (`timed_open`'s cell, without a clock).
+    fn charged_open(us: u64, path: Where) {
+        counted(Call::Open, On::Nobody, us, Nested::default(), Some(path));
     }
 
     /// The thread these tests print: the one that made the call.
@@ -649,7 +735,14 @@ mod tests {
         calls[Call::Reset as usize] = [60, 9_000, 0, 0];
         calls[Call::Close as usize] = [2_100, 42_000, 0, 0];
         calls[Call::Execute as usize] = [60, 30_000, 0, 0];
-        let longest = Slow { us: 12_000, call: Call::Open, on: On::Nobody, thread: this_thread(), holder: false };
+        let longest = Slow {
+            us: 12_000,
+            call: Call::Open,
+            on: On::Nobody,
+            thread: this_thread(),
+            holder: false,
+            path: None,
+        };
         let text = text(60.0, 4242, &held(calls, [0; 2], Some(longest)));
 
         assert!(text.contains("(LARP_CARD_TIMES)"), "the line says the switch it needs: {text}");
@@ -686,6 +779,7 @@ mod tests {
             on: On::Allocator { at: 0x7f2c_0040_1230, copy: true },
             thread: 740,
             holder: true,
+            path: None,
         };
         let text = text(1.0, 26_408, &held(calls, [1, 958_300], Some(longest)));
         // 37 calls, every one of them: the open, the reset inside it and the
@@ -719,7 +813,14 @@ mod tests {
         let mut calls = [[0u64; 4]; KINDS];
         calls[Call::Open as usize] = [1, 958_300, 1, 958_300];
         calls[Call::Close as usize] = [35, 700, 0, 0];
-        let longest = Slow { us: 958_300, call: Call::Open, on: On::Nobody, thread: this_thread(), holder: false };
+        let longest = Slow {
+            us: 958_300,
+            call: Call::Open,
+            on: On::Nobody,
+            thread: this_thread(),
+            holder: false,
+            path: None,
+        };
         let text = text(1.0, 101_930, &held(calls, [0; 2], Some(longest)));
 
         assert!(text.contains("allocators::open 1.0 calls 958.30 ms, 1 slow"), "{text}");
@@ -735,7 +836,9 @@ mod tests {
     /// A close and an `ExecuteCommandLists` are named with what they were made
     /// on, as a reset is — the list's address, the queue and the number of
     /// lists — so the three kinds of blocking call can be told apart from the
-    /// one line, and the object named is the one to look at next.
+    /// one line, and the object named is the one to look at next. Neither is
+    /// named with a path: a path is a pool an open came from, and these are
+    /// made on an object.
     #[test]
     fn a_close_and_an_execute_are_named_with_their_list_and_queue() {
         let mut calls = [[0u64; 4]; KINDS];
@@ -746,6 +849,7 @@ mod tests {
             on: On::List { at: 0x7f2c_0040_9810 },
             thread: 812,
             holder: false,
+            path: None,
         };
         let closed = text(1.0, 5218, &held(calls, [0; 2], Some(closing)));
         assert!(closed.contains("the longest 2951.0 ms (list.Close), on the list 0x7f2c00409810"), "{closed}");
@@ -760,6 +864,7 @@ mod tests {
             on: On::Queue { queue: crate::queues::GRAPHICS, lists: 6 },
             thread: 740,
             holder: true,
+            path: None,
         };
         let queued = text(1.0, 26_408, &held(calls, [0; 2], Some(submitting)));
         assert!(
@@ -767,6 +872,77 @@ mod tests {
             "{queued}"
         );
         assert!(queued.contains("made by thread 740, the submission lock's holder"), "{queued}");
+    }
+
+    /// A slow open says which pool it came from: the object names the
+    /// allocator, the path names the kind of pool, and the two together are the
+    /// finding — an open onto a pool whose lists had all landed was reset as
+    /// far as this build can tell, where a landed open that took a driver
+    /// allocation is the figure for one that was not.
+    #[test]
+    fn a_slow_open_is_named_with_the_path_it_took() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        charged_open(SLOW_US + 500, Where::Landed);
+        let window = take_window();
+        assert_eq!(
+            window.slow_opens[Where::Landed.place()], 1,
+            "the slow open is counted under the path it took"
+        );
+        let text = text(1.0, 75_392, &window);
+        assert!(
+            text.contains("the longest 10.5 ms (allocators::open), from an allocator whose lists had all landed"),
+            "the slow open says which pool it came from: {text}"
+        );
+        assert!(
+            text.contains("; of the slow opens: 1 from an allocator whose lists had all landed"),
+            "and the window splits its slow opens by path: {text}"
+        );
+    }
+
+    /// The window's slow opens are split by the path each took, in the order
+    /// the policy tries them and only where there was one: a second in which
+    /// two landed opens and one taken for the open were slow says so, which the
+    /// single longest figure cannot. A window whose slow calls were none of
+    /// them opens has no split, and a close is never counted under a path.
+    #[test]
+    fn the_slow_opens_are_split_by_the_paths_they_took() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(true));
+        charged_open(SLOW_US + 100, Where::Landed);
+        charged_open(SLOW_US + 200, Where::Landed);
+        charged_open(SLOW_US + 900, Where::Grown);
+        charged(Call::Close, SLOW_US + 50);
+        let window = take_window();
+        assert_eq!(window.slow_opens, [2, 1, 0, 0], "the slow opens by path, in `Where::place`'s order");
+        let split = text(1.0, 75_392, &window);
+        assert!(split.contains("4 slow of 4 calls at 10 ms or more"), "{split}");
+        assert!(
+            split.contains(
+                "; of the slow opens: 2 from an allocator whose lists had all landed, 1 from an allocator taken \
+                 for the open"
+            ),
+            "the paths in the order the policy tries them: {split}"
+        );
+        // The longest is still the longest, and names its own path.
+        assert!(
+            split.contains("the longest 10.9 ms (allocators::open), from an allocator taken for the open"),
+            "{split}"
+        );
+        // None of them an open: no path to split by, and nothing invented.
+        let mut calls = [[0u64; 4]; KINDS];
+        calls[Call::Close as usize] = [1, 2_951_000, 1, 2_951_000];
+        let closing = Slow {
+            us: 2_951_000,
+            call: Call::Close,
+            on: On::List { at: 0x10 },
+            thread: this_thread(),
+            holder: false,
+            path: None,
+        };
+        let closing_text = text(1.0, 5218, &held(calls, [0; 2], Some(closing)));
+        assert!(!closing_text.contains("of the slow opens"), "no slow open, no split: {closing_text}");
+        assert!(!closing_text.contains(", from an allocator"), "a close has no path: {closing_text}");
     }
 
     /// A window in which nothing was called has no line: an empty figure is not
@@ -921,7 +1097,8 @@ mod tests {
         set_on_for_test(Some(true));
         let nested = Cell::new(Nested::default());
         let allocator = On::Allocator { at: 0x7f2c_0040_1230, copy: false };
-        timed_open(Call::Open, On::Nobody, &nested, || {
+        let path = Cell::new(None);
+        timed_open(Call::Open, On::Nobody, &nested, &path, || {
             timed_inner(Call::Reset, allocator, &nested, || {
                 std::thread::sleep(std::time::Duration::from_millis(SLOW_US / 1000 + 5));
             });
@@ -951,7 +1128,8 @@ mod tests {
         let _clean = Clean::take();
         set_on_for_test(Some(true));
         let nested = Cell::new(Nested::default());
-        timed_open(Call::Open, On::Nobody, &nested, || {
+        let path = Cell::new(None);
+        timed_open(Call::Open, On::Nobody, &nested, &path, || {
             timed_inner(Call::Reset, On::Allocator { at: 0x10, copy: false }, &nested, || {});
             std::thread::sleep(std::time::Duration::from_millis(SLOW_US / 1000 + 5));
         });
@@ -979,7 +1157,8 @@ mod tests {
         let allocator = On::Allocator { at: 0x7f2c_0040_1230, copy: true };
         let resetting = std::thread::spawn(move || {
             let nested = Cell::new(Nested::default());
-            timed_open(Call::Open, On::Nobody, &nested, || {
+            let path = Cell::new(None);
+            timed_open(Call::Open, On::Nobody, &nested, &path, || {
                 timed_inner(Call::Reset, allocator, &nested, || {
                     tx.send(()).expect("the reader waits for the call");
                     wait.recv().expect("the reader lets the call be made");

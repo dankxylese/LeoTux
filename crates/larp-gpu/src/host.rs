@@ -3265,6 +3265,11 @@ fn create() -> windows::core::Result<Host> {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        // What this build cannot measure, and where the other detector is: a
+        // pool's reset is asked for, vkd3d-proton may answer `S_OK` to a skip,
+        // and its own `ERR` only prints with `VKD3D_DEBUG=err`
+        // (`crate::allocators::start`).
+        crate::allocators::start();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -15400,7 +15405,10 @@ impl Meter {
         crate::cardcalls::line(frames);
         // …and where those opens found their allocators: one whose lists had
         // all landed, one taken for the open, or one whose lists may still be
-        // on the card, with the longest such wait named (`crate::allocators`).
+        // on the card, with the longest such wait named — and, last, the
+        // longest open onto a pool we believed clean, which is the figure for a
+        // pool reset that vkd3d-proton answered `S_OK` to without making
+        // (`crate::allocators`).
         crate::allocators::line(frames);
         // With `LARP_CARD_TIMES`, beside that: the memory we made that vkd3d
         // must zero before it can use it — how much of it is a suballocation
