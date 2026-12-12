@@ -976,11 +976,18 @@ impl Xma {
         // figures. With the switch off the closure never runs.
         let timed = begun.map(|begun| {
             let formats = context.get(1);
-            (begun, pack_ring(size, channels_of(formats), rate_of(formats)))
+            (
+                begun,
+                pack_ring(size, channels_of(formats), rate_of(formats)),
+                // Whether the voice was in play at all: a take on a slot that
+                // is not active has no deadline, because nothing is playing
+                // there (`LARP_AUDIO_DEADLINE`).
+                slot.state.load(Ordering::Acquire) != SLOT_INACTIVE,
+            )
         });
         drop(taken);
-        if let Some((begun, ring)) = timed {
-            take_done(begun, ring, slot, index);
+        if let Some((begun, ring, active)) = timed {
+            take_done(begun, ring, active, slot, index);
         }
         wake_decoder();
     }
@@ -1391,6 +1398,19 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
 // is judged, because one starved voice is what a crackle is and a dozen other
 // voices' takes would hide it.
 //
+// The gap is only a deadline for a voice that was **playing**. A ring drains
+// only when the mixer takes from it, so between two takes of one voice the
+// buffer is only ever refilled and its read/write words cannot say whether
+// anything was playing; the mixer's own clock can. Every voice in play is fed
+// from the mixer's takes, so a stop of the mixer leaves all of them together
+// and their rings run out together, while a voice the mixer kept serving others
+// past for longer than its ring was not being mixed — paused, muted, abandoned —
+// and had no deadline to miss. Such a take is counted apart, `N of them to
+// voices out of play`, and judges nothing (the first real reading counted 190 of
+// 600 takes a second late off gaps of seconds against a 92 ms ring: idle voices,
+// not starved ones). The test is [`in_play`]: the wait the mixer's own absence
+// cannot account for must be within the ring.
+//
 // A second figure is kept beside it and not judged: the longest gap between
 // **any** two takes, the mixer's own progress. That is the blocked-worker
 // figure — a mixer stopped inside a host call for a second moves it even when
@@ -1418,6 +1438,11 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
 /// ring the take came from.
 static FEEDS: AtomicU64 = AtomicU64::new(0);
 static LATE_TAKES: AtomicU64 = AtomicU64::new(0);
+/// Takes that came to a voice out of play: longer after that voice's take
+/// before it than its ring holds, while the mixer was serving other voices
+/// throughout. Nothing was draining that ring, so there is no miss in it
+/// ([`in_play`]); counted so a window says what it did not judge.
+static IDLE_TAKES: AtomicU64 = AtomicU64::new(0);
 /// The longest gap between **any** two takes: the mixer's own progress, which
 /// is the blocked-worker figure — a mixer stopped for a second shows here even
 /// when every voice's take is in time against its own ring.
@@ -1459,6 +1484,10 @@ static WORST_SUBMITTER: AtomicU64 = AtomicU64::new(0);
 struct DeadlineWindow {
     feeds: u64,
     late: u64,
+    /// Takes that came to a voice out of play (a disabled slot, or one the mixer
+    /// was serving others past for longer than its ring): no miss in them, and
+    /// printed so a window says what it did not judge.
+    idle: u64,
     mixer_gap_us: u64,
     path_us: u64,
     last_ring: u64,
@@ -1539,6 +1568,26 @@ fn ring_us(blocks: u32, channels: usize, rate: u32) -> u64 {
     u64::from(blocks) * SAMPLES_PER_BLOCK as u64 * 1_000_000 / (channels as u64 * u64::from(rate))
 }
 
+/// Whether a take was one its voice's deadline can answer for: a voice the
+/// mixer was actually playing.
+///
+/// The ring only drains when the mixer takes from it, so between two takes of
+/// one voice the buffer is only ever refilled — its read and write words cannot
+/// witness play. What can is the mixer's own clock: **every voice in play is fed
+/// from the mixer's takes**, so a stop of the mixer leaves every one of them and
+/// their rings play out together, while a voice the mixer kept serving others
+/// past its ring was not being mixed at all — a paused, muted or abandoned
+/// voice, whose ring nothing was draining.
+///
+/// So: the wait the mixer's own absence cannot account for (`gap` minus the
+/// mixer's gap at this take) must be within the ring. Within it, the mixer was
+/// taking no slower than the ring can bear, and a take past the ring is the
+/// mixer's stop; beyond it, the mixer was taking from other voices at its own
+/// cadence and not from this one, and this take is not a miss.
+fn in_play(voice_gap_us: u64, mixer_gap_us: Option<u64>, deadline_us: u64) -> bool {
+    voice_gap_us.saturating_sub(mixer_gap_us.unwrap_or(0)) <= deadline_us
+}
+
 /// Whether a take `gap_us` after the take before it missed the deadline: the
 /// ring it takes from had played out. A deadline of 0 judges nothing.
 fn late(gap_us: u64, deadline_us: u64) -> bool {
@@ -1599,36 +1648,45 @@ fn take_begun() -> Option<u64> {
 }
 
 /// Notes the take that began at `begun_us`, for the voice `slot` (`index` in
-/// the context array) and the ring it took from (packed, [`pack_ring`]). Two
-/// gaps come of one take: this voice's, which is judged against the ring
-/// ([`take_window`]'s late count), and the mixer's — the time since **any**
-/// voice was taken from — which is the blocked-worker figure. The audio path's
-/// whole cost under the switch: one clock read, and relaxed atomic stores. No
-/// lock, no allocation, no formatting.
-fn take_done(begun_us: u64, ring: u64, slot: &Slot, index: u32) {
+/// the context array), the ring it took from (packed, [`pack_ring`]) and
+/// whether that slot was active at the take. Two gaps come of one take: this
+/// voice's, which is judged against the ring ([`take_window`]'s late count), and
+/// the mixer's — the time since **any** voice was taken from — which is the
+/// blocked-worker figure. The audio path's whole cost under the switch: one
+/// clock read, and relaxed atomic stores. No lock, no allocation, no
+/// formatting.
+fn take_done(begun_us: u64, ring: u64, active: bool, slot: &Slot, index: u32) {
     let now = deadline_now_us();
     let voice = slot.last_take_us.swap(now, Ordering::Relaxed);
     let mixer = LAST_TAKE_US.swap(now, Ordering::Relaxed);
     let gap = |previous: u64| (previous != NEVER).then(|| now.saturating_sub(previous));
-    note_feed(gap(voice), gap(mixer), ring, now.saturating_sub(begun_us), index);
+    note_feed(gap(voice), gap(mixer), ring, now.saturating_sub(begun_us), index, active);
 }
 
 /// Counts one take into the window: the voice's gap to that voice's take before
 /// it and the mixer's gap to any voice's (both `None` for a first), the ring it
-/// took from, the microseconds it held, and which voice it was. A take whose own
-/// gap missed its ring's deadline is late, and the worst late take keeps the
+/// took from, the microseconds it held, and which voice it was — and whether the
+/// slot was active then.
+///
+/// A take past its ring's deadline is late only when the voice was in play
+/// ([`in_play`]): when the mixer's own absence accounts for the wait, or when it
+/// falls within the ring the mixer's cadence allows. A take on a voice out of
+/// play — a disabled slot, or one the mixer was serving others past for longer
+/// than its ring — is counted apart and judges nothing: nothing was draining
+/// that ring, so it had no deadline to miss. The worst late take keeps the
 /// layer's state, read as four relaxed loads ([`larp_gpu::submission`]) — the
 /// one question a blocked worker's crackle turns on.
 ///
 /// The voice's gap is the one judged, not the mixer's: with fifteen voices
-/// taken in a pass the mixer's own gap is a fraction of a millisecond even
-/// while one voice is starved, and a starved voice is what a crackle is.
+/// taken in a pass the mixer's own gap is a fraction of a millisecond, and it is
+/// only the bound the voice's wait is read against.
 fn note_feed(
     voice_gap_us: Option<u64>,
     mixer_gap_us: Option<u64>,
     ring: u64,
     path_us: u64,
     index: u32,
+    active: bool,
 ) {
     FEEDS.fetch_add(1, Ordering::Relaxed);
     if !TAKES_EVER.load(Ordering::Relaxed) {
@@ -1644,7 +1702,17 @@ fn note_feed(
     let Some(gap_us) = voice_gap_us else {
         return;
     };
-    if !late(gap_us, deadline_of(ring)) {
+    let deadline = deadline_of(ring);
+    if deadline == 0 {
+        // Nothing to judge it against: the ring's words could not be read, and
+        // the line says so rather than counting this take as anything.
+        return;
+    }
+    if !active || !in_play(gap_us, mixer_gap_us, deadline) {
+        IDLE_TAKES.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !late(gap_us, deadline) {
         return;
     }
     LATE_TAKES.fetch_add(1, Ordering::Relaxed);
@@ -1689,6 +1757,7 @@ fn note_feed(
 fn take_window() -> DeadlineWindow {
     let feeds = FEEDS.swap(0, Ordering::Relaxed);
     let late = LATE_TAKES.swap(0, Ordering::Relaxed);
+    let idle = IDLE_TAKES.swap(0, Ordering::Relaxed);
     let mixer_gap_us = MIXER_GAP_US.swap(0, Ordering::Relaxed);
     let path_us = TAKE_PATH_US.swap(0, Ordering::Relaxed);
     let last_ring = LAST_RING.load(Ordering::Relaxed);
@@ -1726,13 +1795,23 @@ fn take_window() -> DeadlineWindow {
                 submitter_name: larp_gpu::thread_name(submitter),
             })
     };
-    DeadlineWindow { feeds, late, mixer_gap_us, path_us, last_ring, last_take_ago_ms, worst }
+    DeadlineWindow {
+        feeds,
+        late,
+        idle,
+        mixer_gap_us,
+        path_us,
+        last_ring,
+        last_take_ago_ms,
+        worst,
+    }
 }
 
 /// The line (`LARP_AUDIO_DEADLINE`), printed once a second beside the frame
 /// line's own lines (`larp_gpu::on_second`), at INFO in every build: the
 /// window's takes and how many missed the deadline their voice's ring implies,
-/// the longest gap between any two takes (the mixer's own progress), the
+/// how many came to a voice out of play (takes that had no deadline to answer
+/// for), the longest gap between any two takes (the mixer's own progress), the
 /// microseconds the take path held, and — for the worst late take — the voice,
 /// ring and thread it missed on and what the layer's submitting thread was doing at
 /// that moment. Pure, so the three shapes can be read without a title.
@@ -1756,9 +1835,10 @@ fn deadline_line(seconds: f64, window: &DeadlineWindow) -> String {
         n => format!("{n} late for their voice"),
     };
     let mut text = format!(
-        "{head}: {} mixer takes, {missed}, the longest gap between two takes {:.1} ms; {:.2} ms in \
-         the take path",
+        "{head}: {} mixer takes, {missed}, {} of them to voices out of play, the longest gap between \
+         two takes {:.1} ms; {:.2} ms in the take path",
         window.feeds,
+        window.idle,
         ms(window.mixer_gap_us),
         ms(window.path_us)
     );
@@ -1833,8 +1913,9 @@ fn deadline_start() {
         larp_gpu::on_second(deadline_report);
         tracing::info!(
             "audio deadline: every mixer take is timed against the ring it takes from, and a take \
-             later than its own voice's ring says what the layer was doing (LARP_AUDIO_DEADLINE); \
-             one line a second"
+             later than its own voice's ring is late only when the mixer's own absence is what \
+             carried it there — a voice the mixer was serving others past is out of play, not \
+             starved (LARP_AUDIO_DEADLINE); one line a second"
         );
     });
 }
@@ -1846,6 +1927,7 @@ fn reset_deadline_for_test() {
     *lock(&REPORTED_AT) = None;
     FEEDS.store(0, Ordering::Relaxed);
     LATE_TAKES.store(0, Ordering::Relaxed);
+    IDLE_TAKES.store(0, Ordering::Relaxed);
     MIXER_GAP_US.store(0, Ordering::Relaxed);
     TAKE_PATH_US.store(0, Ordering::Relaxed);
     LAST_TAKE_US.store(NEVER, Ordering::Relaxed);
@@ -3194,7 +3276,9 @@ mod tests {
     /// ring they took from, the mixer's own longest gap, and the worst late take
     /// kept with the ring and the thread it names. The two gaps are counted
     /// apart: a mixer that stops for 2 s with every voice in time is not a late
-    /// take, and a starved voice is late in a window whose mixer never waited.
+    /// take, and a voice the mixer left past its ring is. A take that came to a
+    /// voice out of play is counted at all (see
+    /// `a_voice_taken_after_a_long_silence_is_not_late`) and never as a miss.
     /// Then the window's reset: the next window starts empty and the take before
     /// the line is still the take before the next take, so a gap that crosses
     /// the line is measured rather than lost.
@@ -3206,7 +3290,8 @@ mod tests {
         let deadline = deadline_of(ring);
         // The first take has no take before it on its voice or on the mixer;
         // then 3 ms (in time), one ring exactly (in time), 30 ms and 1.2 s
-        // (late for the voice), 2 ms (in time).
+        // (late for the voice), 2 ms (in time). Every mixer gap here covers its
+        // voice's: the mixer was away for the wait.
         for (voice, mixer) in [
             (None, None),
             (Some(3_000), Some(1_000)),
@@ -3215,13 +3300,13 @@ mod tests {
             (Some(1_200_000), Some(1_500_000)),
             (Some(2_000), Some(500)),
         ] {
-            note_feed(voice, mixer, ring, 100, 0);
+            note_feed(voice, mixer, ring, 100, 0, true);
         }
         // The mixer away for 2 s while this voice was taken 1 ms after its own
         // last: the mixer's figure moves, the late count does not.
-        note_feed(Some(1_000), Some(2_000_000), ring, 0, 0);
+        note_feed(Some(1_000), Some(2_000_000), ring, 0, 0, true);
         let window = take_window();
-        assert_eq!((window.feeds, window.late), (7, 2), "{window:?}");
+        assert_eq!((window.feeds, window.late, window.idle), (7, 2, 0), "{window:?}");
         assert_eq!(window.mixer_gap_us, 2_000_000, "the mixer's own longest gap");
         assert_eq!(window.path_us, 600);
         assert_eq!(window.last_ring, ring);
@@ -3235,28 +3320,49 @@ mod tests {
         );
         let next = take_window();
         assert_eq!(
-            (next.feeds, next.late, next.mixer_gap_us, next.path_us),
-            (0, 0, 0, 0)
+            (next.feeds, next.late, next.idle, next.mixer_gap_us, next.path_us),
+            (0, 0, 0, 0, 0)
         );
         assert!(next.worst.is_none(), "the worst late take was the window's");
-        // A 9 ms gap against this ring's 5.3 ms is late, and the take before it
-        // was the one before the line.
-        note_feed(Some(9_000), None, ring, 10, 3);
+        // A 9 ms gap against this ring's 5.3 ms is late, in a window whose mixer
+        // stopped for 8 ms of it, and the take before it was the one before the
+        // line.
+        note_feed(Some(9_000), Some(8_000), ring, 10, 3, true);
         let window = take_window();
-        assert_eq!(window.late, 1);
+        assert_eq!((window.late, window.idle), (1, 0), "{window:?}");
         assert_eq!(window.worst.expect("late").index, 3, "the voice that was late");
         reset_deadline_for_test();
     }
 
+    /// The gate itself, without a title: a voice's wait is judged only as far as
+    /// the mixer's own absence cannot account for it.
+    #[test]
+    fn a_take_is_judged_only_for_the_wait_the_mixer_did_not_spend_away() {
+        // The ring's own duration.
+        assert!(in_play(5_000, Some(1_000), 5_333), "in cadence: in play");
+        assert!(in_play(30_000, Some(30_000), 5_333), "the mixer's own stop");
+        assert!(in_play(30_000, Some(25_000), 5_333), "the stop and one ring");
+        assert!(!in_play(30_000, Some(1_000), 5_333), "the mixer was serving others");
+        assert!(!in_play(45_039_700, Some(500), 92_000), "45 s of silence is not a miss");
+        assert!(
+            !in_play(9_000, None, 5_333),
+            "no mixer gap to attribute the wait to: not judged"
+        );
+        // A take whose ring could not be read is never counted as out of play
+        // for being one: `note_feed` returns before the gate at a 0 deadline.
+        assert!(!in_play(60_000, Some(0), 0));
+    }
+
     /// The take path itself, not the counting alone: two voices on different
     /// rings — voice 0 four blocks at 48 kHz stereo (5.3 ms), voice 1 two blocks
-    /// at 32 kHz mono (8.0 ms) — voice 0 starved of takes for 30 ms and voice 1
-    /// taken 6 ms after its own last. One late take, voice 0's, 30 ms against its
-    /// own 5.3 ms ring; voice 1's 6 ms is in time against its 8 ms ring and would
-    /// be late against voice 0's, so a judging that mixed the voices up fails
-    /// here. The mixer's own gap is the microseconds between the two calls.
+    /// at 32 kHz mono (8.0 ms) — with the mixer away for 35 ms and voice 0 taken
+    /// 30 ms into that stop. Voice 0's 30 ms against its own 5.3 ms ring is late
+    /// (the mixer's absence carried it there); voice 1's take comes 0 ms after
+    /// voice 0's and would be late against voice 0's ring, so a judging that
+    /// mixed the voices up fails here. Both are in play: the mixer's stop covers
+    /// each of their waits, so neither is counted out of play.
     #[test]
-    fn a_starved_voice_is_late_while_the_mixer_moves_on() {
+    fn a_voice_the_mixer_left_past_its_ring_is_late() {
         let _serial = lock(&DEADLINE_TESTS);
         // The contexts' tests too: this one drives `advance_read`, which the
         // heap and context tests do as well, and the instrument is process-wide.
@@ -3268,6 +3374,11 @@ mod tests {
             array: words.as_mut_ptr() as usize,
             slots: vec![Slot::default(), Slot::default()],
         };
+        // Both voices were enabled: a take on a slot that is not active is out
+        // of play whatever its gap (`note_feed`).
+        for slot in &state.slots {
+            slot.state.store(SLOT_ACTIVE, Ordering::Release);
+        }
         // Four output blocks, 48 kHz stereo; two output blocks, 32 kHz mono.
         state.context(0).unwrap().set(0, 1 << 20 | 4 << 22);
         state.context(0).unwrap().set(1, 1 << 31 | 3 << 27 | 1 << 29);
@@ -3278,19 +3389,21 @@ mod tests {
         let _ = deadline_now_us();
         std::thread::sleep(std::time::Duration::from_millis(50));
         let now = deadline_now_us();
-        assert!(now > 30_000, "only {now} us of clock");
+        assert!(now > 40_000, "only {now} us of clock");
         state.slots[0]
             .last_take_us
             .store(now.saturating_sub(30_000), Ordering::Relaxed);
         state.slots[1]
             .last_take_us
             .store(now.saturating_sub(6_000), Ordering::Relaxed);
+        // The mixer's own stop: its last take, from either voice, was 35 ms ago.
+        LAST_TAKE_US.store(now.saturating_sub(35_000), Ordering::Relaxed);
         state.advance_read(0, 1);
         state.advance_read(1, 1);
         let window = take_window();
         set_deadline_on_for_test(None);
         reset_deadline_for_test();
-        assert_eq!((window.feeds, window.late), (2, 1), "{window:?}");
+        assert_eq!((window.feeds, window.late, window.idle), (2, 1, 0), "{window:?}");
         let worst = window.worst.expect("the starved voice's take is late");
         assert!(worst.gap_us >= 29_000, "{worst:?}");
         assert_eq!(worst.index, 0, "voice 0 was the starved one");
@@ -3300,7 +3413,55 @@ mod tests {
             "its own ring, not voice 1's"
         );
         assert_eq!(window.last_ring, pack_ring(2, 1, 32_000), "the last take was voice 1's");
-        assert!(window.mixer_gap_us < 5_333, "the mixer never waited: {}", window.mixer_gap_us);
+        assert!(
+            window.mixer_gap_us >= 34_000,
+            "the mixer was away for the stop: {}",
+            window.mixer_gap_us
+        );
+    }
+
+    /// A voice taken after a long silence is **not** late, and is not a miss at
+    /// all: the first real reading counted 190 of 600 takes a second late on
+    /// gaps of this shape, which made the count useless. The mixer was serving
+    /// other voices throughout, so nothing was draining this voice's ring — the
+    /// take is counted out of play, and the interval starts afresh from it, so
+    /// the take after the silence is judged like any other.
+    #[test]
+    fn a_voice_taken_after_a_long_silence_is_not_late() {
+        let _serial = lock(&DEADLINE_TESTS);
+        let _contexts = lock(&CONTEXT_TESTS);
+        reset_deadline_for_test();
+        set_deadline_on_for_test(Some(true));
+        let mut words = [0u32; 16];
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        state.slots[0].state.store(SLOT_ACTIVE, Ordering::Release);
+        state.context(0).unwrap().set(0, 1 << 20 | 4 << 22);
+        state.context(0).unwrap().set(1, 1 << 31 | 3 << 27 | 1 << 29);
+        let _ = deadline_now_us();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let now = deadline_now_us();
+        assert!(now > 50_000, "only {now} us of clock");
+        // 50 ms of silence on this voice, nine times its 5.3 ms ring, while the
+        // mixer took from another voice 1 ms ago.
+        state.slots[0]
+            .last_take_us
+            .store(now.saturating_sub(50_000), Ordering::Relaxed);
+        LAST_TAKE_US.store(now.saturating_sub(1_000), Ordering::Relaxed);
+        state.advance_read(0, 1);
+        // The take after the silence is measured from the silence's end, so it
+        // is judged like any other: a millisecond later and in time, or — if the
+        // test's own clock were slow — out of play again. Never a miss.
+        state.advance_read(0, 1);
+        let window = take_window();
+        set_deadline_on_for_test(None);
+        reset_deadline_for_test();
+        assert_eq!(window.feeds, 2);
+        assert_eq!(window.late, 0, "{window:?}");
+        assert!(
+            window.idle >= 1,
+            "the take after the silence is not a miss: {window:?}"
+        );
+        assert!(window.worst.is_none(), "a resume is not the worst late take");
     }
 
     /// A voice reused after a disable is not judged against its last life: the
@@ -3329,7 +3490,11 @@ mod tests {
         set_deadline_on_for_test(None);
         reset_deadline_for_test();
         assert_eq!(first.feeds, 1);
-        assert_eq!((window.feeds, window.late), (1, 0), "{window:?}");
+        assert_eq!(
+            (window.feeds, window.late, window.idle),
+            (1, 0, 0),
+            "not late and not out of play: it had no gap to answer for at all: {window:?}"
+        );
     }
 
     /// The format word's two bits of rate and one of channels, as the decoder
@@ -3354,7 +3519,7 @@ mod tests {
     fn the_line_touches_nothing_with_the_switch_off() {
         let _serial = lock(&DEADLINE_TESTS);
         reset_deadline_for_test();
-        note_feed(Some(1_000), Some(1_000), pack_ring(4, 2, 48_000), 10, 0);
+        note_feed(Some(1_000), Some(1_000), pack_ring(4, 2, 48_000), 10, 0, true);
         set_deadline_on_for_test(Some(false));
         deadline_report();
         let window = take_window();
@@ -3365,9 +3530,10 @@ mod tests {
     }
 
     /// The line's answers, from one string: the window's takes, its late count
-    /// for their own voices, the mixer's longest gap, the bytes of path time,
-    /// the deadline, and — for the worst late take — the ring, the thread that
-    /// took it and what the layer's submitting thread was doing at that moment.
+    /// for their own voices, how many of its takes came to voices out of play,
+    /// the mixer's longest gap, the bytes of path time, the deadline, and — for
+    /// the worst late take — the ring, the thread that took it and what the
+    /// layer's submitting thread was doing at that moment.
     #[test]
     fn the_line_says_the_gaps_the_deadline_and_what_the_layer_was_doing() {
         let ring = pack_ring(4, 2, 48_000);
@@ -3388,6 +3554,7 @@ mod tests {
         let busy = DeadlineWindow {
             feeds: 2_744,
             late: 3,
+            idle: 0,
             mixer_gap_us: 1_204_600,
             path_us: 110,
             last_ring: ring,
@@ -3397,18 +3564,20 @@ mod tests {
         assert_eq!(
             deadline_line(1.0, &busy),
             "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, 3 late for their \
-             voice, the longest gap between two takes 1204.6 ms; 0.11 ms in the take path; the \
-             worst late take is a gap of 30.1 ms against 5.3 ms (the ring it took from: 4 blocks of \
-             128 samples at 48 kHz stereo) on voice 12, on thread 6120 \"title: mixer\", and the \
-             layer then: the submitting thread is preparing a submission (of 32 lists) for 1236.9 ms, \
-             on thread 740 \"title: submits\""
+             voice, 0 of them to voices out of play, the longest gap between two takes 1204.6 ms; \
+             0.11 ms in the take path; the worst late take is a gap of 30.1 ms against 5.3 ms (the \
+             ring it took from: 4 blocks of 128 samples at 48 kHz stereo) on voice 12, on thread \
+             6120 \"title: mixer\", and the layer then: the submitting thread is preparing a \
+             submission (of 32 lists) for 1236.9 ms, on thread 740 \"title: submits\""
         );
-        // Nothing late: what "late" would have meant still prints, from the
+        // Nothing late, and the takes that came to voices out of play named
+        // apart from it: what "late" would have meant still prints, from the
         // ring of the last take, or a quiet window reads as a deadline that was
         // never applied.
         let quiet = DeadlineWindow {
             feeds: 2_744,
             late: 0,
+            idle: 190,
             mixer_gap_us: 6_100,
             path_us: 110,
             last_ring: ring,
@@ -3418,15 +3587,16 @@ mod tests {
         assert_eq!(
             deadline_line(1.0, &quiet),
             "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, none late for \
-             their voice, the longest gap between two takes 6.1 ms; 0.11 ms in the take path; late \
-             would mean past 5.3 ms: the ring of the last take, 4 blocks of 128 samples at 48 kHz \
-             stereo"
+             their voice, 190 of them to voices out of play, the longest gap between two takes 6.1 \
+             ms; 0.11 ms in the take path; late would mean past 5.3 ms: the ring of the last take, \
+             4 blocks of 128 samples at 48 kHz stereo"
         );
         // A ring the words could not give: nothing was judged, and the line says
         // which silence this is rather than printing "past 0.0 ms".
         let unreadable = DeadlineWindow {
             feeds: 7,
             late: 0,
+            idle: 0,
             mixer_gap_us: 2_000,
             path_us: 80,
             last_ring: pack_ring(0, 2, 48_000),
@@ -3436,14 +3606,16 @@ mod tests {
         assert_eq!(
             deadline_line(1.0, &unreadable),
             "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 7 mixer takes, none late for their \
-             voice, the longest gap between two takes 2.0 ms; 0.08 ms in the take path; the ring of \
-             the last take could not be read, so no take was judged against a deadline"
+             voice, 0 of them to voices out of play, the longest gap between two takes 2.0 ms; 0.08 \
+             ms in the take path; the ring of the last take could not be read, so no take was \
+             judged against a deadline"
         );
         // A window with no take at all: the mixer stopped, which is the case
         // this line exists for — with how long ago its last take was.
         let stopped = DeadlineWindow {
             feeds: 0,
             late: 0,
+            idle: 0,
             mixer_gap_us: 0,
             path_us: 0,
             last_ring: ring,
@@ -3459,6 +3631,7 @@ mod tests {
         let before = DeadlineWindow {
             feeds: 0,
             late: 0,
+            idle: 0,
             mixer_gap_us: 0,
             path_us: 0,
             last_ring: 0,
@@ -3487,7 +3660,6 @@ mod tests {
         reset_deadline_for_test();
     }
 }
-
 /// Sizes and offsets as the console lays them out.
 #[cfg(test)]
 mod abi {
