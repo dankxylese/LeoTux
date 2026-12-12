@@ -93,6 +93,49 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// Which kind of host list an open is made for: what [`split`] counts, so that
+/// a run says where a frame's lists come from — the title's own, the layer's
+/// own, or one made — rather than having it inferred from the opens alone.
+///
+/// The order is the order the line names them, and every kind is a place in
+/// the crate that opens a list (`crate::host`'s `small_list`, `copy_list`,
+/// `open_side`, `make_list`; `crate::list`'s `fresh_list`).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Opened {
+    /// A title list, opened at the `Reset` the title makes on it: one host
+    /// list for each of the title's own command lists, one to one.
+    Title = 0,
+    /// A part of a title list cut at a wait for a memory value, or behind a
+    /// bottom-of-pipe write a queue may wait for (`crate::list`'s `cut`,
+    /// `end_at_write`): a title list with waits is more than one host list.
+    Part = 1,
+    /// A title list's prelude: the fills its submission does on the card,
+    /// recorded ahead of its draws (`crate::host`'s `prelude`).
+    Prelude = 2,
+    /// The list behind a submission: the copies back into the textures and the
+    /// readback objects the title reads (`crate::copyback`).
+    Behind = 3,
+    /// A list of the layer's sent ahead of a submission: readback objects'
+    /// bytes up, and a title list's waits for earlier work recorded again
+    /// (`crate::host`'s `small_list`).
+    Ahead = 4,
+    /// A copy-queue list: the copies of one send (`crate::host`'s
+    /// `copy_send`).
+    Copy = 5,
+    /// A host list made open: the layer's own lists (`crate::rt`, a capture, a
+    /// probe), and a part of a cut list with none idle to take.
+    Made = 6,
+}
+
+/// How many [`Opened`] kinds there are.
+const OPENED: usize = 7;
+
+/// Since the last line: the opens by the kind of host list that made them
+/// ([`Opened`]), counted where [`open_with`] counts the open itself, so that
+/// the parts and the line's own `opens` figure are the same opens.
+static OPENED_BY: [AtomicU64; OPENED] = [const { AtomicU64::new(0) }; OPENED];
+
 /// The allocators a thread keeps for reuse, per kind, past which an open takes
 /// one whose lists may still be on the card instead of making another
 /// ([`Where::Shared`]): eight for the direct kind, four for the copy queue's.
@@ -318,7 +361,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, Home, Opened, Seen, State, choose, drain_preserving_capacity, may_reset, split,
+        COPY, Choice, DIRECT, Home, OPENED, Opened, Seen, State, choose, drain_preserving_capacity,
+        may_reset, split,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -452,9 +496,9 @@ mod tests {
         let closed =
             || crate::allocators::closed_list(DIRECT, &host.device).expect("a closed list");
         let (a, b, c) = (closed(), closed(), closed());
-        let first = crate::allocators::open(DIRECT, &a).expect("the first list opens");
+        let first = crate::allocators::open(DIRECT, Opened::Made, &a).expect("the first list opens");
         let first_at = first.allocator_for_test();
-        let second = crate::allocators::open(DIRECT, &b).expect("the second list opens");
+        let second = crate::allocators::open(DIRECT, Opened::Made, &b).expect("the second list opens");
         assert_ne!(
             first_at,
             second.allocator_for_test(),
@@ -472,7 +516,7 @@ mod tests {
         let resets = crate::allocators::resets_for_test();
         drop(first);
         drop(second);
-        let third = crate::allocators::open(DIRECT, &c).expect("the third list opens");
+        let third = crate::allocators::open(DIRECT, Opened::Made, &c).expect("the third list opens");
         assert_eq!(
             third.allocator_for_test(),
             first_at,
@@ -652,9 +696,10 @@ fn choose(set: &[Seen], room: bool) -> Choice {
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
 /// list onto it, or makes one on it): the lease it holds, and what `with`
-/// gave.
+/// gave. `opened` is which kind of host list it is, counted for [`split`].
 fn open_with<T>(
     kind: usize,
+    opened: Opened,
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
@@ -722,6 +767,9 @@ fn open_with<T>(
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
+    // The same opens the line's `opens` figure names: counted here, beside it,
+    // so the split cannot disagree with the whole by a path that forgets it.
+    OPENED_BY[opened as usize].fetch_add(1, Relaxed);
     // The one wait left, timed around the call that takes it: an open onto an
     // allocator whose lists may still be on the card. Nothing is read with the
     // switch off, and no other open pays for it.
@@ -832,7 +880,8 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this
 /// thread's allocators: the lease it holds until its recording is done
-/// with. The list's earlier submission need not have finished.
+/// with. The list's earlier submission need not have finished. `opened` says
+/// which kind of list it is, for [`split`].
 ///
 /// Timed as a whole and its `Reset` alone inside it (`crate::cardcalls`,
 /// printed behind the frame line with `LARP_CARD_TIMES`): an open that costs a
@@ -842,14 +891,18 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 /// onto; where that reset is where the open's second went, the line names the
 /// reset and counts the pair as one slow call, not two. The timing changes
 /// nothing.
-pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+pub(crate) fn open(
+    kind: usize,
+    opened: Opened,
+    list: &ID3D12GraphicsCommandList,
+) -> windows::core::Result<Lease> {
     let nested = std::cell::Cell::new(crate::cardcalls::Nested::default());
     crate::cardcalls::timed_open(
         crate::cardcalls::Call::Open,
         crate::cardcalls::On::Nobody,
         &nested,
         || {
-            open_with(kind, |allocator| {
+            open_with(kind, opened, |allocator| {
                 let on = crate::cardcalls::On::allocator(allocator, kind == COPY);
                 // SAFETY: a closed list of ours, onto an allocator of its type
                 // no other list is recording on.
@@ -863,11 +916,18 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
-/// allocators, and its lease.
-pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
+/// allocators, and its lease. `opened` is which kind of list it is, for
+/// [`split`].
+pub(crate) fn create(
+    kind: usize,
+    opened: Opened,
+    device: &ID3D12Device,
+) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, opened, |allocator| unsafe {
+        device.CreateCommandList(0, KINDS[kind], allocator, None)
+    })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
@@ -967,6 +1027,35 @@ pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// The opens a frame, by the kind of host list that made them ([`Opened`]):
+/// where a frame's lists come from, as a figure a frame each. Pure, so the text
+/// and the sum can be read without a device.
+///
+/// `opens` is the line's own figure (`landed + grown + shared`), and the parts
+/// are counted where that figure's opens are counted ([`open_with`]): the
+/// parenthesis is a figure a reader would otherwise take as whole, and it is
+/// expected never to appear.
+fn split(by: [u64; OPENED], opens: u64, frames: f64) -> String {
+    let per = |n: u64| n as f64 / frames;
+    let parts: u64 = by.iter().sum();
+    let disagreement = if parts == opens {
+        String::new()
+    } else {
+        format!(" (its parts make {parts} of the {opens} opens)")
+    };
+    format!(
+        "of the opens: a title list {:.1}, a part of a cut one {:.1}, a prelude {:.1}, the list behind a submission \
+         {:.1}, a list of ours sent ahead {:.1}, a copy queue list {:.1}, a list made {:.1}{disagreement}",
+        per(by[Opened::Title as usize]),
+        per(by[Opened::Part as usize]),
+        per(by[Opened::Prelude as usize]),
+        per(by[Opened::Behind as usize]),
+        per(by[Opened::Ahead as usize]),
+        per(by[Opened::Copy as usize]),
+        per(by[Opened::Made as usize]),
+    )
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
@@ -1011,9 +1100,11 @@ pub(crate) fn line(frames: f64) {
     let [landed, grown, forced, shared, made, freed, unsafe_to_reset] =
         [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET].map(|i| COUNTS[i].swap(0, Relaxed));
     let opened = landed + grown + shared;
+    let by = OPENED_BY.each_ref().map(|c| c.swap(0, Relaxed));
     if opened == 0 {
         return;
     }
+    let by_kind = split(by, opened, frames);
     let per = |n: u64| n as f64 / frames;
     let wait = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
     let all = WAITS_RUN.lock().unwrap_or_else(|e| e.into_inner()).count;
@@ -1032,7 +1123,7 @@ pub(crate) fn line(frames: f64) {
          {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the caps, \
          every one of the thread's recording), {:.1} onto one whose lists may still be on the card (expected 0); \
          {:.1} made, {:.1} let go, {unsafe_to_reset} let go with a list of theirs possibly still on the card \
-         (expected 0); {} alive, the most {}; a thread's set the most {}; the longest open onto one whose lists \
+         (expected 0); {by_kind}; {} alive, the most {}; a thread's set the most {}; the longest open onto one whose lists \
          may still be on the card {longest}; {} of them so far",
         crate::frame::current(),
         per(opened),

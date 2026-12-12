@@ -329,7 +329,10 @@ fn idle_list() -> Option<crate::host::HostList> {
 fn fresh_list() -> Option<crate::host::HostList> {
     match idle_list() {
         Some(list) => {
-            list.open();
+            // The part of a title list a cut made, opened on the thread that
+            // records it: counted under `Opened::Part`, which is the only
+            // place a title list becomes more than one host list.
+            list.open(crate::allocators::Opened::Part);
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
@@ -995,7 +998,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.reset();
+        // The title's own list, opened at its reset: one host list for each of
+        // the title's, counted so under `Opened::Title`.
+        host.reset(crate::allocators::Opened::Title);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

@@ -1514,7 +1514,8 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             }
         }
         let into = own.as_ref().unwrap_or(&s.staging);
-        s.list.reset();
+        // The pass recorder's own list: one of the layer's, counted as made.
+        s.list.reset(crate::allocators::Opened::Made);
         let mut at = Vec::with_capacity(end - i);
         let mut offset = 0u64;
         for r in &reads[i..end] {
