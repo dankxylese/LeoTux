@@ -348,6 +348,9 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    // And, for a thread making a pipeline it took, of that take's build
+    // (`make::noted`): what of it is not the host pipeline's own work.
+    make::noted(ns);
     t.as_ref()
 }
 
@@ -615,6 +618,13 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// The takes' line, with the frame's (`LARP_CARD_TIMES`): where a second
+/// between a worker taking a pipeline and the driver's create went
+/// (`make::maker_line`).
+pub(crate) fn maker_line() {
+    make::maker_line();
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
