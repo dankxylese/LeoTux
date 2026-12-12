@@ -773,8 +773,9 @@ enum Choice {
     /// has come back, so its pool may be reset on the spot.
     Take { at: usize, landed: bool },
     /// Take one for this open alone — made, or kept reset by the thread's
-    /// pool. `forced`: past the ceiling, because every member of the set is
-    /// recording on ([`Where::Forced`]).
+    /// pool. `forced`: past the ceiling, because no member of the set could be
+    /// shared — every one of them recording on, or no member at all
+    /// ([`Where::Forced`]).
     Grow { forced: bool },
 }
 
@@ -793,9 +794,9 @@ enum Where {
     /// the thread's had landed and the ceiling was reached: `out` of its lists
     /// were still out. The one wait left — counted and named.
     Shared { out: u32 },
-    /// One taken past the ceiling because every one of the thread's was
-    /// recording on: a list cannot wait for an allocator, and [`claim`] never
-    /// hands one to two recorders.
+    /// One taken past the ceiling because no allocator of the thread's could be
+    /// shared — every one of them recording on, or the set empty: a list cannot
+    /// wait for an allocator, and [`claim`] never hands one to two recorders.
     Forced,
 }
 
@@ -889,6 +890,9 @@ fn open_with<T>(
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
+    // The frame's own count, for the peak the supply has to cover: beside
+    // `LISTS` because it is the same event, and off the allocate-a-pool path.
+    note_open(frame);
     // The one wait left, timed around the call that takes it: an open onto an
     // allocator whose lists may still be on the card. Nothing is read with the
     // switch off, and no other open pays for it.
@@ -932,8 +936,9 @@ fn settle(taken: &mut Taken, kind: usize, frame: u64, choice: Choice) -> windows
                 // (Not reached: nothing is recording on an allocator in a home
                 // and it has no lease out — that is what put it there. A pool
                 // that fails the rule is dropped rather than reset under a
-                // list, and the line counts it as a figure expected to be 0.)
-                COUNTS[UNSAFE_TO_RESET].fetch_add(1, Relaxed);
+                // list, and counted apart from the let-go figure: nothing of
+                // this one is on the card, which is not what that figure says.)
+                COUNTS[KEPT_UNFIT].fetch_add(1, Relaxed);
             }
             share(taken, kind, frame)
         }
@@ -1204,15 +1209,18 @@ const GROWN: usize = 8;
 const FORCED: usize = 9;
 const SHARED: usize = 10;
 const UNSAFE_TO_RESET: usize = 11;
-const COUNTS_LEN: usize = 12;
+const KEPT_UNFIT: usize = 12;
+const COUNTS_LEN: usize = 13;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); allocators alive; made and let go; opens that took an
 /// allocator whose lists had all landed, one taken for the open, one past the
-/// ceiling as every one of the thread's was recording, and one whose lists may
-/// still be on the card; and pools let go with a list of theirs possibly still
-/// on the card (a figure expected to be 0).
+/// ceiling as none of the thread's could be shared, and one whose lists may
+/// still be on the card; pools let go with a list of theirs possibly still on
+/// the card (a figure expected to be 0); and allocators taken from a thread's
+/// kept stock that could not be claimed (the same, and counted apart because it
+/// is a different event: nothing of that pool is on the card).
 static COUNTS: [AtomicU64; COUNTS_LEN] = [const { AtomicU64::new(0) }; COUNTS_LEN];
 
 /// The most allocators alive at once — the ceiling's own figure read whole —
@@ -1224,6 +1232,38 @@ static HW_SET: AtomicU64 = AtomicU64::new(0);
 /// allocator is made ([`reserve_alive`]) so that it is a bound rather than an
 /// estimate.
 static ALIVE_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The opens made in the frame being recorded, process-wide, the frame they
+/// belong to, and the most any one frame made since the last line and over the
+/// run.
+///
+/// The supply argument is per frame — a frame's lists are what its allocators
+/// have to cover — and the `allocators` line's "opens a frame" is a window
+/// mean, so it does not bound the busiest frame inside the window. This does.
+/// `LISTS_A_FRAME` is sized on the window's figure; this is the one the next run
+/// reads to say whether that was enough (see the constant's note on its
+/// headroom).
+static OPENS_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static OPENS: AtomicU64 = AtomicU64::new(0);
+static OPENS_MOST: AtomicU64 = AtomicU64::new(0);
+static OPENS_MOST_RUN: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one open made in `frame`; a frame that has moved on publishes what the
+/// last one reached.
+///
+/// Whoever notices the new frame first retires the old count. Two threads may
+/// still be in the old frame when it happens, and an open of theirs is then
+/// counted into the new one: a figure or two of drift on a maximum that is read
+/// for whether 300 a frame was enough, never a lost frame.
+fn note_open(frame: u64) {
+    let at = OPENS_AT.load(Relaxed);
+    if at != frame && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
+        let done = OPENS.swap(0, Relaxed);
+        OPENS_MOST.fetch_max(done, Relaxed);
+        OPENS_MOST_RUN.fetch_max(done, Relaxed);
+    }
+    OPENS.fetch_add(1, Relaxed);
+}
 
 /// The opens that had to share an allocator whose lists may still be on the
 /// card: how many, and the longest of them with what a reader needs to act on
@@ -1386,8 +1426,8 @@ pub(crate) fn line(frames: f64) {
     // Its own counters, not `log`'s: that line is per five seconds and reads
     // `LISTS`/`RESET`/`USED`, and a second one draining them would divide its
     // figures by five. The opens here are the paths they took, added up.
-    let [landed, grown, forced, shared, made, freed, unsafe_to_reset] =
-        [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [landed, grown, forced, shared, made, freed, unsafe_to_reset, kept_unfit] =
+        [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET, KEPT_UNFIT].map(|i| COUNTS[i].swap(0, Relaxed));
     let opened = landed + grown + shared;
     if opened == 0 {
         return;
@@ -1408,9 +1448,11 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "command allocators an open (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {}: {:.1} opens, \
          {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the ceiling, \
-         every one of the thread's recording), {:.1} onto one whose lists may still be on the card (expected 0); \
+         none of the thread's shareable), {:.1} onto one whose lists may still be on the card (expected 0); \
          {:.1} made, {:.1} let go, {unsafe_to_reset} let go with a list of theirs possibly still on the card \
-         (expected 0); {} alive of the ceiling's {}, the most {}; a thread's set the most {}; the longest open onto one whose lists \
+         (expected 0), {kept_unfit} taken from the kept stock and not claimable (expected 0); \
+         {} alive of the ceiling's {} ({} of {} direct, {} of {} copy), the most {}; a thread's set the most {}; \
+         the most opens in one frame {} (over the run {}); the longest open onto one whose lists \
          may still be on the card {longest}; {} of them so far",
         crate::frame::current(),
         per(opened),
@@ -1422,8 +1464,14 @@ pub(crate) fn line(frames: f64) {
         per(freed),
         alive(DIRECT) + alive(COPY),
         MOST_ALIVE[DIRECT] + MOST_ALIVE[COPY],
+        alive(DIRECT),
+        MOST_ALIVE[DIRECT],
+        alive(COPY),
+        MOST_ALIVE[COPY],
         HW_ALIVE.load(Relaxed),
         HW_SET.swap(0, Relaxed),
+        OPENS_MOST.swap(0, Relaxed),
+        OPENS_MOST_RUN.load(Relaxed),
         all,
     );
 }
