@@ -179,10 +179,13 @@ locks a frame. The survey (`:860`) now runs only in warm-up, on a shortage, and 
 
 Two locks are taken a steady-state open, and the only contention possible on either is the home's: a
 *landing* thread pushes into a home while the recording thread pops from it. Both critical sections
-are a `Vec` push/pop; there is no nesting (the home lock is released before the allocator's state
-lock is taken, and the state lock is released before a landing pushes), so no lock order exists to
-invert. Nothing is allocated on the path, nothing sleeps, spins or parks, and no wait on the card is
-introduced: the one wait is still the share path, and it is still counted, named and timed.
+are a `Vec` push or pop and the two counts that go with it, and they are held under one lock *because*
+those counts have to move with the vector (a count taken outside the guard is a count a concurrent
+`drain_all` can leave disagreeing with it — the verifier's find). There is no nesting: the home lock is
+released before the allocator's state lock is taken, and the state lock is released before a landing
+pushes, so no lock order exists to invert. Nothing is allocated on the path, nothing sleeps, spins or
+parks, and no wait on the card is introduced: the one wait is still the share path, and it is still
+counted, named and timed.
 
 ## The line, and how its wording changed
 
