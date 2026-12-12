@@ -25,7 +25,54 @@ pushed, rebased or rewritten; no game data, no keys, nothing online.
 | `2a3df6a1` | `fix(hle/audio)`: the last ring stored in the take's one home (found by the stub harness) |
 | `6c7aab98`, `e159da09`, `0f76951c` | `docs(knowledge-base)`: this record, where the feed is not (`apu`, `dsp`), and its commit table |
 | `2134de20` | `fix(hle/audio)`: the verifier's two majors and four minors — per-voice gaps, word 1 under the ring, the unreadable ring, the window's claim, the restart/seed notes, three more tests |
-| this commit | `docs(knowledge-base)`: the verifier's findings and what changed |
+| `1fe009b5` | `docs(knowledge-base)`: the verifier's findings and what changed |
+| `8d92e35c` | `fix(hle/audio)`: the delta verifier's blocker, two majors, four minors — the test target compiles, a reused voice starts afresh, the miss names its voice, the record's claim made atomic |
+| this commit | `docs(knowledge-base)`: the delta round, and what the round-2 claim about the harness hid |
+
+## The delta verifier's findings, and what changed (`8d92e35c`)
+
+A second verifier returned **RETURN** on `1fe009b5`: one blocker, two majors, four minors. All seven
+were taken.
+
+1. **BLOCKER — the shipped test target did not compile.** `Slot` lost `#[derive(Default)]` and gained
+   `last_take_us`, and two pre-existing test literals still listed three fields. `#[cfg(test)]` failed
+   with **E0063 (missing field `last_take_us`)** before a single test ran. Both literals now name it
+   (`AtomicU64::new(NEVER)`). **What this hid, and the record's own fault**: `1fe009b5` said "8
+   passed" and meant the *stub harness*, which has its **own** `Slot` — so the one defect a shipped
+   test could have, a struct literal the compiler rejects, was the one thing the harness structurally
+   could not see. From here: a shipped-test claim rests on the orchestrator's gate and on nothing in
+   this record; what this lane can and does claim without the gate is that every struct literal the
+   change touches was found by `grep` and read (`Slot` at `audio.rs:2304` and `:2458`, `WorstTake` and
+   `DeadlineWindow` in the tests), and that the file parses.
+2. **MAJOR — a reused voice was judged against its last life.** `Xma::enable` reset the slot's `Taken`
+   but not `last_take_us`, so the first take of a re-enabled voice could read a seconds-long gap and
+   take the worst-late slot with it — the exact false positive the per-voice change exists to remove,
+   on a path a title with dozens of voices takes constantly. The reset now sits beside the ring's, in
+   the same guard, where the voice starts again; `disable` needs none of its own, since a voice comes
+   back only through `enable`. `a_voice_re_enabled_has_no_gap_to_answer_for` takes, disables, enables
+   and takes again, and requires late = 0.
+3. **MAJOR — the worst late take could not name its voice.** The ring's format is identical across a
+   dozen voices, so `WorstTake` now carries the context index (threaded through `take_done`/
+   `note_feed` from `advance_read`'s own `index`), the line prints `on voice {n}`, and the
+   starved-voice test asserts `worst.index == 0`.
+4. **MINORS.** (a) The gap is the record's publication: `take_window` now reads it **first**, then the
+   figures, then clears it by compare and swap and reports only if that swap won — a record a newer
+   take stamps meanwhile is left whole for the next window — and the writer raises it in a compare and
+   swap loop, so two racers can no longer leave the smaller gap in place. The residual limit (a
+   winning tick can still print figures stamped between its load and its swap) is written in the code
+   as a limit, not argued away as impossible. (b) The starved-voice test gave both voices one ring and
+   one thread, so a wrong attribution passed: voice 1 now has **two blocks at 32 kHz mono (8.0 ms)**
+   and is taken 6 ms after its own last — in time against its own ring, late against voice 0's — and
+   the test asserts voice 0's index *and* ring. (c) The ring packing read word 1 twice; it is one
+   volatile load now (`channels_of`/`rate_of` split it), and the two `Context` methods added for the
+   old form are gone. (d) The block comment and the start line still described a process-wide interval;
+   both now say **that voice's** previous take, name the mixer gap as the separate second figure, and
+   the start line says a take is judged against its own voice's ring.
+
+The harness earned its keep again, twice, and the record says what it caught: a doubled comma where
+`on voice {n}` met the thread clause, and a `last_ring` assertion written for the wrong take order.
+Both were in this round's new work; neither was in the tree when the tree was read.
+
 
 ## The verifier's findings, and what changed (`2134de20`)
 
@@ -60,7 +107,9 @@ argued down.
    first and clears the gap with a compare and swap: a newer record survives to the next window.
 5. **MINOR — tests.** Added: the wiring test above, the format word's four rates and both channels
    (one bit off is a 2x deadline and nothing else would say so), and the tick with the switch off
-   (it returns before reading or resetting a figure). Eight tests now, all run by the harness.
+   (it returns before reading or resetting a figure). Eight tests then; the harness runs **copies** of
+   them against copies of `Slot`, which is exactly why the next round's blocker escaped it — see the
+   delta section above.
 6. **MINOR — docs and cosmetics.** The example line no longer invents the mixer thread's name (only
    `submits`/`presents` are named in a release run; the test still exercises the named form); the row
    says the switch is read once at startup (`takes effect on restart`) and that any value other than
@@ -140,9 +189,9 @@ the report tick (`larp_gpu::thread_name`, the stall's own `name_of`), and the ph
 ```
 audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, 3 late for their voice, the
 longest gap between two takes 1204.6 ms; 0.11 ms in the take path; the worst late take is a gap of
-30.1 ms against 5.3 ms (the ring it took from: 4 blocks of 128 samples at 48 kHz stereo), on thread
-6120, and the layer then: the submitting thread is preparing a submission (of 32 lists) for 1236.9 ms,
-on thread 740 "title: submits"
+30.1 ms against 5.3 ms (the ring it took from: 4 blocks of 128 samples at 48 kHz stereo) on voice 12,
+on thread 6120, and the layer then: the submitting thread is preparing a submission (of 32 lists) for
+1236.9 ms, on thread 740 "title: submits"
 ```
 
 A window with nothing late still names the deadline the last take implied (`late would mean past
@@ -186,14 +235,20 @@ the one call where the layer can see the mixer's clock directly, so the instrume
 
 ## Evidence from this lane
 
-- **A stub harness** (the cardcalls lane's pattern): the instrument, `advance_read` and the tests
-  lifted **verbatim** from `audio.rs` into `~/.hermes/cache/scratch/audio-deadline-check.rs`, with
-  stubs for `larp_gpu` (`SubmissionState`, `submission`, `submission_words`, `thread_name`,
-  `on_second`), `windows_sys::…::GetCurrentThreadId`, `tracing::info!`, `SAMPLES_PER_BLOCK`, and
-  `Slot`/`Xma`/`Taken`/`Context` with the same fields and word accessors. `rustc --edition 2024
-  --test` → **0 errors**; the test binary → **8 passed, 0 failed**: the derivation, the packed ring,
-  the series of takes, the starved voice through the real `advance_read`, the format word's bits, the
-  line's four shapes, the switch off until asked, and the tick touching nothing with it off.
+- **A stub harness** (the cardcalls lane's pattern): the instrument, `advance_read`, `enable` and
+  `disable` and the tests lifted **verbatim** from `audio.rs` into
+  `~/.hermes/cache/scratch/audio-deadline-check.rs`, with stubs for `larp_gpu` (`SubmissionState`,
+  `submission`, `submission_words`, `thread_name`, `on_second`), `windows_sys::…::GetCurrentThreadId`,
+  `tracing::info!`/`debug!`, `xma`'s constants, and its own `Slot`/`Xma`/`Taken`/`Context`/
+  `ContextWords`/`Voice`/`Trace`. `rustc --edition 2024 --test` → **0 errors**; the test binary →
+  **9 passed, 0 failed**: the derivation, the packed ring, the series of takes, the starved voice
+  through the real `advance_read`, a voice re-enabled having no gap to answer for, the format word's
+  bits, the line's four shapes, the switch off until asked, and the tick touching nothing with it off.
+- **What the harness cannot prove, and once seemed to**: it holds the tree's *code*, but its own
+  stubs — including its own `Slot`. A shipped test whose struct literal is wrong is invisible to it,
+  and that is how the `8d92e35c` blocker got past the round-2 claim of "8 passed". The harness is a
+  type check of the logic and a runner of the pure tests; the shipped test target is the
+  orchestrator's `cargo check --tests` and the Wine gate, and nothing here is a substitute.
 - **It found a real defect** (`2a3df6a1`): `LAST_RING` was stored in `take_done` while the counting
   lives in `note_feed`, so a window read the last take's ring only when the whole take path ran — the
   series test saw `last_ring` 0 against a 4-block stereo ring. The store moved to `note_feed`, the one
@@ -222,11 +277,14 @@ the one call where the layer can see the mixer's clock directly, so the instrume
 
 ## What could not be verified without building or running
 
-- That the tree compiles: `advance_read` gained the timing and now packs the ring inside the guard,
-  `Slot` gained `last_take_us` (with a hand-written `Default`, so `Slot::default()` cannot mean "taken
-  at process start"), `Context` gained two methods that share `channels_of`/`rate_of` with
-  `ContextWords` (whose rate table moved to the free function), and `larp-gpu` gained three public
-  items and a `stall::name_of` re-export.
+- That the tree compiles — and after `8d92e35c`, the specific reason the record will not claim it: the
+  shipped `#[cfg(test)]` target failed once on a struct literal (`Slot`'s missing `last_take_us`), and
+  only the orchestrator's `cargo check --tests` can say it does not now. The change: `advance_read`
+  gains the timing and packs the ring inside the guard (one volatile read of word 1, split by
+  `channels_of`/`rate_of`, which `ContextWords` shares), `Slot` gains `last_take_us` with a
+  hand-written `Default` and its two pre-existing literals are updated, `Xma::enable` resets the gap,
+  `WorstTake`/`DeadlineWindow` gain the voice index and the mixer gap, and `larp-gpu` gained three
+  public items and a `stall::name_of` re-export.
 - That the title's mixer issues `ADVANCE_XMA_READ` in the car-entry scene. The tree's own comments
   and the read-block/ring-offset fixes found in real runs say it does; only a run says how often.
 - That a late take lands **inside** a `list.Reset`. The state is noted at the late take, so a run with
@@ -245,7 +303,7 @@ one), and these three readings:
 
 - the **longest gap between two takes** in the seconds around the stall against the ring's 5.3/10.7 ms
   — the mixer that stopped;
-- the **worst late take** clause: which voice was late, by how much against its ring, and does the
+- the **worst late take** clause: **which voice** was late, by how much against its ring, and does the
   submission state say `preparing a submission … for 1,200+ ms` on the submitting thread
   (`title: submits`) at that moment?
 - the **late count** as a rate beside them, and whether it moves at the stall at all.
