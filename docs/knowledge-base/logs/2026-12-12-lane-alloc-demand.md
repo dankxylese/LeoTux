@@ -58,7 +58,7 @@ Seven places make one, and they are the whole of the demand:
 | `crate::host`'s `record_behind` → `open_side(LEASE_BEHIND)` | the **list behind a submission**: copies back into the textures and readback objects the title reads | ≤ 1 a submission |
 | `crate::host`'s `small_list` | a **list of ours sent ahead**: readback objects' bytes up, a title list's waits recorded again | ~0 |
 | `crate::host`'s `copy_list` | a **copy-queue list**, one a send | 8.0–8.4 |
-| `crate::host`'s `make_list(open)` → `allocators::create` | a host **list made open** (the layer's own: the present's copy, the pass recorder's list, `crate::rt`, a capture, a probe, a title list's creation, and a part of a cut list with no idle one to take) | ~1 a frame in world (the present's copy); a burst at a load screen |
+| `crate::host`'s `make_list(open)` → `allocators::create`, and `HostList::reset` → `open_side(LEASE_LIST)` (the present's copy and the pass recorder, every present and batch) | a host **list made open** (the layer's own: the present's copy, the pass recorder's list, `crate::rt`, a capture, a probe, a title list's creation, and a part of a cut list with no idle one to take) | ~1 a frame in world (the present's copy); a burst at a load screen |
 
 Two things follow. First, the layer does **not** multiply the title's lists: the title's `ExecuteCommandLists`
 grouping is not a factor at all, because the host lists are cut at record time and sent as one
@@ -164,8 +164,8 @@ It is also a different layer: the layer's deferred steps (`run_deferred`, the fi
 **replayed at submission**, before the list it belongs to is closed and sent — onto lists the layer makes
 then (a prelude, a list behind, a copy-queue run, a card-copy pair) or on the CPU into a mapping, never into
 the title's own closed host list. A recording buffer would have to re-target all of that, and
-`HostList.list` is a crate-visible field named directly at 115 recording sites in 13 modules — 99 of them calls that
-record, the rest casts and reads (`tests.rs` excluded; 119 `.list.`
+`HostList.list` is a crate-visible field reached from 115 `.list.` matches in 13 modules — 103 of them on
+`HostList.list`, 86 of those calls that record and 14 casts and reads (`tests.rs` excluded; 119 `.list.`
 matches in `larp-gpu`, 123 across the crates, casts and reads included).
 
 ## 6. The two mechanisms that were real, and what each is worth
@@ -177,8 +177,8 @@ nothing, and the submission skips it (`skippable_after_steps`). Each of those op
 taken from a pool whose command stream the card may still be reading, and it is demand the layer chose.
 
 *What it is worth:* at 12.2 µs a list, `0.47 ms` of the submitting thread a frame; and — the figure that
-matters for the stall — **16 % fewer opens**, i.e. 16 % fewer resets that can land on a pool the card is
-still reading, and so 16 % fewer chances at the 1.2 s one.
+matters for the stall — **17 % fewer opens**, i.e. 17 % fewer resets that can land on a pool the card is
+still reading, and so 17 % fewer chances at the 1.2 s one.
 
 *The proof is the compiler's, not an audit's.* `HostList.list` is a single field (`host.rs:3469`); making it
 private turns every place that names it into a compile error, so no site can be missed. The reason it is not
