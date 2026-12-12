@@ -88,7 +88,8 @@
 //! the 2026-12-12 run and 297.9 in its busiest (the `allocators` line of
 //! `run-dirs/leotux-645cc19/play-1212h.stdout`), and a list's lease comes
 //! back 2–3 frames after it was taken. [`MOST_ALIVE`] is 300 × 3 = 900 for
-//! the direct kind and 112 for the copy queue's, per kind because a copy list
+//! the direct kind and 16 × 3 = 48 for the copy queue's (its own line reads
+//! 8.04 a frame on average and 10.7 at its most), per kind because a copy list
 //! cannot use a direct allocator: one allowance shared by both let a full
 //! copy queue spend the direct lists' supply, and the 2026-12-12 run shows
 //! exactly that — 81 alive over a cap of 64, after which no open could grow
@@ -98,9 +99,11 @@
 //! command-stream memory (`crate::made::at(…, 0)` charges it nothing), and a
 //! pool's memory is proportional to the lists recorded into it — so the pools
 //! alive are what bounds the total, and the ceiling is stated with its
-//! arithmetic. It is exact: the count is taken before an allocator is made
-//! ([`reserve_alive`]), so the line's figure is a bound rather than an
-//! estimate. And it is not a promise: past it an open still takes an
+//! arithmetic. It is exact up to the ceiling: the count is taken before an
+//! allocator is made ([`reserve_alive`]) and given back if the driver refuses
+//! it, so the line's figure is a bound rather than an estimate — past the
+//! ceiling only the forced path grows, and the line counts that overshoot as
+//! its own figure. And it is not a promise: past it an open still takes an
 //! allocator, on the counted share path (4) or past the ceiling entirely (5),
 //! so an arm that reads it as one can see it was not.
 //!
@@ -131,7 +134,19 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 /// (`allocators`' own line, `run-dirs/leotux-645cc19/play-1212h.stdout`), and
 /// none read over 300. So 300: the ceiling is the demand no second of the run
 /// exceeded, not the average one.
+///
+/// **What it is not**: a per-frame peak. That figure is a mean over the frames
+/// of a window (~61 to a second at 60 Hz), so a frame inside the second can be
+/// above it, and 300 is only 0.7% over the busiest window measured. The
+/// frame-level figure is what a run prints beside it now (`the most opens in
+/// one frame`, [`note_open`]): the next run reads it, and it is the figure that
+/// would falsify this constant rather than confirm it.
 const LISTS_A_FRAME: usize = 300;
+
+/// The copy queue's lists a frame, measured the same way and from its own line:
+/// `host`'s "the copy queue per frame" reads a mean of 8.04 and a most of 10.7
+/// lists a frame over the same run's 7,622 windows, and none over 16.
+const COPIES_A_FRAME: usize = 16;
 
 /// The frames between a list's opening and the landing of its flight, as the
 /// 2026-12-12 record measures it (2–3; the lease is given back by the landing
@@ -139,8 +154,8 @@ const LISTS_A_FRAME: usize = 300;
 const FRAMES_IN_FLIGHT: usize = 3;
 
 /// The allocators alive at once, per kind: **the supply**, one allocator a
-/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = 900 direct, and a
-/// tenth of that for the copy queue's lists (`crate::copyback`).
+/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = 900 direct, and for the
+/// copy queue `COPIES_A_FRAME × FRAMES_IN_FLIGHT` = 48.
 ///
 /// One a list, because a pool a list has closed on cannot be reset until that
 /// list has landed (the [`Lease`] rule), and a pool not reset hands the next
@@ -160,7 +175,7 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// then kept, so the memory spent is the lists actually in flight.
 const MOST_ALIVE: [u64; 2] = [
     (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64,
-    (LISTS_A_FRAME * FRAMES_IN_FLIGHT / 8) as u64,
+    (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64,
 ];
 
 // The ceiling under the measured demand is the share path in the steady
@@ -401,8 +416,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LISTS_A_FRAME, MOST_ALIVE, NO_SET, Seen, State,
-        choose, drain_preserving_capacity, may_reset, release, reserve,
+        COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LISTS_A_FRAME, MOST_ALIVE, NO_SET,
+        Seen, State, choose, drain_preserving_capacity, may_reset, release, reserve,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -524,12 +539,14 @@ mod tests {
         assert_eq!(MOST_ALIVE[DIRECT], (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64);
         assert_eq!(MOST_ALIVE[DIRECT], 900);
         assert!(MOST_ALIVE[DIRECT] >= 298 * FRAMES_IN_FLIGHT as u64, "the busiest second, 297.9");
-        // The copy queue's lists are a tenth of the direct ones'
-        // (`crate::copyback`), so its own ceiling is, and the two are counted
-        // apart: a copy list cannot use a direct allocator, and one allowance
-        // shared by both kinds is a ceiling a full copy queue can spend.
-        assert_eq!(MOST_ALIVE[COPY], MOST_ALIVE[DIRECT] / 8);
-        assert_eq!(MOST_ALIVE[COPY], 112);
+        // The copy queue's supply is its own measurement, not a fraction of the
+        // direct one: its line reads 8.04 lists a frame on average and 10.7 at
+        // its most, so 16 x 3. The two are counted apart because a copy list
+        // cannot use a direct allocator, and one allowance shared by both kinds
+        // is a ceiling a full copy queue can spend.
+        assert_eq!(COPIES_A_FRAME, 16, "the copy queue's most was 10.7 a frame");
+        assert_eq!(MOST_ALIVE[COPY], (COPIES_A_FRAME * FRAMES_IN_FLIGHT) as u64);
+        assert_eq!(MOST_ALIVE[COPY], 48);
     }
 
     #[test]
