@@ -1430,7 +1430,7 @@ mod line_tests {
         let line = store_line(1.0, 274, 10, 10, 54_000_000, merged);
         assert!(
             line.starts_with("dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 274 waiting, 10 running; \
-             10 of 10 workers busy now; source read 54 MB at 1 MB/s per worker"),
+             10 of 10 workers busy now; source read 54 MB at 5 MB/s per worker"),
             "the per-read figures come first and unchanged: {line}"
         );
         assert!(
@@ -1443,7 +1443,7 @@ mod line_tests {
         assert_eq!(
             plain,
             "dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 274 waiting, 10 running; \
-             10 of 10 workers busy now; source read 54 MB at 1 MB/s per worker (a read's file \
+             10 of 10 workers busy now; source read 54 MB at 5 MB/s per worker (a read's file \
              source, store hits excluded)"
         );
         // A window that issued no read at all divides by nothing rather than

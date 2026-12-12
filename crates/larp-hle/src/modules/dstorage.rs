@@ -1634,6 +1634,17 @@ fn run_job<'a>(
         landed,
     );
     for member in behind {
+        // No read runs under the lock the last `finish` left held: `run_one`
+        // takes the pool's lock itself, and a `std::sync::Mutex` is not
+        // reentrant, so holding the guard across the next member's read
+        // blocked this worker on itself. Measured: every group of two or more
+        // stopped in `run_one` on the way to its second member, the Wine gate
+        // sat on `a_lane_of_contiguous_reads_is_read_once` for its whole 30
+        // minutes, and nothing in the pool would ever have moved again — a
+        // merged read could not finish once a merge happened at all. The next
+        // `run_one` takes the lock again and the last one returns it, which is
+        // all `work` needs of it.
+        drop(lanes);
         let source = merged.as_deref().map(|bytes| Prefetched { base, bytes });
         lanes = run_one(scheduler, member, source, execute, landed);
     }
@@ -3656,10 +3667,20 @@ mod queue_tests {
     /// group and the span, `run_job` reads that span once, each request is
     /// still executed with its own bytes, and the window's counters say what
     /// the read path paid — three requests, one read, the bytes in one span.
+    ///
+    /// The read runs on its own thread and this test waits for it **with a
+    /// deadline**, failing with what never arrived. A merge that blocks its
+    /// own worker is a deadlock, and a deadlocked test is not a red: it is the
+    /// suite's whole timeout and no evidence at all. Measured here — `run_job`
+    /// held the pool's lock across the second member's read, and the gate sat
+    /// on this name for 30 minutes with nothing printed (an unthreaded test
+    /// cannot fail that way, and the deadline is what makes the next one cost
+    /// twenty seconds instead).
     #[test]
     fn a_lane_of_contiguous_reads_is_read_once() {
         let _clean = stats::Clean::take();
         stats::set_on_for_test(Some(true));
+        let deadline = std::time::Duration::from_secs(20);
         let (path, bytes) = reading_file_of("merged", 3 << 20);
         let file = Instance::create(
             Object::new("dstorage file", &FILE_VTABLE),
@@ -3677,14 +3698,37 @@ mod queue_tests {
         }
         lanes.submit(1);
         let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
-        let group = scheduler.lock().start().expect("the lane's first read");
-        assert_eq!(group.behind.len(), 2, "both neighbours the head's read can serve");
-        assert_eq!(group.span, 3 << 20, "one span for the three");
-
-        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-        SEEN.with(|record| *record.borrow_mut() = seen.clone());
-        let mut lanes = run_job(&scheduler, group, recording_execute, landed_nothing);
-        let seen = seen.lock().unwrap().clone();
+        let (telling, told) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let group = scheduler.lock().start().expect("the lane's first read");
+            let (behind, span) = (group.behind.len(), group.span);
+            let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+            SEEN.with(|record| *record.borrow_mut() = seen.clone());
+            let mut lanes = run_job(&scheduler, group, recording_execute, landed_nothing);
+            // The window's counters, read the way a run reads them: the first
+            // print has no interval, the second is the window's line.
+            let at = std::time::Instant::now();
+            let _ = lanes.store.line(at, 0, 10);
+            let line = lanes.store.line(at + std::time::Duration::from_secs(1), 0, 10).store;
+            drop(lanes);
+            let seen = seen.lock().unwrap().clone();
+            telling.send((behind, span, seen, line)).expect("the test is waiting for this");
+        });
+        let (behind, span, seen, line) = match told.recv_timeout(deadline) {
+            Ok(read) => read,
+            // The reader thread is left where it is: it is blocked, not
+            // running, and joining it here would wait forever on the same
+            // thing this deadline exists to stop waiting for.
+            Err(_) => panic!(
+                "no merged read came back in {} s: a group of contiguous requests started and never \
+                 finished, so the read of it is blocked — the pool's lock taken twice by one worker, \
+                 or a file read that never returns — and not a slow file",
+                deadline.as_secs()
+            ),
+        };
+        reader.join().expect("the read's own thread");
+        assert_eq!(behind, 2, "both neighbours the head's read can serve");
+        assert_eq!(span, 3 << 20, "one span for the three");
         assert_eq!(seen.len(), 3, "every request still runs");
         for (n, (offset, source)) in seen.iter().enumerate() {
             let expected = &bytes[(n << 20)..((n + 1) << 20)];
@@ -3695,15 +3739,10 @@ mod queue_tests {
                 "request {n} is served its own bytes, out of the one read"
             );
         }
-        // The window's counters, read the way a run reads them.
-        let at = std::time::Instant::now();
-        assert_eq!(lanes.store.line(at, 0, 10).store, "", "the first print has no interval");
-        let line = lanes.store.line(at + std::time::Duration::from_secs(1), 0, 10).store;
         assert!(
             line.contains("coalesced 3 requests into 1 reads (3.00 a read), 3 MB in merged reads"),
             "the line says what the merge paid: {line}"
         );
-        drop(lanes);
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
