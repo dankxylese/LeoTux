@@ -93,6 +93,15 @@ clock, monotonic), and the microseconds the take path held. The gap and the last
 window's edge rather than restarting at it, so a 1.2 s gap that spans the tick is measured once, in
 the window it ends in.
 
+## Where the feed is not
+
+`crates/larp-hle/src/modules/apu.rs` (the Opus decoder) and
+`crates/larp-hle/src/modules/dsp.rs` (the convolution DSP) were read for the feed and are not its
+home: both complete a command when it is queued and hand their results back on the title's own call,
+so a blocked mixer stops calling them exactly as it stops reading, but neither has a cadence of its
+own to be late against — they are consequences of the same block, not a second clock. The XMA read is
+the one call where the layer can see the mixer's clock directly, so the instrument sits there.
+
 ## The two limits to read it with
 
 1. **A one-frame slip can count as late.** At this title's rings the mixer's own frame is about one
