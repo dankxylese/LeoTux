@@ -12,11 +12,13 @@
 //! calls, which do nothing.
 //!
 //! Every build, release included, also keeps [`Store`]: the queue's depth,
-//! the workers busy and the source read's rate, printed as one INFO line a
-//! second under `LARP_STORE_STATS` (`larp_gpu::on_second`) so a playable run
-//! — which the diagnostics build is not — can price the streaming it slows
-//! down in. It is fed under the pool's own lock and times nothing: the
-//! switch off costs the read path one predictable test of a field.
+//! the workers busy and the source read's rate, and — when a merge ran — the
+//! requests it read against the reads it cost ([`MergeCount`]). They are one
+//! INFO line a second under `LARP_STORE_STATS` (`larp_gpu::on_second`), so a
+//! playable run — which the diagnostics build is not — can price the
+//! streaming it slows down in. It is fed under the pool's own lock and times
+//! nothing: the switch off costs the read path one predictable test of a
+//! field.
 //!
 //! Beside it, under the same switch and from the same window, the phases'
 //! line ([`split_line`]): what each phase of the read path cost over that
@@ -37,7 +39,9 @@
 //! figure that separates them, once a second, and it costs the read path
 //! nothing at all.
 
-use super::{Handles, ResolvedSeek, SeekArm, SeekSwitch, SeekWhy, StagingFrom, WorkerPriority};
+use super::{
+    Handles, Merge, ResolvedSeek, SeekArm, SeekSwitch, SeekWhy, StagingFrom, WorkerPriority,
+};
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -112,6 +116,38 @@ impl Split {
             *sum = sum.saturating_add(n);
         }
         self.reads = self.reads.saturating_add(other.reads);
+    }
+}
+
+/// What coalescing did over a window: the requests that entered the read path,
+/// the reads (preads) they cost, and the bytes a merged read brought in for more
+/// than one of them. The streaming line prints all four — the ratio computed
+/// here, so a reader never divides by hand.
+///
+/// Kept by the pool's [`Store`], written under the pool's lock once a start:
+/// with the switch off (`Store::on` false) nothing is added, and a window that
+/// merged nothing prints no clause at all — a line saying `0 requests into 0
+/// reads` would read as a merge that fired and bought nothing.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct MergeCount {
+    pub(super) requests: u64,
+    pub(super) reads: u64,
+    pub(super) bytes: u64,
+}
+
+impl MergeCount {
+    /// Requests a read, as the line prints it: nothing to divide by is zero and
+    /// never a `NaN` or an `inf`.
+    fn per_read(&self) -> f64 {
+        if self.reads == 0 {
+            return 0.0;
+        }
+        self.requests as f64 / self.reads as f64
+    }
+
+    /// Whether anything went through the merge in this window.
+    fn any(&self) -> bool {
+        self.requests > 0
     }
 }
 
@@ -555,6 +591,22 @@ fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1e6
 }
 
+/// A count as the streaming line prints it: thousands grouped (`1,030`), so a
+/// window's request and read counts can be read at a glance rather than
+/// counted digit by digit. Rust's `format!` has no grouping of its own
+/// (`{:,}` is Python's and does not compile).
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// MB/s per worker: `bytes` read over `seconds` by `workers` workers. Zero
 /// for no bytes, no workers or no elapsed time — a report with nothing to
 /// divide by must not print `NaN` or `inf` MB/s.
@@ -676,7 +728,8 @@ fn phase_line(busy: f64, bytes: u64, seconds: f64, workers: u64, served: &str) -
 /// The release line (`LARP_STORE_STATS`): the queue's depth, the workers busy
 /// and the source read's rate per worker over `seconds` — the three figures
 /// the diagnostics report's per-phase line carries, where a playable run can
-/// read them.
+/// read them — and, when `LARP_DSTORAGE_COALESCE` merged anything in the
+/// window, what that paid (`MergeCount`).
 ///
 /// `running` is the pool's count at the reading, not the time-weighted
 /// average the diagnostics line computes: that average needs a clock in
@@ -690,14 +743,28 @@ pub(super) fn store_line(
     running: usize,
     workers: u64,
     bytes: u64,
+    merge: MergeCount,
 ) -> String {
-    format!(
+    let mut line = format!(
         "dstorage streaming (LARP_STORE_STATS), last {seconds:.1} s: queue {waiting} waiting, \
          {running} running; {running} of {workers} workers busy now; source read {:.0} MB at \
          {:.0} MB/s per worker (a read's file source, store hits excluded)",
         mb(bytes),
         read_rate(bytes, seconds, workers)
-    )
+    );
+    // The merge's own figures, beside the per-read ones and from the same
+    // window: what the read path was asked for, what it paid, and the bytes a
+    // merged read brought in. Nothing merged prints nothing.
+    if merge.any() {
+        line.push_str(&format!(
+            "; coalesced {} requests into {} reads ({:.2} a read), {:.0} MB in merged reads",
+            thousands(merge.requests),
+            thousands(merge.reads),
+            merge.per_read(),
+            mb(merge.bytes)
+        ));
+    }
+    line
 }
 
 /// The pool's start, once a run and in every build (`LARP_STORE_STATS` or
@@ -707,7 +774,9 @@ pub(super) fn store_line(
 /// were given and the answer that chose them — which is the one thing about
 /// them a release log can carry (`SetThreadPriority` has no line of its own,
 /// and a handle per worker is opened by the title's own file, not by a call
-/// with a name).
+/// with a name). The coalescing arm closes the line for the same reason: its
+/// two bounds ([`merge_source`]) are what a release A/B of
+/// `LARP_DSTORAGE_COALESCE` has to be able to read back.
 ///
 /// The two staging arms had no line that could prove them: `LARP_DSTORAGE_STAGING_MB`
 /// was applied and logged at **debug** only — and logged as what the title
@@ -726,15 +795,32 @@ pub(super) fn start_line(
     priority: WorkerPriority,
     seek: &SeekSwitch,
     resolved: ResolvedSeek,
+    merge: Merge,
 ) -> String {
     let workers_from = if workers_from_env { "LARP_DSTORAGE_WORKERS" } else { "this machine's default" };
     format!(
         "dstorage pool start (once a run): staging {:.1} MiB from {}; {workers} workers from \
-         {workers_from}; priority {} (LARP_DSTORAGE_PRIORITY); {}",
+         {workers_from}; priority {} (LARP_DSTORAGE_PRIORITY); {}; {}",
         staging as f64 / 1_048_576.0,
         staging_source(from),
         priority.word(),
-        seek_clause(seek, resolved)
+        seek_clause(seek, resolved),
+        merge_source(merge)
+    )
+}
+
+/// The start line's clause for the coalescing arm: whether one read serves a
+/// run of contiguous requests, and the two bounds it runs with — so a release
+/// log says which arm ran, what a merge may reach, and what a head that has
+/// waited too long does, without a reader holding the defaults in their head.
+fn merge_source(merge: Merge) -> String {
+    if !merge.on() {
+        return "coalesce off, one read a request (LARP_DSTORAGE_COALESCE)".to_string();
+    }
+    format!(
+        "coalesce on: up to {} KiB a read, a head waited over {} us reads alone (LARP_DSTORAGE_COALESCE)",
+        merge.bytes >> 10,
+        merge.wait_us
     )
 }
 
@@ -813,9 +899,10 @@ pub(super) fn start_line_for(
     priority: WorkerPriority,
     seek: &SeekSwitch,
     resolved: ResolvedSeek,
+    merge: Merge,
 ) -> Option<String> {
     match printed {
-        None => Some(start_line(staging, from, workers, workers_from_env, priority, seek, resolved)),
+        None => Some(start_line(staging, from, workers, workers_from_env, priority, seek, resolved, merge)),
         Some(printed) if printed == generation => None,
         Some(_) => Some(staging_line(staging, from)),
     }
@@ -838,8 +925,12 @@ pub(super) struct Lines {
 pub(super) struct Store {
     /// The switch, read once when the pool is made.
     on: bool,
-    /// Reads running: a worker takes one until it has run it.
+    /// Starts running: a worker takes one and runs every read a merge gave it
+    /// before it takes another, so this is workers busy and not reads.
     running: usize,
+    /// The window's coalescing figures ([`MergeCount`]), written once a start
+    /// with the bytes above and from the same window.
+    merge: MergeCount,
     /// Source bytes the reads that finished in the interval read: a file
     /// source each, counted whole as `read_into` asks for it (a read that
     /// failed part-way counted).
@@ -857,7 +948,14 @@ impl Default for Store {
         // The read path's own gate, from the same switch the store keeps, so
         // a `timed` call with it off is the call and one load.
         split::gate(on);
-        Store { on, running: 0, bytes: 0, split: Split::default(), at: None }
+        Store {
+            on,
+            running: 0,
+            merge: MergeCount::default(),
+            bytes: 0,
+            split: Split::default(),
+            at: None,
+        }
     }
 }
 
@@ -879,13 +977,34 @@ impl Store {
     /// what its phases cost, from `stats::finished`, and it lands here under
     /// the same lock, so no line can take the bytes without the microseconds
     /// that were spent reading them.
+    ///
+    /// The worker's own count moves in [`Store::ended`], not here: a merge runs
+    /// several reads in one worker, and a line that counted reads would say the
+    /// pool was busier than it has workers.
     pub(super) fn finished(&mut self, source: u64, read: bool, split: Split) {
         if self.on {
-            self.running = self.running.saturating_sub(1);
             if read {
                 self.bytes = self.bytes.saturating_add(source);
             }
             self.split.add(split);
+        }
+    }
+
+    /// A start's reads have all finished: one worker fewer is running.
+    pub(super) fn ended(&mut self) {
+        if self.on {
+            self.running = self.running.saturating_sub(1);
+        }
+    }
+
+    /// A start of `requests` requests cost `reads` reads, `bytes` of them in a
+    /// merged read: the window's coalescing figures, added under the lock the
+    /// line takes them under.
+    pub(super) fn merged(&mut self, requests: u64, reads: u64, bytes: u64) {
+        if self.on {
+            self.merge.requests = self.merge.requests.saturating_add(requests);
+            self.merge.reads = self.merge.reads.saturating_add(reads);
+            self.merge.bytes = self.merge.bytes.saturating_add(bytes);
         }
     }
 
@@ -906,9 +1025,10 @@ impl Store {
         // the window they were spent in.
         let bytes = std::mem::take(&mut self.bytes);
         let split = std::mem::take(&mut self.split);
+        let merge = std::mem::take(&mut self.merge);
         let seconds = elapsed.as_secs_f64();
         if bytes > 0 || waiting > 0 || self.running > 0 {
-            lines.store = store_line(seconds, waiting, self.running, workers, bytes);
+            lines.store = store_line(seconds, waiting, self.running, workers, bytes, merge);
         }
         if split.reads > 0 {
             lines.phases = split_line(seconds, bytes, &split);
@@ -1174,12 +1294,13 @@ mod line_tests {
     use std::time::{Duration, Instant};
 
     use super::super::{
-        DeviceClass, ReaderProbe, Request, ResolvedSeek, SeekArm, SeekSwitch, StagingFrom, WorkerPriority,
-        resolve_seek, seek_switch,
+        DeviceClass, MERGE_BYTES, MERGE_WAIT_US, Merge, ReaderProbe, Request, ResolvedSeek, SeekArm, SeekSwitch,
+        StagingFrom, WorkerPriority, resolve_seek, seek_switch,
     };
     use super::{
-        Clean, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished, phase_line, read_rate, set_on_for_test,
-        split_line, start_line, start_line_for, store_line, store_stats, timed,
+        Clean, MergeCount, PHASE_NAMES, PHASES, Phase, Served, Split, Store, finished,
+        merge_source, phase_line, read_rate, set_on_for_test, split_line, start_line, start_line_for, store_line,
+        store_stats, timed,
     };
     use super::{Cpu, CpuWindow, cpu_line};
 
@@ -1198,12 +1319,15 @@ mod line_tests {
     }
 
     /// `start_line` on this host's arm: a test about the staging, the workers
-    /// or the priority says nothing about the handles twice.
+    /// or the priority says nothing about the handles twice, and nothing
+    /// about coalescing, which the switch leaves off.
     fn started(staging: u64, from: StagingFrom, workers: u64, env: bool, priority: WorkerPriority) -> String {
-        start_line(staging, from, workers, env, priority, &auto(), resolved(&auto()))
+        start_line(staging, from, workers, env, priority, &auto(), resolved(&auto()), Merge::OFF)
     }
 
-    /// `start_line_for` with the same pair, at the default priority.
+    /// `start_line_for` with the same pair, at the priority the caller names
+    /// (the tick's line carries it, so a caller that varies nothing else
+    /// still says which arm it means).
     fn tick(
         printed: Option<u64>,
         generation: u64,
@@ -1211,6 +1335,7 @@ mod line_tests {
         from: StagingFrom,
         workers: u64,
         env: bool,
+        priority: WorkerPriority,
     ) -> Option<String> {
         start_line_for(
             printed,
@@ -1219,9 +1344,10 @@ mod line_tests {
             from,
             workers,
             env,
-            WorkerPriority::Normal,
+            priority,
             &auto(),
             resolved(&auto()),
+            Merge::OFF,
         )
     }
 
@@ -1278,7 +1404,7 @@ mod line_tests {
     #[test]
     fn the_store_line_puts_the_queue_the_busy_workers_and_the_rate_in_their_places() {
         assert_eq!(
-            store_line(1.0, 3, 8, 10, 400_000_000),
+            store_line(1.0, 3, 8, 10, 400_000_000, MergeCount::default()),
             "dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 3 waiting, 8 running; \
              8 of 10 workers busy now; source read 400 MB at 40 MB/s per worker (a read's file \
              source, store hits excluded)"
@@ -1287,11 +1413,43 @@ mod line_tests {
         // rate over the interval, and all of it to the one worker (400 MB at
         // 80 MB/s, not at 40).
         assert_eq!(
-            store_line(5.0, 0, 1, 1, 400_000_000),
+            store_line(5.0, 0, 1, 1, 400_000_000, MergeCount::default()),
             "dstorage streaming (LARP_STORE_STATS), last 5.0 s: queue 0 waiting, 1 running; \
              1 of 1 workers busy now; source read 400 MB at 80 MB/s per worker (a read's file \
              source, store hits excluded)"
         );
+    }
+
+    /// What coalescing paid, on the line a run reads: the requests that
+    /// entered the read path, the reads they cost, the ratio and the bytes a
+    /// merged read brought in — beside the per-read figures, from the same
+    /// window, and absent when nothing merged.
+    #[test]
+    fn the_store_line_names_what_coalescing_paid_beside_the_per_read_figures() {
+        let merged = MergeCount { requests: 1_030, reads: 902, bytes: 8_000_000 };
+        let line = store_line(1.0, 274, 10, 10, 54_000_000, merged);
+        assert!(
+            line.starts_with("dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 274 waiting, 10 running; \
+             10 of 10 workers busy now; source read 54 MB at 1 MB/s per worker"),
+            "the per-read figures come first and unchanged: {line}"
+        );
+        assert!(
+            line.ends_with("; coalesced 1,030 requests into 902 reads (1.14 a read), 8 MB in merged reads"),
+            "and the merge's own figures after them: {line}"
+        );
+        // Nothing merged is no clause at all: a line that said `0 requests
+        // into 0 reads` would read as a merge that never fired.
+        let plain = store_line(1.0, 274, 10, 10, 54_000_000, MergeCount::default());
+        assert_eq!(
+            plain,
+            "dstorage streaming (LARP_STORE_STATS), last 1.0 s: queue 274 waiting, 10 running; \
+             10 of 10 workers busy now; source read 54 MB at 1 MB/s per worker (a read's file \
+             source, store hits excluded)"
+        );
+        // A window that issued no read at all divides by nothing rather than
+        // by a zero: a ratio is never `inf`.
+        let none = store_line(1.0, 0, 0, 10, 0, MergeCount { requests: 4, reads: 0, bytes: 0 });
+        assert!(none.contains("coalesced 4 requests into 0 reads (0.00 a read), 0 MB in merged reads"), "{none}");
     }
 
     /// The figures are a switch's (`LARP_STORE_STATS`), forced either way
@@ -1313,6 +1471,7 @@ mod line_tests {
         assert!(!store.on, "the store took the switch that was off");
         store.started();
         store.finished(1_000_000, true, Split::default());
+        store.ended();
         assert_eq!(store.line(now, 0, 10).store, "", "the first print has no interval");
         assert_eq!(
             store.line(now + Duration::from_secs(1), 0, 10).store,
@@ -1331,7 +1490,9 @@ mod line_tests {
         store.started();
         store.finished(400_000_000, true, Split::default());
         store.finished(500_000_000, false, Split::default());
-        assert_eq!(store.running, 1, "the read still in flight is the pool's");
+        store.ended();
+        store.ended();
+        assert_eq!(store.running, 1, "the start still in flight is the pool's");
         assert_eq!(store.bytes, 400_000_000, "only the read that read adds bytes");
         assert_eq!(store.line(now, 3, 10).store, "", "the first print has no interval");
         let text = store.line(now + Duration::from_secs(1), 3, 10).store;
@@ -1375,19 +1536,22 @@ mod line_tests {
             started(128 << 20, StagingFrom::Environment, 16, true, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 128.0 MiB from LARP_DSTORAGE_STAGING_MB; \
              16 workers from LARP_DSTORAGE_WORKERS; priority normal (LARP_DSTORAGE_PRIORITY); \
-             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
+             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY); \
+             coalesce off, one read a request (LARP_DSTORAGE_COALESCE)"
         );
         assert_eq!(
             started(32 << 20, StagingFrom::Title, 12, false, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 32.0 MiB from the title's request; \
              12 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
-             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
+             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY); \
+             coalesce off, one read a request (LARP_DSTORAGE_COALESCE)"
         );
         assert_eq!(
             started(32 << 20, StagingFrom::Default, 8, false, WorkerPriority::Normal),
             "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the \
              title set none); 8 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
-             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
+             seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY); \
+             coalesce off, one read a request (LARP_DSTORAGE_COALESCE)"
         );
         // The override wins wherever the title asks: the title's 32 MiB is not
         // what the pool runs with, and the line says which did.
@@ -1418,16 +1582,18 @@ mod line_tests {
     /// and the word a bad switch refused — so a run reads which arm it got
     /// and on whose answer, and `auto` cannot print as a choice nobody made.
     /// The three arms are three different strings, and `auto`'s clause is
-    /// different for each answer it could have had.
+    /// different for each answer it could have had. The clause is no longer
+    /// the line's end: the coalescing arm's follows it, so each of these is
+    /// asserted *in* the line (`contains`), not as its tail.
     #[test]
     fn the_start_line_names_the_read_handle_arm_and_why_it_took_it() {
         let line = |switch: SeekSwitch, resolved: ResolvedSeek| {
-            start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &switch, resolved)
+            start_line(32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal, &switch, resolved, Merge::OFF)
         };
         // The arm this host gets: the ioctl failed, nothing else answered.
         let auto_line = line(auto(), resolved(&auto()));
         assert!(
-            auto_line.ends_with("; seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"),
+            auto_line.contains("; seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY);"),
             "{auto_line}"
         );
         // The three answers `auto` can act on, each its own reason: the
@@ -1437,45 +1603,45 @@ mod line_tests {
             (
                 resolve_seek(SeekArm::Auto, Some(true), DeviceClass::Unknown, ReaderProbe::NotProbed),
                 "; seek penalty auto: one handle for the pool, the volume reports a seek penalty \
-                 (LARP_DSTORAGE_SEEK_PENALTY)",
+                 (LARP_DSTORAGE_SEEK_PENALTY);",
             ),
             (
                 resolve_seek(SeekArm::Auto, Some(false), DeviceClass::Unknown, ReaderProbe::NotProbed),
                 "; seek penalty auto: a handle per worker, the volume reports no seek penalty \
-                 (LARP_DSTORAGE_SEEK_PENALTY)",
+                 (LARP_DSTORAGE_SEEK_PENALTY);",
             ),
             (
                 resolve_seek(SeekArm::Auto, None, DeviceClass::SolidState, ReaderProbe::Opened),
                 "; seek penalty auto: a handle per worker, LARP_DSTORAGE_DEVICE says the store is on an SSD \
-                 (LARP_DSTORAGE_SEEK_PENALTY)",
+                 (LARP_DSTORAGE_SEEK_PENALTY);",
             ),
             (
                 resolve_seek(SeekArm::Auto, None, DeviceClass::Rotational, ReaderProbe::NotProbed),
                 "; seek penalty auto: one handle for the pool, LARP_DSTORAGE_DEVICE says the store is on a \
-                 spinning disk (LARP_DSTORAGE_SEEK_PENALTY)",
+                 spinning disk (LARP_DSTORAGE_SEEK_PENALTY);",
             ),
             (
                 resolve_seek(SeekArm::Auto, None, DeviceClass::Unknown, ReaderProbe::Refused),
                 "; seek penalty auto: one handle for the pool, a handle per worker would not open (the host's \
-                 handle limit) (LARP_DSTORAGE_SEEK_PENALTY)",
+                 handle limit) (LARP_DSTORAGE_SEEK_PENALTY);",
             ),
         ] {
             let text = line(auto(), case);
-            assert!(text.ends_with(expected), "expected {expected:?} at the end of {text:?}");
+            assert!(text.contains(expected), "expected {expected:?} in {text:?}");
         }
         let none_switch = seek_switch(Some("none"));
         let none_resolved = resolve_seek(SeekArm::NoSeek, None, DeviceClass::Unknown, ReaderProbe::Opened);
         let none = line(none_switch, none_resolved);
         assert!(
-            none.ends_with("; seek penalty none, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY)"),
+            none.contains("; seek penalty none, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY);"),
             "{none}"
         );
         let seek_switch_word = seek_switch(Some("seek"));
         let seek_resolved = resolve_seek(SeekArm::Seek, None, DeviceClass::Unknown, ReaderProbe::NotProbed);
         let seek = line(seek_switch_word, seek_resolved);
         assert!(
-            seek.ends_with(
-                "; seek penalty seek, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY)"
+            seek.contains(
+                "; seek penalty seek, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY);"
             ),
             "{seek}"
         );
@@ -1485,13 +1651,102 @@ mod line_tests {
         let refused_resolved = resolved(&refused_switch);
         let refused = line(refused_switch, refused_resolved);
         assert!(
-            refused.ends_with(
+            refused.contains(
                 "; seek penalty auto, \"nnoe\" refused: none of auto, none, seek; a handle per worker, query \
-                 failed (LARP_DSTORAGE_SEEK_PENALTY)"
+                 failed (LARP_DSTORAGE_SEEK_PENALTY);"
             ),
             "{refused}"
         );
         assert_eq!(SeekArm::Auto.word(), "auto", "the refused arm prints as itself");
+    }
+
+    /// The read-handle clause sits in the line as one of two arms' clauses:
+    /// each arm's word and the handles it names are *closed* by `;` and the
+    /// coalescing arm's clause follows — so a reader can still cut the line
+    /// at its semicolons and read the arms apart, which a clause that ran
+    /// into the next one would not allow. The forced arms are one clause
+    /// differing only in their word and what they name.
+    #[test]
+    fn the_start_line_names_the_read_handle_arm_and_the_word_it_refused() {
+        let line = |switch: SeekSwitch| {
+            start_line(
+                32 << 20,
+                StagingFrom::Default,
+                10,
+                false,
+                WorkerPriority::Normal,
+                &switch,
+                resolved(&switch),
+                Merge::OFF,
+            )
+        };
+        // `auto`, on this host: the query failed and the arm fell back.
+        let auto_line = line(auto());
+        assert!(
+            auto_line.contains("; seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY);"),
+            "{auto_line}"
+        );
+        assert!(
+            auto_line.ends_with("; coalesce off, one read a request (LARP_DSTORAGE_COALESCE)"),
+            "the coalescing arm closes the line: {auto_line}"
+        );
+        // The two forced arms: the word, and the handles each names.
+        let none = line(seek_switch(Some("none")));
+        assert!(
+            none.contains("; seek penalty none, forced: a handle per worker (LARP_DSTORAGE_SEEK_PENALTY);"),
+            "{none}"
+        );
+        let seek = line(seek_switch(Some("seek")));
+        assert!(
+            seek.contains(
+                "; seek penalty seek, forced: one handle for the pool, the control (LARP_DSTORAGE_SEEK_PENALTY);"
+            ),
+            "{seek}"
+        );
+        assert_ne!(none, seek, "the two forced arms are two different lines");
+        // Refused: the word as given, the words it could have been, and the
+        // arm the run actually took.
+        let refused_switch = seek_switch(Some("nnoe"));
+        let refused = line(refused_switch);
+        assert!(
+            refused.contains(
+                "; seek penalty auto, \"nnoe\" refused: none of auto, none, seek; a handle per worker, query \
+                 failed (LARP_DSTORAGE_SEEK_PENALTY);"
+            ),
+            "{refused}"
+        );
+        assert_eq!(SeekArm::Auto.word(), "auto", "the refused arm prints as itself");
+    }
+
+    /// The start line names the coalescing arm and the two bounds it runs
+    /// with: off is one read a request, on is the arm with its byte cap and
+    /// its wait cap — so a release log says which one ran without a reader
+    /// holding the defaults in their head.
+    #[test]
+    fn the_start_line_names_the_coalescing_arm_and_its_two_bounds() {
+        assert_eq!(
+            merge_source(Merge::OFF),
+            "coalesce off, one read a request (LARP_DSTORAGE_COALESCE)"
+        );
+        assert_eq!(
+            merge_source(Merge { bytes: MERGE_BYTES, wait_us: MERGE_WAIT_US }),
+            "coalesce on: up to 256 KiB a read, a head waited over 2000 us reads alone \
+             (LARP_DSTORAGE_COALESCE)"
+        );
+        assert!(
+            start_line(
+                32 << 20,
+                StagingFrom::Default,
+                10,
+                false,
+                WorkerPriority::Normal,
+                &auto(),
+                resolved(&auto()),
+                Merge::OFF
+            )
+            .contains("; coalesce off, one read a request"),
+            "the off arm is named"
+        );
     }
 
     /// A request for the calls that take one. Nothing these counters keep
@@ -1691,7 +1946,7 @@ mod line_tests {
         let lines = store.line(now + Duration::from_secs(1), 3, 10);
         assert_eq!(
             lines.store,
-            store_line(1.0, 3, 0, 10, 400_000_000),
+            store_line(1.0, 3, 0, 10, 400_000_000, MergeCount::default()),
             "the streaming line's grammar is unchanged"
         );
         assert!(
@@ -1729,12 +1984,16 @@ mod line_tests {
     /// twice gets two lines.
     #[test]
     fn the_start_line_is_printed_again_only_when_the_staging_changes() {
+        // Ten workers, normal priority, the seek switch unset and the merge
+        // off: what a tick's line says when only the staging moves (`tick`,
+        // the test helper this file's own tick tests share).
         assert_eq!(
             tick(None, 0, 32 << 20, StagingFrom::Default, 10, false, WorkerPriority::Normal),
             Some(
                 "dstorage pool start (once a run): staging 32.0 MiB from the console's default (the title set \
                  none); 10 workers from this machine's default; priority normal (LARP_DSTORAGE_PRIORITY); \
-                 seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY)"
+                 seek penalty auto: a handle per worker, query failed (LARP_DSTORAGE_SEEK_PENALTY); coalesce \
+                 off, one read a request (LARP_DSTORAGE_COALESCE)"
                     .to_string()
             ),
             "the first tick prints the start, and the pool's own description"
