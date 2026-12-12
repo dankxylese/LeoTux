@@ -46,6 +46,29 @@
 //! on the thread that held the submission lock while the card was a second
 //! behind — and every list the pool had recorded was still on it.
 //!
+//! # What the layer cannot see: whether a reset it asked for was made
+//!
+//! `vkd3d-proton`'s `d3d12_command_allocator_reset_command_pool`
+//! (`command.c:2506-2547`) returns **`S_OK` without resetting** when a
+//! submission that references the allocator is still outstanding in its own
+//! bookkeeping (`command.c:2949-2963`) — its fence worker's callback, which is
+//! a different moment from our own landing — and our `Reset` answers that
+//! `S_OK` unchanged. So [`reset_if_safe`]'s check (an `Err`) sees no failure,
+//! the reset is counted, and `dirty` goes false on a pool that is empty. There
+//! is no readback: what vkd3d knows of it lives in its own private store
+//! (`command.c:2890-2903`), not in anything an app can query.
+//!
+//! Two consequences, and they are the line's own wording. The reset figure is
+//! **resets asked**, never resets proved. And a landed open is an open onto a
+//! pool we *believed* clean: the only driver calls in its region are
+//! `vkAllocateCommandBuffers` and `vkBeginCommandBuffer`
+//! (`command.c:2196-2219`), which a pool that was actually reset does not pay,
+//! so the longest landed open — [`line`]'s *the longest open onto a pool we
+//! believed clean*, timed by [`note_clean`] — is the evidence a skipped reset
+//! would show. The other detector is vkd3d's own `ERR` on that channel, which
+//! prints nothing unless `VKD3D_DEBUG=err` is set ([`start`] says so at the
+//! top of a run).
+//!
 //! So an open takes its allocator in this order ([`choose`]), and the line
 //! says which it was:
 //!
@@ -328,6 +351,12 @@ struct State {
     /// that list's command buffer, so the next open on it resets it first —
     /// which costs nothing while nothing of it is on the card, and is what
     /// spares the driver an allocation when it is.
+    ///
+    /// `false` means a reset was **asked for**, not that one was made: an
+    /// allocator that answers `S_OK` without resetting (a submission of its
+    /// still outstanding in vkd3d's bookkeeping) leaves an empty pool behind
+    /// this flag ([`reset_if_safe`], the module doc's "what the layer cannot
+    /// see").
     dirty: bool,
 }
 
@@ -392,14 +421,25 @@ fn may_reset(state: &State) -> bool {
 
 /// Resets `pooled`'s pool if [`may_reset`] — the only call into a host
 /// allocator's `Reset` in this crate, so the rule is one predicate with two
-/// callers rather than four comments. Answers whether it reset.
+/// callers rather than four comments. Answers whether the reset was asked for,
+/// which in this build is all that can be known.
 ///
 /// Why an open wants this call made: it is what moves the command buffers of
 /// the lists this allocator has run back into the pool
-/// (`d3d12_command_allocator_reset_command_pool`, `command.c:2506-2546`), and
+/// (`d3d12_command_allocator_reset_command_pool`, `command.c:2506-2547`), and
 /// the list's own `Reset` then takes one of them instead of asking the driver
 /// for a `VkCommandBuffer` (`command.c:2196-2219`) — the allocation the
 /// 1,236 ms of the 2026-12-12 record waited in.
+///
+/// **What the answer cannot say.** The check below is for failure only.
+/// `vkd3d-proton` returns `S_OK` **without resetting** when a submission that
+/// references the allocator is still outstanding on its side
+/// (`command.c:2949-2963`: an `internal_refcount` its fence worker has not
+/// released yet, a moment later than our own landing), so a skipped reset and
+/// one made are the same answer — `S_OK` — and `COUNTS[RESET]` counts both.
+/// That is why the figure is printed as *resets asked*: the evidence that a
+/// pool actually had a command buffer to give back is the landed open's own
+/// timing in [`line`], not this count.
 ///
 /// The caller holds `state`, so no claim slips in between the check and the
 /// call. What that costs: a claim on the same allocator blocks for the reset's
@@ -464,9 +504,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LABELS, LISTS_A_FRAME, MOST_ALIVE,
-        NO_SET, OPENED, Opened, Seen, State, after_a_kept_miss, choose, drain_preserving_capacity,
-        may_reset, release, reserve, split,
+        CLEAN_BAR_US, COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LABELS, LISTS_A_FRAME,
+        MOST_ALIVE, NO_SET, OPENED, Opened, Seen, State, Wait, Where, after_a_kept_miss, choose, clean_figure,
+        drain_preserving_capacity, may_reset, release, reserve, split, wait_figure,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -700,6 +740,73 @@ mod tests {
             free_count.load(Relaxed),
             home.by_kind.lock().unwrap_or_else(|e| e.into_inner())[DIRECT].len(),
             "the counts at rest after the landing thread stopped"
+        );
+    }
+
+    /// Every path an open can take has a place of its own and a name of its
+    /// own, in the order the policy tries them: `crate::cardcalls` counts its
+    /// slow opens in a `Where::PLACES`-long table filled by `Where::place`, and
+    /// names the path through `Where::said`, so a variant added without either
+    /// is a figure printed under another path's name.
+    #[test]
+    fn every_path_of_an_open_has_a_place_and_a_name_of_its_own() {
+        let all = [Where::Landed, Where::Grown, Where::Shared { out: 0 }, Where::Forced];
+        assert_eq!(all.len(), Where::PLACES, "every path is a place in the table");
+        let places: Vec<usize> = all.iter().map(|path| path.place()).collect();
+        assert_eq!(places, [0, 1, 2, 3], "the places are the policy's order, one each");
+        let names: Vec<&str> = all.iter().map(|path| path.said()).collect();
+        assert!(names.iter().all(|name| !name.is_empty()), "a path with no name: {names:?}");
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "two paths share a name: {names:?}");
+        // The names the lines print, one each, so a reader can tell the pool a
+        // slow open came from.
+        assert_eq!(Where::Landed.said(), "an allocator whose lists had all landed");
+        assert_eq!(Where::Grown.said(), "an allocator taken for the open");
+        assert_eq!(
+            Where::Shared { out: 3 }.said(),
+            "an allocator whose lists may still be on the card"
+        );
+        assert_eq!(Where::Forced.said(), "an allocator taken past the ceiling");
+    }
+
+    /// The figure this lane exists for: the longest open onto a pool we
+    /// believed clean. Under the bar nothing is kept, so a landed open that
+    /// costs what the policy promises prints `none` — a measurement, not a
+    /// missing figure. Over it, the line names the milliseconds, the allocator
+    /// and the frame, which is what a reader needs to place the open against
+    /// the `cardcalls` slow call of the same second.
+    #[test]
+    fn a_clean_open_under_the_bar_is_no_figure_and_over_it_names_its_ms_allocator_and_frame() {
+        assert_eq!(Wait::NONE.count, 0, "the static's starting state records nothing");
+        assert_eq!(clean_figure(&Wait::NONE), "none", "no landed open over the bar is a measurement");
+        // The dig's own shape: one landed open of 587.9 ms out of three over
+        // the bar, on the allocator the six were made on.
+        let over = Wait { count: 3, us: 587_900, at: 0x996b_330, out: 0, copy: false, frame: 75_392 };
+        let said = clean_figure(&over);
+        assert!(
+            said.starts_with("587.9 ms, on the direct allocator 0x996b330, at frame 75392"),
+            "the ms, the allocator and the frame: {said}"
+        );
+        assert!(
+            said.contains(&format!("3 of the window's opens onto one over {} ms", CLEAN_BAR_US / 1000)),
+            "and how many of the window's opens onto one were over the bar: {said}"
+        );
+        assert!(!said.contains("lists out"), "a landed pool has no list out to report: {said}");
+    }
+
+    /// The shared path's figure keeps what it named — the milliseconds, the
+    /// allocator and how many of its lists were out — and gains the frame, so
+    /// the one wait the policy leaves can be placed against the same second's
+    /// other lines. `none` is still what a window with no share prints.
+    #[test]
+    fn the_shared_paths_figure_names_the_frame_as_well_as_its_lists_out() {
+        assert_eq!(wait_figure(&Wait::NONE), "none");
+        let one = Wait { count: 1, us: 12_400, at: 0x7f2c_0040_1230, out: 2, copy: true, frame: 26_408 };
+        assert_eq!(
+            wait_figure(&one),
+            "12.4 ms, on the copy allocator 0x7f2c00401230 with 2 of its lists out, at frame 26408"
         );
     }
 
@@ -995,11 +1102,17 @@ enum Choice {
 /// Where an open's allocator came from: what the policy chose, and what the
 /// line counts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Where {
+pub(crate) enum Where {
     /// One the thread had kept, or a member of its set, whose every list had
     /// landed. Its pool is reset before the list records — at the landing, or
     /// here — so the list's own `Reset` takes a command buffer out of it and
     /// asks the driver for nothing.
+    ///
+    /// **Believed** reset: vkd3d-proton answers `S_OK` without resetting a
+    /// pool one of its submissions still references, and nothing in the
+    /// allocator's interface says which happened (the module doc's "what the
+    /// layer cannot see"). A landed open that pays ≥ 1 ms is the figure for
+    /// it — [`note_clean`], printed by [`line`].
     Landed,
     /// One taken for this open alone, the ceiling leaving room.
     Grown,
@@ -1011,6 +1124,36 @@ enum Where {
     /// shared — every one of them recording on, or the set empty: a list cannot
     /// wait for an allocator, and [`claim`] never hands one to two recorders.
     Forced,
+}
+
+impl Where {
+    /// The paths an open can take, as the number of places a table keyed by
+    /// one has: [`Where::place`]'s bound, and `crate::cardcalls`'s count of the
+    /// slow opens by path.
+    pub(crate) const PLACES: usize = 4;
+
+    /// Its place in such a table: the order the policy tries the paths, which
+    /// is the order the logs name them.
+    pub(crate) fn place(self) -> usize {
+        match self {
+            Where::Landed => 0,
+            Where::Grown => 1,
+            Where::Shared { .. } => 2,
+            Where::Forced => 3,
+        }
+    }
+
+    /// What a log calls it, after `from` or `onto`: the path an open took, so
+    /// that a slow open says which pool it was made on as well as which
+    /// allocator it got.
+    pub(crate) fn said(self) -> &'static str {
+        match self {
+            Where::Landed => "an allocator whose lists had all landed",
+            Where::Grown => "an allocator taken for the open",
+            Where::Shared { .. } => "an allocator whose lists may still be on the card",
+            Where::Forced => "an allocator taken past the ceiling",
+        }
+    }
 }
 
 /// The choice over a thread's set for a kind, in the order an open makes it:
@@ -1064,13 +1207,16 @@ fn survey(taken: &mut Taken, kind: usize) {
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
-/// list onto it, or makes one on it): the lease it holds, and what `with`
-/// gave. `opened` is which kind of host list it is, counted for [`split`].
+/// list onto it, or makes one on it): the lease it holds, what `with` gave,
+/// and the [`Where`] the allocator came from. `opened` is which kind of host
+/// list it is, counted for [`split`]; the path is given back rather than kept
+/// because the caller is the one that times the call (`crate::cardcalls`
+/// names a slow open with the pool it was made on).
 fn open_with<T>(
     kind: usize,
     opened: Opened,
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
-) -> windows::core::Result<(Lease, T)> {
+) -> windows::core::Result<(Lease, T, Where)> {
     let frame = crate::queue::presented();
     let (pooled, where_) = TAKEN
         .try_with(|taken| -> windows::core::Result<(Arc<Pooled>, Where)> {
@@ -1110,18 +1256,26 @@ fn open_with<T>(
     // The frame's own count, for the peak the supply has to cover: beside
     // `LISTS` because it is the same event, and off the allocate-a-pool path.
     note_open(kind, frame);
-    // The one wait left, timed around the call that takes it: an open onto an
-    // allocator whose lists may still be on the card. Nothing is read with the
+    // The two opens that can pay something inside the list's `Reset`, timed
+    // around the call that takes it: one onto an allocator whose lists may
+    // still be on the card ([`note_wait`]), and one onto a pool we believed
+    // clean — a landed one, where vkd3d-proton may have skipped the pool's
+    // reset and so left the list's `Reset` the driver's allocation
+    // ([`note_clean`]: the figure a skip would show). Nothing is read with the
     // switch off, and no other open pays for it.
-    let began = match where_ {
-        Where::Shared { .. } if crate::cardzones::times() => Some(crate::host::now_us()),
-        _ => None,
-    };
+    let timed = crate::cardzones::times()
+        && matches!(where_, Where::Shared { .. } | Where::Landed);
+    let began = if timed { Some(crate::host::now_us()) } else { None };
     let made = with(&lease.pooled.allocator)?;
-    if let (Some(began), Where::Shared { out }) = (began, where_) {
-        note_wait(crate::host::now_us().saturating_sub(began), &lease.pooled, out);
+    if let Some(began) = began {
+        let us = crate::host::now_us().saturating_sub(began);
+        match where_ {
+            Where::Shared { out } => note_wait(us, &lease.pooled, out),
+            Where::Landed => note_clean(us, &lease.pooled),
+            Where::Grown | Where::Forced => {}
+        }
     }
-    Ok((lease, made))
+    Ok((lease, made, where_))
 }
 
 /// Takes `pooled` into this thread's set for the frame: lists may still be
@@ -1397,10 +1551,17 @@ pub(crate) fn open(
     list: &ID3D12GraphicsCommandList,
 ) -> windows::core::Result<Lease> {
     let nested = std::cell::Cell::new(crate::cardcalls::Nested::default());
+    // Where the allocator came from, published to the timer so that a slow
+    // open says which pool it was made on and not only which allocator it
+    // got: the path is decided inside the timed region, so it is a cell the
+    // open fills and `timed_open` reads when the call is made. One word, no
+    // allocation, and nothing with the switch off.
+    let path = std::cell::Cell::new(None);
     crate::cardcalls::timed_open(
         crate::cardcalls::Call::Open,
         crate::cardcalls::On::Nobody,
         &nested,
+        &path,
         || {
             open_with(kind, opened, |allocator| {
                 let on = crate::cardcalls::On::allocator(allocator, kind == COPY);
@@ -1410,7 +1571,10 @@ pub(crate) fn open(
                     list.Reset(allocator, None)
                 })
             })
-            .map(|(lease, ())| lease)
+            .map(|(lease, (), where_)| {
+                path.set(Some(where_));
+                lease
+            })
         },
     )
 }
@@ -1428,6 +1592,7 @@ pub(crate) fn create(
     open_with(kind, opened, |allocator| unsafe {
         device.CreateCommandList(0, KINDS[kind], allocator, None)
     })
+    .map(|(lease, list, _)| (lease, list))
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
@@ -1451,7 +1616,10 @@ const UNSAFE_TO_RESET: usize = 11;
 const KEPT_UNFIT: usize = 12;
 const COUNTS_LEN: usize = 13;
 /// Since the last report: allocators a list was opened on in a frame
-/// (counted once a frame each), allocator resets, lists opened on them,
+/// (counted once a frame each), allocator resets **asked for** — a skip
+/// answers `S_OK` too, so this is not a count of pools made clean
+/// ([`reset_if_safe`], and [`line`]'s *longest open onto a pool we believed
+/// clean* is the figure for that) — lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); allocators alive; made and let go; opens that took an
 /// allocator whose lists had all landed, one taken for the open, one past the
@@ -1513,9 +1681,13 @@ fn note_open(kind: usize, frame: u64) {
     OPENS[kind].fetch_add(1, Relaxed);
 }
 
-/// The opens that had to share an allocator whose lists may still be on the
-/// card: how many, and the longest of them with what a reader needs to act on
-/// it — the allocator, and how many of its lists were out.
+/// One of the opens that can pay something inside the list's `Reset`: how
+/// many, and the longest of them with what a reader needs to act on it — the
+/// allocator, how many of its lists were out, and the frame it was made in.
+///
+/// One record for both paths, under the one lock each window keeps: the two
+/// figures are read together on the line and have to be one take, and a second
+/// lock on the frame path would be a second thing to hold.
 #[derive(Default)]
 struct Wait {
     count: u64,
@@ -1523,29 +1695,119 @@ struct Wait {
     at: usize,
     out: u32,
     copy: bool,
+    frame: u64,
+}
+
+impl Wait {
+    /// Nothing recorded: the only state a `static` can start in.
+    const NONE: Wait = Wait { count: 0, us: 0, at: 0, out: 0, copy: false, frame: 0 };
+}
+
+/// What one line prints of an open's two timed paths: the longest onto an
+/// allocator whose lists may still be on the card ([`note_wait`]), and the
+/// longest onto one we believed clean ([`note_clean`]).
+#[derive(Default)]
+struct Waits {
+    shared: Wait,
+    landed: Wait,
 }
 
 /// Since the last line, and over the run: the second is what makes a run's "it
 /// did not happen" a measurement rather than one window's luck. Written only by
-/// an open that shares, which is rare by design.
-static WAITS: Mutex<Wait> = Mutex::new(Wait { count: 0, us: 0, at: 0, out: 0, copy: false });
-static WAITS_RUN: Mutex<Wait> = Mutex::new(Wait { count: 0, us: 0, at: 0, out: 0, copy: false });
+/// an open that shares, which is rare by design, and by a landed open that
+/// crossed [`CLEAN_BAR_US`], which is the figure this lane is about.
+static WAITS: Mutex<Waits> = Mutex::new(Waits { shared: Wait::NONE, landed: Wait::NONE });
+static WAITS_RUN: Mutex<Waits> = Mutex::new(Waits { shared: Wait::NONE, landed: Wait::NONE });
 
 /// One open made onto an allocator whose lists may still be on the card, and
 /// what it took: counted and kept in both windows.
 fn note_wait(us: u64, pooled: &Pooled, out: u32) {
     let at = pooled.allocator.as_raw() as usize;
     let copy = pooled.kind == COPY;
+    let frame = crate::frame::current();
     for slot in [&WAITS, &WAITS_RUN] {
-        let mut wait = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waits = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = &mut waits.shared;
         wait.count += 1;
         if wait.count == 1 || us > wait.us {
             wait.us = us;
             wait.at = at;
             wait.out = out;
             wait.copy = copy;
+            wait.frame = frame;
         }
     }
+}
+
+/// The bar under which a landed open is doing exactly what the policy promises:
+/// a command buffer out of the pool and nothing from the driver. One
+/// millisecond, not the ten a stall is measured at, because the promise is
+/// cheaper than a frame: a pool that was reset hands the list a handle, and the
+/// call that takes it is a few microseconds.
+const CLEAN_BAR_US: u64 = 1_000;
+
+/// One landed open — one onto a pool we *believed* clean — that crossed
+/// [`CLEAN_BAR_US`], kept when it is the longest of the window and over the
+/// run. This is the evidence a skipped reset would show: nothing in the timed
+/// region but `vkAllocateCommandBuffers` and `vkBeginCommandBuffer` can cost a
+/// millisecond on a pool that has a command buffer to give back.
+///
+/// Cheap in the steady state: under the bar this returns before a lock is
+/// taken, so a landed open that costs what it should costs one compare and no
+/// atomic at all.
+fn note_clean(us: u64, pooled: &Pooled) {
+    if us < CLEAN_BAR_US {
+        return;
+    }
+    let at = pooled.allocator.as_raw() as usize;
+    let copy = pooled.kind == COPY;
+    let frame = crate::frame::current();
+    for slot in [&WAITS, &WAITS_RUN] {
+        let mut waits = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = &mut waits.landed;
+        wait.count += 1;
+        if wait.count == 1 || us > wait.us {
+            wait.us = us;
+            wait.at = at;
+            wait.copy = copy;
+            wait.frame = frame;
+        }
+    }
+}
+
+/// The longest open onto a pool we believed clean, as the line says it — the
+/// figure a reader is told to read as the evidence for a reset that may not
+/// have been made. `none` is a measurement too: no landed open of the window
+/// took [`CLEAN_BAR_US`], which is what the policy promises all of them.
+fn clean_figure(wait: &Wait) -> String {
+    if wait.count == 0 {
+        return "none".to_owned();
+    }
+    format!(
+        "{:.1} ms, on the {} allocator {:#x}, at frame {} ({} of the window's opens onto one over {} ms)",
+        wait.us as f64 / 1e3,
+        if wait.copy { "copy" } else { "direct" },
+        wait.at,
+        wait.frame,
+        wait.count,
+        CLEAN_BAR_US / 1000,
+    )
+}
+
+/// The longest open onto an allocator whose lists may still be on the card, as
+/// the line says it — the one wait the policy leaves.
+fn wait_figure(wait: &Wait) -> String {
+    if wait.count == 0 {
+        return "none".to_owned();
+    }
+    format!(
+        "{:.1} ms, on the {} allocator {:#x} with {} of its lists out, at frame {}",
+        wait.us as f64 / 1e3,
+        if wait.copy { "copy" } else { "direct" },
+        wait.at,
+        wait.out,
+        wait.frame,
+    )
 }
 
 /// The allocators alive of `kind` now — the ceiling is [`MOST_ALIVE`].
@@ -1706,6 +1968,31 @@ fn tenths(figure: &str) -> u64 {
     whole.parse::<u64>().unwrap_or(0) * 10 + fraction.parse::<u64>().unwrap_or(0)
 }
 
+/// The run's first allocator line: the one thing this layer cannot print for
+/// itself, said once at startup so that whoever reads the run knows where the
+/// second detector is.
+///
+/// A pool's reset is asked for and its answer is checked for failure only
+/// ([`reset_if_safe`]): vkd3d-proton returns `S_OK` without resetting a pool a
+/// submission of its own still references, so this build cannot tell a skip
+/// from a success. vkd3d's own `ERR` on that path (`command.c:2960`) is the
+/// other detector, and it reaches a log only with its channel on — the
+/// 2026-12-12 run's log carried **no** `:vkd3d-proton:` line at all in 51
+/// minutes, so the absence of its warning there proves nothing about what it
+/// saw. One variable, no rebuild: `VKD3D_DEBUG=err` (or `fixme`, to keep the
+/// startup stubs that show the channel is live at all).
+pub(crate) fn start() {
+    tracing::info!(
+        "command allocators: a pool's reset is asked for and the answer is checked for failure only — vkd3d-proton \
+         returns S_OK without resetting a pool one of its submissions still references, so a skip and a success are \
+         the same answer in this build. The other detector is vkd3d's own error channel (VKD3D_DEBUG=err, no rebuild), \
+         and the next run sets it: the 2026-12-12 run logged 0 `:vkd3d-proton:` lines in 51 minutes, so the absence \
+         of its warning proves nothing. What this build can print is `the longest open onto a pool we believed clean` \
+         (LARP_CARD_TIMES; a landed open at or over 1 ms is an open the pool had no command buffer to give back to — \
+         evidence of a skip or a page-in, and no figure here separates the two)."
+    );
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
@@ -1719,8 +2006,9 @@ pub(crate) fn log(frames: f64) {
     #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
     tracing::debug!(
-        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {}+{} alive of the ceiling's {}+{}, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} resets \
+         asked (vkd3d answers S_OK to a skip); \
+         {}+{} alive of the ceiling's {}+{}, {free} of them free (their reset asked for); host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
@@ -1734,15 +2022,25 @@ pub(crate) fn log(frames: f64) {
 }
 
 /// With `LARP_CARD_TIMES`, beside the host calls' line: where the opens found
-/// their allocators, and the one wait that path takes — named with the
-/// allocator it was taken on and how many of its lists were still out.
+/// their allocators, and the two paths an open can pay something inside the
+/// list's `Reset` — named with the allocator each was taken on, and the frame.
 ///
-/// Read it as the policy's proof. Opens onto one whose lists had all landed are
-/// the ones whose `list.Reset` costs the driver nothing; `0` sharing one whose
-/// lists may still be on the card (the figure says `expected 0`) is the claim
-/// that no open of this second reset or allocated under a pool the card was
-/// still working on; and the longest of them, with its allocator and its lists
-/// out, is where a stall of that shape would be. Silent with the switch off.
+/// Read it as the policy's evidence, not its proof. Opens onto one whose lists
+/// had all landed are the ones whose `list.Reset` should cost the driver
+/// nothing; `0` sharing one whose lists may still be on the card (the figure
+/// says `expected 0`) is the claim that no open of this second reset or
+/// allocated under a pool the card was still working on. But a landed pool's
+/// reset is only *asked for*: vkd3d-proton answers `S_OK` without making one
+/// when a submission still references the allocator, and nothing in this build
+/// can tell that from a reset (the module doc's "what the layer cannot see").
+/// **The figure for that is the last one**: the longest open onto a pool we
+/// believed clean ([`clean_figure`]). A pool that was reset hands the list a
+/// command buffer, so the open is microseconds; one that was skipped pays
+/// `vkAllocateCommandBuffers` and `vkBeginCommandBuffer`, and a landed open at
+/// or over [`CLEAN_BAR_US`] is the cheapest honest sign of it a release build
+/// has. It is evidence, not proof: a page-in inside the same region costs what
+/// a skip costs, and no figure here separates the two. Silent with the switch
+/// off.
 pub(crate) fn line(frames: f64) {
     if !crate::cardzones::times() {
         return;
@@ -1759,18 +2057,14 @@ pub(crate) fn line(frames: f64) {
     }
     let by_kind = split(by, opened, frames);
     let per = |n: u64| n as f64 / frames;
-    let wait = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
-    let all = WAITS_RUN.lock().unwrap_or_else(|e| e.into_inner()).count;
-    let longest = match wait.count {
-        0 => "none".to_owned(),
-        _ => format!(
-            "{:.1} ms, on the {} allocator {:#x} with {} of its lists out",
-            wait.us as f64 / 1e3,
-            if wait.copy { "copy" } else { "direct" },
-            wait.at,
-            wait.out
-        ),
-    };
+    // Both paths in one take: the two figures are read together, and a landed
+    // open that crosses the bar while the line is being made must not be
+    // printed with the other window's shared figure.
+    let waits = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let all = WAITS_RUN.lock().unwrap_or_else(|e| e.into_inner()).shared.count;
+    let longest = wait_figure(&waits.shared);
+    let clean = clean_figure(&waits.landed);
+    let bar = CLEAN_BAR_US / 1000;
     tracing::info!(
         "command allocators an open (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {}: {:.1} opens, \
          {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the ceiling, \
@@ -1779,7 +2073,10 @@ pub(crate) fn line(frames: f64) {
          (expected 0), {kept_unfit} taken from the kept stock and not claimable (expected 0); {by_kind}; \
          {} alive of the ceiling's {} ({} of {} direct, {} of {} copy), the most {}; a thread's set the most {}; \
          the most opens in one frame {} of {} direct, {} of {} copy (the run's {} and {}); the longest open onto one whose lists \
-         may still be on the card {longest}; {} of them so far",
+         may still be on the card {longest}; {all} of them so far; the longest open onto a pool we believed clean {clean} \
+         — expected under {bar} ms, because a pool that was reset hands the list a command buffer out of it and asks the \
+         driver for nothing, so an open onto one at or over the bar is the figure for a reset that was asked for and not \
+         made (vkd3d-proton answers S_OK to a skip, and this build cannot tell the two answers apart)",
         crate::frame::current(),
         per(opened),
         per(landed),
@@ -1802,6 +2099,5 @@ pub(crate) fn line(frames: f64) {
         COPIES_A_FRAME,
         OPENS_MOST_RUN[DIRECT].load(Relaxed),
         OPENS_MOST_RUN[COPY].load(Relaxed),
-        all,
     );
 }
