@@ -520,8 +520,14 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// in the order queued.
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
-    /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// footprint of its bytes in `buffer`, and the levels' own bytes with no
+    /// padding (`crate::texpad`), which the footprints do not say.
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        tight: u64,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1313,9 +1319,11 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    // Each piece's footprint in the upload memory, from its start.
+    // Each piece's footprint in the upload memory, from its start, and the
+    // levels' own bytes beside the footprints' (`crate::texpad`).
     let mut parts = Vec::with_capacity(pieces.len());
     let mut total = 0u64;
+    let mut tight = 0u64;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
@@ -1363,6 +1371,11 @@ fn detile(
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
             d.done.push((level, slice));
+            // The level's own bytes, with no pitch padding: the footprints the
+            // copy is recorded with do not say them (`crate::texpad`), and the
+            // frame line prints the difference (`crate::texsend`). Counted
+            // here, where the detiling of the slice it belongs to was made.
+            tight += crate::texpad::Level { rows, row_bytes, depth: f.Footprint.Depth }.tight();
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
                 // the detiling just now.
@@ -1385,7 +1398,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, tight });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d

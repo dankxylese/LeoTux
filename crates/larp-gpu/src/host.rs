@@ -8914,18 +8914,20 @@ impl Host {
         // `LARP_CARD_TIMES` (`crate::texsend`), before the drain is taken apart.
         if crate::cardzones::times() {
             let mut distinct = FastSet::default();
-            let mut copied = 0u64;
+            let (mut copied, mut calls, mut tight) = (0u64, 0u64, 0u64);
             for upload in &drained.uploads {
                 if let Some(buffer) = upload.buffer() {
                     distinct.insert(buffer.as_raw() as usize);
                 }
                 if let Some((_, copies)) = upload.copies() {
+                    calls += copies.len() as u64;
+                    tight += upload.tight();
                     for (_, footprint) in copies {
                         copied = copied.saturating_add(crate::texsend::footprint_bytes(&footprint));
                     }
                 }
             }
-            crate::texsend::uploads(distinct.len() as u64, copied);
+            crate::texsend::uploads(distinct.len() as u64, copied, calls, tight);
         }
         crate::texsend::shown(drained.mirrors.len() as u64);
         retire_unique_upload_buffers(
@@ -9005,7 +9007,7 @@ impl Host {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
-                        Op::Upload { into, buffer, copies } => {
+                        Op::Upload { into, buffer, copies, .. } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -9095,16 +9097,18 @@ impl Host {
         // line behind `LARP_CARD_TIMES` (`crate::texsend`).
         if crate::cardzones::times() {
             let mut distinct = FastSet::default();
-            let mut copied = 0u64;
+            let (mut copied, mut calls, mut tight) = (0u64, 0u64, 0u64);
             for op in &ops {
-                if let Op::Upload { buffer, copies, .. } = op {
+                if let Op::Upload { buffer, copies, tight: own, .. } = op {
                     distinct.insert(buffer.as_raw() as usize);
+                    calls += copies.len() as u64;
+                    tight += own;
                     for (_, footprint) in copies {
                         copied = copied.saturating_add(crate::texsend::footprint_bytes(footprint));
                     }
                 }
             }
-            crate::texsend::uploads(distinct.len() as u64, copied);
+            crate::texsend::uploads(distinct.len() as u64, copied, calls, tight);
         }
         drop(seen);
         drop(ops);
