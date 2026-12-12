@@ -318,7 +318,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, Home, Seen, State, choose, drain_preserving_capacity, may_reset,
+        COPY, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LISTS_A_FRAME, MOST_ALIVE, Seen, State, choose,
+        drain_preserving_capacity, may_reset,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -328,22 +329,60 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_allocator_is_taken_before_anything_in_the_set() {
+        // The first rule of the order, and the open path of the steady state:
+        // an allocator in the thread's home has no lease out — a landing put
+        // it there — and was reset when it landed, so it is the landed case
+        // with the set unread. A member whose lists have all landed loses to
+        // it, because it is the same case at a higher price (each member's
+        // lock). With nothing kept, the order below it is unchanged.
+        assert_eq!(choose(true, &[], true), Choice::Kept);
+        assert_eq!(choose(true, &[seen(false, 0)], true), Choice::Kept);
+        assert_eq!(choose(true, &[seen(false, 0), seen(false, 0)], false), Choice::Kept);
+        assert_eq!(choose(true, &[seen(true, 5)], false), Choice::Kept);
+        assert_eq!(choose(false, &[seen(false, 0)], true), Choice::Take { at: 0, landed: true });
+    }
+
+    #[test]
+    fn the_supply_is_the_lists_in_flight() {
+        // The ceiling's arithmetic, in the two measured figures: the lists the
+        // title records a frame (230.1 a frame over the 2026-12-12 run, 243.7
+        // in its busiest window, `run-dirs/leotux-645cc19/play-1212h.stdout`),
+        // times the frames between a list's opening and its landing (2–3).
+        // One allocator to a list, because an allocator a list has closed on
+        // cannot be reset — and so cannot serve another list without the
+        // driver allocating in a pool the card may still be working on —
+        // until that list has landed. Any ceiling under the product is the
+        // counted share path in the steady state, which is what this is for.
+        assert_eq!(LISTS_A_FRAME, 256, "the busiest window measured 243.7 lists a frame");
+        assert_eq!(FRAMES_IN_FLIGHT, 3, "a list lands 2–3 frames after its opening");
+        assert_eq!(MOST_ALIVE[DIRECT], (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64);
+        assert_eq!(MOST_ALIVE[DIRECT], 768);
+        assert!(MOST_ALIVE[DIRECT] >= 230 * FRAMES_IN_FLIGHT as u64, "the measured mean, 230.1 a frame");
+        // The copy queue's lists are a tenth of the direct ones'
+        // (`crate::copyback`), so its own ceiling is, and the two are counted
+        // apart: a copy list cannot use a direct allocator, and one allowance
+        // shared by both kinds is a ceiling a full copy queue can spend.
+        assert_eq!(MOST_ALIVE[COPY], MOST_ALIVE[DIRECT] / 8);
+    }
+
+    #[test]
     fn an_allocator_whose_lists_have_all_landed_is_taken_before_one_still_out() {
         // The open after a flight lands takes that allocator back, wherever it
         // sits in the set: it is the one whose pool may be reset on the spot,
         // so the list's own `Reset` costs no driver allocation. This is the
         // free-on-signal half of the policy — `out == 0` is the signal.
-        assert_eq!(choose(&[seen(false, 0), seen(false, 4)], true), Choice::Take { at: 0, landed: true });
-        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], true), Choice::Take { at: 1, landed: true });
-        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], false), Choice::Take { at: 1, landed: true });
+        assert_eq!(choose(false, &[seen(false, 0), seen(false, 4)], true), Choice::Take { at: 0, landed: true });
+        assert_eq!(choose(false, &[seen(false, 4), seen(false, 0)], true), Choice::Take { at: 1, landed: true });
+        assert_eq!(choose(false, &[seen(false, 4), seen(false, 0)], false), Choice::Take { at: 1, landed: true });
     }
 
     #[test]
     fn a_thread_with_no_landed_allocator_grows_while_the_caps_leave_room() {
         // Nothing of the thread's has landed: one is taken for this open
         // alone rather than a pool whose lists are still out being reset.
-        assert_eq!(choose(&[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
-        assert_eq!(choose(&[], true), Choice::Grow { forced: false });
+        assert_eq!(choose(false, &[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(false, &[], true), Choice::Grow { forced: false });
     }
 
     #[test]
@@ -352,7 +391,7 @@ mod tests {
         // the least on the card — the one most likely to have landed what it
         // holds. It is counted and named, so a run says whether it happened.
         assert_eq!(
-            choose(&[seen(false, 5), seen(false, 2), seen(false, 7)], false),
+            choose(false, &[seen(false, 5), seen(false, 2), seen(false, 7)], false),
             Choice::Take { at: 1, landed: false }
         );
     }
@@ -363,9 +402,9 @@ mod tests {
         // offers it — not as landed, not as the one with the fewest out. A
         // set made only of those grows, even past the caps: a list cannot
         // wait for an allocator.
-        assert_eq!(choose(&[seen(true, 0)], true), Choice::Grow { forced: false });
-        assert_eq!(choose(&[seen(true, 0)], false), Choice::Grow { forced: true });
-        assert_eq!(choose(&[seen(true, 0), seen(false, 3)], false), Choice::Take { at: 1, landed: false });
+        assert_eq!(choose(false, &[seen(true, 0)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(false, &[seen(true, 0)], false), Choice::Grow { forced: true });
+        assert_eq!(choose(false, &[seen(true, 0), seen(false, 3)], false), Choice::Take { at: 1, landed: false });
     }
 
     #[test]
@@ -457,17 +496,29 @@ mod tests {
         let heavy = Arc::new(Home::new());
         let light = Arc::new(Home::new());
 
+        assert!(!heavy.has(DIRECT), "an empty home has nothing of a kind");
         heavy.push(DIRECT, "heavy-1", &free_count);
         heavy.push(DIRECT, "heavy-2", &free_count);
         light.push(DIRECT, "light-1", &free_count);
         light.push(COPY, "light-copy", &free_count);
         assert_eq!(free_count.load(Relaxed), 4);
+        // What an open asks before it reads its set: is there stock of this
+        // kind? A kind's stock is its own — the copy queue's does not answer
+        // for the direct lists' — and the answer follows the pops (the order
+        // below is last in, first out: an allocator that has just landed is
+        // the hottest and the one whose command buffers are already back).
+        assert!(heavy.has(DIRECT));
+        assert!(!heavy.has(COPY));
+        assert!(light.has(COPY));
 
         assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
         assert_eq!(light.pop(DIRECT, &free_count), None);
+        assert!(!light.has(DIRECT));
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-2"));
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
+        assert!(!heavy.has(DIRECT));
         assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
+        assert!(!light.has(COPY));
         assert_eq!(free_count.load(Relaxed), 0);
     }
 
@@ -480,10 +531,12 @@ mod tests {
         home.push(DIRECT, 10u32, &free_count);
         home.push(COPY, 20u32, &free_count);
         assert_eq!(free_count.load(Relaxed), 2);
+        assert!(home.has(DIRECT) && home.has(COPY));
 
         let drained = home.drain_all(&free_count);
         assert_eq!(drained, [10, 20]);
         assert_eq!(free_count.load(Relaxed), 0);
+        assert!(!home.has(DIRECT) && !home.has(COPY));
 
         drop(home);
         assert!(weak.upgrade().is_none());
