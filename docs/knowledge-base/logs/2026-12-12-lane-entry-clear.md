@@ -17,6 +17,7 @@ for it. This lane is read, edit and `git` only.
 | `2260a159` | `instrument(larp-gpu)`: `crate::clears`, the line and its hooks |
 | `798d1998` | `perf(larp-gpu)`: card buffers from a heap that stays, behind `LARP_CARD_BUFFERS_PLACED` |
 | this file's commit | `docs(knowledge-base)`: the record |
+| its follow-up | `docs(larp-gpu)`: `heaps`' module doc names the switch's card buffers among what is cut from a piece, and the record's table names it |
 
 ## What is measured
 
