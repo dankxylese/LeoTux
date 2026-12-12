@@ -84,14 +84,14 @@
 //! one list, sits out the 2–3 frames that list is in flight, and serves the
 //! next only once it has landed: the supply a frame needs is the frame's
 //! lists times the frames in flight. The two figures are measured, not
-//! chosen: 230.1 lists opened a frame over the 2026-12-12 run and 243.7 in
-//! its busiest window (the `allocators` line of
+//! chosen: 230.1 lists opened a frame over the 7,623 one-second windows of
+//! the 2026-12-12 run and 297.9 in its busiest (the `allocators` line of
 //! `run-dirs/leotux-645cc19/play-1212h.stdout`), and a list's lease comes
-//! back 2–3 frames after it was taken. [`MOST_ALIVE`] is 256 × 3 = 768 for
-//! the direct kind and 96 for the copy queue's, per kind because a copy list
+//! back 2–3 frames after it was taken. [`MOST_ALIVE`] is 300 × 3 = 900 for
+//! the direct kind and 112 for the copy queue's, per kind because a copy list
 //! cannot use a direct allocator: one allowance shared by both let a full
 //! copy queue spend the direct lists' supply, and the 2026-12-12 run shows
-//! exactly that — 74 alive over a cap of 64, after which no open could grow
+//! exactly that — 81 alive over a cap of 64, after which no open could grow
 //! again for the rest of the run and 218 opens a frame took the share path.
 //!
 //! The ceiling is a count, not bytes: the layer cannot read a pool's
@@ -125,13 +125,13 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
-/// The lists the title records a frame, rounded up from the measurement:
-/// **230.1** opened a frame over the 2026-12-12 run and **243.7** in its
-/// busiest window (`allocators`' own line,
-/// `run-dirs/leotux-645cc19/play-1212h.stdout`; 226.3 the 2026-12-11 run's,
-/// `run-dirs/leotux-645cc19/stutter-*.stdout`). 256 is that with the round
-/// number's room.
-const LISTS_A_FRAME: usize = 256;
+/// The lists the title records a frame **in its busiest second**: 7,623
+/// one-second windows of the 2026-12-12 run read a mean of 230.1 a frame, a
+/// median of 230.6, a 99th percentile of 286.0, and a **maximum of 297.9**
+/// (`allocators`' own line, `run-dirs/leotux-645cc19/play-1212h.stdout`), and
+/// none read over 300. So 300: the ceiling is the demand no second of the run
+/// exceeded, not the average one.
+const LISTS_A_FRAME: usize = 300;
 
 /// The frames between a list's opening and the landing of its flight, as the
 /// 2026-12-12 record measures it (2–3; the lease is given back by the landing
@@ -139,7 +139,7 @@ const LISTS_A_FRAME: usize = 256;
 const FRAMES_IN_FLIGHT: usize = 3;
 
 /// The allocators alive at once, per kind: **the supply**, one allocator a
-/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = 768 direct, and a
+/// list in flight — `LISTS_A_FRAME × FRAMES_IN_FLIGHT` = 900 direct, and a
 /// tenth of that for the copy queue's lists (`crate::copyback`).
 ///
 /// One a list, because a pool a list has closed on cannot be reset until that
@@ -150,22 +150,26 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// times the frames in flight, allocators.
 ///
 /// Per kind, because a copy list cannot use a direct allocator: the
-/// 2026-12-12 run read **74 alive over a shared cap of 64**, and from the
+/// 2026-12-12 run read **81 alive over a shared cap of 64**, and from the
 /// moment the cap was crossed no open of the run could grow again — 218 of
 /// 230 opens a frame took the counted share path for the rest of it. Counted
 /// apart, a full copy queue cannot spend the direct lists' supply.
+///
+/// A bound, not a reservation: allocators are made as the working set reaches
+/// them (900 only in a second as busy as the busiest the run measured) and
+/// then kept, so the memory spent is the lists actually in flight.
 const MOST_ALIVE: [u64; 2] = [
     (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64,
     (LISTS_A_FRAME * FRAMES_IN_FLIGHT / 8) as u64,
 ];
 
 // The ceiling under the measured demand is the share path in the steady
-// state, and this is the build refusing to be that: 230.1 lists a frame (the
-// mean) × 3 frames in flight is the floor, and it is checked at compile time
-// because a run is too expensive to be the first reader of an arithmetic
-// error.
+// state, and this is the build refusing to be that: the busiest second of the
+// 2026-12-12 run read 297.9 lists a frame, and 298 × 3 frames in flight is
+// the floor. It is checked at compile time because a run is too expensive to
+// be the first reader of an arithmetic error.
 const _: () = assert!(
-    MOST_ALIVE[DIRECT] >= (230 * FRAMES_IN_FLIGHT) as u64,
+    MOST_ALIVE[DIRECT] >= (298 * FRAMES_IN_FLIGHT) as u64,
     "the ceiling is under the measured demand: opens will share in the steady state"
 );
 
@@ -417,24 +421,26 @@ mod tests {
     #[test]
     fn the_supply_is_the_lists_in_flight() {
         // The ceiling's arithmetic, in the two measured figures: the lists the
-        // title records a frame (230.1 a frame over the 2026-12-12 run, 243.7
-        // in its busiest window, `run-dirs/leotux-645cc19/play-1212h.stdout`),
-        // times the frames between a list's opening and its landing (2–3).
-        // One allocator to a list, because an allocator a list has closed on
-        // cannot be reset — and so cannot serve another list without the
-        // driver allocating in a pool the card may still be working on —
-        // until that list has landed. Any ceiling under the product is the
-        // counted share path in the steady state, which is what this is for.
-        assert_eq!(LISTS_A_FRAME, 256, "the busiest window measured 243.7 lists a frame");
+        // title records in its busiest second (7,623 one-second windows of the
+        // 2026-12-12 run: mean 230.1 a frame, 99th percentile 286.0, maximum
+        // 297.9, `run-dirs/leotux-645cc19/play-1212h.stdout`), times the frames
+        // between a list's opening and its landing (2–3). One allocator to a
+        // list, because an allocator a list has closed on cannot be reset — and
+        // so cannot serve another list without the driver allocating in a pool
+        // the card may still be working on — until that list has landed. Any
+        // ceiling under the product is the counted share path in the steady
+        // state, which is what this is for.
+        assert_eq!(LISTS_A_FRAME, 300, "no second of the run read over 300 lists a frame");
         assert_eq!(FRAMES_IN_FLIGHT, 3, "a list lands 2–3 frames after its opening");
         assert_eq!(MOST_ALIVE[DIRECT], (LISTS_A_FRAME * FRAMES_IN_FLIGHT) as u64);
-        assert_eq!(MOST_ALIVE[DIRECT], 768);
-        assert!(MOST_ALIVE[DIRECT] >= 230 * FRAMES_IN_FLIGHT as u64, "the measured mean, 230.1 a frame");
+        assert_eq!(MOST_ALIVE[DIRECT], 900);
+        assert!(MOST_ALIVE[DIRECT] >= 298 * FRAMES_IN_FLIGHT as u64, "the busiest second, 297.9");
         // The copy queue's lists are a tenth of the direct ones'
         // (`crate::copyback`), so its own ceiling is, and the two are counted
         // apart: a copy list cannot use a direct allocator, and one allowance
         // shared by both kinds is a ceiling a full copy queue can spend.
         assert_eq!(MOST_ALIVE[COPY], MOST_ALIVE[DIRECT] / 8);
+        assert_eq!(MOST_ALIVE[COPY], 112);
     }
 
     #[test]
@@ -1174,7 +1180,7 @@ fn alive(kind: usize) -> u64 {
 /// room: answers whether it had. The count is taken before the object exists
 /// and given back if the driver refuses it ([`release_alive`]), and its drop
 /// gives the last one back — so the line's figure is a bound, and an open at
-/// the ceiling shares instead of making one. The 2026-12-12 run read 74 alive
+/// the ceiling shares instead of making one. The 2026-12-12 run read 81 alive
 /// over a cap of 64; from that second no open of the run could grow again.
 fn reserve_alive(kind: usize) -> bool {
     let mut alive = ALIVE_KIND[kind].load(Relaxed);
