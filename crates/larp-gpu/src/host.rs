@@ -12436,7 +12436,6 @@ impl HostList {
         list: &ID3D12GraphicsCommandList,
     ) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases[side] = None;
         // Which side this is, and which kinds of list it can be: the split's
         // names depend on the kind, and a wrong one would read plausibly and be
         // wrong. A debug build (the Wine gate's) trips here rather than in a
@@ -12458,6 +12457,7 @@ impl HostList {
             },
             "the list's side {side} was opened as {opened:?}"
         );
+        leases[side] = None;
         let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, opened, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
