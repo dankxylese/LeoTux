@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 #[cfg(test)]
@@ -164,13 +164,40 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // What the volume answers, printed and not obeyed: the arm is the
+    // switch's (`SeekArm`). A file's first open says it in a release log,
+    // because "no seek penalty" is what upstream's guard would act on and
+    // what would retire `LARP_DSTORAGE_SEEK_PENALTY`.
+    let seeks = seek_penalty(&file);
+    let arm = applied_seek_switch().arm;
+    tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, arm = arm.word(), "dstorage: file opened");
+    if !FIRST_OPEN.swap(true, Ordering::Relaxed) {
+        let answer = match seeks {
+            Some(false) => "reports no seek penalty",
+            Some(true) => "reports a seek penalty",
+            None => "could not be asked whether it pays for seeks (the ioctl failed)",
+        };
+        let reads = match arm {
+            SeekArm::NoSeek => "each worker reads through a handle of its own",
+            SeekArm::Auto | SeekArm::Seek => "the pool reads through the one handle",
+        };
+        tracing::info!(
+            "dstorage read handles: the volume under {name} {answer}; {reads} (LARP_DSTORAGE_SEEK_PENALTY={})",
+            arm.word()
+        );
+    }
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, arm, id));
     put(out, file)
 }
+
+/// Whether the first file has been opened: one line a run, naming the volume's
+/// answer and the arm the files read through (`LARP_DSTORAGE_SEEK_PENALTY`).
+/// The pool's start line names the switch; this names what the files were
+/// opened with, which is the same arm and the answer behind it.
+static FIRST_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// `(capacity, name, iid, out)`.
 extern "system" fn create_status_array(
@@ -339,6 +366,114 @@ fn applied_priority() -> WorkerPriority {
     })
 }
 
+/// `LARP_DSTORAGE_SEEK_PENALTY`'s arms: whether a file's reads go through a
+/// handle of their own per worker, or through the one handle the file was
+/// opened with.
+///
+/// A synchronous file object serves one read at a time, so every worker
+/// reading an archive through the handle the factory opened waits for the
+/// others' reads. Upstream measured what that costs (`larpcity/larp`
+/// 447b9cb1, on NVMe, four cold-cache runs an arm): 0.54 → 0.12 ms per
+/// request, Submit-to-completion p99 329 → 89 ms, inflate unchanged. Its
+/// guard was the volume's own answer to whether it pays for seeks, and that
+/// is where this tree closed the port on 2026-12-09: under Wine the ioctl
+/// fails with `ERROR_NOT_SUPPORTED`, so `seek_penalty` was `None`, nothing
+/// opened a reader, and the port read as inert. The switch makes each arm
+/// reachable without the volume's answer, so the mechanism can be measured
+/// here; the answer is still asked for and printed, and it is what would
+/// retire the switch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SeekArm {
+    /// The read path exactly as it was: one handle for the pool. The
+    /// volume's answer is logged and not acted on — a Wine that started
+    /// answering would otherwise move the read path with no run recording
+    /// it, and the answer under this host is the thing that has already been
+    /// measured and found unusable.
+    Auto,
+    /// A handle per worker, whatever the volume answers: the arm under
+    /// measurement.
+    NoSeek,
+    /// One handle for the pool, whatever the volume answers: the negative
+    /// control, and what [`SeekArm::Auto`] does here.
+    Seek,
+}
+
+impl SeekArm {
+    /// The switch's words, in the order its refusals list them.
+    const WORDS: [&'static str; 3] = ["auto", "none", "seek"];
+
+    /// The switch's word for it: what the pool's start line prints.
+    const fn word(self) -> &'static str {
+        match self {
+            SeekArm::Auto => "auto",
+            SeekArm::NoSeek => "none",
+            SeekArm::Seek => "seek",
+        }
+    }
+
+    /// Whether a file's workers may read through handles of their own: only
+    /// the forced arm opens one.
+    const fn opens_readers(self) -> bool {
+        matches!(self, SeekArm::NoSeek)
+    }
+}
+
+/// `LARP_DSTORAGE_SEEK_PENALTY`'s word and what it came to: the arm, and the
+/// word it refused when it was none of them.
+#[derive(Debug)]
+struct SeekSwitch {
+    arm: SeekArm,
+    /// The value as given, when it named no arm (`None`: unset, empty, or one
+    /// of the three). The arm is [`SeekArm::Auto`] then — the read path as it
+    /// was — and the pool's start line names the refusal, so a run says which
+    /// word it could not use.
+    refused: Option<String>,
+}
+
+/// `LARP_DSTORAGE_SEEK_PENALTY`'s word to the arm: `none` and `seek` (any
+/// case, trimmed) are the forced arms; `auto`, an unset or empty value are
+/// the read path as it was; every other word is refused — the read path as it
+/// was, never an arm under measurement — and the refusal is kept for the
+/// start line.
+///
+/// Pure, so the switch's grammar is tested off the device; the files that act
+/// on it are opened by the title and are not.
+fn seek_switch(word: Option<&str>) -> SeekSwitch {
+    let Some(raw) = word else {
+        return SeekSwitch { arm: SeekArm::Auto, refused: None };
+    };
+    let said = raw.trim();
+    match SeekArm::WORDS.iter().copied().find(|w| w.eq_ignore_ascii_case(said)) {
+        Some("none") => SeekSwitch { arm: SeekArm::NoSeek, refused: None },
+        Some("seek") => SeekSwitch { arm: SeekArm::Seek, refused: None },
+        Some(_) => SeekSwitch { arm: SeekArm::Auto, refused: None },
+        None if said.is_empty() => SeekSwitch { arm: SeekArm::Auto, refused: None },
+        None => SeekSwitch { arm: SeekArm::Auto, refused: Some(raw.to_owned()) },
+    }
+}
+
+/// The switch read once, where the pool is made or the first file opened,
+/// and handed to every file: nothing on a read's path reads the environment.
+/// The value the start line names (`stats::start_line_for`) is this one, so
+/// the line cannot state an arm the files were not given.
+fn applied_seek_switch() -> &'static SeekSwitch {
+    static APPLIED: OnceLock<SeekSwitch> = OnceLock::new();
+    APPLIED.get_or_init(|| {
+        let word = std::env::var("LARP_DSTORAGE_SEEK_PENALTY").ok();
+        let switch = seek_switch(word.as_deref());
+        if let Some(refused) = &switch.refused {
+            // Loud, and in a release log: a word the switch does not know
+            // never enters an arm under measurement, and the run says so
+            // rather than reading as the arm the typo meant.
+            tracing::error!(
+                "LARP_DSTORAGE_SEEK_PENALTY: {refused:?} is none of {}; the read path stays as it was (one handle per file)",
+                SeekArm::WORDS.join(", ")
+            );
+        }
+        switch
+    })
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
@@ -396,9 +531,124 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Handles the workers read through, reopened from `file` and given back
+    /// after each read. A synchronous handle runs one read at a time, so
+    /// workers sharing `file` would wait for each other's reads.
+    readers: Mutex<Vec<std::fs::File>>,
+    /// No more handles are opened: the switch's arm keeps one handle for the
+    /// pool, or the host refused to reopen the file. Reads that find no
+    /// reader go through `file`, one at a time as before.
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+impl File {
+    /// A file's reads go through a handle of their own per worker only where
+    /// the switch forces that arm (`SeekArm::opens_readers`); otherwise the
+    /// one handle is kept, and the read path is the one it always was.
+    fn new(file: std::fs::File, arm: SeekArm, id: Option<store::FileId>) -> Self {
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(!arm.opens_readers()), id }
+    }
+
+    /// A handle of its own for one read: a returned one, else `file`
+    /// reopened read-only (`None` if the arm keeps one handle or the host
+    /// refuses; the read goes through `file` then).
+    fn reader(&self) -> Option<std::fs::File> {
+        // The latch first: with one handle kept, this is the call's whole
+        // cost — one relaxed load — and the read path is untouched.
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `file` is an open handle; the new one is ours alone.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                // A warning and not a debug line: a forced arm that fell back
+                // to one handle is a result, and a release log keeps warnings.
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "dstorage: reopening a file for a worker failed; its reads go through the one handle from now on"
+                );
+            }
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell — under Wine it can't: the ioctl fails with
+/// `ERROR_NOT_SUPPORTED` (measured 2026-12-09, `docs/knowledge-base/TODO.md`).
+///
+/// Asked at every open and printed, but it decides nothing: the arm is
+/// `LARP_DSTORAGE_SEEK_PENALTY`'s (`SeekArm`). It is kept because the answer
+/// is what would make upstream's guard usable here and retire the switch.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -770,6 +1020,7 @@ fn store_report() {
             stats::started_workers(),
             WORKERS_FROM_ENV.load(Ordering::Relaxed),
             priority,
+            applied_seek_switch(),
         );
         let waiting = lanes.lanes.values().map(|l| l.reads.len()).sum();
         let lines = lanes.store.line(std::time::Instant::now(), waiting, stats::started_workers());
@@ -1870,11 +2121,14 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    // A handle of its own where the switch's arm opens them, so concurrent
+    // workers do not queue behind one synchronous file object; the one
+    // handle otherwise (`File::reader`).
+    let reader = state.reader();
+    let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    loop {
+    let read = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1883,7 +2137,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
+    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1995,6 +2253,66 @@ mod priority_tests {
             assert_eq!(worker_priority(Some(word)).word(), word);
         }
         assert_eq!(worker_priority(None).word(), "normal", "unset prints the default it applied");
+    }
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::{SeekArm, SeekSwitch, seek_switch};
+
+    /// The switch's grammar: `none` and `seek` force an arm, `auto`, an unset
+    /// or empty value are the read path as it was, and every other word is
+    /// refused — the read path as it was, with the word kept for the start
+    /// line. No typo enters an arm under measurement.
+    #[test]
+    fn the_seek_switch_reads_its_three_words_and_refuses_the_rest() {
+        assert_eq!(seek_switch(None).arm, SeekArm::Auto, "unset is the read path as it was");
+        assert_eq!(seek_switch(Some("")).arm, SeekArm::Auto, "an empty value too");
+        assert_eq!(seek_switch(Some("   ")).arm, SeekArm::Auto, "and one of spaces");
+        assert_eq!(seek_switch(Some("auto")).arm, SeekArm::Auto);
+        assert_eq!(seek_switch(Some("AUTO")).arm, SeekArm::Auto, "the word's case is not the switch's");
+        assert_eq!(seek_switch(Some(" none\n")).arm, SeekArm::NoSeek, "nor is its space");
+        assert_eq!(seek_switch(Some("SEEK")).arm, SeekArm::Seek);
+        for word in [None, Some(""), Some("auto"), Some("none"), Some("seek")] {
+            assert_eq!(seek_switch(word).refused, None, "{word:?} is a word the switch knows");
+        }
+        // Refused: the arm is the one that changes nothing, and the word is
+        // kept exactly as given, for the line that has to say so.
+        for word in ["nnoe", "1", "0", "off", "nos", "seek ", "auto1"] {
+            let switch = seek_switch(Some(word));
+            assert_eq!(switch.arm, SeekArm::Auto, "{word:?} is no arm: the read path as it was");
+            assert_eq!(switch.refused.as_deref(), Some(word), "{word:?} is named as refused");
+        }
+        assert_eq!(
+            seek_switch(Some(" NNOE ")).refused.as_deref(),
+            Some(" NNOE "),
+            "the refused word prints as it was set, not trimmed"
+        );
+    }
+
+    /// Only the forced arm opens a handle per worker: the default keeps one
+    /// handle, which is the read path this tree has always had, and so does
+    /// the negative control.
+    #[test]
+    fn only_the_forced_arm_opens_a_handle_per_worker() {
+        assert!(!SeekArm::Auto.opens_readers(), "auto is the read path as it was");
+        assert!(!SeekArm::Seek.opens_readers(), "the control keeps one handle");
+        assert!(SeekArm::NoSeek.opens_readers(), "and only the arm under measurement opens them");
+    }
+
+    /// Each arm prints the word the switch reads, so the start line cannot
+    /// name one arm while the files were given another.
+    #[test]
+    fn each_arm_prints_the_word_that_parsed_to_it() {
+        for (word, arm) in [("auto", SeekArm::Auto), ("none", SeekArm::NoSeek), ("seek", SeekArm::Seek)] {
+            assert_eq!(arm.word(), word);
+            assert_eq!(seek_switch(Some(word)).arm.word(), word);
+        }
+        assert_eq!(seek_switch(None).arm.word(), "auto", "unset prints the arm it applied");
+        // The three words are the three arms and nothing else: a fourth word
+        // is a refusal by construction (`SeekArm::WORDS`).
+        assert_eq!(SeekArm::WORDS.len(), 3);
+        assert_eq!(SeekSwitch { arm: SeekArm::Auto, refused: None }.arm.word(), "auto");
     }
 }
 
@@ -2116,6 +2434,132 @@ mod queue_tests {
         let mut raw = std::ptr::null_mut();
         assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
         raw.cast()
+    }
+
+    /// The bytes of a test file, 64 of them, and the path they are written to.
+    fn reading_file(name: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-{name}-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    }
+
+    /// The request that reads `source_size` bytes at `offset` from `file`.
+    fn read_request(file: *const c_void, offset: u64, source_size: u32) -> Request {
+        Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: file,
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// Workers reading one file at once each read through a handle of their
+    /// own, which is kept for the next read: what the forced arm buys, and
+    /// what a duplicated handle would not (its reads would still wait for
+    /// each other).
+    #[test]
+    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
+        let (path, bytes) = reading_file("readers");
+        let state = File::new(std::fs::File::open(&path).unwrap(), SeekArm::NoSeek, None);
+        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
+        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+        // Each its own file object (a duplicated handle would share one, and
+        // its reads would still wait for each other): positions are apart.
+        use std::io::Seek;
+        a.seek(std::io::SeekFrom::Start(9)).unwrap();
+        assert_eq!(b.stream_position().unwrap(), 0);
+        state.readers.lock().unwrap().extend([a, b]);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&read_request(file.cast_const(), 40, 16), &mut out), Ok(()));
+        assert_eq!(out[..], bytes[40..56]);
+        let mut past = [0u8; 32];
+        assert_eq!(read_from(&read_request(file.cast_const(), 40, 32), &mut past), Err(END_OF_FILE));
+        // SAFETY: created above and not shared.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len(), 2);
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Only the forced arm opens a handle per worker: `auto` keeps the one
+    /// handle even where the volume would answer "no seek penalty", and so
+    /// does `seek`, the control. Each still reads the right bytes, and a
+    /// reopened handle is kept for the next read while none is opened
+    /// otherwise.
+    #[test]
+    fn only_the_forced_arm_reads_side_by_side() {
+        let (path, bytes) = reading_file("seeks");
+        for (arm, side_by_side) in [(SeekArm::Auto, false), (SeekArm::Seek, false), (SeekArm::NoSeek, true)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), arm, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{}", arm.word());
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&read_request(file.cast_const(), 8, 16), &mut out), Ok(()), "{}", arm.word());
+            assert_eq!(out[..], bytes[8..24]);
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().len();
+            assert_eq!(kept, usize::from(side_by_side), "a reopened handle is kept, and none is opened at {}", arm.word());
+            release::<File>(file.cast());
+        }
+
+        // The real path through `open_file`: a file starts on the arm the
+        // switch applied, and the volume's own answer — asked here, printed
+        // by the open — does not move it.
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), S_OK);
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        let arm = applied_seek_switch().arm;
+        assert_eq!(
+            state.no_readers.load(Ordering::Relaxed),
+            !arm.opens_readers(),
+            "the arm the switch's start line names ({})",
+            arm.word()
+        );
+        assert_eq!(seek_penalty(&state.file), seek_penalty(&state.file), "the volume's answer is not a coin");
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file the host refuses to reopen stops trying and reads through its
+    /// own handle, to the end and past, with its bytes right — the fallback
+    /// the forced arm must keep. The refusal is made by moving the file away
+    /// from its name, which a reopen by name cannot find: no dependence on
+    /// the host enforcing a share mode.
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        let (path, bytes) = reading_file("unshared");
+        let moved = path.with_extension("moved");
+        let state = File::new(std::fs::File::open(&path).unwrap(), SeekArm::NoSeek, None);
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(state.reader().is_none(), "a handle that cannot be reopened is none");
+        assert!(state.no_readers.load(Ordering::Relaxed), "and it is not tried again");
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&read_request(file.cast_const(), 48, 16), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&read_request(file.cast_const(), 56, 32), &mut out), Err(END_OF_FILE));
+        }
+        // SAFETY: created above and not shared.
+        assert!(
+            unsafe { &*file.cast::<Instance<File>>() }.state.readers.lock().unwrap().is_empty(),
+            "no handle was opened after the refusal"
+        );
+        release::<File>(file.cast());
+        std::fs::remove_file(&moved).unwrap();
     }
 
     #[test]
@@ -2725,7 +3169,7 @@ mod queue_tests {
     }
 
     fn file_for_test(path: &std::path::Path) -> *mut c_void {
-        let state = File { file: std::fs::File::open(path).unwrap(), id: None };
+        let state = File::new(std::fs::File::open(path).unwrap(), SeekArm::Auto, None);
         Instance::create(Object::new("dstorage file", &FILE_VTABLE), state)
     }
 
@@ -3015,6 +3459,7 @@ mod start_line_tests {
             stats::started_workers(),
             WORKERS_FROM_ENV.load(Ordering::Relaxed),
             applied_priority(),
+            applied_seek_switch(),
         );
 
         let lines = captured(store_report);

@@ -89,14 +89,13 @@ impl AtClose {
         }
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
-            // Its source in place where views the runtime mapped show it
-            // (`crate::safecopy::read`), as the step at submission reads it.
-            let read = crate::safecopy::step();
-            // With the check, the bytes are kept for [`Self::check`].
-            #[cfg(feature = "diagnostics")]
-            {
+        {
+            let started = std::time::Instant::now();
+            for &(dst, src, len) in &self.fills {
+                // Its source in place where views the runtime mapped show it
+                // (`crate::safecopy::read`), as the step at submission reads it.
+                let read = crate::safecopy::step();
+                // With the check, the bytes are kept for [`Self::check`].
                 let offset = self.kept.len();
                 self.kept.resize(offset + len, 0);
                 crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
@@ -104,17 +103,10 @@ impl AtClose {
                 // which it holds until its reset; `kept` is ours.
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
+                crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+                drop(read);
+                add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            #[cfg(feature = "diagnostics")]
-            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
-            drop(read);
-            #[cfg(feature = "diagnostics")]
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
             let n = self.fills.len() as u64;
             if closed {
                 add(at::DONE, n);
@@ -126,7 +118,53 @@ impl AtClose {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = closed;
+        {
+            let _ = closed;
+            // One look at the span the fills' sources lie in, instead of the
+            // region, commit, span and view locks that
+            // `crate::host::copy_mapped` takes per fill (five global locks per
+            // 256 B–4 KiB fill, across every recording thread). The answers
+            // hold: each fill is copied in place
+            // (`crate::safecopy::copy_known`). Any other answer - a gap in
+            // the span included - sends every fill the per-fill way, as
+            // before, and so does a fill whose in-place read faulted.
+            let mut per_fill: Vec<usize> = Vec::new();
+            if let Some((at, span)) = source_bounds(&self.fills) {
+                let taken = crate::regions::touches_taken(at, span);
+                // A heap the title committed at its reservation is no view of
+                // the runtime's, so neither the reading nor the views is
+                // asked about it (`crate::safecopy::read` decides it the same
+                // way).
+                let committed = !taken && crate::regions::in_committed_heap(at, span);
+                // While the runtime cannot change what the span shows, held
+                // across the copies below: the views' answer holds only while
+                // nothing changes the mapping, and `crate::watch` wants one
+                // such hold a thread and never across anything that maps
+                // title memory, which is why it is dropped before a per-fill
+                // copy.
+                let held = (!taken && !committed)
+                    .then(|| crate::watch::title_memory_reading_now(at, span))
+                    .flatten();
+                let shown = held.is_some() && crate::titleviews::shown(at, span);
+                if in_place(taken, committed, shown) {
+                    for (i, &(dst, src, len)) in self.fills.iter().enumerate() {
+                        if len > 0 && !crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                            per_fill.push(i);
+                        }
+                    }
+                } else {
+                    per_fill.extend(0..self.fills.len());
+                }
+                drop(held);
+            }
+            // The fills that were not copied in place, and only those: the
+            // whole list when the span's checks failed, one fill when its
+            // in-place read faulted.
+            for i in per_fill {
+                let (dst, src, len) = self.fills[i];
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
         self.fills.clear();
     }
 
@@ -211,4 +249,140 @@ pub(crate) fn line(frames: f64) {
         f(at::LEFT_ELSEWHERE),
         f(at::UNCLOSED),
     );
+}
+
+/// The span of title memory the sources of `fills` (`(dst, src, len)`)
+/// lie in: its start and length, from the first byte of the lowest to the
+/// end of the highest, empty fills left out. None when every fill is
+/// empty. The batched checks at the close look at it once for all the
+/// fills: a span that touches what they refuse (gaps included) sends every
+/// fill the per-fill way, as before.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn source_bounds(fills: &[(usize, usize, usize)]) -> Option<(usize, usize)> {
+    let mut min_src = usize::MAX;
+    let mut max_end = 0usize;
+    for &(_, src, len) in fills {
+        if len > 0 {
+            min_src = min_src.min(src);
+            max_end = max_end.max(src.saturating_add(len));
+        }
+    }
+    (max_end > min_src).then(|| (min_src, max_end - min_src))
+}
+
+/// Whether a close does its fills in place, from the checks it batches
+/// ([`AtClose::run`]): the span their sources lie in touches nothing taken,
+/// and either lies in a heap the title committed at its reservation, or is
+/// shown by views the runtime mapped (`shown`, taken under the watch's read
+/// lock, so it is false when that lock could not be had). Any other answer
+/// - a gap in the span included - sends every fill the per-fill way, as
+/// before.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn in_place(taken: bool, committed: bool, shown: bool) -> bool {
+    !taken && (committed || shown)
+}
+
+#[cfg(test)]
+mod source_bounds_tests {
+    use super::source_bounds;
+
+    #[test]
+    fn the_span_runs_from_the_lowest_source_to_the_highest_end() {
+        assert_eq!(source_bounds(&[]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0), (2, 0x9000, 0)]), None);
+        assert_eq!(source_bounds(&[(1, 0x5000, 0x100)]), Some((0x5000, 0x100)));
+        // Out of order, with a gap and an empty fill outside the others.
+        assert_eq!(
+            source_bounds(&[(1, 0x8000, 0x40), (2, 0x5000, 0x100), (3, 0x1000, 0), (4, 0x6000, 0x1000)]),
+            Some((0x5000, 0x3040))
+        );
+        // A source at the top of memory does not wrap.
+        assert_eq!(source_bounds(&[(1, usize::MAX - 4, 16)]), Some((usize::MAX - 4, 4)));
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::in_place;
+
+    /// A span a taken buffer meets is never copied in place, whatever else
+    /// says; a committed heap's span is, and one the views show is, and
+    /// every other answer is the per-fill way.
+    #[test]
+    fn only_a_span_nothing_taken_meets_and_a_heap_or_the_views_show_is_copied_in_place() {
+        let mut in_place_ways = Vec::new();
+        for taken in [false, true] {
+            for committed in [false, true] {
+                for shown in [false, true] {
+                    let way = in_place(taken, committed, shown);
+                    assert_eq!(way, !taken && (committed || shown), "{taken} {committed} {shown}");
+                    if way {
+                        in_place_ways.push((taken, committed, shown));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            in_place_ways,
+            vec![(false, false, true), (false, true, false), (false, true, true)],
+            "the three answers that copy in place, and no others"
+        );
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::AtClose;
+
+    /// The bytes of a source, 1 KiB of them.
+    fn source() -> Vec<u8> {
+        (0..1024u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A close whose fills cannot be batched - the span their sources lie in
+    /// is met by a taken buffer - copies every fill the per-fill way, and
+    /// what it leaves in the destination is what the per-fill path always
+    /// left: the source's bytes, fill by fill.
+    #[test]
+    fn a_close_whose_span_cannot_be_batched_fills_every_fill_anyway() {
+        let src = source();
+        let mut dst = vec![0u8; src.len()];
+        let mut close = AtClose::default();
+        close.fills.push((dst.as_mut_ptr() as usize, src.as_ptr() as usize, 256));
+        close.fills.push((dst.as_mut_ptr() as usize + 512, src.as_ptr() as usize + 512, 256));
+        // Between the two fills, inside the span they lie in: no fill reads
+        // it, and the span's check fails on it as it always did.
+        let between = src.as_ptr() as usize + 300;
+        assert!(crate::regions::take(between, 8), "a buffer of the span is the GPU's");
+        close.run(true);
+        assert_eq!(&dst[..256], &src[..256], "the first fill");
+        assert_eq!(&dst[512..768], &src[512..768], "the second");
+        assert_eq!(&dst[256..512], &[0u8; 256][..], "and nothing else written");
+        assert!(crate::regions::untake(between), "the buffer is ours again");
+        assert!(close.is_empty(), "the fills are done");
+    }
+
+    /// A close whose span lies in a heap the title committed at its
+    /// reservation copies its fills in place, and leaves the same bytes
+    /// there; one that has no fill with bytes does nothing and clears.
+    #[test]
+    fn a_close_over_a_committed_span_fills_in_place() {
+        let src = source();
+        crate::regions::committed_at_its_reservation(src.as_ptr() as usize, src.len());
+        let mut dst = vec![0u8; src.len()];
+        let mut close = AtClose::default();
+        close.fills.push((dst.as_mut_ptr() as usize, src.as_ptr() as usize, 512));
+        close.fills.push((dst.as_mut_ptr() as usize + 512, src.as_ptr() as usize + 512, 512));
+        close.run(true);
+        assert_eq!(dst[..], src[..], "every fill, in place");
+        assert!(close.is_empty(), "the fills are done");
+
+        // Empty fills: a span of no bytes is no question, and there is
+        // nothing to copy either way.
+        let mut empty = AtClose::default();
+        empty.fills.push((dst.as_mut_ptr() as usize, src.as_ptr() as usize, 0));
+        empty.run(false);
+        assert!(empty.is_empty(), "cleared, with nothing copied");
+        assert_eq!(dst[..], src[..], "and nothing written");
+    }
 }
