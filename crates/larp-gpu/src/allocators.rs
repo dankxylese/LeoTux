@@ -634,9 +634,9 @@ fn open_with<T>(
                     // claim is what decides, so a refusal grows instead.
                     if claim_landed(&pooled, frame) {
                         COUNTS[LANDED].fetch_add(1, Relaxed);
-                        (pooled, Where::Landed)
+                        Ok((pooled, Where::Landed))
                     } else {
-                        (grow(&mut *taken, kind, frame)?, Where::Grown)
+                        Ok((grow(&mut *taken, kind, frame)?, Where::Grown))
                     }
                 }
                 Choice::Take { at, landed: false } => {
@@ -644,18 +644,18 @@ fn open_with<T>(
                     match claim(&pooled, frame) {
                         Some(out) => {
                             COUNTS[SHARED].fetch_add(1, Relaxed);
-                            (pooled, Where::Shared { out })
+                            Ok((pooled, Where::Shared { out }))
                         }
-                        None => (grow(&mut *taken, kind, frame)?, Where::Grown),
+                        None => Ok((grow(&mut *taken, kind, frame)?, Where::Grown)),
                     }
                 }
                 Choice::Grow { forced } => {
                     let pooled = grow(&mut *taken, kind, frame)?;
                     if forced {
                         COUNTS[FORCED].fetch_add(1, Relaxed);
-                        (pooled, Where::Forced)
+                        Ok((pooled, Where::Forced))
                     } else {
-                        (pooled, Where::Grown)
+                        Ok((pooled, Where::Grown))
                     }
                 }
             }
