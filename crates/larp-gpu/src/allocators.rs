@@ -23,18 +23,96 @@
 //! mark. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! The two rules have two guards and they are not the same one. A list that
+//! is recording is what [`claim`] refuses: one recorder at a time. A list the
+//! card may still run is what a [`Lease`] holds: it is given back by the
+//! landing of that list's flight and by nothing else, and [`reset_if_safe`] —
+//! the only call into an allocator's `Reset` in this crate — resets nothing
+//! while one is out. The `recording` flag says nothing about the card and must
+//! not be read as if it did (vkd3d-proton's own guard is the same one:
+//! `d3d12_command_allocator_allocate_command_buffer`, `command.c:2231`).
+//!
+//! # Which allocator an open takes, and what the open costs
+//!
+//! An open wants a pool that holds the command buffers of the lists it has
+//! already run. `ID3D12CommandAllocator::Reset` is the call that puts them
+//! back (`d3d12_command_allocator_reset_command_pool`, `command.c:2506-2546`),
+//! and the list's own `Reset` then takes one of them instead of asking the
+//! driver for a `VkCommandBuffer`
+//! (`d3d12_command_allocator_allocate_vk_command_buffer`, `command.c:2196-2219`).
+//! That driver call is where a wait for the card lands: the 1,236 ms
+//! `list.Reset` of the 2026-12-12 record (run `play-1212f`) was one open, made
+//! on the thread that held the submission lock while the card was a second
+//! behind — and every list the pool had recorded was still on it.
+//!
+//! So an open takes its allocator in this order ([`choose`]), and the line
+//! says which it was:
+//!
+//! 1. One of this thread's whose every list has landed: nothing recorded from
+//!    it is on the card, so its pool is reset on the spot — a call that waits
+//!    for nothing — and reset **there**, at the moment it is used, rather than
+//!    at the frame's end. A pool that lands mid-frame therefore serves the
+//!    next list in the same frame with its command buffers already back.
+//!    Nothing else has to happen for that: `leases == 0` *is* the fence having
+//!    signalled, because a lease is given back by the landing and by nothing
+//!    else.
+//! 2. Else one taken for this open alone — a new allocator, or one this
+//!    thread's pool kept reset — while the caps leave room: [`MOST_HELD`]
+//!    allocators a thread for a kind, [`MOST_ALIVE`] alive in the process.
+//!    Growing costs a `CreateCommandAllocator` and one pool's worth of command
+//!    memory; sharing a pool with lists on the card can cost a wait for the
+//!    card, which is the trade this module makes.
+//! 3. Else — both caps reached — the allocator of the thread's with the fewest
+//!    lists still out, which is the one most likely to have landed what it
+//!    holds. This is the only open that can wait for the card, and it is
+//!    counted and named for it ([`Where::Shared`], [`line`]), so a run proves
+//!    it either did not happen or where it did.
+//! 4. A set every member of which a list is recording on takes a new allocator
+//!    whatever the caps say ([`Where::Forced`]): a list cannot wait for an
+//!    allocator, and [`claim`] never hands one to two recorders.
+//!
+//! The caps are counts, not bytes: the layer cannot read a pool's
+//! command-stream memory (`crate::made::at(…, 0)` charges it nothing), and a
+//! pool's memory is proportional to the lists recorded into it, so the pools
+//! alive are what bounds the total. Both are stated where they are defined. A
+//! request past them is still served — a list cannot be refused — and the
+//! figure that says so is in the line, so an arm that reads the caps as a
+//! promise can see it was not one.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+
+/// The allocators a thread keeps for reuse, per kind, past which an open takes
+/// one whose lists may still be on the card instead of making another
+/// ([`Where::Shared`]): eight for the direct kind, four for the copy queue's.
+///
+/// Why eight: the record's frames record into twelve allocators over all
+/// threads — 226.5 lists opened a frame, 18.9 to an allocator (`allocators`'
+/// own line, `run-dirs/leotux-645cc19/stutter-*.stdout`) — so a thread that
+/// records a submission's lists one after another needs a handful, with room
+/// for the flights that have not landed; eight is that with the room. The copy
+/// queue's lists are a tenth of the direct ones' (`crate::copyback`), hence
+/// four. What the number bounds is the ordinary case: a set at the cap still
+/// shares, and says so.
+const MOST_HELD: [usize; 2] = [8, 4];
+
+/// The allocators alive at once, all threads: the memory cap (a count, because
+/// a pool's bytes cannot be read — see the module doc). The record's runs hold
+/// 34 alive at the twelve-a-frame rate above; 64 leaves a thread room to grow
+/// into a backlog without the layer holding twice the command memory the
+/// workload needed. Past it an open shares ([`Where::Shared`]) and counts it.
+const MOST_ALIVE: u64 = 64;
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
@@ -91,7 +169,8 @@ unsafe impl Sync for Pooled {}
 #[derive(Default)]
 struct State {
     /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
+    /// is not done with. A lease is given back once its flight has landed,
+    /// so `leases == 0` means nothing recorded from it is on the card.
     leases: u32,
     /// One of those lists is recording.
     recording: bool,
@@ -100,11 +179,17 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// A list was opened on it since its pool was last reset: the pool holds
+    /// that list's command buffer, so the next open on it resets it first —
+    /// which costs nothing while nothing of it is on the card, and is what
+    /// spares the driver an allocation when it is.
+    dirty: bool,
 }
 
 impl Drop for Pooled {
     fn drop(&mut self) {
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        COUNTS[FREED].fetch_add(1, Relaxed);
     }
 }
 
@@ -122,6 +207,13 @@ impl Lease {
         if self.recording.swap(false, Relaxed) {
             lock(&self.pooled).recording = false;
         }
+    }
+
+    /// The allocator this lease holds, as the log names one (`crate::cardcalls`
+    /// names a reset's the same way): for the device test.
+    #[cfg(test)]
+    pub(crate) fn allocator_for_test(&self) -> usize {
+        self.pooled.allocator.as_raw() as usize
     }
 }
 
@@ -143,6 +235,45 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `state`'s allocator may be reset now: no list recorded from it is
+/// recording, and none the card may still run. A [`Lease`] is given back by the
+/// landing of its list's flight and by nothing else, so `leases == 0` is that
+/// second half; it is the lease, not `recording`, that keeps a reset off a live
+/// list (the module doc's second rule, as one predicate).
+fn may_reset(state: &State) -> bool {
+    !state.recording && state.leases == 0
+}
+
+/// Resets `pooled`'s pool if [`may_reset`] — the only call into a host
+/// allocator's `Reset` in this crate, so the rule is one predicate with two
+/// callers rather than four comments. Answers whether it reset.
+///
+/// Why an open wants this call made: it is what moves the command buffers of
+/// the lists this allocator has run back into the pool
+/// (`d3d12_command_allocator_reset_command_pool`, `command.c:2506-2546`), and
+/// the list's own `Reset` then takes one of them instead of asking the driver
+/// for a `VkCommandBuffer` (`command.c:2196-2219`) — the allocation the
+/// 1,236 ms of the 2026-12-12 record waited in.
+///
+/// The caller holds `state`, so no claim slips in between the check and the
+/// call. What that costs: a claim on the same allocator blocks for the reset's
+/// length, and would fail anyway, since nothing of it is out and nothing is
+/// recording while it is reset. It is cheap in the case that matters: nothing
+/// recorded from it is on the card, so the driver has nothing to drain.
+fn reset_if_safe(pooled: &Pooled, state: &mut State) -> bool {
+    if !may_reset(state) {
+        return false;
+    }
+    // SAFETY: every list recorded from it since its reset gave its lease
+    // back: none is recording, and none the card may still run.
+    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+    }
+    COUNTS[RESET].fetch_add(1, Relaxed);
+    state.dirty = false;
+    true
+}
+
 /// Resets an allocator no lease and no thread holds and returns it to its
 /// owning thread's [`Home`] pool, or drops it if that thread has ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -150,12 +281,17 @@ fn free(pooled: Arc<Pooled>) {
     let Some(home) = pooled.home.upgrade() else {
         return;
     };
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
-        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+    {
+        let mut state = lock(&pooled);
+        if !reset_if_safe(&pooled, &mut state) {
+            // Every lease of it is back, so nothing of it should be on the
+            // card. A pool that fails this is dropped rather than reset under
+            // a list that may be live, and the line counts it as a figure
+            // that is expected to be 0.
+            COUNTS[UNSAFE_TO_RESET].fetch_add(1, Relaxed);
+            return;
+        }
     }
-    COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
     home.push(kind, pooled, &FREE_COUNT);
 }
@@ -165,6 +301,9 @@ struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 2],
     home: Option<Arc<Home<Arc<Pooled>>>>,
+    /// What the last open's set looked like to [`choose`], kept so that an
+    /// open allocates nothing of its own once the thread has opened one list.
+    seen: Vec<Seen>,
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -178,7 +317,123 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{
+        COPY, Choice, DIRECT, Home, Seen, State, choose, drain_preserving_capacity, may_reset,
+    };
+
+    /// One allocator of a thread's set as [`choose`] sees it: `out` of its
+    /// lists still on the card, and whether a list is recording on it.
+    fn seen(recording: bool, out: u32) -> Seen {
+        Seen { recording, out }
+    }
+
+    #[test]
+    fn an_allocator_whose_lists_have_all_landed_is_taken_before_one_still_out() {
+        // The open after a flight lands takes that allocator back, wherever it
+        // sits in the set: it is the one whose pool may be reset on the spot,
+        // so the list's own `Reset` costs no driver allocation. This is the
+        // free-on-signal half of the policy — `out == 0` is the signal.
+        assert_eq!(choose(&[seen(false, 0), seen(false, 4)], true), Choice::Take { at: 0, landed: true });
+        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], true), Choice::Take { at: 1, landed: true });
+        assert_eq!(choose(&[seen(false, 4), seen(false, 0)], false), Choice::Take { at: 1, landed: true });
+    }
+
+    #[test]
+    fn a_thread_with_no_landed_allocator_grows_while_the_caps_leave_room() {
+        // Nothing of the thread's has landed: one is taken for this open
+        // alone rather than a pool whose lists are still out being reset.
+        assert_eq!(choose(&[seen(false, 3), seen(false, 1)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(&[], true), Choice::Grow { forced: false });
+    }
+
+    #[test]
+    fn at_the_cap_an_open_shares_the_allocator_with_the_fewest_lists_out() {
+        // Both caps reached: the one wait left, taken on the allocator with
+        // the least on the card — the one most likely to have landed what it
+        // holds. It is counted and named, so a run says whether it happened.
+        assert_eq!(
+            choose(&[seen(false, 5), seen(false, 2), seen(false, 7)], false),
+            Choice::Take { at: 1, landed: false }
+        );
+    }
+
+    #[test]
+    fn an_allocator_a_list_is_recording_on_is_never_handed_to_another() {
+        // The single recorder rule: `claim` refuses one, and the choice never
+        // offers it — not as landed, not as the one with the fewest out. A
+        // set made only of those grows, even past the caps: a list cannot
+        // wait for an allocator.
+        assert_eq!(choose(&[seen(true, 0)], true), Choice::Grow { forced: false });
+        assert_eq!(choose(&[seen(true, 0)], false), Choice::Grow { forced: true });
+        assert_eq!(choose(&[seen(true, 0), seen(false, 3)], false), Choice::Take { at: 1, landed: false });
+    }
+
+    #[test]
+    fn an_allocator_with_a_list_on_the_card_is_not_reset() {
+        // The rule every reset goes through (`may_reset`, and `reset_if_safe`
+        // is the only call into the allocator's `Reset`): a pool is reset only
+        // with no list recording on it and no list of it the card may still
+        // run. A lease is given back once its flight has landed, so
+        // `leases == 0` is that second half — and it is the lease, not the
+        // `recording` flag, that keeps a reset off a live list.
+        let mut state = State::default();
+        assert!(may_reset(&state));
+        state.recording = true;
+        assert!(!may_reset(&state));
+        state.recording = false;
+        state.leases = 1;
+        assert!(!may_reset(&state));
+        state.leases = 2;
+        assert!(!may_reset(&state));
+        state.leases = 0;
+        assert!(may_reset(&state));
+    }
+
+    /// Three host lists, no title: the second open, made while the first's
+    /// list is out, takes an allocator of its own rather than sharing the one
+    /// whose pool holds that list's command buffer; and once both have landed,
+    /// the next open takes one of them back and resets its pool first.
+    #[test]
+    #[ignore = "requires D3D12; three host command lists, no title"]
+    fn a_list_open_while_another_is_out_takes_another_allocator_and_the_landed_one_comes_back() {
+        let host = crate::host::host().expect("a device");
+        let closed =
+            || crate::allocators::closed_list(DIRECT, &host.device).expect("a closed list");
+        let (a, b, c) = (closed(), closed(), closed());
+        let first = crate::allocators::open(DIRECT, &a).expect("the first list opens");
+        let first_at = first.allocator_for_test();
+        let second = crate::allocators::open(DIRECT, &b).expect("the second list opens");
+        assert_ne!(
+            first_at,
+            second.allocator_for_test(),
+            "the second open shared an allocator whose list was still out"
+        );
+        // Closed, and their leases given back as the landing of their flight
+        // gives them: the next open takes the first back, and its pool is
+        // reset before that list records — the call that puts the command
+        // buffers of a landed list back in the pool.
+        // SAFETY: our own closed lists.
+        unsafe {
+            a.Close().expect("the first list closes");
+            b.Close().expect("the second list closes");
+        }
+        let resets = crate::allocators::resets_for_test();
+        drop(first);
+        drop(second);
+        let third = crate::allocators::open(DIRECT, &c).expect("the third list opens");
+        assert_eq!(
+            third.allocator_for_test(),
+            first_at,
+            "the allocator whose list had landed was not taken back"
+        );
+        assert!(
+            crate::allocators::resets_for_test() > resets,
+            "the pool of a landed allocator was not reset before its next list"
+        );
+        // SAFETY: our own closed list.
+        unsafe { c.Close().expect("the third list closes") };
+        drop(third);
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -263,8 +518,84 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken {
+            frame: 0,
+            by_kind: [Vec::new(), Vec::new()],
+            home: None,
+            seen: Vec::new(),
+        })
     };
+}
+
+/// One of a thread's allocators as [`choose`] sees it: the two words the
+/// policy asks about, read under its state lock, so that the choice is a
+/// function of plain data a test can drive without a device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Seen {
+    /// A list is recording on it: [`claim`] refuses it.
+    recording: bool,
+    /// Lists opened on it whose flight has not landed: what it has on the
+    /// card, and so what a reset of it or a list opened on it may wait for.
+    out: u32,
+}
+
+/// What [`open_with`] does next, over the set of allocators it has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Choice {
+    /// Take the member at this place in the set. `landed`: every list of it
+    /// has come back, so its pool may be reset on the spot.
+    Take { at: usize, landed: bool },
+    /// Take one for this open alone — made, or kept reset by the thread's
+    /// pool. `forced`: past the caps, because every member of the set is
+    /// recording on ([`Where::Forced`]).
+    Grow { forced: bool },
+}
+
+/// Where an open's allocator came from: what the policy chose, and what the
+/// line counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Where {
+    /// One of the thread's whose every list had landed. Its pool is reset
+    /// first, so the list's own `Reset` takes a command buffer out of it and
+    /// asks the driver for nothing.
+    Landed,
+    /// One taken for this open alone, the caps leaving room.
+    Grown,
+    /// One whose earlier lists may still be on the card, taken because none of
+    /// the thread's had landed and both caps were reached: `out` of its lists
+    /// were still out. The one wait left — counted and named.
+    Shared { out: u32 },
+    /// One taken past the caps because every one of the thread's was
+    /// recording on: a list cannot wait for an allocator, and [`claim`] never
+    /// hands one to two recorders.
+    Forced,
+}
+
+/// The choice over a thread's set for a kind, in the order an open makes it: a
+/// member whose lists have all landed, else room to grow, else the member with
+/// the fewest lists out, else a new one whatever the caps say.
+///
+/// `room` is whether both caps leave room for one more — [`MOST_HELD`] for the
+/// thread and [`MOST_ALIVE`] in the process. The order is the cost model of the
+/// module doc: a landed pool's reset waits for nothing and puts its command
+/// buffers back, growth is a `CreateCommandAllocator`, and a pool with lists
+/// out may make the driver wait for the card.
+fn choose(set: &[Seen], room: bool) -> Choice {
+    if let Some(at) = set.iter().position(|s| !s.recording && s.out == 0) {
+        return Choice::Take { at, landed: true };
+    }
+    if room {
+        return Choice::Grow { forced: false };
+    }
+    // The fewest lists out, the first of equals (the set's order, which is the
+    // order the thread took them in): the one with the least on the card, so
+    // the least for the driver to drain.
+    set.iter()
+        .enumerate()
+        .filter(|(_, s)| !s.recording)
+        .min_by_key(|(_, s)| s.out)
+        .map(|(at, _)| Choice::Take { at, landed: false })
+        .unwrap_or(Choice::Grow { forced: true })
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -275,50 +606,149 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+    let (pooled, where_) = TAKEN
+        .try_with(|taken| -> windows::core::Result<(Arc<Pooled>, Where)> {
             let mut taken = taken.borrow_mut();
             if taken.frame != frame {
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
-            match found {
-                Some(p) => Ok(p),
-                None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
-                    let p = take(kind, true, Some(&home))?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
-                    Ok(p)
+            // What the set looks like now, one member's lock at a time, into
+            // the scratch this thread already has: no allocation of the open's
+            // own after the first.
+            let mut seen = std::mem::take(&mut taken.seen);
+            seen.clear();
+            seen.extend(taken.by_kind[kind].iter().map(|p| {
+                let state = lock(p);
+                Seen { recording: state.recording, out: state.leases }
+            }));
+            let room = taken.by_kind[kind].len() < MOST_HELD[kind] && alive() < MOST_ALIVE;
+            let choice = choose(&seen, room);
+            taken.seen = seen;
+            match choice {
+                Choice::Take { at, landed: true } => {
+                    let pooled = taken.by_kind[kind][at].clone();
+                    // Nothing on another thread takes a member of this set (it
+                    // is this thread's), but a lease given back on a landing
+                    // thread can have moved one to this thread's home: the
+                    // claim is what decides, so a refusal grows instead.
+                    if claim_landed(&pooled, frame) {
+                        COUNTS[LANDED].fetch_add(1, Relaxed);
+                        (pooled, Where::Landed)
+                    } else {
+                        (grow(&mut *taken, kind, frame)?, Where::Grown)
+                    }
+                }
+                Choice::Take { at, landed: false } => {
+                    let pooled = taken.by_kind[kind][at].clone();
+                    match claim(&pooled, frame) {
+                        Some(out) => {
+                            COUNTS[SHARED].fetch_add(1, Relaxed);
+                            (pooled, Where::Shared { out })
+                        }
+                        None => (grow(&mut *taken, kind, frame)?, Where::Grown),
+                    }
+                }
+                Choice::Grow { forced } => {
+                    let pooled = grow(&mut *taken, kind, frame)?;
+                    if forced {
+                        COUNTS[FORCED].fetch_add(1, Relaxed);
+                        (pooled, Where::Forced)
+                    } else {
+                        (pooled, Where::Grown)
+                    }
                 }
             }
         })
         .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone.
+            // The thread is ending: one allocator for this list alone, counted
+            // as a growth so that the line's opens add up.
             let p = take(kind, false, None)?;
-            claim(&p, frame);
-            Ok(p)
+            let _ = claim(&p, frame);
+            COUNTS[GROWN].fetch_add(1, Relaxed);
+            Ok((p, Where::Grown))
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
+    // The one wait left, timed around the call that takes it: an open onto an
+    // allocator whose lists may still be on the card. Nothing is read with the
+    // switch off, and no other open pays for it.
+    let began = match where_ {
+        Where::Shared { .. } if crate::cardzones::times() => Some(crate::host::now_us()),
+        _ => None,
+    };
     let made = with(&lease.pooled.allocator)?;
+    if let (Some(began), Where::Shared { out }) = (began, where_) {
+        note_wait(crate::host::now_us().saturating_sub(began), &lease.pooled, out);
+    }
     Ok((lease, made))
 }
 
-/// Claims `pooled` for a list to record on, if none is recording on it.
-fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
-        return false;
-    }
+/// One allocator's bookkeeping, the caller holding its `state`: the lease a
+/// list takes, the recording flag, and the frame the counts say a list was
+/// opened on it in. Answers how many of its lists were still out.
+fn record(state: &mut State, frame: u64) -> u32 {
+    let out = state.leases;
     state.recording = true;
     state.leases += 1;
+    state.dirty = true;
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
     }
+    out
+}
+
+/// Claims `pooled` for a list to record on, if none is recording on it.
+/// Answers how many of its lists were still out (`Some(0)`: nothing of it is
+/// on the card).
+///
+/// Not a reset guard: a list closed here and submitted may still be on the
+/// card, and this hands the same allocator to the next list anyway — which is
+/// legal (the allocator is not reset, and the two lists' commands live in their
+/// own regions of it). What keeps the allocator from being reset under that
+/// list is its lease, held until its flight lands.
+fn claim(pooled: &Pooled, frame: u64) -> Option<u32> {
+    let mut state = lock(pooled);
+    if state.recording {
+        return None;
+    }
+    Some(record(&mut state, frame))
+}
+
+/// [`claim`] for an allocator whose lists have all landed, its pool reset
+/// first.
+///
+/// The reset is the point of the policy: it is the call that moves the command
+/// buffers of the lists this allocator has run back into the pool, so the list
+/// opened here takes one of them rather than asking the driver for a new
+/// `VkCommandBuffer` — the allocation that waited 1.2 s in the record. It is
+/// safe and it is cheap exactly because nothing of it is on the card, and it
+/// happens here, at the moment the allocator is used, rather than at the
+/// frame's end: a pool that lands mid-frame serves the next list at once.
+fn claim_landed(pooled: &Pooled, frame: u64) -> bool {
+    let mut state = lock(pooled);
+    if !may_reset(&state) {
+        return false;
+    }
+    if state.dirty {
+        reset_if_safe(pooled, &mut state);
+    }
+    record(&mut state, frame);
     true
+}
+
+/// Takes an allocator for this open alone: one this thread's [`Home`] kept
+/// reset, or a new one. Past the caps only where every allocator of the set is
+/// recording on ([`Where::Forced`]).
+fn grow(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<Arc<Pooled>> {
+    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+    let pooled = take(kind, true, Some(&home))?;
+    let _ = claim(&pooled, frame);
+    taken.by_kind[kind].push(pooled.clone());
+    COUNTS[GROWN].fetch_add(1, Relaxed);
+    HW_SET.fetch_max(taken.by_kind[kind].len() as u64, Relaxed);
+    Ok(pooled)
 }
 
 /// A reset allocator of `kind`, kept in this thread's [`Home`] pool or made,
@@ -334,7 +764,8 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
+            COUNTS[MADE].fetch_add(1, Relaxed);
+            HW_ALIVE.fetch_max(COUNTS[ALIVE].fetch_add(1, Relaxed) + 1, Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
@@ -389,7 +820,6 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
-    use windows::core::Interface;
     // SAFETY: plain object creation.
     unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
 }
@@ -399,11 +829,73 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const MADE: usize = 5;
+const FREED: usize = 6;
+const LANDED: usize = 7;
+const GROWN: usize = 8;
+const FORCED: usize = 9;
+const SHARED: usize = 10;
+const UNSAFE_TO_RESET: usize = 11;
+const COUNTS_LEN: usize = 12;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; made and let go; opens that took an
+/// allocator whose lists had all landed, one taken for the open, one past the
+/// caps as every one of the thread's was recording, and one whose lists may
+/// still be on the card; and pools let go with a list of theirs possibly still
+/// on the card (a figure expected to be 0).
+static COUNTS: [AtomicU64; COUNTS_LEN] = [const { AtomicU64::new(0) }; COUNTS_LEN];
+
+/// The most allocators alive at once — the memory cap's own figure — and the
+/// most one thread has held at once since the last line.
+static HW_ALIVE: AtomicU64 = AtomicU64::new(0);
+static HW_SET: AtomicU64 = AtomicU64::new(0);
+
+/// The opens that had to share an allocator whose lists may still be on the
+/// card: how many, and the longest of them with what a reader needs to act on
+/// it — the allocator, and how many of its lists were out.
+#[derive(Default)]
+struct Wait {
+    count: u64,
+    us: u64,
+    at: usize,
+    out: u32,
+    copy: bool,
+}
+
+/// Since the last line, and over the run: the second is what makes a run's "it
+/// did not happen" a measurement rather than one window's luck. Written only by
+/// an open that shares, which is rare by design.
+static WAITS: Mutex<Wait> = Mutex::new(Wait { count: 0, us: 0, at: 0, out: 0, copy: false });
+static WAITS_RUN: Mutex<Wait> = Mutex::new(Wait { count: 0, us: 0, at: 0, out: 0, copy: false });
+
+/// One open made onto an allocator whose lists may still be on the card, and
+/// what it took: counted and kept in both windows.
+fn note_wait(us: u64, pooled: &Pooled, out: u32) {
+    let at = pooled.allocator.as_raw() as usize;
+    let copy = pooled.kind == COPY;
+    for slot in [&WAITS, &WAITS_RUN] {
+        let mut wait = slot.lock().unwrap_or_else(|e| e.into_inner());
+        wait.count += 1;
+        if wait.count == 1 || us > wait.us {
+            wait.us = us;
+            wait.at = at;
+            wait.out = out;
+            wait.copy = copy;
+        }
+    }
+}
+
+/// The allocators alive now (the cap is [`MOST_ALIVE`]).
+fn alive() -> u64 {
+    COUNTS[ALIVE].load(Relaxed)
+}
+
+#[cfg(test)]
+fn resets_for_test() -> u64 {
+    COUNTS[RESET].load(Relaxed)
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -444,5 +936,63 @@ pub(crate) fn log(frames: f64) {
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
+    );
+}
+
+/// With `LARP_CARD_TIMES`, beside the host calls' line: where the opens found
+/// their allocators, and the one wait that path takes — named with the
+/// allocator it was taken on and how many of its lists were still out.
+///
+/// Read it as the policy's proof. Opens onto one whose lists had all landed are
+/// the ones whose `list.Reset` costs the driver nothing; `0` sharing one whose
+/// lists may still be on the card (the figure says `expected 0`) is the claim
+/// that no open of this second reset or allocated under a pool the card was
+/// still working on; and the longest of them, with its allocator and its lists
+/// out, is where a stall of that shape would be. Silent with the switch off.
+pub(crate) fn line(frames: f64) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    // Its own counters, not `log`'s: that line is per five seconds and reads
+    // `LISTS`/`RESET`/`USED`, and a second one draining them would divide its
+    // figures by five. The opens here are the paths they took, added up.
+    let [landed, grown, forced, shared, made, freed, unsafe_to_reset] =
+        [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET].map(|i| COUNTS[i].swap(0, Relaxed));
+    let opened = landed + grown + shared;
+    if opened == 0 {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let wait = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let all = WAITS_RUN.lock().unwrap_or_else(|e| e.into_inner()).count;
+    let longest = match wait.count {
+        0 => "none".to_owned(),
+        _ => format!(
+            "{:.1} ms, on the {} allocator {:#x} with {} of its lists out",
+            wait.us as f64 / 1e3,
+            if wait.copy { "copy" } else { "direct" },
+            wait.at,
+            wait.out
+        ),
+    };
+    tracing::info!(
+        "command allocators an open (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {}: {:.1} opens, \
+         {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the caps, \
+         every one of the thread's recording), {:.1} onto one whose lists may still be on the card (expected 0); \
+         {:.1} made, {:.1} let go, {unsafe_to_reset} let go with a list of theirs possibly still on the card \
+         (expected 0); {} alive, the most {}; a thread's set the most {}; the longest open onto one whose lists \
+         may still be on the card {longest}; {} of them so far",
+        crate::frame::current(),
+        per(opened),
+        per(landed),
+        per(grown),
+        per(forced),
+        per(shared),
+        per(made),
+        per(freed),
+        COUNTS[ALIVE].load(Relaxed),
+        HW_ALIVE.load(Relaxed),
+        HW_SET.swap(0, Relaxed),
+        all,
     );
 }

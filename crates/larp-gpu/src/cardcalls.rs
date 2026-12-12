@@ -29,7 +29,10 @@
 //! 960 ms open with a 958 ms reset in it reads one slow call of 958 ms, not
 //! 1,918 ms of two ([`Window::contained`]). The reset's microseconds stay inside the open's,
 //! which is the span that was spent, and the line says which of the two figures
-//! it leaves where.
+//! it leaves where. `crate::allocators::line` says which allocator the open was
+//! handed — one whose lists had all landed, one taken for the open, or one whose
+//! lists may still be on the card, which is the only one that can wait — so a
+//! slow open here and the pool it was made on are one finding.
 //!
 //! Which call, and on what. The slow call of a window is named with the object
 //! it was made on — the address of the allocator a reset was made onto, of a
