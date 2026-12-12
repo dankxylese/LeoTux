@@ -208,8 +208,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
 /// is what makes the start line's clause the pool's and not one file's.
 ///
 /// A probe that is refused is not an error: the file keeps the handle it has,
-/// a warning names the limit, and the start line says which arm the pool ran
-/// on. Nothing here can fail an open.
+/// a warning names the limit, and — for `auto`, whose arm this open decided —
+/// the start line says the pool is on one handle and why. `none` keeps its
+/// per-file fallback, so the line still says the arm it forced. Nothing here
+/// can fail an open.
 fn resolution_for(
     file: &std::fs::File,
     arm: SeekArm,
@@ -235,13 +237,24 @@ fn resolution_for(
         // warnings. It names the reason, because the limit is the host's.
         tracing::warn!(
             error = %std::io::Error::last_os_error(),
-            "dstorage: a handle per worker could not be opened for the first file (the host's \
-             open-handle limit); the pool reads through one handle and the start line says so"
+            "dstorage: a handle per worker could not be opened for a file (the host's open-handle \
+             limit); its reads go through the one handle, and the start line names the pool's arm"
         );
     }
+    // `none` keeps the per-file fallback it has always had: the file whose
+    // handle was refused reads through its one handle (`File::new` above),
+    // and the next file tries again — so a refusal that was about one file
+    // costs that file and nothing else, and the start line still says the arm
+    // the switch forced. `auto` settles the pool instead: its arm was a
+    // decision this open made, and the line has to say what it came to.
+    let settled = if arm == SeekArm::NoSeek && resolved.why == SeekWhy::ReaderLimit {
+        ResolvedSeek { handles: Handles::PerWorker, why: SeekWhy::Forced }
+    } else {
+        resolved
+    };
     // Set once, by the first file: a later open does not move the arm the
     // line has already described.
-    let _ = RESOLVED.set(resolved);
+    let _ = RESOLVED.set(settled);
     (resolved, probe)
 }
 
