@@ -194,8 +194,9 @@ class RunLogTest(unittest.TestCase):
 
     def test_print_env_names_the_log_the_run_will_write(self):
         # A run directory captures `linux/run.sh --print-env` before the launch; it has to say
-        # which file this run writes, or the capture records the wrong path.
-        result = self.launch("first-run", args=("--print-env",), LARP_PRELOAD_THREADS="8")
+        # which file this run writes, or the capture records the wrong path. No
+        # LARP_PRELOAD_THREADS here: the printed block must not need a variable nobody set.
+        result = self.launch("first-run", args=("--print-env",))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("first-run.play.log", result.stdout)
         self.assertIn("LARP_RUN_NAME", result.stdout)
