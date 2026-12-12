@@ -2603,6 +2603,185 @@ mod tests {
         assert_eq!(started.id(), id);
         assert_ne!(started.id(), std::thread::current().id());
     }
+
+    /// The deadline `LARP_AUDIO_DEADLINE` judges a take against is the voice's
+    /// own output ring, at the voice's own format: 256-byte blocks of 16-bit
+    /// samples (128 a block, across the channels), at the rate word 1 names.
+    /// Four blocks hold 256 samples a channel: 5.3 ms of stereo at 48 kHz,
+    /// 10.7 ms of mono.
+    #[test]
+    fn the_deadline_is_the_ring_s_own_duration_at_the_title_s_format() {
+        assert_eq!(ring_us(4, 2, 48_000), 5_333);
+        assert_eq!(ring_us(4, 1, 48_000), 10_666);
+        assert_eq!(ring_us(2, 1, 32_000), 8_000);
+        assert_eq!(ring_us(32, 2, 44_100), 46_439);
+        // Nothing to derive one from: no ring, or a format that is not one. A
+        // deadline of 0 judges nothing, so a voice whose format could not be
+        // read never reports a miss it did not measure.
+        assert_eq!(ring_us(0, 2, 48_000), 0);
+        assert_eq!(ring_us(4, 0, 48_000), 0);
+        assert_eq!(ring_us(4, 2, 0), 0);
+        assert!(!late(60_000, 0), "a deadline of 0 judges nothing");
+        assert!(late(5_334, 5_333));
+        assert!(!late(5_333, 5_333), "a take exactly one ring later is in time");
+    }
+
+    /// A ring carries the three figures the deadline and the line need — its
+    /// blocks, its channels and its rate — in one word, and back out again.
+    #[test]
+    fn a_ring_packs_its_blocks_channels_and_rate_for_the_line() {
+        let ring = pack_ring(4, 2, 48_000);
+        assert_eq!(unpack_ring(ring), (4, 2, 48_000));
+        assert_eq!(deadline_of(ring), 5_333);
+        assert_eq!(ring_words(ring), "4 blocks of 128 samples at 48 kHz stereo");
+        assert_eq!(
+            ring_words(pack_ring(31, 1, 44_100)),
+            "31 blocks of 128 samples at 44.1 kHz mono"
+        );
+    }
+
+    /// A series of takes: the count, the ones that missed the deadline of the
+    /// ring they took from, the longest gap, and the worst miss kept with the
+    /// ring and the thread it names. Then the window's reset: the next window
+    /// starts empty and the take before the line is still the take before the
+    /// next take, so a gap that crosses the line is measured rather than lost.
+    #[test]
+    fn a_series_of_takes_counts_the_late_ones_and_the_longest_gap() {
+        let _serial = lock(&DEADLINE_TESTS);
+        reset_deadline_for_test();
+        let ring = pack_ring(4, 2, 48_000);
+        let deadline = deadline_of(ring);
+        // The first take has no take before it; then 3 ms (in time), one ring
+        // exactly (in time), 30 ms and 1.2 s (late), 2 ms (in time).
+        for gap in [None, Some(3_000), Some(deadline), Some(30_000), Some(1_200_000), Some(2_000)] {
+            note_feed(gap, ring, 100);
+        }
+        let window = take_window();
+        assert_eq!((window.feeds, window.late), (6, 2), "{window:?}");
+        assert_eq!(window.longest_gap_us, 1_200_000);
+        assert_eq!(window.path_us, 600);
+        assert_eq!(window.last_ring, ring);
+        let worst = window.worst.expect("the worst late take");
+        assert_eq!((worst.gap_us, worst.ring), (1_200_000, ring));
+        assert_eq!(worst.thread, thread_of_this());
+        assert_eq!(
+            worst.submitting,
+            larp_gpu::SubmissionState::default(),
+            "nothing is submitting in a test"
+        );
+        let next = take_window();
+        assert_eq!((next.feeds, next.late, next.longest_gap_us, next.path_us), (0, 0, 0, 0));
+        assert!(next.worst.is_none(), "the worst miss was the window's");
+        // A 9 ms gap against this ring's 5.3 ms is late, and the take before it
+        // was the one before the line.
+        note_feed(Some(9_000), ring, 10);
+        assert_eq!(take_window().late, 1);
+        reset_deadline_for_test();
+    }
+
+    /// The line's answers, from one string: the window's takes, its late count
+    /// and longest gap, the bytes of path time, the deadline, and — for the
+    /// worst miss — the ring, the thread that took it and what the layer's
+    /// submitting thread was doing at that moment.
+    #[test]
+    fn the_line_says_the_gaps_the_deadline_and_what_the_layer_was_doing() {
+        let ring = pack_ring(4, 2, 48_000);
+        let worst = WorstTake {
+            gap_us: 1_204_600,
+            ring,
+            thread: 6_120,
+            thread_name: "title: mixer".to_string(),
+            submitting: larp_gpu::SubmissionState {
+                phase: 1,
+                lists: 32,
+                open_us: 1_236_900,
+                thread: 740,
+            },
+            submitter_name: "title: submits".to_string(),
+        };
+        let busy = DeadlineWindow {
+            feeds: 2_744,
+            late: 3,
+            longest_gap_us: 1_204_600,
+            path_us: 110,
+            last_ring: ring,
+            last_take_ago_ms: Some(0.2),
+            worst: Some(worst),
+        };
+        assert_eq!(
+            deadline_line(1.0, &busy),
+            "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, 3 late, the \
+             longest gap 1204.6 ms; 0.11 ms in the take path; the worst miss is a gap of 1204.6 ms \
+             against 5.3 ms (the ring it took from: 4 blocks of 128 samples at 48 kHz stereo), on \
+             thread 6120 \"title: mixer\", and the layer then: the submitting thread is preparing a \
+             submission (of 32 lists) for 1236.9 ms, on thread 740 \"title: submits\""
+        );
+        // Nothing late: what "late" would have meant still prints, from the
+        // ring of the last take, or a quiet window reads as a deadline that was
+        // never applied.
+        let quiet = DeadlineWindow {
+            feeds: 2_744,
+            late: 0,
+            longest_gap_us: 6_100,
+            path_us: 110,
+            last_ring: ring,
+            last_take_ago_ms: Some(0.2),
+            worst: None,
+        };
+        assert_eq!(
+            deadline_line(1.0, &quiet),
+            "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, none late, the \
+             longest gap 6.1 ms; 0.11 ms in the take path; late would mean past 5.3 ms: the ring \
+             of the last take, 4 blocks of 128 samples at 48 kHz stereo"
+        );
+        // A window with no take at all: the mixer stopped, which is the case
+        // this line exists for — with how long ago its last take was.
+        let stopped = DeadlineWindow {
+            feeds: 0,
+            late: 0,
+            longest_gap_us: 0,
+            path_us: 0,
+            last_ring: ring,
+            last_take_ago_ms: Some(3_456.7),
+            worst: None,
+        };
+        assert_eq!(
+            deadline_line(1.0, &stopped),
+            "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: no mixer take in the window; the \
+             last was 3456.7 ms ago"
+        );
+        // Before audio starts there is nothing to say.
+        let before = DeadlineWindow {
+            feeds: 0,
+            late: 0,
+            longest_gap_us: 0,
+            path_us: 0,
+            last_ring: 0,
+            last_take_ago_ms: None,
+            worst: None,
+        };
+        assert_eq!(
+            deadline_line(1.0, &before),
+            "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: no mixer take in the window"
+        );
+    }
+
+    /// Fail-closed and off until asked: with the switch off a take reads no
+    /// clock and notes nothing, so the mixer's own path is what it was.
+    #[test]
+    fn the_deadline_is_off_until_asked() {
+        let _serial = lock(&DEADLINE_TESTS);
+        reset_deadline_for_test();
+        set_deadline_on_for_test(Some(false));
+        assert!(!deadline_on());
+        assert!(take_begun().is_none(), "a take with the switch off reads no clock");
+        assert!(!env_switch_on_value(Some("")));
+        set_deadline_on_for_test(Some(true));
+        assert!(deadline_on());
+        assert!(take_begun().is_some());
+        set_deadline_on_for_test(None);
+        reset_deadline_for_test();
+    }
 }
 
 /// Sizes and offsets as the console lays them out.
