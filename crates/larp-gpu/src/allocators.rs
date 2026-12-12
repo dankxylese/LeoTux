@@ -636,7 +636,7 @@ fn open_with<T>(
                         COUNTS[LANDED].fetch_add(1, Relaxed);
                         (pooled, Where::Landed)
                     } else {
-                        (grow(&mut taken, kind, frame)?, Where::Grown)
+                        (grow(&mut *taken, kind, frame)?, Where::Grown)
                     }
                 }
                 Choice::Take { at, landed: false } => {
@@ -646,11 +646,11 @@ fn open_with<T>(
                             COUNTS[SHARED].fetch_add(1, Relaxed);
                             (pooled, Where::Shared { out })
                         }
-                        None => (grow(&mut taken, kind, frame)?, Where::Grown),
+                        None => (grow(&mut *taken, kind, frame)?, Where::Grown),
                     }
                 }
                 Choice::Grow { forced } => {
-                    let pooled = grow(&mut taken, kind, frame)?;
+                    let pooled = grow(&mut *taken, kind, frame)?;
                     if forced {
                         COUNTS[FORCED].fetch_add(1, Relaxed);
                         (pooled, Where::Forced)
