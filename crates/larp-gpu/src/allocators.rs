@@ -413,11 +413,11 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use super::{
         COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LISTS_A_FRAME, MOST_ALIVE, NO_SET,
-        Seen, State, choose, drain_preserving_capacity, may_reset, release, reserve,
+        Seen, State, after_a_kept_miss, choose, drain_preserving_capacity, may_reset, release, reserve,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
@@ -432,37 +432,42 @@ mod tests {
         // device, which is the half that can be wrong on its own: the count is
         // taken **before** the allocator exists and given back when the driver
         // refuses to make it, so a refusal leaves the figure exactly where it
-        // was. That is what makes the line's `alive` a bound rather than an
-        // estimate — the 2026-12-12 run read 81 alive over a cap of 64.
+        // was. That is what makes the line's `alive` a bound up to the ceiling
+        // rather than an estimate — the 2026-12-12 run read 81 alive over a cap
+        // of 64.
         let count = AtomicU64::new(0);
         assert!(reserve(&count, 2), "an empty count has room");
         assert!(reserve(&count, 2), "the second of two");
         assert!(!reserve(&count, 2), "a third past a ceiling of two");
-        assert_eq!(count.load(Relaxed), 2, "a refusal must not move the count");
+        assert_eq!(count.load(Relaxed), 2, "a refusal takes nothing");
         release(&count);
-        assert_eq!(count.load(Relaxed), 1, "a refused allocator gives its count back");
+        assert_eq!(count.load(Relaxed), 1, "a slot given back is the count minus one");
         assert!(reserve(&count, 2), "and the room it gave back is room again");
         release(&count);
         release(&count);
-        assert_eq!(count.load(Relaxed), 0, "the count returns to nothing, not below it");
+        // There is no floor in `release` — it is a `fetch_sub` — so the figure
+        // is only 0 because every path pairs a release with a reserve or with
+        // a counted creation. The assertion is that the pairing in this
+        // sequence balances, not that the arithmetic could not wrap.
+        assert_eq!(count.load(Relaxed), 0, "a balanced sequence returns to nothing");
         assert!(!reserve(&count, 0), "a ceiling of nothing has no room");
         assert_eq!(count.load(Relaxed), 0, "and it took nothing to say so");
     }
 
     #[test]
     fn a_kept_allocator_that_cannot_be_claimed_falls_to_the_share_path_not_a_growth() {
-        // What `settle` asks for when a pop from the kept stock cannot be
-        // claimed: the share path's choice, with no room asked for. So the
-        // next rule is the member with the fewest lists out, and past that one
-        // made whatever the ceiling says — never a growth. An allocator that
-        // failed the kept rule is not replaced with a new one: the ceiling
+        // `after_a_kept_miss` is the one function `settle`'s kept arm and the
+        // share path both go through: the set's choice with no room asked. So
+        // the next rule is the member with the fewest lists out, and past that
+        // one made whatever the ceiling says — never a growth. An allocator
+        // that failed the kept rule is not replaced with a new one: the ceiling
         // would be paying for a pool the layer already had.
         assert_eq!(
-            choose(false, &[seen(false, 6), seen(false, 2)], false),
+            after_a_kept_miss(&[seen(false, 6), seen(false, 2)]),
             Choice::Take { at: 1, landed: false }
         );
-        assert_eq!(choose(false, &[seen(true, 6)], false), Choice::Grow { forced: true });
-        assert_eq!(choose(false, NO_SET, false), Choice::Grow { forced: true });
+        assert_eq!(after_a_kept_miss(&[seen(true, 6)]), Choice::Grow { forced: true });
+        assert_eq!(after_a_kept_miss(NO_SET), Choice::Grow { forced: true });
     }
 
     #[test]
@@ -505,6 +510,63 @@ mod tests {
         assert_eq!(drained, [1]);
         agree(&home, 0);
         assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    /// The lock's scope, not only the arithmetic: a landing thread pushes
+    /// allocators into a home while this one drains it, and every round
+    /// re-asserts the count against the vectors under the lock. With a count
+    /// taken outside the guard (the shape the verifier found) a drain and a
+    /// push interleave into an `usize` wrap, and `has` answers true for the rest
+    /// of the run — the fast path to an empty vector, i.e. the share path for
+    /// every open.
+    #[test]
+    fn a_home_counts_exactly_what_it_holds_while_a_landing_pushes() {
+        let free_count = Arc::new(AtomicUsize::new(0));
+        let home: Arc<Home<u64>> = Arc::new(Home::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let pusher = {
+            let (home, free_count, stop) = (Arc::clone(&home), Arc::clone(&free_count), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut landed = 0u64;
+                while !stop.load(Relaxed) {
+                    home.push(DIRECT, landed, &free_count);
+                    landed += 1;
+                }
+                landed
+            })
+        };
+        for _ in 0..2_000 {
+            let mut drained = Vec::new();
+            for kind in [DIRECT, COPY] {
+                while let Some(allocator) = home.pop(kind, &free_count) {
+                    drained.push(allocator);
+                }
+            }
+            drop(drained);
+            {
+                let by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+                for kind in [DIRECT, COPY] {
+                    assert_eq!(
+                        home.free[kind].load(Relaxed),
+                        by_kind[kind].len(),
+                        "a home's count and its vector under a landing, kind {kind}"
+                    );
+                }
+                assert_eq!(
+                    free_count.load(Relaxed),
+                    by_kind[DIRECT].len() + by_kind[COPY].len(),
+                    "the shared free figure and the two vectors under a landing"
+                );
+            }
+        }
+        stop.store(true, Relaxed);
+        let landed = pusher.join().expect("the landing thread");
+        assert!(landed > 0, "the landing thread pushed nothing, so nothing was tested");
+        assert_eq!(
+            free_count.load(Relaxed),
+            home.by_kind.lock().unwrap_or_else(|e| e.into_inner())[DIRECT].len(),
+            "the counts at rest after the landing thread stopped"
+        );
     }
 
     #[test]
