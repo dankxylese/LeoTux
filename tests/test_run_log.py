@@ -30,14 +30,55 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = ROOT / "linux"
 
-# What the stand-in `umu-run` does in place of `cmd /c <batch>`: the two lines `linux/run.sh`'s
-# batch file writes (the layer's output, then its exit code), to the log run.sh resolved. The
-# first line carries the run's name so a file can be told from its neighbour's.
-STAND_IN_UMU = """#!/usr/bin/env bash
-printf 'synthetic launch %s\\n' "${LARP_RUN_NAME:-unnamed}" >> "$LARP_LINUX_LOG"
-printf '[larp exited with code 0]\\n' >> "$LARP_LINUX_LOG"
+# What the stand-in `umu-run` does in place of `cmd /c <batch>`: it reads the batch file
+# `linux/run.sh` wrote and writes the two lines that batch's own redirect names — the layer's
+# output, then its exit code — to that target. Reading the batch rather than an environment
+# variable is the point: the batch's redirect to `LOG_WIN` is what carries larp's output under
+# Wine, including the `LOG_WIN` recomputed when a log falls back to another path, so a
+# `LOG_WIN` that disagrees with the run's log has to fail here.
+STAND_IN_UMU = r"""#!/usr/bin/env bash
+# umu-run cmd /c "<batch>": the batch is the last argument, as a Z: path.
+batch="${!#}"
+case "$batch" in Z:*) batch="${batch#Z:}" ;; esac
+batch="${batch//\\//}"
+log="$(sed -n 's/^.* > "\(.*\)" 2>&1$/\1/p' "$batch" | head -n 1)"
+[ -n "$log" ] || { printf 'stand-in umu-run: no redirect in %s\n' "$batch" >&2; exit 90; }
+case "$log" in Z:*) log="${log#Z:}" ;; esac
+log="${log//\\//}"
+printf 'synthetic launch %s\n' "${LARP_RUN_NAME:-unnamed}" >> "$log"
+printf '[larp exited with code 0]\n' >> "$log"
 exit 0
 """
+
+
+def find_collating_locale():
+    """A UTF-8 locale in which bash's `[A-Za-z0-9]` ranges are collation-based, or None.
+
+    Probed, not assumed: `C.UTF-8` collates like C and cannot show the hazard, and which
+    installed locale does depends on the host's glibc. The probe asks exactly the question the
+    allowlist asks — does an accented letter fall inside the `a-z` range?
+    """
+    try:
+        out = subprocess.run(["locale", "-a"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    candidates = [line.strip() for line in out.splitlines()
+                  if line.strip().lower().replace("-", "").endswith("utf8")]
+    candidates.sort(key=lambda name: name.lower().startswith("c."))  # C.UTF-8 last: it is C
+    probe = '[[ "a\u00e9" =~ ^[a-z]+$ ]]'
+    for name in candidates:
+        env = {"PATH": "/usr/bin:/bin", "LANG": name, "LC_ALL": name}
+        try:
+            done = subprocess.run(["bash", "-c", probe], env=env,
+                                  capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return name
+    return None
+
+
+COLLATING_LOCALE = find_collating_locale()
 
 
 class RunLogTest(unittest.TestCase):
@@ -194,12 +235,42 @@ class RunLogTest(unittest.TestCase):
 
     def test_a_named_log_that_cannot_be_opened_falls_back_and_says_so(self):
         # "Never fails a run": the named file cannot be opened here (a directory sits where it
-        # should be), so the run writes the unnamed log and the warning says which.
+        # should be), so the run writes the unnamed log and the warning says which. The batch's
+        # redirect is the one that carries it, so the stand-in writes where the batch says.
         self.data.mkdir(parents=True, exist_ok=True)
         (self.data / "blocked-run.play.log").mkdir()
         result = self.launched("blocked-run")
         self.assertIn("cannot be written", result.stderr)
         self.assertIn("synthetic launch blocked-run", self.read(self.data / "play.log"))
+        # One line naming the refused path - our warning. bash's own "Is a directory" message
+        # (localised, and the thing the operator would read first) must not get through.
+        named = [line for line in result.stderr.splitlines() if "blocked-run.play.log" in line]
+        self.assertEqual(len(named), 1, "stderr:\n%s" % result.stderr)
+
+    @unittest.skipUnless(COLLATING_LOCALE,
+                         "no installed UTF-8 locale collates [A-Za-z0-9]: the arm cannot show it")
+    def test_a_non_ascii_name_is_refused_in_a_collating_locale(self):
+        # bash's [A-Za-z0-9] ranges are collation-based in a UTF-8 locale, so `café` and `a½` were
+        # accepted there while LC_ALL=C refused them — and an accepted name goes verbatim into
+        # LOG_WIN, inside a .cmd that Wine's cmd.exe decodes as ANSI, so the redirect can create a
+        # differently named file while the tail and the exit-code read watch the intended one.
+        # The allowlist must not be the locale's.
+        for name in ("caf\u00e9", "a\u00bd"):
+            with self.subTest(locale=COLLATING_LOCALE, name=name):
+                result = self.launched(name, LANG=COLLATING_LOCALE, LC_ALL=COLLATING_LOCALE)
+                self.assertIn("LARP_RUN_NAME", result.stderr)
+                self.assertIn("synthetic launch", self.read(self.data / "play.log"))
+                self.assertEqual(self.names(), ["play.log"])
+
+    def test_print_env_does_not_claim_a_refused_name(self):
+        # A refused name warned about on stderr must not be printed beside LOG_WIN on play.log as
+        # if it were in force: one story, not two.
+        result = self.launch("../escape", args=("--print-env",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("refused", result.stdout)
+        log_win = next(line for line in result.stdout.splitlines() if line.startswith("LOG_WIN:"))
+        self.assertTrue(log_win.endswith("play.log"), log_win)
+        self.assertNotIn("escape", log_win)
 
     def test_print_env_names_the_log_the_run_will_write(self):
         # A run directory captures `linux/run.sh --print-env` before the launch; it has to say
