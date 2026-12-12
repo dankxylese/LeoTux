@@ -195,13 +195,21 @@ impl<T> Home<T> {
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+        // The counts are taken under the same lock the vectors are: a `drain_all`
+        // on another thread reads a vector's length and subtracts it from the
+        // count, so a push whose count landed after that subtraction would make
+        // the count disagree with the vector — under-counted, an allocator in
+        // the stock that `has` will not offer; over-counted (an `usize` wrap),
+        // `has` true for ever, which is the share path for every open.
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        by_kind[kind].push(item);
         self.free[kind].fetch_add(1, Relaxed);
         free_count.fetch_add(1, Relaxed);
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let item = by_kind[kind].pop();
         if item.is_some() {
             self.free[kind].fetch_sub(1, Relaxed);
             free_count.fetch_sub(1, Relaxed);
@@ -1257,27 +1265,42 @@ fn alive(kind: usize) -> u64 {
     ALIVE_KIND[kind].load(Relaxed)
 }
 
-/// Counts one more allocator of `kind` before it is made, if the ceiling has
-/// room: answers whether it had. The count is taken before the object exists
-/// and given back if the driver refuses it ([`release_alive`]), and its drop
-/// gives the last one back — so the line's figure is a bound, and an open at
-/// the ceiling shares instead of making one. The 2026-12-12 run read 81 alive
-/// over a cap of 64; from that second no open of the run could grow again.
-fn reserve_alive(kind: usize) -> bool {
-    let mut alive = ALIVE_KIND[kind].load(Relaxed);
+/// [`reserve_alive`]'s arithmetic over a count, so that the half that can be
+/// wrong alone — a count taken before the allocator exists, and given back when
+/// it is not made — is a function a test can drive without a device. Answers
+/// whether there was room; a refusal moves nothing.
+fn reserve(count: &AtomicU64, ceiling: u64) -> bool {
+    let mut alive = count.load(Relaxed);
     loop {
-        if alive >= MOST_ALIVE[kind] {
+        if alive >= ceiling {
             return false;
         }
-        match ALIVE_KIND[kind].compare_exchange_weak(alive, alive + 1, Relaxed, Relaxed) {
-            Ok(_) => {
-                let total = COUNTS[ALIVE].fetch_add(1, Relaxed) + 1;
-                HW_ALIVE.fetch_max(total, Relaxed);
-                return true;
-            }
+        match count.compare_exchange_weak(alive, alive + 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
             Err(now) => alive = now,
         }
     }
+}
+
+/// Gives a count taken by [`reserve`] back.
+fn release(count: &AtomicU64) {
+    count.fetch_sub(1, Relaxed);
+}
+
+/// Counts one more allocator of `kind` before it is made, if the ceiling has
+/// room: answers whether it had. The count is taken before the object exists
+/// and given back if the driver refuses it ([`release_alive`]), and its drop
+/// gives the last one back — so the line's figure is a bound up to the ceiling.
+/// Past it only the forced path grows ([`Where::Forced`]), and the line shows
+/// that overshoot as its own figure. The 2026-12-12 run read 81 alive over a cap
+/// of 64, taken by a load, after which no open of the run could grow again.
+fn reserve_alive(kind: usize) -> bool {
+    if !reserve(&ALIVE_KIND[kind], MOST_ALIVE[kind]) {
+        return false;
+    }
+    let total = COUNTS[ALIVE].fetch_add(1, Relaxed) + 1;
+    HW_ALIVE.fetch_max(total, Relaxed);
+    true
 }
 
 /// Counts one more allocator of `kind` made past the ceiling: every allocator
@@ -1292,7 +1315,7 @@ fn count_alive(kind: usize) {
 /// Gives a count back: the driver did not make the allocator the ceiling had
 /// been asked about.
 fn release_alive(kind: usize) {
-    ALIVE_KIND[kind].fetch_sub(1, Relaxed);
+    release(&ALIVE_KIND[kind]);
     COUNTS[ALIVE].fetch_sub(1, Relaxed);
 }
 
