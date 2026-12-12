@@ -250,7 +250,12 @@ wine target/x86_64-pc-windows-msvc/debug/deps/larp_hle-547fd98e03f74937.exe --te
 
 - the single test: `1 passed; 0 failed; 0 ignored; 406 filtered out; finished in 0.05s`;
 - the whole `larp-hle` suite: **399 passed, 0 failed, 8 ignored** in 4.29 s, exit 0 — exe `larp_hle-547fd98e03f74937.exe`,
-  `sha256 bfb62bf3507fd392f35e3c1fdcb5e7b1178e1912adb4b846056b96af5d2bcb98`, rebuilt from this commit;
+  `sha256 bfb62bf3507fd392f35e3c1fdcb5e7b1178e1912adb4b846056b96af5d2bcb98`, rebuilt from the fix;
+- **re-measured on the tip after rebasing onto master `88cb2bb3`** (master had advanced with `lane/maker-gap`, a
+  `larp-gpu` fixture and a record): the single test `ok` in 0.04 s, the whole suite **399 passed, 0 failed,
+  8 ignored** in 4.12 s, exit 0, exe `sha256 6c491687b663b57c1171d5835a5c3ce2d7d657c5e9d5f86d16458d50b282e8d9`.
+  Both runs are quoted because both are true of different trees; the second is the one a merge of this branch
+  produces;
 - one more red the gate had not reached, fixed here: `the_store_line_names_what_coalescing_paid_beside_the_per_read_figures`
   asserted `54 MB at 1 MB/s per worker` for 54 MB over 1.0 s on 10 workers — 5 MB/s is the right figure and
   the formatter was right; the fixture's unit was wrong (the "switch off" trap from the gate skill, in the
