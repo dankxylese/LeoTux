@@ -224,7 +224,9 @@ next run's `may still be on the card` should read `0.0` in the steady state; a r
 | `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | **not run — orchestrator's** |
 | the same with `--features diagnostics` | **not run — orchestrator's** |
 | the Wine test gate (`larp-gpu`, `--test-threads=1`) | **not run — orchestrator's** |
-| `rustfmt --check` on the file (a parser, not a build) | parses; formatting diffs only, 36 hunks at master and 42 here, same kind |
+| `rustfmt --check` on the file (a parser, not a build) | parses; formatting diffs only, 35–36 hunks at master and 41–42 here by edition (2024/2021), all of the same kind — the six new hunks are this lane's new code |
+| `python3 -I scripts/check_no_game_data.py` | exit 0 |
+| `for t in tests/test_*.py` (11 files) | all exit 0 except `tests/test_docs_cli_flags.py`, which fails on `docs/knowledge-base/logs/2026-12-12-lane-audio-deadline.md:274 --emit` — **pre-existing**: that line is at master unchanged and this lane touches no page but its own |
 | a fresh-context verifier | **not held — none was dispatched to this lane**; the orchestrator's round is where the diff gets one |
 
 The tests the change adds or re-derives, and where each lives (all in `allocators`' `tests`):
