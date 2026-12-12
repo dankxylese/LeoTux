@@ -318,13 +318,65 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, Home, Seen, State, choose, drain_preserving_capacity, may_reset,
+        COPY, Choice, DIRECT, Home, Opened, Seen, State, choose, drain_preserving_capacity, may_reset, split,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
     /// lists still on the card, and whether a list is recording on it.
     fn seen(recording: bool, out: u32) -> Seen {
         Seen { recording, out }
+    }
+
+    /// The split of the opens by the kind of host list that made them, as the
+    /// line prints it: each kind a figure a frame, in the order `Opened` names
+    /// them, and the parts adding up to the opens the line's own figure gives.
+    #[test]
+    fn the_opens_are_split_by_the_kind_of_list_that_made_them() {
+        // A second of the recorded shape (190.4 opens a frame): the title's own
+        // lists 180.0, a part of a cut one 1.0, a prelude none, the list behind
+        // a submission 1.0, nothing of ours sent ahead, the copy queue's 8.4,
+        // none made. 60 frames of it: 11,424 opens, 10,800 of them the title's.
+        let text = split([10_800, 60, 0, 60, 0, 504, 0], 11_424, 60.0);
+        assert!(
+            text.contains(
+                "of the opens: a title list 180.0, a part of a cut one 1.0, a prelude 0.0, the list behind a \
+                 submission 1.0, a list of ours sent ahead 0.0, a copy queue list 8.4, a list made 0.0"
+            ),
+            "{text}"
+        );
+        // They are the opens the line names, so nothing is said about them.
+        assert!(!text.contains("its parts make"), "{text}");
+    }
+
+    /// The split says so when its parts and the line's opens disagree: an open
+    /// counted by one figure and not the other is a reader's whole made of
+    /// pieces, and the line must not read as if it were.
+    #[test]
+    fn a_split_whose_parts_do_not_add_up_says_so() {
+        let text = split([60, 0, 0, 0, 0, 0, 0], 120, 60.0);
+        assert!(text.contains("a title list 1.0"), "{text}");
+        assert!(text.contains("(its parts make 60 of the 120 opens)"), "{text}");
+    }
+
+    /// The kinds the split names are the kinds an open can be made for, each
+    /// once: a variant added to `Opened` without a figure in the line would
+    /// otherwise be counted and never read.
+    #[test]
+    fn every_kind_of_open_has_a_figure_in_the_line() {
+        let mut by = [0; OPENED];
+        by[Opened::Title as usize] = 1;
+        let text = split(by, 1, 1.0);
+        for name in [
+            "a part of a cut one",
+            "a prelude",
+            "the list behind a submission",
+            "a list of ours sent ahead",
+            "a copy queue list",
+            "a list made",
+        ] {
+            assert!(text.contains(name), "the split does not name {name}: {text}");
+        }
+        assert_eq!(OPENED, 7, "a kind was added to `Opened`: name it in `split`");
     }
 
     #[test]
