@@ -146,6 +146,11 @@ const LISTS_A_FRAME: usize = 300;
 /// The copy queue's lists a frame, measured the same way and from its own line:
 /// `host`'s "the copy queue per frame" reads a mean of 8.04 and a most of 10.7
 /// lists a frame over the same run's 7,622 windows, and none over 16.
+///
+/// **10.7 is a window's most, not the most in one frame** — the distinction
+/// [`LISTS_A_FRAME`] draws, and the reason the per-frame peak is printed beside
+/// this figure as well as beside that one: 16 is a window's maximum rounded up,
+/// not a frame's.
 const COPIES_A_FRAME: usize = 16;
 
 /// The frames between a list's opening and the landing of its flight, as the
@@ -971,7 +976,7 @@ fn open_with<T>(
     COUNTS[LISTS].fetch_add(1, Relaxed);
     // The frame's own count, for the peak the supply has to cover: beside
     // `LISTS` because it is the same event, and off the allocate-a-pool path.
-    note_open(frame);
+    note_open(kind, frame);
     // The one wait left, timed around the call that takes it: an open onto an
     // allocator whose lists may still be on the card. Nothing is read with the
     // switch off, and no other open pays for it.
@@ -1054,6 +1059,16 @@ fn grow_or_share(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::R
     }
 }
 
+/// The choice after an allocator from the thread's kept stock could not be
+/// claimed: the set's, with no room asked. Never a growth — a pool that failed
+/// [`may_reset`] is not replaced with a new one, which would charge the ceiling
+/// for an allocator the layer already had. One line, on the path both the kept
+/// miss and the last resort take, so that the property is a function a test can
+/// drive.
+fn after_a_kept_miss(set: &[Seen]) -> Choice {
+    choose(false, set, false)
+}
+
 /// The last resort with the ceiling reached: the thread's allocator with the
 /// fewest lists out — the one most likely to have landed what it holds. This is
 /// the only open that can wait for the card, it is counted and named for it
@@ -1061,13 +1076,13 @@ fn grow_or_share(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::R
 /// 230 opens a frame has to go to zero: it is reached only when the ceiling is
 /// genuinely spent and the thread has no allocator whose lists have all landed.
 ///
-/// Past that — every allocator of the thread's recording on, so that a share
+/// Past that — no allocator of the thread's can be shared, so that a share
 /// would be the one thing the single-recorder rule forbids — one is made
 /// whatever the ceiling says ([`force`]): a list cannot be refused. Neither
 /// path resets a pool a list may be live on ([`may_reset`] gates every reset).
 fn share(taken: &mut Taken, kind: usize, frame: u64) -> windows::core::Result<(Arc<Pooled>, Where)> {
     survey(taken, kind);
-    let choice = choose(false, &taken.seen, false);
+    let choice = after_a_kept_miss(&taken.seen);
     match choice {
         Choice::Take { at, landed: true } => {
             let pooled = taken.by_kind[kind][at].clone();
@@ -1312,36 +1327,42 @@ static HW_SET: AtomicU64 = AtomicU64::new(0);
 /// ceiling rather than an estimate.
 static ALIVE_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The opens made in the frame being recorded, process-wide, the frame they
-/// belong to, and the most any one frame made since the last line and over the
-/// run.
+/// The opens made in the frame being recorded, per kind, the frame they belong
+/// to, and the most any one frame made since the last line and over the run.
 ///
 /// The supply argument is per frame — a frame's lists are what its allocators
 /// have to cover — and the `allocators` line's "opens a frame" is a window
-/// mean, so it does not bound the busiest frame inside the window. This does.
-/// `LISTS_A_FRAME` is sized on the window's figure; this is the one the next run
-/// reads to say whether that was enough (see the constant's note on its
-/// headroom).
+/// mean, so it does not bound the busiest frame inside the window. This does,
+/// and per kind, because the two ceilings are per kind: one bucket for both
+/// would over-state the direct peak by the copy queue's eight a frame against a
+/// headroom of about two opens, and could not falsify `COPIES_A_FRAME` at all.
 static OPENS_AT: AtomicU64 = AtomicU64::new(u64::MAX);
-static OPENS: AtomicU64 = AtomicU64::new(0);
-static OPENS_MOST: AtomicU64 = AtomicU64::new(0);
-static OPENS_MOST_RUN: AtomicU64 = AtomicU64::new(0);
+static OPENS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static OPENS_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static OPENS_MOST_RUN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Counts one open made in `frame`; a frame that has moved on publishes what the
-/// last one reached.
+/// Counts one open of `kind` made in `frame`; a frame that has moved on
+/// publishes what the last one reached, for both kinds.
 ///
-/// Whoever notices the new frame first retires the old count. Two threads may
-/// still be in the old frame when it happens, and an open of theirs is then
-/// counted into the new one: a figure or two of drift on a maximum that is read
-/// for whether 300 a frame was enough, never a lost frame.
-fn note_open(frame: u64) {
+/// **Advance only.** A stale open is the ordinary case in this module: a thread
+/// reads the frame, is held up on the allocator path — the waits this lane is
+/// about, up to 1.2 s — and reaches here after another thread has moved on. If
+/// that put the bucket back, the live frame's partial count would be swapped out
+/// and folded as a frame of its own, and the peak would read **low** — the one
+/// direction that cannot falsify a ceiling whose headroom is two opens. So
+/// `frame > at` (or the sentinel) is the only way in, and a stale open falls
+/// through to the count of the frame that is current: the peak is then
+/// over-stated by an open or two, never under.
+fn note_open(kind: usize, frame: u64) {
     let at = OPENS_AT.load(Relaxed);
-    if at != frame && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
-        let done = OPENS.swap(0, Relaxed);
-        OPENS_MOST.fetch_max(done, Relaxed);
-        OPENS_MOST_RUN.fetch_max(done, Relaxed);
+    if (at == u64::MAX || frame > at) && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
+        for each in [DIRECT, COPY] {
+            let done = OPENS[each].swap(0, Relaxed);
+            OPENS_MOST[each].fetch_max(done, Relaxed);
+            OPENS_MOST_RUN[each].fetch_max(done, Relaxed);
+        }
     }
-    OPENS.fetch_add(1, Relaxed);
+    OPENS[kind].fetch_add(1, Relaxed);
 }
 
 /// The opens that had to share an allocator whose lists may still be on the
@@ -1531,7 +1552,7 @@ pub(crate) fn line(frames: f64) {
          {:.1} made, {:.1} let go, {unsafe_to_reset} let go with a list of theirs possibly still on the card \
          (expected 0), {kept_unfit} taken from the kept stock and not claimable (expected 0); \
          {} alive of the ceiling's {} ({} of {} direct, {} of {} copy), the most {}; a thread's set the most {}; \
-         the most opens in one frame {} (over the run {}); the longest open onto one whose lists \
+         the most opens in one frame {} of {} direct, {} of {} copy (the run's {} and {}); the longest open onto one whose lists \
          may still be on the card {longest}; {} of them so far",
         crate::frame::current(),
         per(opened),
@@ -1549,8 +1570,12 @@ pub(crate) fn line(frames: f64) {
         MOST_ALIVE[COPY],
         HW_ALIVE.load(Relaxed),
         HW_SET.swap(0, Relaxed),
-        OPENS_MOST.swap(0, Relaxed),
-        OPENS_MOST_RUN.load(Relaxed),
+        OPENS_MOST[DIRECT].swap(0, Relaxed),
+        LISTS_A_FRAME,
+        OPENS_MOST[COPY].swap(0, Relaxed),
+        COPIES_A_FRAME,
+        OPENS_MOST_RUN[DIRECT].load(Relaxed),
+        OPENS_MOST_RUN[COPY].load(Relaxed),
         all,
     );
 }
