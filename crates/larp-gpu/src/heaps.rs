@@ -120,6 +120,42 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Whether a card buffer asks for a piece of a heap that stays before it asks
+/// for a committed allocation of its own (`LARP_CARD_BUFFERS_PLACED=1`).
+///
+/// Off by default, alone among the layer's switches of this kind
+/// (`crate::perf_flags` turns its optimizations on): this one changes what a
+/// buffer's bytes are before its taker writes them, and only a taker that
+/// writes every byte it reads later may be served from a piece (module
+/// comment, on what a piece holds). A committed buffer starts zeroed and a
+/// placed one does not, so the switch is an arm to be measured, not a default.
+///
+/// Why it exists: a committed buffer under 2 MiB is a suballocation that
+/// vkd3d-proton clears by a command — on the card, a clear queued for the next
+/// `ExecuteCommandLists` (`crate::clears`, and `memory.c:2205`, `:2234-2241`).
+/// `Host::uav_buffer` is the layer's remaining door that makes one per buffer;
+/// this takes those buffers from a heap that stays instead, as upload memory,
+/// read-back memory and a list's indirect scratch already are
+/// (`Host::upload_buffer`, `Host::read_back_buffer`, `HostList::indirect_scratch`).
+pub(crate) fn placed_card_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked(std::env::var("LARP_CARD_BUFFERS_PLACED").ok().as_deref());
+        if on {
+            tracing::info!("card buffers: pieces of heaps that stay (LARP_CARD_BUFFERS_PLACED)");
+        }
+        on
+    })
+}
+
+/// Whether [`placed_card_buffers`]'s switch is asked for: `1`, `on`, `yes` or
+/// `true`, in any case and around spaces. Anything else — unset, empty, `0`,
+/// `off`, a word it does not know — leaves the default, because a switch that
+/// changes what memory a buffer's bytes start as is not turned on by a typo.
+fn asked(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("1" | "on" | "yes" | "true"))
+}
+
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -467,4 +503,23 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked;
+
+    /// The switch is turned on by the four words that say so and by nothing
+    /// else: a mistyped value leaves the default, under which a card buffer is
+    /// committed and so starts zeroed.
+    #[test]
+    fn the_switch_is_on_for_the_words_that_say_so_and_nothing_else() {
+        for on in ["1", "on", "ON", " yes ", "True", "true"] {
+            assert!(asked(Some(on)), "{on:?} asks for it");
+        }
+        for off in ["", "0", "off", "no", "false", "2", "onoff", "tru", "yes please"] {
+            assert!(!asked(Some(off)), "{off:?} leaves the default");
+        }
+        assert!(!asked(None), "unset leaves the default");
+    }
 }
