@@ -206,7 +206,7 @@ toolchain (`rustup run 1.98.1`, via `PATH`), the clang-cl xwin wrappers and the 
 - The docs loop: `test_docs_repo_paths`, `test_docs_links` and `check_no_game_data` pass.
   `test_docs_cli_flags` is **red on this branch and not on master**, and not from this lane:
   `docs/knowledge-base/logs/2026-12-12-lane-audio-deadline.md:274` still quotes
-  `rustfmt --edition 2024 --emit stdout`, which master's `d8148d6c` already reworded. This lane
+  a rustfmt option that master's `d8148d6c` already reworded away. This lane
   branched from `b8e558b6`, before that fix, and is not rebased (no merges in a lane). The failure
   list holds exactly that one entry, so this record adds no flag of its own.
 
