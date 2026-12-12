@@ -272,6 +272,18 @@ class RunLogTest(unittest.TestCase):
         self.assertTrue(log_win.endswith("play.log"), log_win)
         self.assertNotIn("escape", log_win)
 
+    def test_print_env_keeps_a_refused_name_on_one_line(self):
+        # The name arrives in an environment variable, so it can hold anything — a newline
+        # included. One name, one line, or the printed block reads as two entries and the
+        # capture a run directory takes is wrong in a way nobody notices.
+        result = self.launch("a\nb", args=("--print-env",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [line for line in result.stdout.splitlines() if line.startswith("LARP_RUN_NAME:")]
+        self.assertEqual(len(rows), 1, result.stdout)
+        self.assertIn("refused", rows[0])
+        self.assertIn("\\n", rows[0], "the name's newline is not escaped: %r" % rows[0])
+        self.assertNotIn("\nb\n", result.stdout)
+
     def test_print_env_names_the_log_the_run_will_write(self):
         # A run directory captures `linux/run.sh --print-env` before the launch; it has to say
         # which file this run writes, or the capture records the wrong path. No
