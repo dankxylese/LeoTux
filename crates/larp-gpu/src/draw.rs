@@ -3170,6 +3170,10 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            // Still being made (past its budget, or waiting nowhere), or its
+            // make failed: the draw is dropped and counted against the
+            // pipeline, beside the frame line's own total.
+            crate::pipeline::note_missing_pipeline(self.pipeline as This);
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -4304,6 +4308,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_missing_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
