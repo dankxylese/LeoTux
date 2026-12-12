@@ -190,8 +190,9 @@ into a scene the pipeline blob cache holds and `created-pipelines.bin` does not 
   totals answer different questions.
 - **The split, not the total, is what the note's own read can blur.** `note_missing` looks at `made`
   after the ask; `counted_as` books a pipeline that landed in between as in flight rather than dropping
-  it out of the count. In that nanosecond a failed make could read as in flight if it landed as `Yes`
-  first — the two are one `OnceLock` write, so the window is a store and a load apart.
+  it out of the count. Which figure it lands in can still move: a make that lands in that gap counts as
+  `Unmade` (what was true when the ask was decided) and one that fails there counts as `Failed` — one
+  drop's split, never the total, and the window is a store and a load apart.
 - **`LONGEST_WAIT_US` is the longest single ask, not the sum.** A frame that spent 8 ms on forty asks
   reads as 8.2 ms, which is the point (the switch bounds one ask) — the summed cost is `BLOCKED_US`
   and the existing `blocked_ms_total` on the in-play line.

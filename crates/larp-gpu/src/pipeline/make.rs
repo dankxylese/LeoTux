@@ -794,14 +794,13 @@ fn missing_of(made: Made) -> Option<Missing> {
 /// That read can land nanoseconds after the make did, so it is not
 /// [`missing_of`]: a pipeline that was not there when the draw was dropped
 /// belongs in a count even if it arrived since, or the counters would not add
-/// up to the drops the frame line prints. Only the split can be wrong then,
-/// and only toward `Unmade` — which is what was true when the ask was
-/// decided.
+/// up to the drops the frame line prints. Only which figure it lands in can
+/// move, and only in the two directions a single `OnceLock` write allows: a
+/// make that landed in that gap books `Unmade` (what was true when the ask was
+/// decided), and one that failed there books `Failed`. One drop's split, never
+/// a total.
 fn counted_as(made: Made) -> Missing {
-    match made {
-        Made::No => Missing::Failed,
-        Made::Making | Made::Yes => Missing::Unmade,
-    }
+    missing_of(made).unwrap_or(Missing::Unmade)
 }
 
 /// Draws and dispatches dropped with their pipeline still being made, and
@@ -4321,10 +4320,12 @@ mod ask_tests {
     }
 
     #[test]
-    fn a_drop_is_counted_once_and_the_read_clears_it() {
-        // How the two figures reach the frame line: one note per drop, apart
-        // by whether the make failed, and the read that prints them empties
-        // them, so the next window starts from nothing.
+    fn a_drop_reaches_the_figures_and_the_read_clears_them() {
+        // How a drop reaches the two figures the frame line prints, and that
+        // the read empties them so the next window starts from nothing. The
+        // once-per-drop property belongs to the three call sites (draw.rs's
+        // prepare_for, dispatch and execute_indirect), which no unit test can
+        // reach without a device; see the record's gate section.
         let p = Pending::new_described(Vec::new(), None, "");
         let _ = take_waits();
         note_missing(&p);
