@@ -655,15 +655,25 @@ mod tests {
                 while !stop.load(Relaxed) {
                     home.push(DIRECT, landed, &free_count);
                     landed += 1;
+                    // Give the drain its turn: without this the pusher can hold
+                    // the lock often enough that the loop below never finishes.
+                    std::thread::yield_now();
                 }
                 landed
             })
         };
         for _ in 0..2_000 {
             let mut drained = Vec::new();
+            // Bounded, not "until empty": the landing thread refills faster than
+            // a slower mutex lets this drain (it did under Wine, where the
+            // unbounded form never saw an empty vector and the suite hung). The
+            // round's assertions do not depend on how much was taken.
             for kind in [DIRECT, COPY] {
-                while let Some(allocator) = home.pop(kind, &free_count) {
-                    drained.push(allocator);
+                for _ in 0..512 {
+                    match home.pop(kind, &free_count) {
+                        Some(allocator) => drained.push(allocator),
+                        None => break,
+                    }
                 }
             }
             drop(drained);
