@@ -25,8 +25,10 @@ clock the log already stamps:
   against 50.7 k minor a second. The copy path's steady churn is therefore
   *minor* faults on resident pages, and a stop is a fault-in stop only if the
   **major** column jumps: a 54 MB streaming burst into title pages is 13.8 k
-  pages, three orders above that idle major rate and two orders *below* the
-  idle minor one. A verdict cannot be read from `minflt`.
+  pages — 34× the 407 a second the dig measured while the run was still
+  settling, 69,000× the 0.2 a second it shows at rest, and still only a quarter
+  of the idle *minor* rate for one second. A verdict cannot be read from
+  `minflt`.
 - `pswpin_bytes_per_sec`, `pswpout_bytes_per_sec` and the process's
   `process_swap_bytes`: whether the pages a burst needs came back from swap or
   from the page cache (`pswpin` flat + major faults up = file-backed misses,
