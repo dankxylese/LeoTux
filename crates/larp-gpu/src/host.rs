@@ -3538,7 +3538,7 @@ pub(crate) struct HostList {
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    leases: Mutex<[Option<crate::allocators::Lease>; SIDES]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -3616,6 +3616,9 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+/// How many places there are — the length of [`HostList::leases`], so a fourth
+/// side cannot be added to one and not the other.
+const SIDES: usize = 3;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -12434,17 +12437,24 @@ impl HostList {
     ) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        // Which kind of list a side is: the split's names depend on it, and a
-        // wrong kind would read plausibly and be wrong. A debug build (the Wine
-        // gate's) trips here rather than in a run's figures.
+        // Which side this is, and which kinds of list it can be: the split's
+        // names depend on the kind, and a wrong one would read plausibly and be
+        // wrong. A debug build (the Wine gate's) trips here rather than in a
+        // run's figures. A list made open carries its lease at [`LEASE_LIST`]
+        // too (the present's copy is reset as `Opened::Made` on every present,
+        // and so is the pass recorder's), so that side takes three kinds.
+        debug_assert!(side < SIDES, "a host list's side {side} is not one of {SIDES}");
         debug_assert!(
             match side {
                 LEASE_LIST => matches!(
                     opened,
-                    crate::allocators::Opened::Title | crate::allocators::Opened::Part
+                    crate::allocators::Opened::Title
+                        | crate::allocators::Opened::Part
+                        | crate::allocators::Opened::Made
                 ),
                 LEASE_PRELUDE => matches!(opened, crate::allocators::Opened::Prelude),
-                _ => matches!(opened, crate::allocators::Opened::Behind),
+                LEASE_BEHIND => matches!(opened, crate::allocators::Opened::Behind),
+                _ => false,
             },
             "the list's side {side} was opened as {opened:?}"
         );

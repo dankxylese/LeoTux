@@ -361,7 +361,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, Home, OPENED, Opened, Seen, State, choose, drain_preserving_capacity,
+        COPY, Choice, DIRECT, Home, LABELS, OPENED, Opened, Seen, State, choose, drain_preserving_capacity,
         may_reset, split,
     };
 
@@ -371,17 +371,31 @@ mod tests {
         Seen { recording, out }
     }
 
-    /// The names the split gives each kind past the first, in `Opened`'s order:
-    /// the one list a kind added to the enum has to be added to, and its length
-    /// is the check that one was (`Opened`'s first name is in every line).
-    const NAMES: [&str; OPENED - 1] = [
-        "a part of a cut one",
-        "a prelude",
-        "the list behind a submission",
-        "a list of ours sent ahead",
-        "a copy queue list",
-        "a list made",
-    ];
+    /// The names the split prints are `LABELS`'s, one per kind, each beside its
+    /// own figure: the pairing is the one list, so a kind added to the enum
+    /// cannot be printed under another's name. (The list's length is held to
+    /// `OPENED` by its type; that is the check that a kind was named.)
+    #[test]
+    fn every_kind_of_open_is_named_with_its_own_figure() {
+        // The title's list one, every other kind none: each label must appear
+        // with the figure of the kind at its place.
+        let mut by = [0; OPENED];
+        by[Opened::Title as usize] = 1;
+        let text = split(by, 1, 1.0);
+        assert!(text.starts_with("of the opens: a title list 1.0,"), "{text}");
+        for (i, label) in LABELS.iter().enumerate() {
+            let figure = if i == Opened::Title as usize { "1.0" } else { "0.0" };
+            let pair = format!("{label} {figure}");
+            assert!(
+                text.contains(pair.as_str()),
+                "the split does not print {label} with its own figure: {text}"
+            );
+        }
+        // …and in `Opened`'s order, which is the order a reader adds them up in.
+        let places: Vec<usize> = LABELS.iter().filter_map(|label| text.find(*label)).collect();
+        assert_eq!(places.len(), LABELS.len(), "{text}");
+        assert!(places.windows(2).all(|two| two[0] < two[1]), "out of order: {text}");
+    }
 
     /// The split of the opens by the kind of host list that made them, as the
     /// line prints it: each kind a figure a frame, in the order `Opened` names
@@ -429,20 +443,6 @@ mod tests {
         assert!(text.contains("a title list 33.3"), "{text}");
         assert!(text.contains("(each rounded: they add to 34.2)"), "{text}");
         assert!(!text.contains("its parts make"), "{text}");
-    }
-
-    /// The kinds the split names are the kinds an open can be made for, each
-    /// once: a variant added to `Opened` without a figure in the line would
-    /// otherwise be counted and never read.
-    #[test]
-    fn every_kind_of_open_has_a_figure_in_the_line() {
-        let mut by = [0; OPENED];
-        by[Opened::Title as usize] = 1;
-        let text = split(by, 1, 1.0);
-        for name in NAMES {
-            assert!(text.contains(name), "the split does not name {name}: {text}");
-        }
-        assert_eq!(NAMES.len() + 1, OPENED, "a kind was added to `Opened`: name it in `split`");
     }
 
     #[test]
@@ -1049,6 +1049,28 @@ pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// What the line calls each kind of open, in [`Opened`]'s order: the one list
+/// the printed names and the figures are paired by, so a kind cannot be printed
+/// under another's name or another's figure.
+const LABELS: [&str; OPENED] = [
+    "a title list",
+    "a part of a cut one",
+    "a prelude",
+    "the list behind a submission",
+    "a list of ours sent ahead",
+    "a copy queue list",
+    "a list made",
+];
+
+/// A kind added to [`Opened`] without raising [`OPENED`] is caught at its first
+/// open (the index is bounds-checked), and one added with it raised is caught
+/// here — together with `LABELS`'s length, which the array type holds to
+/// `OPENED`.
+const _: () = assert!(
+    Opened::Made as usize + 1 == OPENED,
+    "a kind was added to `Opened`: raise `OPENED` and name it in `LABELS`"
+);
+
 /// The opens a frame, by the kind of host list that made them ([`Opened`]):
 /// where a frame's lists come from, as a figure a frame each. Pure, so the text
 /// and the sum can be read without a device.
@@ -1082,17 +1104,18 @@ fn split(by: [u64; OPENED], opens: u64, frames: f64) -> String {
             format!(" (each rounded: they add to {}.{})", added / 10, added % 10)
         }
     };
-    format!(
-        "of the opens: a title list {}, a part of a cut one {}, a prelude {}, the list behind a submission \
-         {}, a list of ours sent ahead {}, a copy queue list {}, a list made {}{disagreement}{rounding}",
-        figures[Opened::Title as usize],
-        figures[Opened::Part as usize],
-        figures[Opened::Prelude as usize],
-        figures[Opened::Behind as usize],
-        figures[Opened::Ahead as usize],
-        figures[Opened::Copy as usize],
-        figures[Opened::Made as usize],
-    )
+    // The names and the figures printed from the one list, in its order: a kind
+    // added to the enum cannot end up beside another's figure.
+    let mut named = String::with_capacity(192);
+    for (label, figure) in LABELS.iter().zip(&figures) {
+        if !named.is_empty() {
+            named.push_str(", ");
+        }
+        named.push_str(label);
+        named.push(' ');
+        named.push_str(figure);
+    }
+    format!("of the opens: {named}{disagreement}{rounding}")
 }
 
 /// A figure of the line as tenths (`"180.0"` → 1800): the line's own rounding,
