@@ -82,7 +82,8 @@ formatting. The switch is still read once through `OnceLock`, so it is release-v
 | `a5021dd3` | `test(hle/audio)`: the three tests, alone, with the predicted failure |
 | `19a5b562` | `fix(hle/audio)`: `in_play`, the idle count, the line's new figure, the start line, the block comment |
 | `cbc4bbb2` | `docs(environment-variables)`: the row says what makes a take late, and names the new figure |
-| this commit | `docs(knowledge-base)`: this record |
+| `a398d2a7` | `docs(knowledge-base)`: this record |
+| this commit | `style(hle/audio)`: the blank line under `advance_read` that this lane's own splicing dropped, restored, and its row here |
 
 ## The RED
 

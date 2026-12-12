@@ -991,6 +991,7 @@ impl Xma {
         }
         wake_decoder();
     }
+
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
     fn pump(&self, busy: &mut Vec<u32>) {
