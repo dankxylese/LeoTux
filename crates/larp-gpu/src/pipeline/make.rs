@@ -2311,13 +2311,18 @@ fn means(sums: &[u64; INTERVALS], longest: &[u64; INTERVALS], back: u64) -> [[u6
     std::array::from_fn(|i| [sums[i] / n, longest[i]])
 }
 
-/// Milliseconds as the lines print them: `over 8000` for the last bucket's
-/// bound, which is not a time.
+/// Milliseconds as the lines print them.
 fn ms(us: u64) -> String {
-    if us == u64::MAX {
-        "over 8000".to_owned()
-    } else {
-        format!("{:.1}", us as f64 / 1e3)
+    format!("{:.1}", us as f64 / 1e3)
+}
+
+/// The median, whose last bucket's bound is not a time: `8000.0+` for every
+/// take longer than eight seconds.
+fn median_text(median: Option<u64>) -> String {
+    match median {
+        None => "none".to_owned(),
+        Some(u64::MAX) => "8000.0+".to_owned(),
+        Some(us) => ms(us),
     }
 }
 
@@ -2342,7 +2347,7 @@ fn line(w: &Window) -> Option<String> {
              make {}/{}, make to the host {}/{}, the host to the entry {}/{} (translations {}/{}), the \
              entry's read {}/{}, the driver {}/{}, after the driver {}/{}",
             ms(w.shortest_us),
-            w.median_us.map_or_else(|| "none".to_owned(), ms),
+            median_text(w.median_us),
             ms(w.longest_us),
             mean(POP),
             longest(POP),
