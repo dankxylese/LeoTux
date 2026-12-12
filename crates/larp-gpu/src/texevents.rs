@@ -3603,6 +3603,11 @@ pub(crate) struct Upload {
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    /// Whether an upload of the same texture later in the same drain covers
+    /// every copy this one would make (`crate::texpad::superseded`, behind
+    /// `LARP_TEX_DEDUPE`): its copies are not recorded, and its memory is
+    /// given back as any upload's is.
+    superseded: bool,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3621,9 +3626,26 @@ impl Upload {
         self.from.as_ref().map_or(0, |(_, _, shape)| shape.len)
     }
 
+    /// What [`crate::texpad::superseded`] compares: the host texture, the
+    /// layout its levels are staged in, and whether there are bytes to copy.
+    /// The two pointers are the identity of a texture and of one staging
+    /// layout; the same pair means the same destination subresources with the
+    /// same parts in them.
+    fn identity(&self) -> (usize, usize, bool) {
+        let texture = Arc::as_ptr(&self.hosted) as usize;
+        match &self.from {
+            Some((_, _, shape)) => (texture, Arc::as_ptr(shape) as usize, true),
+            None => (texture, 0, false),
+        }
+    }
+
     /// The upload buffer, and per subresource of the host texture the
-    /// footprint of its bytes in it.
+    /// footprint of its bytes in it. None where there is no copy: no bytes
+    /// were read, or a later upload of the same texture covers them whole.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+        if self.superseded {
+            return None;
+        }
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
@@ -3711,7 +3733,19 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload { hosted: late.hosted.clone(), from, superseded: false });
+    }
+    // The copies nothing reads: an upload of a texture that a later upload of
+    // the same texture, in the same layout, in this same drain covers whole —
+    // one list records both, from the same title memory, the later read at a
+    // later time, so the destination ends with the later one's bytes either
+    // way (`crate::texpad::superseded`). Behind `LARP_TEX_DEDUPE`: a mistake
+    // here is a stale level on the card, not a slow one.
+    if crate::texpad::dedupe() {
+        let ids: Vec<(usize, usize, bool)> = uploads.iter().map(Upload::identity).collect();
+        for (upload, superseded) in uploads.iter_mut().zip(crate::texpad::superseded(&ids)) {
+            upload.superseded = superseded;
+        }
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
