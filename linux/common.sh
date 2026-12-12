@@ -101,6 +101,73 @@ larp_load_config() {
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
+# --- the run's log (N4) ------------------------------------------------------
+# `linux/run.sh` writes the layer's output to LARP_LINUX_LOG and truncates it at
+# every launch, so without a name a run's only evidence is gone at the next
+# start. LARP_RUN_NAME names the run, and the log is `<name>.play.log` beside the
+# unnamed `play.log`: the file that run writes from its first byte, so nothing is
+# copied afterwards — a 61 MB log costs this nothing — and no later launch can
+# truncate it. Rotating the previous log was the other candidate; it would have
+# to move that 61 MB at the moment a run starts, and would have a way to fail.
+#
+# A name is a file name and nothing else: it is checked here rather than trusted,
+# so the variable cannot write outside the log's own directory, and a refused
+# name costs the run nothing (the unnamed log is written, with a warning).
+#
+# The check must not be the locale's: in a UTF-8 locale bash's [A-Za-z0-9] ranges
+# are collation-based, so `café` and `a½` pass there and are refused under
+# LC_ALL=C. An accepted one would go verbatim into LOG_WIN, inside a .cmd whose
+# redirect Wine's cmd.exe decodes as ANSI — a differently named file written while
+# the tail and the exit-code read watch the intended one. LC_ALL=C makes the ranges
+# the bytes the docs say, in every locale the operator runs in.
+larp_run_log_name() {  # name -> 0 when it may be a file name
+  local LC_ALL=C name="$1"
+  [ "${#name}" -le 120 ] || return 1
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+larp_run_log_path() {  # default-log run-name -> the log this run writes, on stdout
+  local default="$1" name="${2:-}"
+  if [ -z "$name" ]; then
+    printf '%s\n' "$default"
+    return 0
+  fi
+  if ! larp_run_log_name "$name"; then
+    printf 'warning: LARP_RUN_NAME=%q is not a run name (letters, digits, dot, dash and underscore, at most 120 characters, starting with a letter or digit); this run writes %s\n' \
+      "$name" "$default" >&2
+    printf '%s\n' "$default"
+    return 0
+  fi
+  printf '%s\n' "$(dirname "$default")/$name.play.log"
+}
+
+# Truncate the log the run is about to write. A log that cannot be opened is not
+# a reason to lose the run: the unnamed one is tried instead, and either way the
+# caller is told which path this run writes. Both refused is the one case that
+# still stops a launch — there is then nowhere to put the log at all.
+#
+# `2>/dev/null` comes before the redirect it silences: redirections apply left to
+# right, so `> log 2>/dev/null` lets bash's own "Is a directory" message (in the
+# operator's language) through before stderr is pointed away.
+larp_truncate_log() {  # log fallback-log -> the log truncated, on stdout
+  local log="$1" fallback="$2"
+  if : 2>/dev/null > "$log"; then
+    printf '%s\n' "$log"
+    return 0
+  fi
+  if [ "$log" = "$fallback" ]; then
+    printf 'error: cannot write the log %s\n' "$log" >&2
+    return 1
+  fi
+  if : 2>/dev/null > "$fallback"; then
+    printf 'warning: %s cannot be written; this run writes %s instead\n' "$log" "$fallback" >&2
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+  printf 'error: cannot write the log %s, or %s\n' "$log" "$fallback" >&2
+  return 1
+}
+
 larp_find_proton() {
   if [[ -n "${PROTONPATH:-}" ]]; then
     if [[ -f "$PROTONPATH/proton" ]]; then

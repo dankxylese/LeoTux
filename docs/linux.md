@@ -73,6 +73,17 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).
 
+   **One log a run.** That log is truncated at every launch, so name a run whose evidence
+   matters: `LARP_RUN_NAME=<name> ./linux/run.sh …` (or the variable in the environment) and the
+   launch writes `<name>.play.log` beside `play.log` instead — its own file from the first byte,
+   so a later launch cannot truncate it and nothing has to be copied first, at any size. Without
+   a name it is `play.log`, exactly as before. **The name is per launch:** the same name twice
+   replaces that log, so give each run its own — which is why `linux.env` is a poor home for it
+   (every launch would then reuse one name). A name is a plain file name (letters, digits, `.`,
+   `-`, `_`, at most 120 characters, starting with a letter or digit); anything else is refused
+   with a warning on stderr and that run writes `play.log`. `./linux/run.sh --print-env` prints
+   the path under `LOG_WIN`.
+
 ---
 
 ## Persistent Configuration (`~/.config/larp/linux.env`)
