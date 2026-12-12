@@ -15300,6 +15300,11 @@ impl Meter {
         // made of — an allocator claimed and a list reset onto it, a close, an
         // `ExecuteCommandLists` — counted, the slow ones named (`crate::cardcalls`).
         crate::cardcalls::line(frames);
+        // With `LARP_CARD_TIMES`, beside that: the memory we made that vkd3d
+        // must zero before it can use it — how much of it is a suballocation
+        // cleared by a command on the card, and the most clears one
+        // `ExecuteCommandLists` flushed (`crate::clears`).
+        crate::clears::line(frames);
         // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
         // upload buffers, megabytes copied, slots shown (`crate::texsend`).
         crate::texsend::line(frames);
@@ -18501,11 +18506,36 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).
+    ///
+    /// Committed, unless `LARP_CARD_BUFFERS_PLACED` asks for a piece of a heap
+    /// that stays ([`crate::heaps::placed_card_buffers`]). A committed buffer
+    /// under 2 MiB is a suballocation vkd3d-proton must clear by a command
+    /// (`crate::clears`), and on the card that command is a clear queued for
+    /// the next `ExecuteCommandLists` — so a frame that makes many of them pays
+    /// for them in one flush. The switch is off by default because a placed
+    /// piece does not start zeroed: only a taker that writes every byte it
+    /// reads later may be served from one.
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // A piece of a heap of ours (`crate::heaps::buffer`), where the switch
+        // asks for it: it takes no allocation of its own, so vkd3d queues no
+        // clear for it, and its bytes are counted as placed (`crate::clears`).
+        if crate::heaps::placed_card_buffers()
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Card,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            note_buffer("unordered access, over a heap of ours", &buffer, size);
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

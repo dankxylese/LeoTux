@@ -176,6 +176,11 @@ pub(crate) fn execute(
     lists: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>],
 ) {
     timed(Call::Execute, || {
+        // The clears we made since the last submission are the ones this call
+        // flushes before it does anything else (vkd3d-proton `command.c:24094`):
+        // taken before the call, so the window is what it flushed and not what
+        // raced it (`crate::clears`).
+        crate::clears::flushed();
         // SAFETY: closed lists and one of our own host queues.
         unsafe { queue.ExecuteCommandLists(lists) }
     });

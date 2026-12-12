@@ -33,6 +33,10 @@ mod byteviews;
 mod pix;
 mod made;
 mod heaps;
+/// The memory we make that vkd3d-proton must zero, counted by what it will do
+/// with it — a queued clear at the next `ExecuteCommandLists`, a memset here,
+/// or nothing — printed behind the frame line (`LARP_CARD_TIMES`).
+mod clears;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
