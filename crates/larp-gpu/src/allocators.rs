@@ -93,6 +93,49 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// Which kind of host list an open is made for: what [`split`] counts, so that
+/// a run says where a frame's lists come from — the title's own, the layer's
+/// own, or one made — rather than having it inferred from the opens alone.
+///
+/// The order is the order the line names them, and every kind is a place in
+/// the crate that opens a list (`crate::host`'s `small_list`, `copy_list`,
+/// `open_side`, `make_list`; `crate::list`'s `fresh_list`).
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub(crate) enum Opened {
+    /// A title list, opened at the `Reset` the title makes on it: one host
+    /// list for each of the title's own command lists, one to one.
+    Title = 0,
+    /// A part of a title list cut at a wait for a memory value, or behind a
+    /// bottom-of-pipe write a queue may wait for (`crate::list`'s `cut`,
+    /// `end_at_write`): a title list with waits is more than one host list.
+    Part = 1,
+    /// A title list's prelude: the fills its submission does on the card,
+    /// recorded ahead of its draws (`crate::host`'s `prelude`).
+    Prelude = 2,
+    /// The list behind a submission: the copies back into the textures and the
+    /// readback objects the title reads (`crate::copyback`).
+    Behind = 3,
+    /// A list of the layer's sent ahead of a submission: readback objects'
+    /// bytes up, and a title list's waits for earlier work recorded again
+    /// (`crate::host`'s `small_list`).
+    Ahead = 4,
+    /// A copy-queue list: the copies of one send (`crate::host`'s
+    /// `copy_send`).
+    Copy = 5,
+    /// A host list made open: the layer's own lists (`crate::rt`, a capture, a
+    /// probe), and a part of a cut list with none idle to take.
+    Made = 6,
+}
+
+/// How many [`Opened`] kinds there are.
+const OPENED: usize = 7;
+
+/// Since the last line: the opens by the kind of host list that made them
+/// ([`Opened`]), counted where [`open_with`] counts the open itself, so that
+/// the parts and the line's own `opens` figure are the same opens.
+static OPENED_BY: [AtomicU64; OPENED] = [const { AtomicU64::new(0) }; OPENED];
+
 /// The allocators a thread keeps for reuse, per kind, past which an open takes
 /// one whose lists may still be on the card instead of making another
 /// ([`Where::Shared`]): eight for the direct kind, four for the copy queue's.
@@ -318,13 +361,88 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        COPY, Choice, DIRECT, Home, Seen, State, choose, drain_preserving_capacity, may_reset,
+        COPY, Choice, DIRECT, Home, LABELS, OPENED, Opened, Seen, State, choose, drain_preserving_capacity,
+        may_reset, split,
     };
 
     /// One allocator of a thread's set as [`choose`] sees it: `out` of its
     /// lists still on the card, and whether a list is recording on it.
     fn seen(recording: bool, out: u32) -> Seen {
         Seen { recording, out }
+    }
+
+    /// The names the split prints are `LABELS`'s, one per kind, each beside its
+    /// own figure: the pairing is the one list, so a kind added to the enum
+    /// cannot be printed under another's name. (The list's length is held to
+    /// `OPENED` by its type; that is the check that a kind was named.)
+    #[test]
+    fn every_kind_of_open_is_named_with_its_own_figure() {
+        // The title's list one, every other kind none: each label must appear
+        // with the figure of the kind at its place.
+        let mut by = [0; OPENED];
+        by[Opened::Title as usize] = 1;
+        let text = split(by, 1, 1.0);
+        assert!(text.starts_with("of the opens: a title list 1.0,"), "{text}");
+        for (i, label) in LABELS.iter().enumerate() {
+            let figure = if i == Opened::Title as usize { "1.0" } else { "0.0" };
+            let pair = format!("{label} {figure}");
+            assert!(
+                text.contains(pair.as_str()),
+                "the split does not print {label} with its own figure: {text}"
+            );
+        }
+        // …and in `Opened`'s order, which is the order a reader adds them up in.
+        let places: Vec<usize> = LABELS.iter().filter_map(|label| text.find(*label)).collect();
+        assert_eq!(places.len(), LABELS.len(), "{text}");
+        assert!(places.windows(2).all(|two| two[0] < two[1]), "out of order: {text}");
+    }
+
+    /// The split of the opens by the kind of host list that made them, as the
+    /// line prints it: each kind a figure a frame, in the order `Opened` names
+    /// them, and the parts adding up to the opens the line's own figure gives.
+    #[test]
+    fn the_opens_are_split_by_the_kind_of_list_that_made_them() {
+        // A second of the recorded shape (190.4 opens a frame): the title's own
+        // lists 180.0, a part of a cut one 1.0, a prelude none, the list behind
+        // a submission 1.0, nothing of ours sent ahead, the copy queue's 8.4,
+        // none made. 60 frames of it: 11,424 opens, 10,800 of them the title's.
+        let text = split([10_800, 60, 0, 60, 0, 504, 0], 11_424, 60.0);
+        assert!(
+            text.contains(
+                "of the opens: a title list 180.0, a part of a cut one 1.0, a prelude 0.0, the list behind a \
+                 submission 1.0, a list of ours sent ahead 0.0, a copy queue list 8.4, a list made 0.0"
+            ),
+            "{text}"
+        );
+        // They are the opens the line names and their tenths add up, so
+        // nothing is said about them.
+        assert!(!text.contains("its parts make"), "{text}");
+        assert!(!text.contains("each rounded"), "{text}");
+    }
+
+    /// The split says so when its parts and the line's opens disagree: an open
+    /// counted by one figure and not the other is a reader's whole made of
+    /// pieces, and the line must not read as if it were.
+    #[test]
+    fn a_split_whose_parts_do_not_add_up_says_so() {
+        let text = split([60, 0, 0, 0, 0, 0, 0], 120, 60.0);
+        assert!(text.contains("a title list 1.0"), "{text}");
+        assert!(text.contains("(its parts make 60 of the 120 opens)"), "{text}");
+        // The counts are what are compared, so the rounding is not also said.
+        assert!(!text.contains("each rounded"), "{text}");
+    }
+
+    /// Figures that each rounded need not add up to the whole's own rounding,
+    /// even when the counts do: the line says what they add to, because that is
+    /// what a reader does with them.
+    #[test]
+    fn figures_that_rounded_are_added_up_as_printed() {
+        // 103 opens over 3 frames: 33.3, 0.3, 0.0, 0.3, 0.0, 0.3, 0.0 — 34.2
+        // by the figures, and the whole 103/3 = 34.33 rounds to 34.3.
+        let text = split([100, 1, 0, 1, 0, 1, 0], 103, 3.0);
+        assert!(text.contains("a title list 33.3"), "{text}");
+        assert!(text.contains("(each rounded: they add to 34.2)"), "{text}");
+        assert!(!text.contains("its parts make"), "{text}");
     }
 
     #[test]
@@ -400,9 +518,9 @@ mod tests {
         let closed =
             || crate::allocators::closed_list(DIRECT, &host.device).expect("a closed list");
         let (a, b, c) = (closed(), closed(), closed());
-        let first = crate::allocators::open(DIRECT, &a).expect("the first list opens");
+        let first = crate::allocators::open(DIRECT, Opened::Made, &a).expect("the first list opens");
         let first_at = first.allocator_for_test();
-        let second = crate::allocators::open(DIRECT, &b).expect("the second list opens");
+        let second = crate::allocators::open(DIRECT, Opened::Made, &b).expect("the second list opens");
         assert_ne!(
             first_at,
             second.allocator_for_test(),
@@ -420,7 +538,7 @@ mod tests {
         let resets = crate::allocators::resets_for_test();
         drop(first);
         drop(second);
-        let third = crate::allocators::open(DIRECT, &c).expect("the third list opens");
+        let third = crate::allocators::open(DIRECT, Opened::Made, &c).expect("the third list opens");
         assert_eq!(
             third.allocator_for_test(),
             first_at,
@@ -600,9 +718,10 @@ fn choose(set: &[Seen], room: bool) -> Choice {
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
 /// list onto it, or makes one on it): the lease it holds, and what `with`
-/// gave.
+/// gave. `opened` is which kind of host list it is, counted for [`split`].
 fn open_with<T>(
     kind: usize,
+    opened: Opened,
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
@@ -670,6 +789,9 @@ fn open_with<T>(
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
+    // The same opens the line's `opens` figure names: counted here, beside it,
+    // so the split cannot disagree with the whole by a path that forgets it.
+    OPENED_BY[opened as usize].fetch_add(1, Relaxed);
     // The one wait left, timed around the call that takes it: an open onto an
     // allocator whose lists may still be on the card. Nothing is read with the
     // switch off, and no other open pays for it.
@@ -780,7 +902,8 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this
 /// thread's allocators: the lease it holds until its recording is done
-/// with. The list's earlier submission need not have finished.
+/// with. The list's earlier submission need not have finished. `opened` says
+/// which kind of list it is, for [`split`].
 ///
 /// Timed as a whole and its `Reset` alone inside it (`crate::cardcalls`,
 /// printed behind the frame line with `LARP_CARD_TIMES`): an open that costs a
@@ -790,14 +913,18 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
 /// onto; where that reset is where the open's second went, the line names the
 /// reset and counts the pair as one slow call, not two. The timing changes
 /// nothing.
-pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+pub(crate) fn open(
+    kind: usize,
+    opened: Opened,
+    list: &ID3D12GraphicsCommandList,
+) -> windows::core::Result<Lease> {
     let nested = std::cell::Cell::new(crate::cardcalls::Nested::default());
     crate::cardcalls::timed_open(
         crate::cardcalls::Call::Open,
         crate::cardcalls::On::Nobody,
         &nested,
         || {
-            open_with(kind, |allocator| {
+            open_with(kind, opened, |allocator| {
                 let on = crate::cardcalls::On::allocator(allocator, kind == COPY);
                 // SAFETY: a closed list of ours, onto an allocator of its type
                 // no other list is recording on.
@@ -811,11 +938,18 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
-/// allocators, and its lease.
-pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
+/// allocators, and its lease. `opened` is which kind of list it is, for
+/// [`split`].
+pub(crate) fn create(
+    kind: usize,
+    opened: Opened,
+    device: &ID3D12Device,
+) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, opened, |allocator| unsafe {
+        device.CreateCommandList(0, KINDS[kind], allocator, None)
+    })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
@@ -915,6 +1049,82 @@ pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
+/// What the line calls each kind of open, in [`Opened`]'s order: the one list
+/// the printed names and the figures are paired by, so a kind cannot be printed
+/// under another's name or another's figure.
+const LABELS: [&str; OPENED] = [
+    "a title list",
+    "a part of a cut one",
+    "a prelude",
+    "the list behind a submission",
+    "a list of ours sent ahead",
+    "a copy queue list",
+    "a list made",
+];
+
+/// A kind added to [`Opened`] without raising [`OPENED`] is caught at its first
+/// open (the index is bounds-checked), and one added with it raised is caught
+/// here — together with `LABELS`'s length, which the array type holds to
+/// `OPENED`.
+const _: () = assert!(
+    Opened::Made as usize + 1 == OPENED,
+    "a kind was added to `Opened`: raise `OPENED` and name it in `LABELS`"
+);
+
+/// The opens a frame, by the kind of host list that made them ([`Opened`]):
+/// where a frame's lists come from, as a figure a frame each. Pure, so the text
+/// and the sum can be read without a device.
+///
+/// `opens` is the line's own figure (`landed + grown + shared`), and the parts
+/// are counted where that figure's opens are counted ([`open_with`]). Two
+/// things can make the parts and the whole look wrong to a reader who adds them
+/// up, and the text says which: a **count** that does not add up — the choice
+/// and the kind are two separate swaps, so a line that falls between them names
+/// the difference, and a few counts across a second boundary are expected — or
+/// **figures** that each rounded, whose tenths need not add up to the whole's.
+fn split(by: [u64; OPENED], opens: u64, frames: f64) -> String {
+    let per = |n: u64| n as f64 / frames;
+    // Each figure as the line prints it, once: the tenths below are read from
+    // these, so the rounding a reader sees is the rounding that is added up.
+    let figures: [String; OPENED] = std::array::from_fn(|i| format!("{:.1}", per(by[i])));
+    let parts: u64 = by.iter().sum();
+    let disagreement = if parts == opens {
+        String::new()
+    } else {
+        format!(" (its parts make {parts} of the {opens} opens)")
+    };
+    let rounding = if !disagreement.is_empty() {
+        String::new()
+    } else {
+        let added: u64 = figures.iter().map(|figure| tenths(figure)).sum();
+        let whole = tenths(&format!("{:.1}", per(opens)));
+        if added == whole {
+            String::new()
+        } else {
+            format!(" (each rounded: they add to {}.{})", added / 10, added % 10)
+        }
+    };
+    // The names and the figures printed from the one list, in its order: a kind
+    // added to the enum cannot end up beside another's figure.
+    let mut named = String::with_capacity(192);
+    for (label, figure) in LABELS.iter().zip(&figures) {
+        if !named.is_empty() {
+            named.push_str(", ");
+        }
+        named.push_str(label);
+        named.push(' ');
+        named.push_str(figure);
+    }
+    format!("of the opens: {named}{disagreement}{rounding}")
+}
+
+/// A figure of the line as tenths (`"180.0"` → 1800): the line's own rounding,
+/// so that what is added up is what a reader sees.
+fn tenths(figure: &str) -> u64 {
+    let (whole, fraction) = figure.split_once('.').unwrap_or((figure, "0"));
+    whole.parse::<u64>().unwrap_or(0) * 10 + fraction.parse::<u64>().unwrap_or(0)
+}
+
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
@@ -959,9 +1169,11 @@ pub(crate) fn line(frames: f64) {
     let [landed, grown, forced, shared, made, freed, unsafe_to_reset] =
         [LANDED, GROWN, FORCED, SHARED, MADE, FREED, UNSAFE_TO_RESET].map(|i| COUNTS[i].swap(0, Relaxed));
     let opened = landed + grown + shared;
+    let by = OPENED_BY.each_ref().map(|c| c.swap(0, Relaxed));
     if opened == 0 {
         return;
     }
+    let by_kind = split(by, opened, frames);
     let per = |n: u64| n as f64 / frames;
     let wait = std::mem::take(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()));
     let all = WAITS_RUN.lock().unwrap_or_else(|e| e.into_inner()).count;
@@ -980,7 +1192,7 @@ pub(crate) fn line(frames: f64) {
          {:.1} onto one whose lists had all landed, {:.1} onto one taken for the open ({:.1} of those past the caps, \
          every one of the thread's recording), {:.1} onto one whose lists may still be on the card (expected 0); \
          {:.1} made, {:.1} let go, {unsafe_to_reset} let go with a list of theirs possibly still on the card \
-         (expected 0); {} alive, the most {}; a thread's set the most {}; the longest open onto one whose lists \
+         (expected 0); {by_kind}; {} alive, the most {}; a thread's set the most {}; the longest open onto one whose lists \
          may still be on the card {longest}; {} of them so far",
         crate::frame::current(),
         per(opened),

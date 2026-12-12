@@ -329,7 +329,12 @@ fn idle_list() -> Option<crate::host::HostList> {
 fn fresh_list() -> Option<crate::host::HostList> {
     match idle_list() {
         Some(list) => {
-            list.open();
+            // The part of a title list a cut made, opened on the thread that
+            // records it: counted under `Opened::Part`. The `None` arm below
+            // makes a host list and lands in `Opened::Made` instead (the same
+            // for a pool run dry or `LARP_OPT_LIST_REUSE=0`, which leaves the
+            // idle pool empty), so `Part` is the parts that took an idle one.
+            list.open(crate::allocators::Opened::Part);
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
@@ -995,7 +1000,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     with_state(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.reset();
+        // The title's own list, opened at its reset: one host list for each of
+        // the title's, counted so under `Opened::Title`.
+        host.reset(crate::allocators::Opened::Title);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

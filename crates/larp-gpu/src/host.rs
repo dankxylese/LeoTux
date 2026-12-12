@@ -3538,7 +3538,7 @@ pub(crate) struct HostList {
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    leases: Mutex<[Option<crate::allocators::Lease>; SIDES]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -3616,6 +3616,9 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+/// How many places there are — the length of [`HostList::leases`], so a fourth
+/// side cannot be added to one and not the other.
+const SIDES: usize = 3;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -8025,7 +8028,11 @@ impl Host {
     fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(
+                crate::allocators::DIRECT,
+                crate::allocators::Opened::Made,
+                &self.device,
+            )?;
             (Some(lease), list)
         } else {
             (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
@@ -8139,7 +8146,9 @@ impl Host {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
+        match crate::submitzones::host(|| {
+            crate::allocators::open(crate::allocators::DIRECT, crate::allocators::Opened::Ahead, &list)
+        }) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
@@ -8474,7 +8483,9 @@ impl Host {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+        match crate::submitzones::host(|| {
+            crate::allocators::open(crate::allocators::COPY, crate::allocators::Opened::Copy, &list)
+        }) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
@@ -12372,15 +12383,17 @@ impl HostList {
     /// Opens the list for recording on one of this thread's allocators,
     /// with nothing of its last recording kept. Only after the list's last
     /// submission finished (a host list is submitted again only after
-    /// that), and with the list closed.
-    pub(crate) fn reset(&self) {
+    /// that), and with the list closed. `opened` says which kind of list it is
+    /// — a title list's own, or a part of one cut at a wait ([`crate::allocators`]
+    /// `Opened`) — for the split the allocators' line prints.
+    pub(crate) fn reset(&self, opened: crate::allocators::Opened) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
-        self.open();
+        self.open(opened);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -12388,8 +12401,8 @@ impl HostList {
     /// [`HostList::reset`] for a list given back ([`HostList::release`]) or
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
-    pub(crate) fn open(&self) {
-        if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+    pub(crate) fn open(&self, opened: crate::allocators::Opened) {
+        if let Err(e) = self.open_side(LEASE_LIST, opened, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
     }
@@ -12414,11 +12427,38 @@ impl HostList {
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
-    /// the side's last submission has finished.
-    fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    /// the side's last submission has finished. `opened` says which kind of
+    /// list it is, for the split the allocators' line prints.
+    fn open_side(
+        &self,
+        side: usize,
+        opened: crate::allocators::Opened,
+        list: &ID3D12GraphicsCommandList,
+    ) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        // Which side this is, and which kinds of list it can be: the split's
+        // names depend on the kind, and a wrong one would read plausibly and be
+        // wrong. A debug build (the Wine gate's) trips here rather than in a
+        // run's figures. A list made open carries its lease at [`LEASE_LIST`]
+        // too (the present's copy is reset as `Opened::Made` on every present,
+        // and so is the pass recorder's), so that side takes three kinds.
+        debug_assert!(side < SIDES, "a host list's side {side} is not one of {SIDES}");
+        debug_assert!(
+            match side {
+                LEASE_LIST => matches!(
+                    opened,
+                    crate::allocators::Opened::Title
+                        | crate::allocators::Opened::Part
+                        | crate::allocators::Opened::Made
+                ),
+                LEASE_PRELUDE => matches!(opened, crate::allocators::Opened::Prelude),
+                LEASE_BEHIND => matches!(opened, crate::allocators::Opened::Behind),
+                _ => false,
+            },
+            "the list's side {side} was opened as {opened:?}"
+        );
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, opened, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
@@ -12778,7 +12818,7 @@ impl HostList {
         // has: a host list is submitted again only after that); the
         // buffers are live.
         let recorded = unsafe {
-            self.open_side(LEASE_PRELUDE, list).and_then(|()| {
+            self.open_side(LEASE_PRELUDE, crate::allocators::Opened::Prelude, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: preludes");
                 // Behind what the flights' shaders wrote to the copies,
                 // into the scratch (a GPU upload heap's buffer, in the
@@ -13276,7 +13316,7 @@ impl HostList {
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
-        let recorded = self.open_side(LEASE_BEHIND, list).and_then(|()| {
+        let recorded = self.open_side(LEASE_BEHIND, crate::allocators::Opened::Behind, list).and_then(|()| {
             crate::cardzones::layer(list, false, "layer: copies back behind the lists");
             record(list);
             crate::cardzones::layer_close(list);
@@ -17716,7 +17756,8 @@ impl Host {
                 Some(i) => &p.ahead[i].0,
                 None => &p.copy,
             };
-            copy.reset();
+            // The present's own copy list: one of the layer's, counted as made.
+            copy.reset(crate::allocators::Opened::Made);
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
