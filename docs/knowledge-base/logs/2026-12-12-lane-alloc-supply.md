@@ -5,8 +5,9 @@ Branch `lane/alloc-supply`, worktree `worktrees/alloc-supply`, from master `2f7c
 `lane/alloc-demand` and not coordinated with it.
 
 The target is `alloc-fix-1`'s own line (`run-dirs/leotux-645cc19/play-1212h.stdout`, `LARP_CARD_TIMES=1`).
-It is **one second's line**, and its rates are that second's means over the frames the second held —
-7,623 of these lines were printed over the run, and this is one of them:
+It is the **mean of the run's 7,623 one-second lines** — each line's own rates are that line's means over
+the frames its second held — and no single line prints at this precision (every rate is `{:.1}`, so
+`0.53` and `11.83` cannot be output at all):
 
 ```
 230.1 opens a frame, 0.53 onto one whose lists had all landed, 11.9 onto one taken for the open
@@ -33,6 +34,7 @@ work register and `run-performance-tracker.md` are untouched; nothing merged, pu
 | `d8c5f44b` | `fix(gpu/allocators)`: a home's count taken under the lock its vectors are |
 | `83c7f5c6` | `feat(gpu/allocators)`: the peak opens a frame, and the supply per kind, in the release line |
 | `36dd7275` | `fix(gpu/allocators)`: the copy queue's supply from its own line, and the headroom said out loud |
+| `f1b70918` | `docs(gpu/allocators)`: the two count docs say 'up to the ceiling', as the bound now is |
 | `09a95b9e` | `test(gpu/allocators)`: the kept miss's own function, and a home counting under a landing (after the second verifier) |
 | `7cdc85f6` | `fix(gpu/allocators)`: the peak bucket advances only, and per kind |
 | this file's commit | `docs(knowledge-base)`: the verifier's findings and what changed (it cannot name itself) |
@@ -75,10 +77,11 @@ A third, for the second verifier's round (`09a95b9e`, committed alone):
 error[E0432]: unresolved import `super::after_a_kept_miss`
 ```
 
-and, with it, one that is not a compile error: `a_home_counts_exactly_what_it_holds_while_a_landing_pushes`
-compiles against the code of that commit and would fail on it only when the push/drain interleaving
-lands — its RED is the race, not the compiler, and it is the one test in this lane whose failure is
-none of the first two kinds.
+and one test with **no RED of its own**: `a_home_counts_exactly_what_it_holds_while_a_landing_pushes`
+compiles against the code of that commit and stays green there, because the lock-scope fix (`d8c5f44b`)
+is already in its ancestry and it asserts the invariant that commit holds. It would fail only on the
+pre-`d8c5f44b` shape, and only when the window is hit — its failure mode is a race, not a compile
+error or a wrong answer, and it is the lane's one test of that kind.
 
 ## What an open does now, in one paragraph
 
@@ -390,11 +393,11 @@ no allocator of the thread's could be shared — which would point at the landin
 
 ## What this lane could not verify
 
-* **That the crate compiles**, and that the thirteen pure tests pass. No cargo here (lane rule). The
+* **That the crate compiles**, and that the fourteen pure tests pass. No cargo here (lane rule). The
   file parses; the places I would look first if `cargo check` fails: the borrow of `taken.seen` in
   `open_with` across `settle` (`let set: &[Seen] = …` is dead before `settle` takes `&mut`), the
   `&mut *taken` derefs on `RefMut`, `const _: () = assert!(…)` at `:191`, and the wide `tracing::info!`
-  in `line` (19 arguments against 19 placeholders — counted by hand).
+  in `line` (23 arguments against 23 placeholders — counted by hand and by parser).
 * **The ignored device test's three assertions** under the new order (another allocator while one is
   out; the landed one taken back; its pool reset first). Reasoned through above; not run.
 * **The peak memory.** 948 pool objects is the new cost and this layer cannot read a pool's bytes.
