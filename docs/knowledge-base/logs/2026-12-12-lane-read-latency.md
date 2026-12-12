@@ -16,6 +16,7 @@ is written and **unexecuted**, and the record says so where it matters.
 | `a8d1d29c` | `test(dstorage)`: the coalescing decision, its two caps and the group — unexecuted (RED) |
 | `1450fc8c` | `perf(dstorage)`: one read for a queue's contiguous requests, behind `LARP_DSTORAGE_COALESCE` |
 | this file's commit | `docs(knowledge-base)`: the record |
+| its follow-up | the gate table's `tests/test_*.py` row names the one pre-existing failure it ran into, and the pending count is the 11 tests actually written |
 
 ## 1. Does the pool coalesce? No.
 
@@ -115,7 +116,7 @@ Run from the worktree:
 | a negative control: a deliberately broken file through the same command | fails with `error: this file contains an unclosed delimiter`, so the check above is a real parse |
 | every line this diff adds, measured | none over 121 characters (the file had 5 before) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
-| `tests/test_*.py` (the doc and no-game-data invariants) | all pass |
+| `tests/test_*.py` (the doc and no-game-data invariants) | all pass except `test_docs_cli_flags.py`, which fails on `docs/knowledge-base/logs/2026-12-12-lane-audio-deadline.md:274` (`--emit`, from master `f4268785`) — another lane's record, **pre-existing**, not this lane's and not this change's |
 
 Not run, and this is the whole of the Rust gate: **no `cargo check`, no `cargo test`, no Wine, no run.** The
 tests are written and unexecuted: `merge_tests` (the switch and both caps' grammar; contiguity, the same
@@ -180,7 +181,7 @@ title's own pages (swap), not the store file's.
 ## 7. Pending
 
 - The `cargo check` pair (`--tests`, and with `--features diagnostics`) and the Wine gate's `larp-hle` tests
-  — 373 now, 8 ignored, of which the new ones are ~14 unexecuted.
+  — 367 passed / 8 ignored at the gate before this lane, and 11 new `#[test]`s unexecuted (378 expected).
 - One coalescing run at the same spot with the dig's 1 Hz sampler, read as §5 says. If `R ≈ 1.00` in the
   device-bound window the switch is a negative and belongs in the register as one.
 - The `LD_PRELOAD` fadvise shim, in whichever lane can build on the Linux side — the evidence, the design and
