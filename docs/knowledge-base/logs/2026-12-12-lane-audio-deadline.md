@@ -23,7 +23,54 @@ pushed, rebased or rewritten; no game data, no keys, nothing online.
 | `310383ea` | `feat(hle/audio)`: the instrument, and `larp-gpu`'s submission state / words / thread name |
 | `44ed7ad0` | `docs(environment-variables)`: the switch's row |
 | `2a3df6a1` | `fix(hle/audio)`: the last ring stored in the take's one home (found by the stub harness) |
-| `6c7aab98`, `e159da09`, and this commit | `docs(knowledge-base)`: this record, and where the feed is not (`apu`, `dsp`) |
+| `6c7aab98`, `e159da09`, `0f76951c` | `docs(knowledge-base)`: this record, where the feed is not (`apu`, `dsp`), and its commit table |
+| `2134de20` | `fix(hle/audio)`: the verifier's two majors and four minors — per-voice gaps, word 1 under the ring, the unreadable ring, the window's claim, the restart/seed notes, three more tests |
+| this commit | `docs(knowledge-base)`: the verifier's findings and what changed |
+
+## The verifier's findings, and what changed (`2134de20`)
+
+A fresh-context verifier passed the lane with two majors and four minors. All six were taken; none was
+argued down.
+
+1. **MAJOR — the interval judged was process-wide, the deadline per-voice.** `LAST_TAKE_US` held the
+   last take from *any* voice, so with a dozen voices taken in one pass the healthy gap is a fraction
+   of a millisecond against a 5.3 ms ring: "late" could essentially only fire when the whole mixer
+   stopped, and a single starved voice — the event `LARP_AUDIO_LOCK` documents and the crackle this
+   lane chases — read **none late**. Each `Slot` now carries `last_take_us`, and a take is judged
+   against its own voice's gap and its own ring. The mixer's gap is kept as a **second** figure (the
+   longest gap between any two takes) because that is the blocked-worker question, and the two are
+   printed apart: a mixer that stops for 1.2 s with every voice in time moves the second and not the
+   count, and a starved voice is late in a window whose mixer never waited. The series test asserts
+   both directions, and `a_starved_voice_is_late_while_the_mixer_moves_on` drives the real
+   `advance_read` over two voices to prove it end to end.
+2. **MAJOR — word 1 was read outside the ring lock.** `take_done` read the format through the new
+   `Context::channels`/`rate` after the guard was dropped, and word 1 carries the writable bit the
+   mixer sets **under** that lock (the protocol the `Slot` comment states; no tear on x86-64 today,
+   but a protocol break in the hot path). The ring is now packed beside `let size` inside the guard
+   and `take_done` takes `ring: u64`. With the switch off the packing closure never runs, so the take
+   path is still one relaxed load.
+3. **MINOR — the raw ring size reaches the instrument.** `size` was `field(0,22,5).max(1)`, so a voice
+   whose word 0 reads 0 ("not decodable yet", `step`'s own state) was judged against a one-block ring
+   and could win the worst-take slot. The instrument now sees the raw field (`span = size.max(1)`
+   keeps the existing arithmetic bit-identical), a 0 ring judges nothing, and the line says
+   `the ring of the last take could not be read, so no take was judged against a deadline` instead of
+   printing "past 0.0 ms".
+4. **MINOR — the worst-take window could half-consume a record.** It swapped the gap to 0 and then
+   loaded the fields, so a newer record stamped in between was destroyed. It now reads the fields
+   first and clears the gap with a compare and swap: a newer record survives to the next window.
+5. **MINOR — tests.** Added: the wiring test above, the format word's four rates and both channels
+   (one bit off is a 2x deadline and nothing else would say so), and the tick with the switch off
+   (it returns before reading or resetting a figure). Eight tests now, all run by the harness.
+6. **MINOR — docs and cosmetics.** The example line no longer invents the mixer thread's name (only
+   `submits`/`presents` are named in a release run; the test still exercises the named form); the row
+   says the switch is read once at startup (`takes effect on restart`) and that any value other than
+   `0`/`off`/`false` enables it; and `REPORTED_AT` is seeded where the instrument starts, so the first
+   line is not labelled "last 1.0 s" after a minute of loading.
+
+The harness also failed on the new wiring test before the tree did, and that failure was the
+**test's**: a synthetic "30 ms ago" needs 30 ms of clock, and at the epoch's start it saturates to 0.
+The test now starts the clock, sleeps 50 ms and asserts the span it needs before it stores.
+
 
 ## The RED
 
@@ -35,30 +82,48 @@ did not exist, so `larp-hle`'s test module could not compile (E0425/E0433 class)
 fail before any of them runs. Not run from this lane (the gate is the orchestrator's); the harness
 below is the evidence that they then pass.
 
+The three tests this lane gained after the verifier (the starved voice through `advance_read`, the
+format word's bits, the silent tick) came **with** their fix in `2134de20` rather than before it, and
+the record says so: they pin behaviour the verifier's findings created (per-voice judging, the raw
+ring size, a tick that consumes nothing), so there was nothing to predict before the fix existed. The
+five original tests are the ones that were written against a not-yet-existing instrument.
+
 ## What the instrument is
 
 **A take** is the title issuing `ADVANCE_XMA_READ` for a voice — `Xma::advance_read`
-(`crates/larp-hle/src/modules/audio.rs:933`), the mixer draining that voice's output ring. It is the
+(`crates/larp-hle/src/modules/audio.rs:949`), the mixer draining that voice's output ring. It is the
 one call in the tree that means "the mixer just consumed audio", and it is already the place the
 ring-offset and read-block fixes were found from real runs. Under the switch a take reads the clock
-twice (entry, exit), swaps the moment of the take before it, and makes a handful of relaxed atomic
-stores. No lock, no allocation, no formatting — and with the switch off, `take_begun` is one relaxed
-load of a `OnceLock<bool>` and returns `None`, so no clock is read and nothing is stored.
+twice (entry, exit), swaps the moment of that voice's take before it **and** the moment of any voice's
+(the two figures below), and makes a handful of relaxed atomic stores. No lock, no allocation, no
+formatting — and with the switch off, `take_begun` is one relaxed load of a `OnceLock<bool>` and
+returns `None`, so no clock is read, no word is packed from the format and nothing is stored.
 
 **The deadline is derived, not chosen**: the ring the take came from, at the voice's own format. The
 title's context words give the block count (word 0, bits 22–26), the channel count (word 1, bit 29)
 and the rate (word 1, bits 27–28 → 24, 32, 44.1 or 48 kHz), and a block is 256 bytes of 16-bit
-samples, 128 samples across the channels:
+samples, 128 samples across the channels. Both words are read under the same ring lock the mixer
+writes them under — word 1 carries the writable bit — so the packing happens inside the guard:
 
 ```
-deadline = size blocks x 128 samples / channels / rate          (ring_us, audio.rs:1489)
+deadline = size blocks x 128 samples / channels / rate          (ring_us, audio.rs:1520)
 ```
 
 A 4-block ring at 48 kHz is **5.3 ms stereo**, **10.7 ms mono**; 2 blocks mono at 32 kHz is 8.0 ms; 32
-blocks stereo at 44.1 kHz is 46.4 ms. A take that arrives longer than that after the take before it
-has let the buffer it reads run out: **late**. A voice whose format could not be read gets a deadline
-of 0 and a 0 deadline judges nothing — the instrument fails closed rather than reporting a miss it did
-not measure (`late`, `audio.rs:1498`).
+blocks stereo at 44.1 kHz is 46.4 ms. A take that arrives longer than that after **that voice's** take
+before it has let the buffer it reads run out: **late**. A voice whose ring could not be read (word 0
+is 0, which `step` treats as not decodable yet) gets a deadline of 0 and a 0 deadline judges nothing —
+the instrument fails closed rather than reporting a miss it did not measure, and the line says so
+(`late`, `audio.rs:1529`).
+
+**The two gaps.** A take yields two intervals, and both are printed because they answer different
+questions. The **voice's** own gap, to that voice's previous take, is what is judged against its ring:
+one starved voice is what a crackle is, and with a dozen voices taken in a pass the mixer's own gap
+would hide it. The **mixer's** gap, to any voice's previous take, is the blocked-worker figure: a
+mixer stopped inside a `list.Reset` for 1.2 s moves it even when every voice's own take is in time
+against its ring. A window with a 2 s mixer gap and no late take is a mixer that stopped and a ring
+that was still full when it came back; a window with late takes and a short mixer gap is voices being
+starved selectively. The series test holds the two apart in both directions.
 
 **What the layer was doing at the miss**: at the worst late take of the window, `larp_gpu::submission`
 is read — four relaxed loads, and no clock read while nothing is submitted: the phase (between
@@ -73,25 +138,30 @@ the report tick (`larp_gpu::thread_name`, the stall's own `name_of`), and the ph
 `larp_gpu::on_second` beside the frame line's own lines, and formatted there:
 
 ```
-audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, 3 late, the longest gap 1204.6 ms;
-0.11 ms in the take path; the worst miss is a gap of 1204.6 ms against 5.3 ms (the ring it took from:
-4 blocks of 128 samples at 48 kHz stereo), on thread 6120 "title: mixer", and the layer then: the
-submitting thread is preparing a submission (of 32 lists) for 1236.9 ms, on thread 740 "title: submits"
+audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, 3 late for their voice, the
+longest gap between two takes 1204.6 ms; 0.11 ms in the take path; the worst late take is a gap of
+30.1 ms against 5.3 ms (the ring it took from: 4 blocks of 128 samples at 48 kHz stereo), on thread
+6120, and the layer then: the submitting thread is preparing a submission (of 32 lists) for 1236.9 ms,
+on thread 740 "title: submits"
 ```
 
 A window with nothing late still names the deadline the last take implied (`late would mean past
-5.3 ms: the ring of the last take, …`), so a quiet line is not an unarmed instrument. A window with
-**no** take keeps printing, with how long ago the last one was (`no mixer take in the window; the last
-was 3456.7 ms ago`) — a mixer that stopped is the reading this line exists for. Before audio starts
-nothing prints. One INFO line at start says the switch took
+5.3 ms: the ring of the last take, …`), so a quiet line is not an unarmed instrument; a window whose
+last ring could not be read says so instead of naming a deadline of 0 (`the ring of the last take
+could not be read, so no take was judged against a deadline`). A window with **no** take keeps
+printing, with how long ago the last one was (`no take in the window; the last was 3456.7 ms ago`) —
+a mixer that stopped is the reading this line exists for. Before audio starts nothing prints. One INFO
+line at start says the switch took
 (`audio deadline: every mixer take is timed against the ring it takes from … (LARP_AUDIO_DEADLINE)`),
 because an instrument whose arming a release log cannot show is not one — three in this tree had to be
-fixed for exactly that.
+fixed for exactly that. The window's own length is the tick's, seeded where the instrument starts, so
+the first line is not labelled "last 1.0 s" after a minute of loading.
 
-**The window's totals** are the line's first half: takes, late takes, longest gap (µs, microsecond
-clock, monotonic), and the microseconds the take path held. The gap and the last take cross a
-window's edge rather than restarting at it, so a 1.2 s gap that spans the tick is measured once, in
-the window it ends in.
+**The window's totals** are the line's first half: takes, late takes, the mixer's longest gap (µs,
+microsecond clock, monotonic), and the microseconds the take path held. Both gaps and the last take
+cross a window's edge rather than restarting at it, so a 1.2 s gap that spans the tick is measured
+once, in the window it ends in, and a record a newer take stamps while the tick is reading it is left
+for the next window rather than half consumed (the gap is cleared by a compare and swap).
 
 ## Where the feed is not
 
@@ -104,32 +174,35 @@ the one call where the layer can see the mixer's clock directly, so the instrume
 
 ## The two limits to read it with
 
-1. **A one-frame slip can count as late.** At this title's rings the mixer's own frame is about one
-   ring long (a 4-block stereo ring at 48 kHz is 5.3 ms; the mixer's frame is 256 samples a channel,
-   also 5.3 ms — `crates/larp-hle/src/modules/gameinput/haptics.rs:60-63`). So the late *count* will
-   not be zero in a healthy run, and it is not the figure that answers the crackle: the **longest
-   gap** and the **worst miss with its context** are. The count is there as a rate beside them.
-2. **If the title never issues `ADVANCE_XMA_READ`** the line says `no mixer take in the window` for
-   ever and the audio feed is somewhere else. That is a result, and the start line distinguishes it
-   from an instrument that never armed.
+1. **The ring is a voice's buffer, not the device's.** The late count counts rings that were let run
+   out, which is the layer's side of the crackle and not the count of audible dropouts: the title's
+   own mix buffers sit between the ring and the speaker, so a late take is a warning that a buffer was
+   drained and not proof that a pop was heard. Read the count beside the **worst late take's gap** (a
+   30.1 ms gap against a 5.3 ms ring is one thing; a 5.4 ms gap against it is another) and beside the
+   **longest gap between two takes**, which is the mixer that stopped outright.
+2. **If the title never issues `ADVANCE_XMA_READ`** the line says `no take in the window` for ever and
+   the audio feed is somewhere else. That is a result, and the start line distinguishes it from an
+   instrument that never armed.
 
 ## Evidence from this lane
 
-- **A stub harness** (the cardcalls lane's pattern): the instrument block and the five tests lifted
-  **verbatim** from `audio.rs` into `~/.hermes/cache/scratch/audio-deadline-check.rs`, with stubs for
-  `larp_gpu` (`SubmissionState`, `submission`, `submission_words`, `thread_name`, `on_second`),
-  `windows_sys::…::GetCurrentThreadId`, `tracing::info!`, `SAMPLES_PER_BLOCK` and a `Context` that
-  reads live words. `rustc --edition 2024 --test` → **0 errors**; the test binary →
-  **5 passed, 0 failed** (`the_deadline_is_the_ring_s_own_duration_at_the_title_s_format`,
-  `a_ring_packs_its_blocks_channels_and_rate_for_the_line`,
-  `a_series_of_takes_counts_the_late_ones_and_the_longest_gap`,
-  `the_line_says_the_gaps_the_deadline_and_what_the_layer_was_doing`,
-  `the_deadline_is_off_until_asked`).
+- **A stub harness** (the cardcalls lane's pattern): the instrument, `advance_read` and the tests
+  lifted **verbatim** from `audio.rs` into `~/.hermes/cache/scratch/audio-deadline-check.rs`, with
+  stubs for `larp_gpu` (`SubmissionState`, `submission`, `submission_words`, `thread_name`,
+  `on_second`), `windows_sys::…::GetCurrentThreadId`, `tracing::info!`, `SAMPLES_PER_BLOCK`, and
+  `Slot`/`Xma`/`Taken`/`Context` with the same fields and word accessors. `rustc --edition 2024
+  --test` → **0 errors**; the test binary → **8 passed, 0 failed**: the derivation, the packed ring,
+  the series of takes, the starved voice through the real `advance_read`, the format word's bits, the
+  line's four shapes, the switch off until asked, and the tick touching nothing with it off.
 - **It found a real defect** (`2a3df6a1`): `LAST_RING` was stored in `take_done` while the counting
   lives in `note_feed`, so a window read the last take's ring only when the whole take path ran — the
   series test saw `last_ring` 0 against a 4-block stereo ring. The store moved to `note_feed`, the one
-  place a take is counted, and the test covers it. That is the harness earning its keep: the
-  compiler would not have said so.
+  place a take is counted, and the test covers it.
+- **It found a defect in a test** (this commit): `a_starved_voice_is_late_while_the_mixer_moves_on`
+  first failed with `late 0` because it stored "30 ms ago" before the clock's epoch had run 30 ms —
+  `now.saturating_sub(30_000)` was 0, which reads as a take at the epoch. The test now starts the
+  clock, sleeps 50 ms and asserts the span it needs. The tree's own first take is `NEVER`, so no take
+  is judged until its voice's second, and the bug never existed off the test.
 - **What the harness does not prove**: nothing about the crate. `host.rs` and `lib.rs` are edited but
   not compiled here; the harness's `submission_words` is a copy that mirrors `submitting_line`'s
   format string (the real one is pinned by its own tests in `host.rs`), so the exact sentence in the
@@ -149,17 +222,19 @@ the one call where the layer can see the mixer's clock directly, so the instrume
 
 ## What could not be verified without building or running
 
-- That the tree compiles: `advance_read` gained a call, `Context` gained two methods that now share
-  `channels_of`/`rate_of` with `ContextWords` (whose `rate` table moved to the free function), and
-  `larp-gpu` gained three public items and a `stall::name_of` re-export.
+- That the tree compiles: `advance_read` gained the timing and now packs the ring inside the guard,
+  `Slot` gained `last_take_us` (with a hand-written `Default`, so `Slot::default()` cannot mean "taken
+  at process start"), `Context` gained two methods that share `channels_of`/`rate_of` with
+  `ContextWords` (whose rate table moved to the free function), and `larp-gpu` gained three public
+  items and a `stall::name_of` re-export.
 - That the title's mixer issues `ADVANCE_XMA_READ` in the car-entry scene. The tree's own comments
   and the read-block/ring-offset fixes found in real runs say it does; only a run says how often.
 - That a late take lands **inside** a `list.Reset`. The state is noted at the late take, so a run with
   `LARP_STALL_S=1` should show the two lines in the same second; that they line up is a timing
   question for a run, not for a test.
-- The cost with the switch on. Two clock reads a take plus ~6 relaxed stores; not measured, and a run
-  with it on should not be compared against a baseline as if it were free. Off, the path is one extra
-  relaxed load.
+- The cost with the switch on. Two clock reads a take plus ~7 relaxed stores and one more swap (the
+  per-voice moment); not measured, and a run with it on should not be compared against a baseline as
+  if it were free. Off, the path is one extra relaxed load and no volatile read of the format.
 - The `larp-gpu` half of the change: `submission()` and `submission_words` compile-checked only by
   reading `host.rs` (the harness stubs them).
 
@@ -168,21 +243,24 @@ the one call where the layer can see the mixer's clock directly, so the instrume
 One drive with `LARP_AUDIO_DEADLINE=1`, in a scene with a known stall (the car entry is the reliable
 one), and these three readings:
 
-- the **longest gap** in the seconds around the stall against the ring's 5.3/10.7 ms;
-- the **worst miss** clause: does the submission state say `preparing a submission … for 1,200+ ms`
-  on the submitting thread (`title: submits`) when the mixer went quiet?
+- the **longest gap between two takes** in the seconds around the stall against the ring's 5.3/10.7 ms
+  — the mixer that stopped;
+- the **worst late take** clause: which voice was late, by how much against its ring, and does the
+  submission state say `preparing a submission … for 1,200+ ms` on the submitting thread
+  (`title: submits`) at that moment?
 - the **late count** as a rate beside them, and whether it moves at the stall at all.
 
-A crackle with no late take and a gap of a few ms means the deadline is wrong (the mixer's buffers sit
-deeper than its ring) or the crackle is elsewhere; a stall with a 1.2 s gap, no submission in flight
-and the submitting thread between submissions means the block is on another thread than the one the
-layer's own line names. Both are results and both belong in the next record.
+A crackle with no late take and a mixer gap of a few ms means the deadline is wrong (the title's own
+mix buffers sit deeper than the ring) or the crackle is elsewhere. A stall with a 1.2 s mixer gap, no
+late take and no submission in flight means the ring was still full when the mixer came back and the
+loss is downstream of us; a stall with late takes and a submission in flight on another thread means
+the block reached the rings. Both are results and both belong in the next record.
 
 ## Next
 
 1. One run with the switch on at the car entry; the three readings above.
-2. If the ring-based deadline proves too tight to read (limit 1), derive the next one from the mixer's
-   own cadence measured in the same run (its frame is 5.3 ms; the ring holds about one) rather than
-   from the ring alone — the line already prints what would be needed to check that.
+2. If the per-voice ring proves too shallow or too deep to read (limit 1), compare it in the same run
+   against the mixer's own cadence: the per-voice gaps of a healthy window say what the title's
+   cadence is, and the ring can then be set from both rather than from the words alone.
 3. The allocator supply-vs-demand job from `2026-12-12-entry-reset-and-allocators.md` is unchanged and
    still the main priority: this lane measures the crackle's mechanism, it does not remove it.
