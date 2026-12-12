@@ -1246,8 +1246,8 @@ static HW_ALIVE: AtomicU64 = AtomicU64::new(0);
 static HW_SET: AtomicU64 = AtomicU64::new(0);
 
 /// The allocators alive now, per kind: the ceiling's own count, taken before an
-/// allocator is made ([`reserve_alive`]) so that it is a bound rather than an
-/// estimate.
+/// allocator is made ([`reserve_alive`]) so that it is a bound up to the
+/// ceiling rather than an estimate.
 static ALIVE_KIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The opens made in the frame being recorded, process-wide, the frame they
@@ -1360,8 +1360,8 @@ fn reserve_alive(kind: usize) -> bool {
     true
 }
 
-/// Counts one more allocator of `kind` made past the ceiling: every allocator
-/// of the thread's was recording on, a list cannot be refused, so the last
+/// Counts one more allocator of `kind` made past the ceiling: no allocator of
+/// the thread's could be shared, and a list cannot be refused, so the last
 /// resort gives here and the line counts it ([`Where::Forced`]).
 fn count_alive(kind: usize) {
     ALIVE_KIND[kind].fetch_add(1, Relaxed);
