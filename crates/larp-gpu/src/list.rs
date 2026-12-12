@@ -330,8 +330,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
     match idle_list() {
         Some(list) => {
             // The part of a title list a cut made, opened on the thread that
-            // records it: counted under `Opened::Part`, which is the only
-            // place a title list becomes more than one host list.
+            // records it: counted under `Opened::Part`. The `None` arm below
+            // makes a host list and lands in `Opened::Made` instead (the same
+            // for a pool run dry or `LARP_OPT_LIST_REUSE=0`, which leaves the
+            // idle pool empty), so `Part` is the parts that took an idle one.
             list.open(crate::allocators::Opened::Part);
             Some(list)
         }

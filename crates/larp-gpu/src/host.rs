@@ -12434,6 +12434,20 @@ impl HostList {
     ) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
+        // Which kind of list a side is: the split's names depend on it, and a
+        // wrong kind would read plausibly and be wrong. A debug build (the Wine
+        // gate's) trips here rather than in a run's figures.
+        debug_assert!(
+            match side {
+                LEASE_LIST => matches!(
+                    opened,
+                    crate::allocators::Opened::Title | crate::allocators::Opened::Part
+                ),
+                LEASE_PRELUDE => matches!(opened, crate::allocators::Opened::Prelude),
+                _ => matches!(opened, crate::allocators::Opened::Behind),
+            },
+            "the list's side {side} was opened as {opened:?}"
+        );
         let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, opened, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {

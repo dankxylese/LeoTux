@@ -100,7 +100,7 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 /// The order is the order the line names them, and every kind is a place in
 /// the crate that opens a list (`crate::host`'s `small_list`, `copy_list`,
 /// `open_side`, `make_list`; `crate::list`'s `fresh_list`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[repr(usize)]
 pub(crate) enum Opened {
     /// A title list, opened at the `Reset` the title makes on it: one host
@@ -371,6 +371,18 @@ mod tests {
         Seen { recording, out }
     }
 
+    /// The names the split gives each kind past the first, in `Opened`'s order:
+    /// the one list a kind added to the enum has to be added to, and its length
+    /// is the check that one was (`Opened`'s first name is in every line).
+    const NAMES: [&str; OPENED - 1] = [
+        "a part of a cut one",
+        "a prelude",
+        "the list behind a submission",
+        "a list of ours sent ahead",
+        "a copy queue list",
+        "a list made",
+    ];
+
     /// The split of the opens by the kind of host list that made them, as the
     /// line prints it: each kind a figure a frame, in the order `Opened` names
     /// them, and the parts adding up to the opens the line's own figure gives.
@@ -388,8 +400,10 @@ mod tests {
             ),
             "{text}"
         );
-        // They are the opens the line names, so nothing is said about them.
+        // They are the opens the line names and their tenths add up, so
+        // nothing is said about them.
         assert!(!text.contains("its parts make"), "{text}");
+        assert!(!text.contains("each rounded"), "{text}");
     }
 
     /// The split says so when its parts and the line's opens disagree: an open
@@ -400,6 +414,21 @@ mod tests {
         let text = split([60, 0, 0, 0, 0, 0, 0], 120, 60.0);
         assert!(text.contains("a title list 1.0"), "{text}");
         assert!(text.contains("(its parts make 60 of the 120 opens)"), "{text}");
+        // The counts are what are compared, so the rounding is not also said.
+        assert!(!text.contains("each rounded"), "{text}");
+    }
+
+    /// Figures that each rounded need not add up to the whole's own rounding,
+    /// even when the counts do: the line says what they add to, because that is
+    /// what a reader does with them.
+    #[test]
+    fn figures_that_rounded_are_added_up_as_printed() {
+        // 103 opens over 3 frames: 33.3, 0.3, 0.0, 0.3, 0.0, 0.3, 0.0 — 34.2
+        // by the figures, and the whole 103/3 = 34.33 rounds to 34.3.
+        let text = split([100, 1, 0, 1, 0, 1, 0], 103, 3.0);
+        assert!(text.contains("a title list 33.3"), "{text}");
+        assert!(text.contains("(each rounded: they add to 34.2)"), "{text}");
+        assert!(!text.contains("its parts make"), "{text}");
     }
 
     /// The kinds the split names are the kinds an open can be made for, each
@@ -410,17 +439,10 @@ mod tests {
         let mut by = [0; OPENED];
         by[Opened::Title as usize] = 1;
         let text = split(by, 1, 1.0);
-        for name in [
-            "a part of a cut one",
-            "a prelude",
-            "the list behind a submission",
-            "a list of ours sent ahead",
-            "a copy queue list",
-            "a list made",
-        ] {
+        for name in NAMES {
             assert!(text.contains(name), "the split does not name {name}: {text}");
         }
-        assert_eq!(OPENED, 7, "a kind was added to `Opened`: name it in `split`");
+        assert_eq!(NAMES.len() + 1, OPENED, "a kind was added to `Opened`: name it in `split`");
     }
 
     #[test]
@@ -1032,28 +1054,52 @@ pub(crate) fn skipped_untouched() {
 /// and the sum can be read without a device.
 ///
 /// `opens` is the line's own figure (`landed + grown + shared`), and the parts
-/// are counted where that figure's opens are counted ([`open_with`]): the
-/// parenthesis is a figure a reader would otherwise take as whole, and it is
-/// expected never to appear.
+/// are counted where that figure's opens are counted ([`open_with`]). Two
+/// things can make the parts and the whole look wrong to a reader who adds them
+/// up, and the text says which: a **count** that does not add up — the choice
+/// and the kind are two separate swaps, so a line that falls between them names
+/// the difference, and a few counts across a second boundary are expected — or
+/// **figures** that each rounded, whose tenths need not add up to the whole's.
 fn split(by: [u64; OPENED], opens: u64, frames: f64) -> String {
     let per = |n: u64| n as f64 / frames;
+    // Each figure as the line prints it, once: the tenths below are read from
+    // these, so the rounding a reader sees is the rounding that is added up.
+    let figures: [String; OPENED] = std::array::from_fn(|i| format!("{:.1}", per(by[i])));
     let parts: u64 = by.iter().sum();
     let disagreement = if parts == opens {
         String::new()
     } else {
         format!(" (its parts make {parts} of the {opens} opens)")
     };
+    let rounding = if !disagreement.is_empty() {
+        String::new()
+    } else {
+        let added: u64 = figures.iter().map(|figure| tenths(figure)).sum();
+        let whole = tenths(&format!("{:.1}", per(opens)));
+        if added == whole {
+            String::new()
+        } else {
+            format!(" (each rounded: they add to {}.{})", added / 10, added % 10)
+        }
+    };
     format!(
-        "of the opens: a title list {:.1}, a part of a cut one {:.1}, a prelude {:.1}, the list behind a submission \
-         {:.1}, a list of ours sent ahead {:.1}, a copy queue list {:.1}, a list made {:.1}{disagreement}",
-        per(by[Opened::Title as usize]),
-        per(by[Opened::Part as usize]),
-        per(by[Opened::Prelude as usize]),
-        per(by[Opened::Behind as usize]),
-        per(by[Opened::Ahead as usize]),
-        per(by[Opened::Copy as usize]),
-        per(by[Opened::Made as usize]),
+        "of the opens: a title list {}, a part of a cut one {}, a prelude {}, the list behind a submission \
+         {}, a list of ours sent ahead {}, a copy queue list {}, a list made {}{disagreement}{rounding}",
+        figures[Opened::Title as usize],
+        figures[Opened::Part as usize],
+        figures[Opened::Prelude as usize],
+        figures[Opened::Behind as usize],
+        figures[Opened::Ahead as usize],
+        figures[Opened::Copy as usize],
+        figures[Opened::Made as usize],
     )
+}
+
+/// A figure of the line as tenths (`"180.0"` → 1800): the line's own rounding,
+/// so that what is added up is what a reader sees.
+fn tenths(figure: &str) -> u64 {
+    let (whole, fraction) = figure.split_once('.').unwrap_or((figure, "0"));
+    whole.parse::<u64>().unwrap_or(0) * 10 + fraction.parse::<u64>().unwrap_or(0)
 }
 
 /// The report's line, per frame (every build, beside the host objects
