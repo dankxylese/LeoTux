@@ -23,7 +23,7 @@ pushed, rebased or rewritten; no game data, no keys, nothing online.
 | `310383ea` | `feat(hle/audio)`: the instrument, and `larp-gpu`'s submission state / words / thread name |
 | `44ed7ad0` | `docs(environment-variables)`: the switch's row |
 | `2a3df6a1` | `fix(hle/audio)`: the last ring stored in the take's one home (found by the stub harness) |
-| this record | `docs(knowledge-base)`: the lane's own |
+| `6c7aab98`, `e159da09`, and this commit | `docs(knowledge-base)`: this record, and where the feed is not (`apu`, `dsp`) |
 
 ## The RED
 
