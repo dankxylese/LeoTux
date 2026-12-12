@@ -217,6 +217,13 @@ export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
+# The dump's device, asked here because the guest cannot: Wine refuses the
+# volume's seek-penalty ioctl, so `LARP_DSTORAGE_SEEK_PENALTY=auto` has no
+# answer inside the prefix. This is the same fact read off
+# `/sys/block/<dev>/queue/rotational` before the guest starts (`ssd`, `hdd`,
+# or `unknown` when the path has no block device behind it) — the answer the
+# pool's start line then names as the reason for its read-handle arm.
+export LARP_DSTORAGE_DEVICE="${LARP_DSTORAGE_DEVICE:-$(larp_device_class "$GAME_DIR")}"
 
 dlss_symlinks=()
 case "$GPU_VENDOR" in
@@ -315,6 +322,7 @@ LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
+LARP_DSTORAGE_DEVICE:         $LARP_DSTORAGE_DEVICE
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LARP_RUN_NAME:                $RUN_NAME_SHOWN
