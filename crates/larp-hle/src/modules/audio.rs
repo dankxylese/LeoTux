@@ -871,7 +871,10 @@ impl Xma {
             // its old self's, and judging its first take after it against them
             // would read a seconds-long gap against a ring that was never late
             // (`LARP_AUDIO_DEADLINE`). `Taken` and this reset together, so a
-            // voice reused is a voice with no gap to answer for.
+            // voice reused answers for no gap — except the one a take that read
+            // the clock before this reset and stores it after can still leave;
+            // the take itself is judged against NEVER, and only the next take's
+            // gap is measured from that stamp.
             slot.last_take_us.store(NEVER, Ordering::Relaxed);
             context.snapshot(&ring)
         };
@@ -1730,9 +1733,9 @@ fn take_window() -> DeadlineWindow {
 /// line's own lines (`larp_gpu::on_second`), at INFO in every build: the
 /// window's takes and how many missed the deadline their voice's ring implies,
 /// the longest gap between any two takes (the mixer's own progress), the
-/// microseconds the take path held, and — for the worst late take — the ring and
-/// thread it missed on and what the layer's submitting thread was doing at that
-/// moment. Pure, so the three shapes can be read without a title.
+/// microseconds the take path held, and — for the worst late take — the voice,
+/// ring and thread it missed on and what the layer's submitting thread was doing at
+/// that moment. Pure, so the three shapes can be read without a title.
 ///
 /// A window with no take keeps printing once one has been seen, with how long
 /// ago it was: a mixer that has stopped is the reading this line exists for. A
