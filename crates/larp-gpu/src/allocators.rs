@@ -636,12 +636,13 @@ mod tests {
     }
 
     /// The lock's scope, not only the arithmetic: a landing thread pushes
-    /// allocators into a home while this one drains it, and every round
-    /// re-asserts the count against the vectors under the lock. With a count
-    /// taken outside the guard (the shape the verifier found) a drain and a
-    /// push interleave into an `usize` wrap, and `has` answers true for the rest
-    /// of the run — the fast path to an empty vector, i.e. the share path for
-    /// every open.
+    /// allocators into a home while this one pops, and every round re-asserts
+    /// the count against the vectors under the lock. With a count taken outside
+    /// the guard (the shape the verifier found) a pop and an unpaired push
+    /// interleave into a count that disagrees with the vector — `has` true over
+    /// an empty home, i.e. the share path for every open, for the rest of the
+    /// run. The window is sampled, not proven: 2,000 rounds, and the record says
+    /// so rather than claiming a proof.
     #[test]
     fn a_home_counts_exactly_what_it_holds_while_a_landing_pushes() {
         let free_count = Arc::new(AtomicUsize::new(0));
@@ -1485,8 +1486,11 @@ static OPENS_MOST_RUN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// and folded as a frame of its own, and the peak would read **low** — the one
 /// direction that cannot falsify a ceiling whose headroom is two opens. So
 /// `frame > at` (or the sentinel) is the only way in, and a stale open falls
-/// through to the count of the frame that is current: the peak is then
-/// over-stated by an open or two, never under.
+/// through to the count of the frame that is current. The exact property: no
+/// open is lost and no bucket is ever restarted. An open that straddles a
+/// boundary is counted into the frame that is current, so the frame that loses
+/// it can read low by at most the opens in flight at that instant — an open or
+/// two — and the frame that gains it reads high by the same.
 fn note_open(kind: usize, frame: u64) {
     let at = OPENS_AT.load(Relaxed);
     if (at == u64::MAX || frame > at) && OPENS_AT.compare_exchange(at, frame, Relaxed, Relaxed).is_ok() {
