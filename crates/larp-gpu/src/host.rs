@@ -1826,6 +1826,43 @@ pub(crate) fn submitting_tid() -> u32 {
     SUBMITTING[3].load(Ordering::Relaxed) as u32
 }
 
+/// What the submitting thread was doing at a moment an instrument noted it
+/// ([`submission`]): the figures [`submitting_now`] builds the stall's sentence
+/// from, as numbers, so a path that must not format — `larp-hle`'s audio
+/// deadline, which notes this inside the mixer's take — can keep them and say
+/// them a second later on the reporting tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubmissionState {
+    /// 0 nothing (between submissions), 1 preparing one, 2 waiting for the card
+    /// to run it, 3 copying back what it wrote.
+    pub phase: u64,
+    /// The lists of that submission (0 between them).
+    pub lists: u64,
+    /// Microseconds since the phase began (0 between submissions: there is no
+    /// phase to have been in).
+    pub open_us: u64,
+    /// The thread that held the submission lock (0: none).
+    pub thread: u32,
+}
+
+/// The submitting thread's state now: four relaxed loads and one clock read
+/// while a submission is open, no lock and no allocation — for a caller that
+/// notes it in a path that must not format (`larp-hle`'s audio deadline). The
+/// numbers are [`submitting_now`]'s, which says them in the stall's words
+/// ([`submission_words`]).
+pub fn submission() -> SubmissionState {
+    let phase = SUBMITTING[0].load(Ordering::Relaxed);
+    SubmissionState {
+        phase,
+        lists: SUBMITTING[1].load(Ordering::Relaxed),
+        open_us: match phase {
+            0 => 0,
+            _ => now_us().saturating_sub(SUBMITTING[2].load(Ordering::Relaxed)),
+        },
+        thread: SUBMITTING[3].load(Ordering::Relaxed) as u32,
+    }
+}
+
 /// Tests drive the stage publisher without a submission: it answers on the
 /// thread named here.
 #[cfg(test)]
@@ -1890,6 +1927,15 @@ fn submitting_line(
         .map(|(name, ms)| format!(", {name} {ms:.1} ms in all of it"))
         .unwrap_or_default();
     format!("the submitting thread is {phase} (of {lists} lists) for {for_ms:.1} ms{stage}{carried}")
+}
+
+/// [`submitting_line`]'s sentence for a state noted earlier ([`submission`]) —
+/// the one home for those words, so a line printed a second later reads with
+/// the stall's own: what the submitting thread was doing, the lists of its
+/// submission and how long it had been in the phase. The stage is the stall's
+/// alone (`crate::submitzones` publishes nothing for a state that has ended).
+pub fn submission_words(phase: u64, lists: u64, open_ms: f64) -> String {
+    submitting_line(phase, lists, open_ms, None, None)
 }
 
 /// What was going on when the host device went: whether a submission was
