@@ -76,10 +76,11 @@ already in the log for that).
 ## Repo hygiene found while saving
 
 - **`LeoTux/AGENTS.md` is inherited from the old tree and points at a knowledge base that is not here**:
-  `STANDARDS.md`, `claude/`, `docs/planning/cycle-phases/`, `knowledge-base/permanent/` and
-  `tests/README.md` are all missing from this repository. A fresh session following it is misdirected. The
-  fix is a rewrite against what this tree has (`docs/knowledge-base/`, `AGENTS.md`'s own build rules,
-  `linux/`, `tests/test_docs_*.py`); it needs the owner because it is a protected instruction file.
+  it names `STANDARDS.md`, a `claude/` topic tree, a cycle-phases directory under the old tree's
+  docs/planning, a `knowledge-base/permanent/` phase file and a tests README — none of which exist in this
+  repository (see the check below). A fresh session following it is misdirected. The fix is a rewrite
+  against what this tree has (`docs/knowledge-base/`, the build rules, `linux/`, the docs tests); it needs
+  the owner because it is a protected instruction file.
 - `tests/test_docs_repo_paths.py` read only `git ls-files`, so it failed whenever a page named a page
   written in the same change — fixed in `b3cf2a2b` to include untracked-but-present files. That was the
   "flaky" docs failure, twice.
