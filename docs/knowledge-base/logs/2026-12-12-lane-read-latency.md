@@ -116,7 +116,7 @@ Run from the worktree:
 | a negative control: a deliberately broken file through the same command | fails with `error: this file contains an unclosed delimiter`, so the check above is a real parse |
 | every line this diff adds, measured | none over 121 characters (the file had 5 before) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
-| `tests/test_*.py` (the doc and no-game-data invariants) | all pass except `test_docs_cli_flags.py`, which fails on `docs/knowledge-base/logs/2026-12-12-lane-audio-deadline.md:274` (`--emit`, from master `f4268785`) — another lane's record, **pre-existing**, not this lane's and not this change's |
+| `tests/test_*.py` (the doc and no-game-data invariants) | all pass except `test_docs_cli_flags.py`, which was red on master at the time from another lane's record (a tool flag in its prose, since fixed) — **pre-existing**, not this lane's and not this change's |
 
 Not run, and this is the whole of the Rust gate: **no `cargo check`, no `cargo test`, no Wine, no run.** The
 tests are written and unexecuted: `merge_tests` (the switch and both caps' grammar; contiguity, the same
