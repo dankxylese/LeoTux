@@ -157,3 +157,22 @@ Merged master at the close of wave 1: `22476823`. `larp-gpu` **727 / 0 / 35**, `
 The lesson the batch leaves, in one line: a lane can compile a Windows test but cannot run it, so every
 test a lane adds is a claim until the orchestrator's gate executes it — and the gate has now earned that
 sentence twice in one afternoon.
+
+## Wave 2 (18:13 → 19:0x): four more lanes, and the gate's third catch
+
+| lane | commits | what the round changed | gate |
+|---|---|---|---|
+| `s2-alloc-unlock` (S2, `134918fa` #6276) | 7 | the Drop probe drove a hand copy; it now drives `place_locked`, the function `place(size)` calls, and both mutations die on it (guard across the release; retire moved below the bound) | `larp-gpu` in the merged suite |
+| `s3-texheap-refuse` (S3, VMA `59734bb`/its #343 via `8a462bc6` #3700) | 5 | the vendored hunk verified byte-identical; a test-shim that cannot reach a release build; the record's "the tests would notice a constant change" was false and is replaced by an added case for the skip's one dangerous edge | 4/4 texheap |
+| `s4-fence-init` (S4, `88394f66` #6123) | 4 | 68 of 70 added lines verbatim upstream; the guard census was wrong (two other `host()` sites, not one); the test's own limit now sits beside its assertion | 1 new test |
+| `s23-audio-quota` (S23, ours) | 9 | `quota_plan` was never called by the lock path (two dead-code warnings on the lib arm); the once-raise regressed fail-open for a late block; `max` squeezed the ceiling to the floor; the success line did not say per-block growth was off | 5 new tests |
+
+**The gate's third catch.** With everything merged, `a_hole_one_list_above_the_best_fit_is_still_placed`
+failed under Wine (`left: 0, right: 65536`). The allocator was right: the shim frees the piece it places,
+and the test's two adjacent freed holes **coalesce** into one 130 KiB block at offset 0, where a 65 KiB
+request correctly lands. Fixed by keeping the middle of `[64 KiB, 8 KiB, 66 KiB]` allocated (mask `0b101`),
+so the holes sit at 0 and 72 KiB; the coalescing rule is now in the test's doc comment and the lane record.
+
+**Wave 2 close**: `larp-gpu` **734 passed / 0 failed / 35 ignored**, `larp-hle` **408 / 0 / 8**, master
+`112d42f7`. Three gate catches in one afternoon, all of the same class — a test a lane can compile but
+cannot run, believed until the orchestrator executes it.
