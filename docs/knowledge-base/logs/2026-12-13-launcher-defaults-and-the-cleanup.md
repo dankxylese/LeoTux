@@ -108,3 +108,21 @@ findings, all applied:
   take, and the crackle by ear, against `launcher-defaults-1`.
 
 Outcomes are recorded below as each lands.
+
+## The batch, as it ran (2026-12-13, 15:30 → 16:26)
+
+Five runs, all on the launcher's own defaults with `dedupe=0`, uncapped, instruments on. Four records plus
+the aborted first attempt; the tracker has the rows.
+
+| run | median | p90 | >60 ms | worst | what it settled |
+|---|---|---|---|---|---|
+| `launcher-defaults-1` | 31.8 ms | 38.0 | 0 | 790.6 | the launcher's read-back (4 workers, below, seek-handle, `mb=2048`, coalesce on, no dedupe, `memory.max=max`); cut at 12 min 36 s by a stale timer — the unit-name collision, fixed |
+| `launcher-defaults-2` | 43.6 ms | 47.9 | 0 | 506.3 | the dense area is card-bound: **one pixel program (4a399c41…) is 15.5 ms of the frame**, the next 0.95; per draw 5.0 µs vs the best run's 5.4 |
+| `keep-world-load-1` | 34.6 ms | 37.1 | 0 | 950.3 | **entry 187.3 ms against 506.3**, 136 of 256 kept, RSS peak lower not higher — and the entry readings in this batch disagree about manifest warmth, which is S20 |
+| `audio-lock-1` | 37.2 ms | 46.7 | 0 | 376.0 | **arm void**: `VirtualLock` refused 401 MB of the 403 MB heap; `late` 4/window, ring still 23 of 23 (S23) |
+| `transfer-queue-1` | 32.1 ms | 39.0 | 0 | 133.2 | **negative on its gate**: copies unchanged at 0.20 ms, so the copy queue is not what this scene waits behind |
+
+Two process faults of my own, both fixed the same way: a stale `timed-run.sh` from the first attempt slept
+out its full window and stopped a later run with the same unit name (twice — the second time mid-mission,
+which read as a crash). `timed-run.sh` now puts its pid in the unit name and proves the unit's invocation id
+before stopping; the guard fired correctly on its next opportunity.
