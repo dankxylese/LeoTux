@@ -12,27 +12,34 @@ cherry-picks, never a base move; the imports are listed in
 No game files are in this repository and none are accepted into it; you need your own copy of the
 game.
 
-## Status (2026-12-12)
+## Status (2026-12-13)
 
 One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), Proton Experimental through
-umu-launcher. In-world, `series-x` 3840×2160, the title's own upscaler, ray tracing on, frame
-generation off, 60 fps cap not binding, alias sharing on. The best run on this fork — two hours,
-1,511 printed samples (`alloc-fix-1`, master `b89d7b8f`):
+umu-launcher. In-world, `series-x` 3840×2160, the upscaler off, ray tracing auto, frame generation
+off, 60 fps cap, alias sharing on — and the run started **outside any memory cgroup cap** (see the
+last of the known issues: a capped container is the one way to make this layer look broken).
+Thirteen maintenance lanes are merged on the base: the allocator supply, the opens split by kind, the
+per-voice audio deadline, the pipeline wait budget, the dstorage handle and coalescing work, the
+texture-copy accounting, the memory-pressure sampler and cgroup-aware RAM gates.
+
+The best run on this fork so far (`tenlanes-1`, master `a03ab279`; `best-run` points at its build):
+**30 fps steady**, dipping to about 25 fps for a few seconds while a heavy location loads, then
+recovering. The last fully recorded run, `ninelanes-2`, on the same build family:
 
 | | |
 |---|---|
-| Frame | **31.0 ms / 32.2 fps** (median); p90 42.2 ms; p1 17.6 fps |
-| Frames over 60 ms | 9 of 1,511 samples; worst 3,110 ms |
-| Draws | 5,795 a frame (median) |
-| Layer split | preparing 5.1 ms · copies 0.2 ms / 0.2 MB · GPU 0.1 ms · copy-back 0.0 ms |
-| GPU | **95–98 % busy** in-world: the floor is pixels, not the layer |
-| Memory | 7.0 GB host in-world (RSS + swap), 13.7 GB VRAM |
+| Frame | **33.4 ms / 29.9 fps** (median) at 7,348 draws a frame; p90 43.2 ms |
+| Frames over 60 ms | **0 of 729 samples**; worst frame 435.9 ms (world entry) |
+| Dense scenes | 12,635 draws, ~90 % GPU busy: the floor is draws and pixels, not the layer |
+| Memory | 8.2 GB host resident, no swap, no cgroup cap |
+| Allocator supply | `may still be on the card` **0.0 in 1,109 windows** — no open hands the card a pool it may still be reading |
 
-The record to beat is `f3-long-run` (2026-12-10): 28.2 ms / 35.5 fps median over 4 h 17 m at the same
-draw count. The stutter worked since then is one host call — a command-pool reset that waits for the
-card to drain, 1–2 s when it lands; it is now rare (one 1.36 s event in two hours) and measured,
-and the job ahead is to size the pool supply so it never waits. Instruments: `LARP_CARD_TIMES`,
-`LARP_STALL_S`, `LARP_STORE_STATS`. Every run, with its conditions, statistics and verdict, is in
+The 1–2 s command-pool freeze the 2026-12-10/12 records chased is closed: the supply is sized to the
+lists in flight and a 2.5-hour run never took that path. What remains is first-use work — a pipeline
+at a new effect, a texture at a new area — and it is bounded rather than frozen (below). Instruments:
+`LARP_CARD_TIMES`, `LARP_STALL_S`, `LARP_STORE_STATS`, `LARP_AUDIO_DEADLINE`,
+`LARP_PIPELINE_WAIT_MS`, and `scripts/larp_mem_sample.py` beside a run. Every run, with its
+conditions, statistics and verdict, is in
 [docs/knowledge-base/run-performance-tracker.md](docs/knowledge-base/run-performance-tracker.md).
 
 ## Requirements
@@ -84,13 +91,24 @@ which does not answer `D3D12_OPTIONS5`, and ray tracing is part of the series-x 
 
 ## Known issues
 
-- **First-use pipelines.** A graphics pipeline is created from its cached blob at its first draw, so
-  the first in-world interval is the run's worst frame (0.24–0.93 s warm here).
-  `LARP_KEEP_WORLD_LOAD=1` keeps the pipelines the world's load creates resident and removes the
-  outlier; the launcher does not set it yet.
-- **A rare one-to-two-second freeze.** A command-pool reset can wait for the card to drain and hold the title's own worker with it (audio goes with it). One event in two hours on the current build; the allocator supply is the open work.
+- **First-use pipelines.** A graphics pipeline is compiled at its first draw, and the driver's create
+  is the wall (690 ms in one measured case, 45 ms in another). The launcher budgets **every** ask
+  with `LARP_PIPELINE_WAIT_MS=8`: a draw whose pipeline is not ready is dropped and counted instead of
+  waited for, so a compile costs a second or two of a missing effect rather than a frozen frame.
+  `LARP_PIPELINE_WAIT_MS=0` restores the old unbounded wait for an A/B, and the frame line prints `U`
+  (draws dropped for a pipeline still being made) and `W` (the longest wait) beside it.
+  `LARP_KEEP_WORLD_LOAD=1` is the other half — it keeps the pipelines the world's own load creates, so
+  the first in-world seconds do not compile them again at their draws.
+- **Audio crackle below ~30 fps.** A voice's ring (92 ms on this title) runs dry about once a second
+  when its mixer is descheduled. That mixer is the title's own thread at Windows priority 15, and the
+  layer's share of a take is 0.1 ms; the crackle thins as frames rise and is audible mostly while a
+  heavy area loads. `LARP_AUDIO_DEADLINE=1` prints the ring, the gap and which voice missed.
 - **End-of-intro streaming.** Textures arrive slowly and characters are briefly low-poly after the
   intro. The layer is idle there; the title's own streamer sits at its VRAM budget.
+- **A memory-capped container makes this layer stutter.** The title wants ~8 GB resident; inside a
+  4 GiB cgroup it lives in swap and every load page-faults, which reads exactly like a layer fault and
+  is not one. The layer's RAM gates now read the cgroup limit (`LARP_MEMORY_LIMIT_MB`, exported by
+  `linux/run.sh`) and print `memory gates:` at the first frame, so a capped run says so in its log.
 - **Frame generation** works, FSR included, but shows artifacts on quick camera moves, so it stays
   off by default.
 - **Cold caches** translate and compile pipelines at their first use: expect minutes of stalls on
