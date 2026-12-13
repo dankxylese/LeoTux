@@ -259,7 +259,7 @@ fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> b
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// budget is under [`share_under`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
 /// says it for the run, whatever the card.
@@ -268,62 +268,67 @@ pub(crate) fn share_pool() -> bool {
         std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // The word's, whatever the card; else the budget's, once the system
-    // reports one.
-    let rule = Rule::of(*ASKED);
-    match rule {
-        // The word decides: the figures are not asked.
-        Rule::Word(share) => share,
-        Rule::Budget => match BY_BUDGET.get() {
-            Some(&share) => share,
-            // No figures yet: no, and the next call asks again.
-            None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| rule.decide(Some(f.budget)))),
-        },
+    static DECIDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&share) = DECIDED.get() {
+        return share;
     }
-}
-
-/// The alias pool's rule for the run ([`share_pool`]): the run's own word
-/// for it, or the card's budget where the run gave none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rule {
-    /// `LARP_ALIAS_SHARE` said it, whatever the card: `1`/`on`/`true`/`yes`
-    /// share, `0`/`off`/`false`/`no` do not.
-    Word(bool),
-    /// No word: unset, blank, or none of the eight, which warns and gives
-    /// none (`larp_core::switch::word_in`). The budget decides
-    /// ([`share_by_budget`]).
-    Budget,
-}
-
-impl Rule {
-    /// The rule `word` gives; `None`: the automatic one.
-    fn of(word: Option<bool>) -> Self {
-        word.map_or(Rule::Budget, Rule::Word)
-    }
-
-    /// What the rule says with `budget`; `None` (the system reports no
-    /// figures yet) says no — a card is not shared before one is seen.
-    fn decide(self, budget: Option<u64>) -> bool {
-        match self {
-            Rule::Word(share) => share,
-            Rule::Budget => budget.is_some_and(share_by_budget),
+    // The look at the system is taken only where nothing above it decides.
+    let asked = *ASKED;
+    let budget = if asked.is_none() { figures().map(|f| f.budget) } else { None };
+    let wine = crate::host::on_wine();
+    let Some(decision) = share_decision(asked, budget, wine) else {
+        // No figures yet: no, and the next call asks again.
+        return false;
+    };
+    *DECIDED.get_or_init(|| {
+        // Once, at info: which arm decided the run, and on what line.
+        let word = if decision.share { "on" } else { "off" };
+        match decision.source {
+            ShareSource::Override => {
+                tracing::info!("alias pool: host memory sharing {word} (LARP_ALIAS_SHARE set)");
+            }
+            ShareSource::Budget { budget, threshold } => tracing::info!(
+                "alias pool: host memory sharing {word} (card budget {} MB, threshold {} MB, wine {wine}); \
+                 LARP_ALIAS_SHARE=1 or 0 sets it",
+                budget >> 20,
+                threshold >> 20
+            ),
         }
-    }
+        decision.share
+    })
 }
 
-/// Whether the host copies share at `budget` bytes: strictly under
-/// [`SHARE_UNDER`], so a card whose budget is exactly it keeps a host copy
-/// of its own for each resource. The budget is the system's DXGI local
-/// budget, or a lower `--card-budget`, which is how a large card is run as
-/// a small one.
-fn share_by_budget(budget: u64) -> bool {
-    budget < SHARE_UNDER
+/// What decided [`share_pool`], for its one line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSource {
+    /// `LARP_ALIAS_SHARE`.
+    Override,
+    /// The card's budget against the threshold, both in bytes.
+    Budget { budget: u64, threshold: u64 },
+}
+
+/// [`share_pool`]'s answer and what decided it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareDecision {
+    share: bool,
+    source: ShareSource,
+}
+
+/// [`share_pool`]'s rule, in the order it applies: the override, then the
+/// card's `budget` against [`share_under`]. `None` when only the budget
+/// could decide and there are no figures yet.
+fn share_decision(asked: Option<bool>, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+    if let Some(share) = asked {
+        return Some(ShareDecision { share, source: ShareSource::Override });
+    }
+    let budget = budget?;
+    let threshold = share_under(wine);
+    Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
 }
 
 /// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
 /// surrounding whitespace ignored). Blank or unrecognised values return `None`
-/// so the automatic `< 10 GiB` budget rule applies.
+/// so the automatic budget rule applies ([`share_under`]).
 fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
     match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
         Some("1" | "true" | "on" | "yes") => Some(true),
@@ -333,11 +338,26 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_by_budget`]): as a Series S, with a host copy each, the layer
-/// held 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size — a card of 10 GB has about 9 — and `--card-budget` sets it lower
-/// still, so a large card run as a small one shares too.)
+/// natively ([`share_under`]): as a Series S, with a host copy each, the
+/// layer held 9.4 to 9.7 GB on the card. (The system's budget is under the
+/// card's size — a card of 10 GB has about 9 — and `--card-budget` sets it
+/// lower still, so a large card run as a small one shares too.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// The budget under which the alias pool's host copies share memory under
+/// Wine/Proton ([`share_under`]), where the same sharing reaches 12-16 GiB
+/// cards that [`SHARE_UNDER`] left unshared: upstream prices it at
+/// 1.5-2.5 GiB of VRAM less at 1440p and above, and at 4K it is the
+/// difference between fitting and overcommitting. Native Windows keeps
+/// [`SHARE_UNDER`]. A budget is under its card's size, so a card of 16 GB
+/// is under this line and shares.
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+/// The budget under which the alias pool's host copies share memory:
+/// [`SHARE_UNDER_WINE`] under Wine, [`SHARE_UNDER`] on Windows' own driver.
+fn share_under(wine: bool) -> u64 {
+    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -513,57 +533,6 @@ mod tests {
         for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
-    }
-
-    /// Sharing starts strictly under the ten GiB the docs name, and the
-    /// figure is that absolute one. Kills `<` → `<=` in [`share_by_budget`]
-    /// (the exactly-the-threshold case), `<` → `>`/`>=` (the zero and
-    /// `u64::MAX` cases), and a [`SHARE_UNDER`] drifted off the documented
-    /// ten GiB (the absolute assertion, which no in-term boundary covers).
-    #[test]
-    fn sharing_by_budget_ends_at_ten_gib_and_is_strictly_under_it() {
-        const TEN_GIB: u64 = 10 << 30;
-        assert_eq!(SHARE_UNDER, TEN_GIB, "the ten GiB `environment-variables.md` names");
-        assert!(!share_by_budget(TEN_GIB), "exactly the threshold keeps a copy of its own");
-        assert!(share_by_budget(TEN_GIB - 1));
-        assert!(!share_by_budget(TEN_GIB + 1));
-        assert!(share_by_budget(0), "a budget of nothing shares every copy it can");
-        assert!(!share_by_budget(u64::MAX));
-    }
-
-    /// The run's word is the share, whatever the card: `1` on a 16 EiB
-    /// budget shares, `0` on an empty one does not. Kills [`Rule::of`]
-    /// sending `Some(_)` to `Budget` (both directions), and a
-    /// [`Rule::decide`] that reads the budget before the word.
-    #[test]
-    fn the_runs_word_decides_the_share_whatever_the_card() {
-        assert!(Rule::of(Some(true)).decide(Some(u64::MAX)), "`1` on a huge budget");
-        assert!(Rule::of(Some(true)).decide(None), "`1` before the figures");
-        assert!(!Rule::of(Some(false)).decide(Some(0)), "`0` on a tiny budget");
-        assert!(!Rule::of(Some(false)).decide(None), "`0` before the figures");
-    }
-
-    /// No word: the budget's rule, and no figures yet is "no", not "yes".
-    /// Kills an automatic rule that reads the missing budget as a share
-    /// (`is_some_and` -> `map_or(true, ..)`) and one that inverts the
-    /// budget's answer.
-    #[test]
-    fn the_automatic_rule_follows_the_budget_and_says_no_without_figures() {
-        assert!(!Rule::of(None).decide(None), "no word, no figures: no share");
-        assert!(Rule::of(None).decide(Some(0)));
-        assert!(!Rule::of(None).decide(Some(u64::MAX)));
-    }
-
-    /// `auto` is none of the eight words, so it gives no word (and warns,
-    /// `word_in`) and the rule stays automatic — the docs' "unset or blank
-    /// is the automatic rule", as code. Kills a reader that takes an
-    /// unknown or blank value as `Some(_)`.
-    #[test]
-    fn auto_is_no_word_and_leaves_the_rule_automatic() {
-        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
-            assert_eq!(Rule::of(parse_alias_share_override(auto.map(OsStr::new))), Rule::Budget, "{auto:?}");
-        }
-        assert!(Rule::of(parse_alias_share_override(Some(OsStr::new("auto")))).decide(Some(0)), "an 8 GiB card shares");
     }
 
     /// What [`share_decision`] answers for a card's budget.
