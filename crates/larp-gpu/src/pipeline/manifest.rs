@@ -509,6 +509,15 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+    // The ledger's other side, said once per load: a name asserted a
+    // description input must not be one the identity leaves out. The test says
+    // so too; this is the same claim checked in a real run — and it is what
+    // reads `DESCRIPTION_INPUTS` outside the tests, where the list would
+    // otherwise be data no code consults.
+    debug_assert!(
+        DESCRIPTION_INPUTS.iter().all(|(input, _)| affects_blobs(OsStr::new(input))),
+        "DESCRIPTION_INPUTS names a switch the identity leaves out"
+    );
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
