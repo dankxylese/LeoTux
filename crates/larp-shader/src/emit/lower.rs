@@ -16693,6 +16693,14 @@ mod slot_kind_tests {
         heap_cs(&mtbuf(0x000, 1, 8, 22, 0))
     }
 
+    /// [`heap_cs`] writing one **byte** through the descriptor (`buffer_store_byte`):
+    /// the narrow read-modify-write store, a masked `atomicBinOp` pair.
+    fn heap_narrow_store_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the byte stored
+        access.extend_from_slice(&mubuf(0x018, 1, 8, 0));
+        heap_cs(&access)
+    }
+
     /// [`heap_cs`] adding to a dword through the descriptor with a MUBUF atomic.
     fn heap_mubuf_atomic_cs() -> NativeProgram {
         let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the value added
@@ -16907,13 +16915,13 @@ mod slot_kind_tests {
     }
 
     /// The raw paths of the translator — a MUBUF load, a MUBUF store, a MUBUF
-    /// atomic, and the narrow byte load that reads a dword and shifts it — each
-    /// go through the slot's descriptor too, and each is guarded on the host's
-    /// table calling the slot a buffer view: the emitted module compares the
-    /// slot's dword against the sentinel (`ne`, the [`super::Lower::buffer_slot`]
-    /// test) and against 0, and the access's own `dx.op` is there. Delete any
-    /// one of those guards and its test below fails on the missing
-    /// `ne sentinel`.
+    /// atomic, a narrow byte store, a typed-format load, and the narrow byte load
+    /// that reads a dword and shifts it — each go through the slot's descriptor
+    /// too, and each is guarded on the host's table calling the slot a buffer
+    /// view: the emitted module compares the slot's dword against the sentinel
+    /// (`ne`, the [`super::Lower::buffer_slot`] test) and against 0, and the
+    /// access's own `dx.op` is there. Delete any one of those guards and its test
+    /// below fails on the missing `ne sentinel`.
     #[test]
     fn a_heap_slots_dword_load_is_guarded_on_a_buffer_view() {
         let (dxil, ops) = translate(heap_mubuf_load_cs(0x00c));
@@ -16936,6 +16944,12 @@ mod slot_kind_tests {
     fn a_heap_slots_store_is_guarded_on_a_buffer_view() {
         let (dxil, ops) = translate(heap_mubuf_store_cs());
         guarded_raw_access(&dxil, &ops, "rawBufferStore");
+    }
+
+    #[test]
+    fn a_heap_slots_narrow_store_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_narrow_store_cs());
+        guarded_raw_access(&dxil, &ops, "atomicBinOp");
     }
 
     #[test]
