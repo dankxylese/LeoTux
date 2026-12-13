@@ -45,18 +45,35 @@ const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
-/// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
+/// The bytes of copies placed and alive, of the heaps that hold them (with
+/// the one placed in now), and of the heaps being made now. A heap being made
+/// has its bytes reserved under the slab mutex ([`reserve`]) and counted with
+/// [`Self::kept`] by [`pressure`], so a burst of concurrent misses cannot all
+/// pass [`may_grow`] with nothing counted as in flight and commit heaps at
+/// once past the budget.
 #[derive(Default)]
 struct Counts {
     live: AtomicU64,
     kept: AtomicU64,
+    reserved: AtomicU64,
 }
 
 static COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
 };
+
+/// A heap being made outside the slab mutex: its bytes count as kept by
+/// [`pressure`] for as long as this is held, so a burst of misses reads them
+/// as in flight, and they go back when it is let go — on unwinding too.
+struct Reservation(&'static Counts);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.reserved.fetch_sub(HEAP, Relaxed);
+    }
+}
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
 /// and the heap's turn as the one placed in are over.
@@ -100,6 +117,30 @@ fn may_grow(live: u64, kept: u64, size: u64) -> bool {
             .saturating_add(size)
             .saturating_mul(2)
             .saturating_add(SLACK)
+}
+
+/// What a budget check reads as kept: the heaps kept and the heaps being made
+/// now (`Counts::reserved`). A heap being made is reserved under the slab
+/// mutex, before that mutex is released for `CreateHeap`, so the next miss
+/// reads it as kept — a burst of misses cannot each pass [`may_grow`]
+/// believing nothing is in flight.
+fn pressure(kept: u64, reserved: u64) -> u64 {
+    kept.saturating_add(reserved)
+}
+
+/// Takes one heap of growth budget for a placement of `size` bytes that will
+/// make a heap; `None` when the budget refuses one, and the copy is committed
+/// on its own. Call it with the slab mutex held: the check and the take are
+/// then one step against every other miss, and the reservation is in flight
+/// before the mutex is released. The bytes go back when the [`Reservation`]
+/// is let go, however the factory ends.
+fn reserve(counts: &'static Counts, size: u64) -> Option<Reservation> {
+    let kept = pressure(counts.kept.load(Relaxed), counts.reserved.load(Relaxed));
+    if !may_grow(counts.live.load(Relaxed), kept, size) {
+        return None;
+    }
+    counts.reserved.fetch_add(HEAP, Relaxed);
+    Some(Reservation(counts))
 }
 
 /// The heap placed in now, and its next free offset.
