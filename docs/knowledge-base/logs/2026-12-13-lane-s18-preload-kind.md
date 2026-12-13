@@ -16,12 +16,13 @@ unit was active (none existed on the box), and no game data was read or written.
 pushed; the main checkout, `AGENTS.md`, `TODO.md`, the register and the tracker are untouched — this
 record is the text the register's row gets instead.
 
-## 1. The change, in two commits
+## 1. The change, in three code commits
 
 | commit | what |
 |---|---|
 | `ccf961a3` | the four tests, alone: the classification, the decision, the switch's words, and the kind not being read when the switch is off. No implementation — this is the RED (§3a) |
 | `4a3c8af4` | `Kind` (`Compute` / `GraphicsDrawn` / `GraphicsOther`) and `kind_of(computes, drawn)`; `creation_kind(p)`; `preload_on_creation(on, kind)`; `parse_preload_on_creation` + `preload_on_creation_enabled`; the wiring in `queue`; `SKIPPED_WARMED` and `PRELOADED_ON_CREATION` counted and printed; the switch in `docs/environment-variables.md` |
+| `4c1583e5` | the verifier's round (§3c): the counter at the queue, `drawn_before` a quiet lookup, the eager-read assertion, the docs' honest arm |
 
 `crates/larp-gpu/src/pipeline/make.rs`, all of it. `queue` is the one place in this tree that decides
 "queue this creation now, or leave it to its first use" (`queue_skips_warmed`), so that is where the
@@ -88,7 +89,7 @@ error: could not compile `larp-gpu` (lib test) due to 21 previous errors
 ### 3b. The behavioural reading, on a host harness of the same text
 
 `larp-gpu` is the Windows target only, so its tests are **compiled** by the gate and cannot be run here.
-The three pure functions and the four test bodies were copied verbatim into a host harness
+The three pure functions and the four test bodies are **lifted from the file at HEAD** into a host harness
 (`rustc --edition 2021`) and run: `4 of 4 the kind-based preload's tests pass on the host text`.
 
 Each mutation below was applied to the harness's copy and every test run on its own, so the failure is a
@@ -98,27 +99,73 @@ name and not a count:
 |---|---|
 | none | nothing (4 of 4 pass) |
 | `preload_on_creation` → `on` (every kind queued) | `only_a_compute_creation_is_queued_where_the_lazy_path_would_leave_it`, `the_kind_is_not_read_when_the_switch_is_off` |
-| `preload_on_creation` → `false` (nothing queued) | the same two |
+| `preload_on_creation` → `false` (nothing queued) | `only_a_compute_creation_is_queued_where_the_lazy_path_would_leave_it` — and *not* `the_kind_is_not_read_when_the_switch_is_off`, which passes because a body of `false` never calls its thunk (the verifier's correction of this table's first draft) |
 | `kind_of`'s drawn arm inverted | `a_creation_is_classified_compute_drawn_or_other` |
+| `kind_of` reads the drawn list before the compute arm (the bound widened to `FnMut`, since an eager call on this text's `impl FnOnce` does not compile: `E0382`) | `a_creation_is_classified_compute_drawn_or_other`, on `a compute creation read the drawn list` — the assertion the verifier's round added |
 | the switch's parser → any value on | `preload_on_creation_is_off_unless_asked` |
 
 What the harness cannot show: the wiring. `queue`'s call site is not in the harness text, so "the arm is
 read where the decision is made" is read, not executed (§7).
 
+### 3c. The verifier's round: seven findings
+
+Verdict **PASS WITH NOTES**, and the finding that mattered most is the one the record already argued: the
+compute arm cannot fire here (§5). The seven:
+
+1. `docs/environment-variables.md` sold the arm as functional. It now says the state never arises in this
+   tree, that `preloaded_on_creation` reads 0, and what a non-zero reading would mean.
+2. `PRELOADED_ON_CREATION` was incremented where the *decision* is taken, before `queue`'s
+   `skipped_shader` guard: a creation `LARP_SKIP_PIPELINES` then passed over was counted as queued. It is
+   now incremented beside `start(p, QUEUED)`, under a `preloaded` flag the skip branch sets.
+3. `creation_kind` called `drawn_before`, whose `OnceLock` init printed "graphics pipelines draws asked for
+   in earlier runs are kept resident" — false when retention is off (`LARP_KEEP_DRAWN_PIPELINES=0`, a
+   `--warm` run) — and took a commit sample on whatever frame first classified a graphic. `drawn_keys` is
+   now a quiet read and `note_drawn_retention` holds the one sample and the one line, called from
+   `keep_drawn_pipeline` after its enabled check: retention off means no read, no sample, no line.
+4. The claim that a compute creation never reads the drawn list was unasserted — an eager `drawn()` passed
+   all four tests. `a_creation_is_classified_compute_drawn_or_other` now sets a flag in the thunk and
+   asserts it was never called.
+5. This record's mutation table said `preload_on_creation → false` failed "the same two"; it fails one
+   (above).
+6. "log-identical" was too strong: an ON run also prints two new counters and the switch's own notice. §5
+   now says what it says.
+7. The gate table showed one arm twice and omitted the diagnostics arms, the docs loop and
+   `check_no_game_data` (§4, re-measured at `4c1583e5`).
+
+One thing the round established about the *shape* rather than the text: because `kind_of`'s second
+parameter is `impl FnOnce`, an eager read does not compile at all (`E0382`), so finding 4's assertion guards
+the case where a future edit widens the bound — which is what the harness's mutation does.
+
 ## 4. The gates
 
-| gate | result |
-|---|---|
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` at `ccf961a3` | **RED**, 21 errors (§3a) |
-| the same at `4a3c8af4` | **GREEN**, exit 0, `Finished dev profile [unoptimized + debuginfo] target(s) in 20.06s`, **0 warnings** |
+From the worktree root, one job at a time (`CARGO_BUILD_JOBS=1 nice -n 19`), rustup `1.98.1`, cargo-xwin's
+`LIB`; every cargo run `--locked -p larp-gpu --target x86_64-pc-windows-msvc`.
 
-Both runs under the brief's environment (`CARGO_BUILD_JOBS=1 nice -n 19`, rustup `1.98.1`, cargo-xwin's
-`LIB`), the first one after the tests' commit alone.
+| at | command | result |
+|---|---|---|
+| `ccf961a3` (tests only) | `--tests` | **RED**: 21 errors, exit 101 (§3a) |
+| `4a3c8af4` | `--tests` | **GREEN**: exit 0, 20.06 s, 0 warnings |
+| `4c1583e5` (the verifier's round) | `--tests` | **GREEN**: exit 0, 8.56 s, 0 warnings |
+| `4c1583e5` | (no `--tests`, the lib arm) | **GREEN**: exit 0, 15.10 s, 0 warnings |
+| `4c1583e5` | `--tests --features diagnostics` | **GREEN**: exit 0, 9.54 s, 0 warnings |
+| `4c1583e5` | `--features diagnostics` | **GREEN**: exit 0, 13.96 s, 0 warnings |
+| HEAD (this page) | `--tests` | **GREEN**: exit 0, 0 warnings — docs only, no code differs from `4c1583e5` |
+| HEAD | `python3 -I scripts/check_no_game_data.py` | exit 0 |
+| HEAD | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 exit 0 |
+
+No arm here ran cold: the worktree's graph was built by the first lane's check, so the seconds say nothing
+about a cold tree, and a release arm was not run (nothing in this lane depends on one).
+
+`rustfmt --check` is **not** a gate for this file: `make.rs` at the base is 92 diffs from `rustfmt
+--edition 2024` at this repo's `max_width = 100`, and HEAD is 94 — the two added are `parse_preload_on_creation`
+and the `let preloaded = if queue_skips_warmed(..)` line, both written in the shape the file already uses
+(`preload_asked`'s own line is among the base's 92).
 
 ## 5. What fires today, and what does not
 
 **Compute is already made at its creation in this tree, by three separate means**, so the switch's ON arm
-is expected to be log-identical on a real run:
+changes no pipeline's path on a real run — its output is identical but for the two counters it adds to the
+render-phases line and the switch's own one-line notice:
 
 1. `Pending::make`'s `keep_resident = compute || …`, so `release_if_unasked` refuses for a compute pipeline
    and `warmed` is never set: `queue_skips_warmed(warmed, world)` cannot be true for one. The decision's
@@ -158,15 +205,15 @@ built.
 
 ## 7. What could not be verified
 
-- **No run.** Nothing was launched (hard rule), so §5's "expected to be log-identical" is a reading of the
+- **No run.** Nothing was launched (hard rule), so §5's "no pipeline's path changes" is a reading of the
   code — `keep_resident`'s compute term, `Queue::pop`'s compute lane, `Pending::lasting` — and not a
   measurement. The two counters of §6 are how a run turns it into one.
 - **The wiring is read, not executed.** The four tests are pure-function tests; `queue`'s call site has no
   test, because a `Pending` carrying a real compute shader would be *made* by `queue` inside the test
   (`start` → `Pending::make` → the driver), which a test binary on this box must not do. A future arm that
   wants that seam executed needs a maker stand-in, not a straight call.
-- **The Windows test binary was not run** (hard rule), so the four tests have passed on a copy of their
-  text on the host (§3b), never in the crate's own test binary.
+- **The Windows test binary was not run** (hard rule), so the four tests have passed on the file's own text
+  lifted into a host harness (§3b), never in the crate's own test binary.
 - **The noise band is unknown.** With the arm expected inert, an on/off pair cannot be told apart from run
   noise by the entry frame alone; that is why §6 leads with the counters and the per-wait `compute=` split
   rather than with a frame time.
@@ -177,9 +224,11 @@ built.
 |---|---|
 | `ccf961a3` | `test(gpu/pipelines): the kind-based preload's cases, and the switch's words` |
 | `4a3c8af4` | `feat(gpu/pipelines): a creation's kind, and the compute arm queued at it` |
-| this page | `docs(knowledge-base)`: the lane record |
+| `3c4c3fa9` | `docs(knowledge-base)`: the lane record |
+| `4c1583e5` | `fix(gpu/pipelines)`: the verifier's round — the counter at the queue, the list's quiet read |
+| this page | `docs(knowledge-base)`: the record's verifier round (§3c, §4 re-measured) |
 
-Both code commits carry `adapted from vodka 3db3d95` in the body. Base `b806bc5e`; nothing merged,
+Every code commit carries `adapted from vodka 3db3d95` in the body. Base `b806bc5e`; nothing merged,
 nothing pushed, the work register and the tracker untouched. The host harness and its mutation runner
 (`s18_harness.rs`, `s18_runner.rs`) live outside the tree, in the session's scratch directory, and are not
 committed.
