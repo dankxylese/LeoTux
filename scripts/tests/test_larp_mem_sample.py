@@ -118,6 +118,50 @@ SWAPS = (
     "/dev/sdd3                               partition\t36059628\t13946036\t-1\n"
 )
 
+#: `/proc/<pid>/cgroup` on a hybrid host: one v1 line per controller, then the
+#: unified one. Only the last is where `memory.max` lives.
+CGROUP = (
+    "1:net_cls:/\n"
+    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+    "hermes-worker-proc_98a3648f.scope\n"
+)
+
+#: The cap the 2026-12-13 runs were launched under, and the state it left them
+#: in: memory.current at the cap, 5.7 GB of the process's own pages in swap.
+MEMORY_MAX = "4294967296\n"
+MEMORY_CURRENT = "4294766592\n"
+MEMORY_SWAP_CURRENT = "5733380096\n"
+MEMORY_EVENTS = (
+    "low 0\n"
+    "high 0\n"
+    "max 773239\n"
+    "oom 0\n"
+    "oom_kill 0\n"
+    "oom_group_kill 0\n"
+)
+
+SMAPS = (
+    "555dc65dc000-555dc6600000 rw-p 00000000 00:00 0                          [anon:title heap]\n"
+    "Size:              16384 kB\n"
+    "Rss:                8192 kB\n"
+    "Pss:                8192 kB\n"
+    "\n"
+    "7f0000000000-7f0000400000 r--s 00000000 08:11 42                        /run/media/x/game/data.000\n"
+    "Size:            4194304 kB\n"
+    "Rss:              262144 kB\n"
+    "Pss:              131072 kB\n"
+    "\n"
+    "7f8000000000-7f8000100000 rw-s 00000000 00:01 7                          [anon:card memory]\n"
+    "Size:              1024 kB\n"
+    "Rss:                512 kB\n"
+    "Pss:                512 kB\n"
+    "\n"
+    "7ffd00000000-7ffd00010000 rw-p 00000000 00:00 0                          [stack]\n"
+    "Size:                64 kB\n"
+    "Rss:                  0 kB\n"
+    "Pss:                  0 kB\n"
+)
+
 
 class Clock:
     """A monotonic clock that only `sleep` moves, and `jump` for a stall."""
@@ -135,8 +179,13 @@ class Clock:
         self.now += seconds
 
 
-def write_procfs(root, pid=2180609, old_pid=None):
-    """A throw-away procfs tree in the shape the sampler reads."""
+def write_procfs(root, pid=2180609, old_pid=None, cgroup=None):
+    """A throw-away procfs tree in the shape the sampler reads.
+
+    `cgroup` is the `/proc/<pid>/cgroup` text to give the target; `None` (the
+    default) leaves the file out, so a test that is not about the cap never
+    touches the host's real cgroup tree.
+    """
     root = Path(root)
     (root / "pressure").mkdir(parents=True, exist_ok=True)
     (root / "meminfo").write_text(MEMINFO, encoding="ascii")
@@ -148,14 +197,32 @@ def write_procfs(root, pid=2180609, old_pid=None):
     process.mkdir(exist_ok=True)
     (process / "status").write_text(STATUS, encoding="ascii")
     (process / "stat").write_text(STAT, encoding="ascii")
+    (process / "smaps").write_text(SMAPS, encoding="ascii")
+    if cgroup is not None:
+        (process / "cgroup").write_text(cgroup, encoding="ascii")
     (process / "smaps_rollup").write_text(
         "Rss: 3226 kB\nPss: 2048 kB\nPss_Anon: 1500 kB\nPss_File: 500 kB\n"
-        "Swap: 5421 kB\nLocked: 4 kB\n", encoding="ascii")
+        "Pss_Shmem: 48 kB\nAnonHugePages: 1024 kB\nSwap: 5421 kB\nLocked: 4 kB\n",
+        encoding="ascii")
     if old_pid is not None:
         old = root / str(old_pid)
         old.mkdir(exist_ok=True)
         (old / "cmdline").write_text("larp.exe", encoding="ascii")
     return process
+
+
+def write_cgroup(root, path, maximum=MEMORY_MAX, current=MEMORY_CURRENT,
+                 swap_current=MEMORY_SWAP_CURRENT, events=MEMORY_EVENTS):
+    """A throw-away cgroup v2 tree: the four files the sampler reads, at
+    `root/path`. `maximum` `None` writes the kernel's literal `max`."""
+    base = Path(root) / path.lstrip("/")
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "memory.max").write_text("max\n" if maximum is None else maximum,
+                                     encoding="ascii")
+    (base / "memory.current").write_text(current, encoding="ascii")
+    (base / "memory.swap.current").write_text(swap_current, encoding="ascii")
+    (base / "memory.events").write_text(events, encoding="ascii")
+    return base
 
 
 def sys_block(root, devices):
@@ -165,6 +232,258 @@ def sys_block(root, devices):
         (root / name).mkdir(parents=True, exist_ok=True)
         (root / name / "dev").write_text(pair + "\n", encoding="ascii")
     return root
+
+
+class CgroupTests(unittest.TestCase):
+    """The cap, which no other column can see (2026-12-13).
+
+    Three runs were read as the layer's memory cost because nothing in their
+    artefacts said the process was inside a 4 GiB `memory.max`. These pin what
+    the sampler now says instead: the cap, the level against it, the swap the
+    cap forced, and the count of times a charge was throttled at it.
+    """
+
+    def test_the_unified_line_is_the_path_and_v1_lines_are_not(self):
+        self.assertEqual(
+            sampler.parse_cgroup_path(CGROUP),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/"
+            "hermes-worker-proc_98a3648f.scope")
+        # A host with no unified hierarchy has no cgroup v2 path at all, and
+        # that is `None`, not the root: the root's `memory.max` would be the
+        # wrong answer to "was this process capped?".
+        self.assertIsNone(sampler.parse_cgroup_path("1:net_cls:/\n"))
+
+    def test_max_is_no_cap_and_zero_is_a_cap(self):
+        self.assertEqual(sampler.parse_memory_max(MEMORY_MAX), 4294967296)
+        self.assertIsNone(sampler.parse_memory_max("max\n"))
+        self.assertEqual(sampler.parse_memory_max("0\n"), 0)
+        self.assertIsNone(sampler.parse_memory_max(""))
+
+    def test_the_four_figures_come_from_the_scope_the_process_is_in(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg-") as temp:
+            path = sampler.parse_cgroup_path(CGROUP)
+            write_cgroup(Path(temp) / "cgroup", path)
+            figures = sampler.cgroup_sample(path, Path(temp) / "cgroup")
+        self.assertEqual(figures["cgroup_memory_max_bytes"], 4294967296)
+        self.assertEqual(figures["cgroup_memory_current_bytes"], 4294766592)
+        self.assertEqual(figures["cgroup_memory_swap_current_bytes"], 5733380096)
+        self.assertEqual(figures["cgroup_memory_events_max"], 773239)
+
+    def test_an_unlimited_scope_says_so_without_a_zero(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg2-") as temp:
+            write_cgroup(Path(temp) / "cgroup", "/s.scope", maximum=None,
+                         swap_current="0\n",
+                         events="max 0\n")
+            figures = sampler.cgroup_sample("/s.scope", Path(temp) / "cgroup")
+        # Empty is "no cap"; a zero would be a cap of nothing. The level
+        # beside it is what tells unlimited from unread.
+        self.assertIsNone(figures["cgroup_memory_max_bytes"])
+        self.assertEqual(figures["cgroup_memory_current_bytes"], 4294766592)
+
+    def test_a_path_that_is_not_there_is_empty_and_not_an_exception(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg3-") as temp:
+            figures = sampler.cgroup_sample("/gone.scope", Path(temp))
+            self.assertTrue(all(value is None for value in figures.values()))
+        self.assertTrue(all(value is None
+                            for value in sampler.cgroup_sample(None).values()))
+
+    def test_the_cap_is_in_the_summary_and_in_every_row(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg4-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            write_procfs(root, cgroup=CGROUP)
+            path = sampler.parse_cgroup_path(CGROUP)
+            write_cgroup(Path(temp) / "cgroup", path)
+            clock = Clock()
+            output = Path(temp) / "capped.memory.csv"
+            summary = sampler.run_capture(
+                output, pid=2180609, duration_sec=2.0, interval_sec=1.0,
+                disks=["sda"], proc_root=root, cgroup_root=Path(temp) / "cgroup",
+                clock=clock.monotonic, sleep=clock.sleep)
+            with output.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertIn("cgroup_memory_max_bytes", rows[0])
+        self.assertEqual([row["cgroup_memory_max_bytes"] for row in rows],
+                         ["4294967296"] * 2)
+        self.assertEqual(rows[0]["cgroup_memory_swap_current_bytes"], "5733380096")
+        self.assertEqual(rows[0]["cgroup_memory_events_max"], "773239")
+        self.assertEqual(summary["cgroup_memory_max_bytes"], 4294967296)
+        self.assertTrue(summary["cgroup_limited"])
+        self.assertEqual(summary["cgroup_path"], path)
+        self.assertFalse(summary["cgroup_memory_events_max_climbed"])
+        self.assertEqual(summary["peak_cgroup_memory_current_mib"],
+                         round(4294766592 / 2**20, 1))
+
+    def test_an_uncapped_run_says_so(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg5-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            write_procfs(root, cgroup="0::/leotux-ninelanes-2.scope\n")
+            write_cgroup(Path(temp) / "cgroup", "/leotux-ninelanes-2.scope",
+                         maximum=None, current="9283477504\n",
+                         swap_current="0\n", events="max 0\n")
+            clock = Clock()
+            output = Path(temp) / "free.memory.csv"
+            summary = sampler.run_capture(
+                output, pid=2180609, duration_sec=1.0, interval_sec=1.0,
+                disks=["sda"], proc_root=root, cgroup_root=Path(temp) / "cgroup",
+                clock=clock.monotonic, sleep=clock.sleep)
+        self.assertIsNone(summary["cgroup_memory_max_bytes"])
+        self.assertFalse(summary["cgroup_limited"])
+        self.assertEqual(summary["cgroup_path"], "/leotux-ninelanes-2.scope")
+
+    def test_a_charge_throttled_at_the_cap_is_visible_as_it_climbs(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg6-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            write_procfs(root, cgroup=CGROUP)
+            path = sampler.parse_cgroup_path(CGROUP)
+            base = write_cgroup(Path(temp) / "cgroup", path, events="max 773239\n")
+            clock = Clock()
+            output = Path(temp) / "climb.memory.csv"
+
+            def sleep(seconds):
+                clock.sleep(seconds)
+                (base / "memory.events").write_text("max 773260\n",
+                                                    encoding="ascii")
+
+            summary = sampler.run_capture(
+                output, pid=2180609, duration_sec=3.0, interval_sec=1.0,
+                disks=["sda"], proc_root=root, cgroup_root=Path(temp) / "cgroup",
+                clock=clock.monotonic, sleep=sleep)
+        self.assertTrue(summary["cgroup_memory_events_max_climbed"])
+        self.assertEqual(summary["cgroup_memory_events_max"], 773260)
+
+    def test_the_cap_stands_after_its_scope_stops_answering(self):
+        """A scope that goes away when the process does must not erase the cap.
+
+        The summary is written after the last row, and a run's cgroup is
+        removed with it; reading "no cap" off the summary of a run that spent
+        two hours pinned would be the same mistake in the other direction.
+        """
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg7-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            write_procfs(root, cgroup=CGROUP)
+            path = sampler.parse_cgroup_path(CGROUP)
+            base = write_cgroup(Path(temp) / "cgroup", path)
+            clock = Clock()
+            output = Path(temp) / "gone.memory.csv"
+
+            def sleep(seconds):
+                clock.sleep(seconds)
+                for name in ("memory.max", "memory.current",
+                             "memory.swap.current", "memory.events"):
+                    (base / name).unlink(missing_ok=True)
+
+            summary = sampler.run_capture(
+                output, pid=2180609, duration_sec=3.0, interval_sec=1.0,
+                disks=["sda"], proc_root=root, cgroup_root=Path(temp) / "cgroup",
+                clock=clock.monotonic, sleep=sleep)
+        self.assertEqual(summary["cgroup_memory_max_bytes"], 4294967296)
+        self.assertTrue(summary["cgroup_limited"])
+        self.assertTrue(summary["cgroup_read"])
+
+    def test_a_scope_that_was_never_read_is_not_an_unlimited_one(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-cg8-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            write_procfs(root)          # no /proc/<pid>/cgroup at all
+            clock = Clock()
+            output = Path(temp) / "none.memory.csv"
+            summary = sampler.run_capture(
+                output, pid=2180609, duration_sec=1.0, interval_sec=1.0,
+                disks=["sda"], proc_root=root, clock=clock.monotonic,
+                sleep=clock.sleep)
+        self.assertIsNone(summary["cgroup_path"])
+        self.assertFalse(summary["cgroup_read"])
+        self.assertFalse(summary["cgroup_limited"])
+
+
+class MappingsTests(unittest.TestCase):
+    def test_each_mapping_is_read_with_its_resident_bytes(self):
+        parsed = sampler.parse_smaps_mappings(SMAPS)
+        self.assertEqual([one[3] for one in parsed],
+                         ["[anon:title heap]", "/run/media/x/game/data.000",
+                          "[anon:card memory]", "[stack]"])
+        self.assertEqual(parsed[0][2], 8192 * 1024)
+        self.assertEqual(parsed[1][0], int("7f0000000000", 16))
+        self.assertEqual(parsed[2][1] - parsed[2][0], 1024 * 1024)
+
+    def test_the_largest_by_rss_are_named_largest_first(self):
+        named = sampler.top_mappings(sampler.parse_smaps_mappings(SMAPS), 2)
+        self.assertEqual([one["name"] for one in named],
+                         ["/run/media/x/game/data.000", "[anon:title heap]"])
+        self.assertEqual(named[0]["rss_bytes"], 262144 * 1024)
+        self.assertEqual(named[0]["size_bytes"], 4 * 1024 * 1024)
+        self.assertEqual(sampler.top_mappings(sampler.parse_smaps_mappings(SMAPS), 0),
+                         [])
+
+    def test_a_mapping_with_no_rss_keeps_its_place_and_sorts_last(self):
+        parsed = sampler.parse_smaps_mappings(
+            "1000-2000 rw-p 0 00:00 0\nSize: 4 kB\n")
+        self.assertEqual(parsed, [(4096, 8192, None, "")])
+        named = sampler.top_mappings(sampler.parse_smaps_mappings(SMAPS) + parsed, 1)
+        self.assertEqual(named[0]["name"], "/run/media/x/game/data.000")
+
+    def test_top_mappings_is_off_unless_asked_for_and_writes_beside_the_csv(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-top-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            write_procfs(root)
+            clock = Clock()
+            plain = Path(temp) / "plain.memory.csv"
+            sampler.run_capture(plain, pid=2180609, duration_sec=1.0,
+                                interval_sec=1.0, disks=["sda"], proc_root=root,
+                                cgroup_root=None, clock=clock.monotonic,
+                                sleep=clock.sleep)
+            self.assertFalse(plain.with_name("plain.memory.mappings.log").exists())
+
+            output = Path(temp) / "named.memory.csv"
+            summary = sampler.run_capture(
+                output, pid=2180609, duration_sec=2.0, interval_sec=1.0,
+                disks=["sda"], proc_root=root, cgroup_root=None,
+                top_mappings_count=2, mappings_every_sec=60.0,
+                clock=clock.monotonic, sleep=clock.sleep)
+            lines = output.with_name("named.memory.mappings.log").read_text(
+                encoding="utf-8").splitlines()
+            with output.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        # Once a minute, not once a row: the read walks every page table.
+        self.assertEqual(len(lines), 1)
+        first = json.loads(lines[0])
+        self.assertEqual(len(first["mappings"]), 2)
+        self.assertEqual(first["mappings"][0]["rss_bytes"], 262144 * 1024)
+        self.assertEqual(summary["top_mappings"], 2)
+        self.assertEqual(rows[0]["mappings_age_sec"], "0.0")
+        self.assertEqual(rows[1]["mappings_age_sec"], "1.0")
+
+
+class FlagTests(unittest.TestCase):
+    def test_smaps_is_off_by_default_and_ten_seconds_when_asked_for(self):
+        parser = sampler.build_parser()
+        off = parser.parse_args(["--pid", "1", "--output", "x.csv"])
+        self.assertEqual(sampler.smaps_interval(off), 0.0)
+        on = parser.parse_args(["--pid", "1", "--output", "x.csv", "--smaps"])
+        self.assertEqual(sampler.smaps_interval(on), 10.0)
+        every = parser.parse_args(["--pid", "1", "--output", "x.csv",
+                                   "--smaps", "--smaps-interval-sec", "2"])
+        self.assertEqual(sampler.smaps_interval(every), 2.0)
+        # The interval on its own still turns the split on: it is the shape
+        # the docs and launchers already have.
+        alone = parser.parse_args(["--pid", "1", "--output", "x.csv",
+                                   "--smaps-interval-sec", "5"])
+        self.assertEqual(sampler.smaps_interval(alone), 5.0)
+
+    def test_the_split_carries_the_three_kinds_and_the_huge_pages(self):
+        with tempfile.TemporaryDirectory(prefix="larp-mem-split-") as temp:
+            write_procfs(temp)
+            values = sampler.smaps_sample(2180609, Path(temp), 0.0)
+        self.assertEqual(values["smaps_pss_anon_bytes"], 1500 * 1024)
+        self.assertEqual(values["smaps_pss_file_bytes"], 500 * 1024)
+        self.assertEqual(values["smaps_pss_shmem_bytes"], 48 * 1024)
+        self.assertEqual(values["smaps_anon_huge_bytes"], 1024 * 1024)
+        self.assertEqual(values["smaps_rss_bytes"], 3226 * 1024)
 
 
 class ParserTests(unittest.TestCase):
