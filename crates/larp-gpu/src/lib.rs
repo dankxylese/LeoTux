@@ -172,6 +172,16 @@ pub use titleviews::title_memory_view;
 pub fn thread_name(thread: u32) -> String {
     stall::name_of(thread)
 }
+/// Names this thread as the layer runs on it — `title: submits`,
+/// `title: presents`, `title: mixes` — unless the title has given it a name of
+/// its own, which stays ([`thread_name`]'s other half, and the rule in the
+/// module's own comment). A release log's only witness that a line names a
+/// thread: the audio deadline calls it once, on the thread that makes the
+/// mixer's takes, so `on thread 484 "title: mixes"` and the stall's thread dump
+/// answer *whose* thread the mixer is without a start address to compare.
+pub fn name_this_thread(name: &str) {
+    stall::name_this_thread(name)
+}
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
