@@ -2304,6 +2304,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.noted_barrier();
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
@@ -2334,6 +2335,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3723,6 +3725,42 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     if !unnamed.is_empty() {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod structure_copy_tests {
+    use super::structure_copy_barriers;
+
+    /// The waits a structure copy records name the copy stage for a reason a
+    /// Windows run cannot show: there the UAV barriers around the copy reach
+    /// it, so nothing is recorded. Both halves are pinned here.
+    #[test]
+    fn a_structure_copy_records_its_waits_under_wine_only() {
+        assert!(structure_copy_barriers(true), "under Wine the copy stage must be named");
+        assert!(!structure_copy_barriers(false), "on Windows the UAV barriers are enough");
+    }
+}
+
+/// Whether a structure copy records the waits on either side of it: under
+/// Wine only.
+///
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded. (The decision is a function of the flag alone so the tests
+/// can hold both halves of it; [`structure_copy_wait`] passes the real one.)
+fn structure_copy_barriers(wine: bool) -> bool {
+    wine
+}
+
+/// Records the wait `wait` on one side of a structure copy, under Wine only
+/// (see [`structure_copy_barriers`]).
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if structure_copy_barriers(crate::host::on_wine()) {
+        crate::barriers::wait(l, wait);
     }
 }
 
