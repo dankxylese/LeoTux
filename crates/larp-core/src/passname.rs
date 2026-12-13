@@ -153,7 +153,8 @@ pub enum Place {
 /// the list can take another mark, and `open` whether the last mark's tally
 /// is this work's own. The key left is 0 whenever no mark stands for the
 /// work, so that a key without a mark behind it cannot be matched again.
-pub fn place(key: u64, last: u64, room: bool, open: bool) -> (Place, u64) {
+
+fn place(key: u64, last: u64, room: bool, open: bool) -> (Place, u64) {
     let place = if last != key {
         if room { Place::Take } else { Place::Full }
     } else if open {
@@ -436,9 +437,14 @@ pub fn heaviest(mut pairs: Vec<Pair<'_>>, frames: f64, top: usize) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::{
-        Blend, Drawn, Formats, Pair, Pass, Place, Shape, Target, blend_op_name, counts, format_name,
+        Blend, Drawn, Formats, Ledger, Pair, Pass, Place, Shape, Target, blend_op_name, counts, format_name,
         heaviest, pair_text, pipeline_text, place, topology_name, topology_type_name,
     };
+
+    /// A draw of `count` indices, one instance, of one topology.
+    fn drawn(count: u64) -> Drawn {
+        Drawn { topology: 4, shape: Shape::Indices { count, instances: 1 } }
+    }
 
     /// A pass of indexed draws of one topology.
     fn indexed(indices: u64, instances: u32, draws: u32) -> Pass {
@@ -797,27 +803,73 @@ mod tests {
         assert_eq!(place(0x33, 0x33, false, true), (Place::Again, 0x33), "the key kept would join 0x22's tally");
     }
 
-    /// The recording of one list, in the order the marks come: a draw, the
-    /// same pipeline again, a mark of the layer's own, the list filling, and
-    /// a draw with no room for a mark.
+    /// The recording of one list, in the order its marks come, through the
+    /// ledger `crates/larp-gpu`'s `cardzones` drives: a draw, the same
+    /// pipeline again, a mark of the layer's own between them, the list
+    /// filling, and a draw with no room for a mark. The key only ever names a
+    /// mark that exists, which is what keeps one pipeline's counts out of
+    /// another's line.
     #[test]
     fn the_recording_of_a_list_takes_again_and_full_in_turn() {
         const LAYER: u64 = 0xdead;
-        let mut last = 0u64;
-        let mut step = |key: u64, room: bool, open: bool| {
-            let (place, holding) = place(key, last, room, open);
-            if place == Place::Take || place == Place::Again {
-                last = holding;
-            } else if place == Place::Full {
-                last = holding;
-            }
-            place
-        };
-        assert_eq!(step(0x11, true, false), Place::Take, "a draw of a new pipeline");
-        assert_eq!(step(0x11, true, true), Place::Again, "the same pipeline again");
-        assert_eq!(step(LAYER, true, false), Place::Take, "the layer's own mark comes between them");
-        assert_eq!(step(0x11, true, false), Place::Take, "so the pipeline's next draw is a mark again");
-        assert_eq!(step(0x22, false, false), Place::Full, "the list is full");
-        assert_eq!(step(0x22, false, false), Place::Full, "and stays full for the next draw of it");
+        let mut ledger: Ledger<&'static str> = Ledger::new(3);
+
+        assert_eq!(ledger.arrive(0x11, Some("a"), Some(drawn(36))), Place::Take);
+        ledger.open(0x11, "a draw", Some("a"), Some(drawn(36)));
+        assert_eq!((ledger.taken(), ledger.key()), (1, 0x11));
+
+        // The same pipeline again: its counts join the mark's tally, and no
+        // mark is taken.
+        assert_eq!(ledger.arrive(0x11, Some("a"), Some(drawn(12))), Place::Again);
+        assert_eq!((ledger.tallies()[0].pass.draws, ledger.tallies()[0].pass.indices), (2, 48));
+        assert_eq!(ledger.taken(), 1);
+
+        // A mark of the layer's own comes between two of its draws: it is no
+        // draw's, so it holds no tally, and the pipeline's next draw takes a
+        // mark of its own again.
+        assert_eq!(ledger.arrive(LAYER, None, None), Place::Take);
+        ledger.open(LAYER, "the layer's work", None, None);
+        assert_eq!((ledger.taken(), ledger.tallies().len()), (2, 1));
+        assert_eq!(ledger.arrive(0x11, Some("a"), Some(drawn(36))), Place::Take);
+        ledger.open(0x11, "a draw", Some("a"), Some(drawn(36)));
+        assert_eq!(ledger.taken(), 3);
+
+        // The list is full: no mark is taken, and no key stands for the draw,
+        // so the next draw of it comes back here rather than into the last
+        // mark's tally — which is another pipeline's.
+        assert_eq!(ledger.arrive(0x22, Some("b"), Some(drawn(6))), Place::Full);
+        assert_eq!(ledger.key(), 0, "a full list leaves no key");
+        assert_eq!(ledger.arrive(0x22, Some("b"), Some(drawn(6))), Place::Full);
+        assert_eq!(ledger.tallies().len(), 2, "no counts went into anyone's line");
+        assert_eq!(ledger.tallies()[1].pass.draws, 1, "the last mark's tally is its own draw's");
+    }
+
+    /// A tally's counts are only ever a pipeline's own: work whose formats
+    /// are another allocation's (a key that outlived its mark) adds nothing,
+    /// so the counts can be dropped but never mis-filed.
+    #[test]
+    fn a_tally_of_another_pipelines_formats_takes_no_counts() {
+        let mut ledger: Ledger<&'static str> = Ledger::new(4);
+        assert_eq!(ledger.arrive(0x11, Some("a"), Some(drawn(3))), Place::Take);
+        ledger.open(0x11, "m", Some("a"), Some(drawn(3)));
+        assert_eq!(ledger.arrive(0x11, Some("b"), Some(drawn(3))), Place::Nothing);
+        assert_eq!(ledger.tallies()[0].pass.draws, 1, "still the one draw that opened it");
+    }
+
+    /// The key the marks end on names a mark that exists, or nothing: work
+    /// that is only *going to* open a mark leaves the key alone, so a key
+    /// cannot outlive the mark it stood for.
+    #[test]
+    fn the_key_names_a_mark_that_exists_or_nothing() {
+        let mut ledger: Ledger<&'static str> = Ledger::new(1);
+        assert_eq!(ledger.key(), 0, "a new ledger holds no key");
+        assert_eq!(ledger.arrive(0x11, None, None), Place::Take);
+        assert_eq!(ledger.key(), 0, "the key waits for the mark to be opened");
+        ledger.open(0x11, "m", None, None);
+        assert_eq!(ledger.key(), 0x11);
+        assert_eq!(ledger.arrive(0x22, None, None), Place::Full);
+        assert_eq!(ledger.key(), 0, "full: nothing names the work");
+        ledger.reset();
+        assert_eq!((ledger.key(), ledger.taken(), ledger.tallies().len()), (0, 0, 0));
     }
 }
