@@ -34,6 +34,12 @@
 //! which part of a prepare is the cost — a 3.1 s prepare inside
 //! `started..prepared` could not be told apart from the card, a lock or the
 //! driver before this (the stutter-hunt dig).
+//!
+//! Two windows were never summed, and a run showed them as a row nothing
+//! printed: the sweep and the wait for the submission lock, both of which run
+//! before it is held ([`PRE_LOCK`]), and the inside of `small_send / copies`,
+//! which is 70 % of a 12,635-draw prepare (6.92 of 9.91 ms) in one row
+//! ([`COPIES_PARTS`]). Both are rows now.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -110,6 +116,20 @@ pub(crate) enum Place {
     /// recorded, the list claimed, closed and run, and kept — what the stage
     /// packages and submits.
     SmallCopies,
+    /// `small_send / copies`' runs planned: the linear pass that proves the
+    /// copies are already in emission order (`crate::host::copy_stream`) or
+    /// the planner behind it (`copy_runs`).
+    CopiesPlan,
+    /// `small_send / copies`' recording of every copy: one
+    /// `CopyBufferRegion` a call, folded where contiguous — the calls into
+    /// vkd3d-proton themselves, and the per-copy glue around them.
+    CopiesEmit,
+    /// `small_send / copies`' list claimed: the pool's lock and the
+    /// allocator open behind it (`crate::allocators`), per list the stage
+    /// takes.
+    CopiesOpen,
+    /// `small_send / copies`' list closed and executed on the copy queue.
+    CopiesClose,
     /// `small_send`'s buffers let go behind the copy queue's list: the upload
     /// memory of its own and the destinations, kept until the submission has
     /// finished.
@@ -192,6 +212,10 @@ impl Place {
         Place::SmallSend,
         Place::SmallTake,
         Place::SmallCopies,
+        Place::CopiesPlan,
+        Place::CopiesEmit,
+        Place::CopiesOpen,
+        Place::CopiesClose,
         Place::SmallRetire,
         Place::SmallReadback,
         Place::SmallHeap,
@@ -245,6 +269,9 @@ impl Place {
             | Place::SmallHeap
             | Place::SmallTiles
             | Place::SmallSignal => Some(Place::SmallSend),
+            Place::CopiesPlan | Place::CopiesEmit | Place::CopiesOpen | Place::CopiesClose => {
+                Some(Place::SmallCopies)
+            }
             _ => None,
         }
     }
@@ -281,6 +308,10 @@ impl Place {
             Place::SmallSend => "submit: small_send",
             Place::SmallTake => "submit: small_send / take",
             Place::SmallCopies => "submit: small_send / copies",
+            Place::CopiesPlan => "submit: small_send / copies / plan",
+            Place::CopiesEmit => "submit: small_send / copies / emit",
+            Place::CopiesOpen => "submit: small_send / copies / open",
+            Place::CopiesClose => "submit: small_send / copies / close",
             Place::SmallRetire => "submit: small_send / retire",
             Place::SmallReadback => "submit: small_send / readback",
             Place::SmallHeap => "submit: small_send / heap",
@@ -363,6 +394,15 @@ pub(crate) const SMALL_PARTS: [Place; 7] = [
     Place::SmallSignal,
 ];
 
+/// The parts of `copies`, in the order they run inside the stage: the runs
+/// planned, the copies recorded on the list, the list claimed, and the list
+/// closed and executed. Their rows add up to the stage's but for the glue
+/// between them. `copies` is where 70 % of a 12,635-draw prepare is
+/// (`small_send / copies` 6.92 ms of 9.91 ms of preparing) and none of it
+/// could be told apart from the driver's own calls before these.
+pub(crate) const COPIES_PARTS: [Place; 4] =
+    [Place::CopiesPlan, Place::CopiesEmit, Place::CopiesOpen, Place::CopiesClose];
+
 /// The parts [`text`] subtracts from `place`'s row to name its glue (`/ other`
 /// beside it): a stage with no parts has no glue to name. Every part of a stage
 /// is in its stage's list ([`Place::part_of`] is the one table, this the other,
@@ -373,6 +413,7 @@ fn parts(place: Place) -> &'static [Place] {
         Place::TextureMips => &MIPS_PARTS,
         Place::Preludes => &PRELUDE_PARTS,
         Place::SmallSend => &SMALL_PARTS,
+        Place::SmallCopies => &COPIES_PARTS,
         _ => &[],
     }
 }
@@ -456,6 +497,7 @@ fn reset_for_test() {
     CHAINING.with(|c| c.set(false));
     HOLDING.with(|h| h.set(false));
     INSIDE.with(|i| i.set(false));
+    PRE_LOCK.with(|p| p.set((0, 0)));
     // The submitter `stage_now` filters on is a static of `crate::host`'s.
     crate::host::set_submitting_tid(0);
 }
@@ -494,6 +536,15 @@ thread_local! {
     /// stage, not the part — and a guard's drop puts back what it found, so a
     /// nested part's drop returns the thread to the chain it was in.
     static CHAINING: Cell<bool> = const { Cell::new(false) };
+    /// The microseconds this thread spent before it took the submission lock,
+    /// by the two stages that run there: [`Place::Sweep`]'s and
+    /// [`Place::Lock`]'s. Nothing is summed while the lock is not held (a second
+    /// submitter waiting for it publishes nothing, and its time is not the
+    /// prepare's), so the wait for the lock — and the sweep ahead of it — would
+    /// otherwise be charged to nothing at all: they were the two rows no run
+    /// ever printed. The thread that takes the lock keeps what it spent there
+    /// and [`preparing`] sums it, once, for that thread only.
+    static PRE_LOCK: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 fn of(place: Place) -> Zone {
@@ -529,6 +580,10 @@ fn of(place: Place) -> Zone {
         Place::SmallSend => at!("submit: small_send"),
         Place::SmallTake => at!("submit: small_send / take"),
         Place::SmallCopies => at!("submit: small_send / copies"),
+        Place::CopiesPlan => at!("submit: small_send / copies / plan"),
+        Place::CopiesEmit => at!("submit: small_send / copies / emit"),
+        Place::CopiesOpen => at!("submit: small_send / copies / open"),
+        Place::CopiesClose => at!("submit: small_send / copies / close"),
         Place::SmallRetire => at!("submit: small_send / retire"),
         Place::SmallReadback => at!("submit: small_send / readback"),
         Place::SmallHeap => at!("submit: small_send / heap"),
@@ -613,6 +668,26 @@ fn leave_for(next: Option<Place>) {
             }
             None => PUBLISHED[0].store(NOTHING, Release),
         }
+    } else if INSIDE.with(|i| i.get())
+        && sums_on()
+        && let Some(before) = STAGE.with(|s| s.borrow().as_ref().map(|(place, _)| *place))
+    {
+        // On the submit path and not yet holding the lock: the sweep, then the
+        // wait for it. Kept for the thread that takes the lock ([`preparing`]),
+        // which is where these two rows are summed — and only there, so a
+        // second submitter's wait is charged to nothing (as its stages are).
+        let spent = now.saturating_sub(SINCE.with(|s| s.get()));
+        match before {
+            Place::Sweep => PRE_LOCK.with(|p| {
+                let (_, lock) = p.get();
+                p.set((spent, lock));
+            }),
+            Place::Lock => PRE_LOCK.with(|p| {
+                let (sweep, _) = p.get();
+                p.set((sweep, spent));
+            }),
+            _ => {}
+        }
     }
     SINCE.with(|s| s.set(now));
 }
@@ -622,10 +697,23 @@ fn leave_for(next: Option<Place>) {
 /// [`crate::host`]'s `submitting(1, …)`, which is where the lock has just been
 /// taken — `submission` is entered before it, so a second submitter waiting for
 /// the lock publishes nothing.
+///
+/// The lock is taken here, so what this thread spent before it — the sweep's
+/// and the wait for the lock's — is summed now ([`PRE_LOCK`]), for this thread
+/// and no other: one acquisition, one charge.
 pub(crate) fn preparing() {
     HOLDING.with(|h| h.set(true));
     // The stage it is already in begins now.
     leave_for(STAGE.with(|s| s.borrow().as_ref().map(|(place, _)| *place)));
+    let (sweep, lock) = PRE_LOCK.with(|p| p.replace((0, 0)));
+    if sums_on() {
+        if sweep > 0 {
+            add_spent(Place::Sweep, sweep);
+        }
+        if lock > 0 {
+            add_spent(Place::Lock, lock);
+        }
+    }
 }
 
 /// The submission lock let go ([`preparing`]): nothing more is published, and
@@ -633,6 +721,9 @@ pub(crate) fn preparing() {
 pub(crate) fn prepared() {
     leave_for(None);
     HOLDING.with(|h| h.set(false));
+    // A wait kept for a lock this submission did not take is not the next
+    // one's (it would be summed with a figure from another instant).
+    PRE_LOCK.with(|p| p.set((0, 0)));
 }
 
 /// The stage the thread that holds the submission lock is in now, and since when
@@ -730,6 +821,8 @@ pub(crate) fn part(place: Place) -> Opened {
 pub(crate) fn submission() -> Opened {
     INSIDE.with(|i| i.set(true));
     WHOLE_SINCE.with(|s| s.set(0));
+    // Nothing kept from a submission this thread made before it.
+    PRE_LOCK.with(|p| p.set((0, 0)));
     leave_for(Some(Place::Lock));
     let zone = larp_tracy::zone!("submission");
     let chaining = CHAINING.with(|c| c.replace(false));
@@ -945,6 +1038,118 @@ mod tests {
         assert!(text.contains("4.60 ms in all of them"), "{text}");
     }
 
+    /// `small_send / copies` is a stage with parts of its own: the runs
+    /// planned, the copies recorded, the list claimed, and the list closed and
+    /// executed. It held 6.92 ms of a 9.91 ms prepare at 12,635 draws and named
+    /// none of it, so every part is a row under its whole path and the stage's
+    /// glue (`/ other`) is what is left between them.
+    #[test]
+    fn a_part_of_copies_is_named_with_its_whole_path() {
+        assert_eq!(Place::CopiesPlan.name(), "submit: small_send / copies / plan");
+        assert_eq!(Place::CopiesEmit.name(), "submit: small_send / copies / emit");
+        assert_eq!(Place::CopiesOpen.name(), "submit: small_send / copies / open");
+        assert_eq!(Place::CopiesClose.name(), "submit: small_send / copies / close");
+        for part in COPIES_PARTS {
+            assert_eq!(part.part_of(), Some(Place::SmallCopies), "{part:?} splits copies");
+            assert!(parts(Place::SmallCopies).contains(&part), "{part:?} is not in copies' glue list");
+        }
+        assert_eq!(COPIES_PARTS.len(), 4, "plan, emit, open, close");
+        assert_eq!(Place::SmallCopies.part_of(), Some(Place::SmallSend), "copies is small_send's");
+        // And up the chain: a part of the copies is the send's whole too.
+        assert_eq!(whole_root(Place::CopiesEmit), Some(Place::SmallSend));
+    }
+
+    /// The inside of `copies` is counted once, through the stage: its parts'
+    /// rows add up beside it, `/ other` is the glue between them, and the total
+    /// in the line is the stage's alone.
+    #[test]
+    fn stage_text_counts_every_part_of_copies_and_names_the_glue_once() {
+        // Over 1000 frames a microsecond is a thousandth of a millisecond.
+        let frames = 1000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::SmallSend.id() as usize] = 8_000_000; // through its stage: 8.00 ms a frame
+        spent[Place::SmallCopies.id() as usize] = 7_000_000; // 7.00
+        spent[Place::CopiesEmit.id() as usize] = 6_000_000; // 6.00, the driver's calls
+        spent[Place::CopiesPlan.id() as usize] = 400_000; // 0.40
+        spent[Place::CopiesOpen.id() as usize] = 300_000; // 0.30
+        spent[Place::CopiesClose.id() as usize] = 100_000; // 0.10
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: small_send / copies / emit 6.00 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies / plan 0.40 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies / open 0.30 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies / close 0.10 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies / other 0.20 ms"), "the glue: {text}");
+        assert!(text.contains("8.00 ms in all of them"), "the parts are counted once: {text}");
+    }
+
+    /// The sweep and the wait for the submission lock are summed when the lock
+    /// is taken, by the thread that takes it, and by no other: they run before
+    /// it is held, where nothing is summed, so a run printed neither row. One
+    /// acquisition, one charge — a second submitter waiting for the lock adds
+    /// nothing (`the_stage_sums_count_the_lock_holder_only`).
+    #[test]
+    fn the_time_before_the_lock_is_summed_when_it_is_taken() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        let sub = submission();
+        to(Place::Sweep);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        to(Place::Lock);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        to(Place::Plan);
+        // Nothing is summed before the lock: the wait is kept, not charged.
+        assert_eq!(take_spent(), [0; STAGES], "no stage is charged before the lock is held");
+        preparing();
+        let spent = take_spent();
+        assert!(spent[Place::Sweep.id() as usize] >= 1_000, "the sweep is a row now: {spent:?}");
+        assert!(spent[Place::Lock.id() as usize] >= 2_000, "the wait for the lock is a row now: {spent:?}");
+        // Nothing else: the sweep's and the wait's figures are the two rows,
+        // and the moment between `to(Plan)` and the lock is `Plan`'s own.
+        for place in Place::ALL {
+            if !matches!(place, Place::Sweep | Place::Lock | Place::Plan) {
+                assert_eq!(spent[place.id() as usize], 0, "{place:?} was charged: {spent:?}");
+            }
+        }
+        assert!(spent[Place::Plan.id() as usize] < 1_000, "the wait is not charged to Plan: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
+    /// What one submission's lock wait kept is not the next one's: a thread
+    /// that passed the lock stage and never took the lock leaves nothing behind
+    /// for the submission after it to be charged with.
+    #[test]
+    fn a_wait_that_did_not_take_the_lock_is_not_the_next_submissions() {
+        let _clean = Clean::take();
+        let me = crate::stall::thread_id();
+        crate::host::set_submitting_tid(me);
+        set_sums_for_test(Some(true));
+        // A submitter that waits and walks away without the lock: `to(Plan)` is
+        // where a wait for the lock would have been kept, and nothing is
+        // flushed because `preparing()` is never reached.
+        {
+            let sub = submission();
+            to(Place::Sweep);
+            to(Place::Lock);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            to(Place::Plan);
+            drop(sub);
+        }
+        let _ = take_spent();
+        // The next submission takes the lock without waiting for it.
+        let sub = submission();
+        to(Place::Sweep);
+        to(Place::Lock);
+        to(Place::Plan);
+        preparing();
+        let spent = take_spent();
+        assert!(spent[Place::Lock.id() as usize] < 2_000, "the last wait is not kept: {spent:?}");
+        prepared();
+        drop(sub);
+    }
+
     /// The module's globals, clean for one test and clean again after it —
     /// panics included — so no test's array depends on the order the harness ran
     /// them in. One test at a time on them.
@@ -999,8 +1204,10 @@ mod tests {
     }
 
     /// The sums are the lock holder's: a submitter waiting for the lock adds
-    /// nothing, and the holder's time is charged to the stage it was *in* when it
-    /// left it — one slot, all the others zero.
+    /// nothing while it waits, and the holder's time is charged to the stage it
+    /// was *in* when it left it — plus the two rows of the window before the
+    /// lock was taken (the sweep and the wait for it, [`the_time_before_the_lock_is_summed_when_it_is_taken`]),
+    /// which are the holder's own and nobody else's.
     #[test]
     fn the_stage_sums_count_the_lock_holder_only() {
         let _clean = Clean::take();
@@ -1015,7 +1222,8 @@ mod tests {
         to(Place::PiecesSend);
         assert_eq!(take_spent(), [0; STAGES], "a submitter waiting for the lock sums nothing");
         // The lock taken there: the time it spends in `PiecesSend` is that
-        // stage's, charged when it moves on.
+        // stage's, charged when it moves on — and the wait it took the lock
+        // after is the sweep's row, charged once, here.
         preparing();
         std::thread::sleep(std::time::Duration::from_millis(3));
         to(Place::CardBefore);
@@ -1023,8 +1231,11 @@ mod tests {
         let slot = Place::PiecesSend.id() as usize;
         let mut expected = [0u64; STAGES];
         expected[slot] = spent[slot];
-        assert_eq!(spent, expected, "only the stage left is charged: {spent:?}");
+        expected[Place::Sweep.id() as usize] = spent[Place::Sweep.id() as usize];
+        expected[Place::Lock.id() as usize] = spent[Place::Lock.id() as usize];
+        assert_eq!(spent, expected, "the stage left, and the lock window's two rows: {spent:?}");
         assert!(spent[slot] >= 2_000, "PiecesSend carries its 3 ms: {spent:?}");
+        assert!(spent[Place::Sweep.id() as usize] >= 1_000, "the 2 ms before the lock is a row: {spent:?}");
         prepared();
         drop(sub);
     }

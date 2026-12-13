@@ -8586,7 +8586,13 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        // `/ plan`: the runs worked out before a byte is recorded — the linear
+        // pass that proves the copies are already in emission order, or the
+        // planner behind it. One row for a stage that can be most of a prepare.
+        let mut runs = {
+            let _plan = crate::submitzones::part(crate::submitzones::Place::CopiesPlan);
+            copy_stream::prepare(copies.len(), info, || copy_runs(copies))
+        };
         let count = runs.len();
         if count == 0 {
             return;
@@ -8603,7 +8609,12 @@ impl Host {
         };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
+            // `/ open`: the pool's list, its lock and the allocator open behind
+            // it.
+            let Some((lease, list)) = ({
+                let _open = crate::submitzones::part(crate::submitzones::Place::CopiesOpen);
+                self.copy_list()
+            }) else {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
@@ -8624,12 +8635,21 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
+                        // `/ emit`: every copy recorded, one `CopyBufferRegion`
+                        // a call into vkd3d-proton (folded where contiguous) —
+                        // the row a 12,635-draw prepare's seconds are in.
+                        {
+                            let _emit = crate::submitzones::part(crate::submitzones::Place::CopiesEmit);
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    list7.Barrier(&[group]);
+                                }
+                                emit_run(&list, r_idx, &mut local);
                             }
-                            emit_run(&list, r_idx, &mut local);
                         }
+                        // `/ close`: the list closed and executed on the copy
+                        // queue.
+                        let _close = crate::submitzones::part(crate::submitzones::Place::CopiesClose);
                         crate::cardcalls::close(&list, || list.Close())?;
                         crate::cardcalls::execute(crate::queues::COPY, &self.copy_queue, &[Some(list.cast()?)]);
                         Ok(())
@@ -8652,7 +8672,10 @@ impl Host {
             first_list = Some((lease, list));
         }
         for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
+            let Some((lease, list)) = first_list.take().or_else(|| {
+                let _open = crate::submitzones::part(crate::submitzones::Place::CopiesOpen);
+                self.copy_list()
+            }) else {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
@@ -8660,7 +8683,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    {
+                        let _emit = crate::submitzones::part(crate::submitzones::Place::CopiesEmit);
+                        emit_run(&list, r_idx, &mut local);
+                    }
+                    let _close = crate::submitzones::part(crate::submitzones::Place::CopiesClose);
                     crate::cardcalls::close(&list, || list.Close())?;
                     crate::cardcalls::execute(crate::queues::COPY, &self.copy_queue, &[Some(list.cast()?)]);
                     Ok(())
