@@ -37,7 +37,7 @@ The three predicates, by site (line numbers as of `270ac629`):
 
 Every raw access through a descriptor the program picks from the view heap is gated, by one helper,
 `Lower::heap_raw_guard` (the host's table must call the slot a buffer view, folded into the per-lane
-guard). Five sites call it, and each has a test that dies with it (§5):
+guard). Six sites call it, and each has a test that dies with it (§2, §5.1):
 
 1. **the descriptor's data read** — `Lower::smem`'s `s_buffer_load_dword*` (`lower.rs:8480`): raw
    loads under `buffer_slot`, `cbufferLoadLegacy` under `cbv_slot`. Was `stride != 0` / `stride == 0`.
@@ -46,7 +46,7 @@ guard). Five sites call it, and each has a test that dies with it (§5):
    `guard AND buffer_slot`; the value falls back to 0 where the slot is not a buffer view. Its loads
    are emitted into the block the guard **opened** — at `270ac629` they went into the block before the
    split, which the writer refuses (`forward reference outside a phi`, §5).
-3. **the plain raw read** (`lower.rs:14550`): a block ahead of the generic path, guarded on
+3. **the plain raw read** (`lower.rs:14562`): a block ahead of the generic path, guarded on
    `guard AND buffer_slot`, returning 0 where the slot is not a buffer view.
 4. **the plain raw store** and the **narrow read-modify-write** (`lower.rs:14524`, `:14329`): the
    `rawBufferStore`/`atomicBinOp` run only where the slot is a buffer view. A store or atomic the guard
@@ -54,6 +54,11 @@ guard). Five sites call it, and each has a test that dies with it (§5):
    drop is deliberate, and the same class as the reads, not a deliberate omission.
 5. **a `buffer_atomic_*` through a heap slot** (`lower.rs:14389`, and its typed-view branch): same.
    An atomic's returned old value falls back to what the VGPR held.
+6. **the typed-format read** — `tbuffer_load_format_*` (`lower.rs:14546`): the branch that cuts a raw
+   read by a GFX10 buffer format (`format_load`) also makes a **raw** SRV handle of the slot
+   (`(11 | u, 0)`) and calls `rawBufferLoad`, so a typed-format load through a slot holding a
+   `Texture2D` or a constant buffer is the same `SQ_IMG_RSRC` read through `SQ_BUF_RSRC`. Found by the
+   second verifier round; guarded now (`heap_raw_guard(used.is_none(), …)`), the values outside 0.
 
 The host side does not change what it *makes*: `note_buffer` still keeps a `View::Constant` out of the
 heap's buffer-view set, so the heap pass does not materialize CBV slots — that is upstream's shape and
@@ -69,6 +74,7 @@ part of the risk below. It does now count those slots, and count a stride too wi
 | `f50bb355` | `docs(knowledge-base)`: this record, first round. | — |
 | `cdfcd244` | `test(larp-shader)`: the verifier's round — the comparison's constant resolved (not just its predicate), the module's constant pool read, and four more synthetic programs (MUBUF dword load, byte load, store, atomic) through a heap slot. No production code. | **RED**: 5 passed, 3 failed (§5) |
 | `16d6ad94` | `fix(larp-shader,larp-gpu)`: `heap_raw_guard` at all five sites, the narrow read's block fixed, the stride clamp, and the two counters on the heap-pass line. | **GREEN** |
+| `782db550`, `14d81aea` | `docs(knowledge-base)`: the verifier's round, the six mutations, the counters, and the record's line numbers. | — |
 
 The two test commits are what the brief asked for: tests alone, committed before the fix, each with a
 failure measured on this box rather than argued.
@@ -94,6 +100,7 @@ tests behind `emit::buffer_tests` need Windows and were not run):
 | `a_heap_slots_byte_load_is_guarded_on_a_buffer_view` | the same for `buffer_load_ubyte`, which goes through the narrow dword-and-shift read |
 | `a_heap_slots_store_is_guarded_on_a_buffer_view` | the same for a `buffer_store_dword`, which goes through the plain raw store |
 | `a_heap_slots_atomic_is_guarded_on_a_buffer_view` | the same for a `buffer_atomic_add`, which goes through the atomic path |
+| `a_heap_slots_typed_format_load_is_guarded_on_a_buffer_view` | the same for a `tbuffer_load_format_x` (32-bit float), which goes through the typed-format read |
 
 The constants are read, not counted: `dxil_records` reports each record's own value number (the writer
 writes an operand as the distance back to the value read) and `dxil_pool` reads the module's constant
@@ -142,9 +149,9 @@ A run of this lane must therefore read:
   output count per frame and the frame's draw list unchanged, and a scene with indirect mesh geometry
   (the dense route) sane by eye;
 - **the two new numbers** on the heap-pass line (§5.2, note 5): `cbv` (slots noted as holding a
-  constant buffer view) and `wide` (strides at or above the sentinel, written as 0). `cbv` at 0 is the
-  clean reading — no heap-indexed constant buffers exist, so nothing could have been emptied — and
-  `wide` at 0 says no buffer view was degraded to "read by neither path".
+  constant buffer view) and `wide` (strides at or above the sentinel, published as 0). `cbv` at 0 is
+  the clean reading — no heap-indexed constant buffers exist, so nothing could have been emptied — and
+  `wide` at 0 says no buffer view's stride had to be refused a publish.
 
 Falsifiers that would void the run: a cull pass at 0 instances; any DRED page fault past the view
 heap; the draw count per frame below the pre-lane band at the same route.
@@ -166,6 +173,7 @@ Each guard reverted on its own, `cargo test -p larp-shader --lib slot_kind`, the
 | the plain raw store's guard deleted | `a_heap_slots_store_...` **FAILED**: `ne sentinel: [(33, 2)]`. 7 passed, 1 failed |
 | the atomic's guard deleted | `a_heap_slots_atomic_...` **FAILED**: `ne sentinel: [(33, 0), (33, 0), (32, 4), (33, 0)]`. 7 passed, 1 failed |
 | the narrow read's block capture as at `270ac629` (`b = c`) | `a_heap_slots_byte_load_...` **FAILED**: `panicked at bitcode.rs:1187: forward reference outside a phi`. 7 passed, 1 failed |
+| the typed-format read's guard deleted (site 6) | `a_heap_slots_typed_format_load_...` **FAILED**: `ne sentinel: [(33, 0)]`. 8 passed, 1 failed |
 
 Each fails exactly one test, and the test that fails is the one that names its site.
 
@@ -182,14 +190,16 @@ guard opened (`b = self.cur`) and says so in a comment.
 2. **Sites 2 and 3 never exercised** — fixed: four more synthetic programs (MUBUF dword load, byte
    load, store, atomic), one test each; deleting any one guard fails its own test (§5.1 rows 2–5).
 3. **The atomic and store paths still raw through a heap-picked slot** — fixed for both, and for the
-   narrow read-modify-write: all five raw sites now go through `Lower::heap_raw_guard`. No deliberate
+   narrow read-modify-write: every raw site now goes through `Lower::heap_raw_guard`. No deliberate
    omission is claimed, because none is needed: a write through a slot that is not a buffer view is a
    descriptor type the hardware does not take, so the console would not have made it either, and the
-   guard drops it rather than letting it write bytes that are not the program's. The counter that says
-   how often is item 5.
-4. **A stride at or above the sentinel** — fixed: `note_buffer` counts it (`WIDE_STRIDES`) and writes
-   `0` instead, so such a view is read by neither path rather than by the constant buffer one. The
-   mirror of this lane's fault, closed the same way (fail closed, counted, reported).
+   guard drops it rather than letting it write bytes that are not the program's. The second verifier
+   round then found a **sixth** raw path in the same class, the `tbuffer_load_format_*` branch, and it
+   is guarded and tested with the rest (§0, §5.1 row 7).
+4. **A stride at or above the sentinel** — fixed: `note_buffer` counts it (`WIDE_STRIDES`) and
+   publishes a stride of `0` for it (the view's kind marks kept, as every dword has them), so such a
+   view is read by neither path rather than by the constant buffer one. The mirror of this lane's
+   fault, closed the same way (fail closed, counted, reported).
 5. **A counter for CBV slots** — fixed: `CBV_SLOTS` counts slots noted as holding a `View::Constant`,
    and both counters print on the heap-pass line beside `HEAP_PASS_WHY`:
 
@@ -206,16 +216,29 @@ guard opened (`b = self.cur`) and says so in a comment.
 6. **Record** — `58727ea0` corrected to `872567ed`, and the set notation to a disjoint union
    (`{0} ⊔ {sentinel} ⊔ {1..=2048}`).
 
+**On a refusal counter, said plainly: none exists, and none is added here.** A refused store or atomic
+is a per-lane decision on the card — the host never sees it, and the previous text credited a counter
+(the slot-kind ones) with bounding something it does not count. What bounds the exposure is the three
+slot-kind numbers beside it: `cbv` (slots holding a constant buffer view), `wide` (buffer views whose
+stride was refused a publish) and the two texture-slot counts; a slot in none of them is a buffer view
+and is never refused. The only channel a real count could use is the faults root UAV
+(`SLOT_FAULTS`/`MEMORY_FAULTS`, whose dword 0 is a sink nothing reads back), which would mean a root
+UAV on every shader with a heap store, a second region in `crate::memory`'s buffer, a read-back and a
+number on the line — plumbing that needs a run to be worth anything, and so its own lane rather than a
+sentence in this one. The exposure stays bounded by the slot kinds until then.
+
 ## 6. What could not be verified here
 
 - **No run.** The three readings above are the run's, not this lane's; this lane launched nothing.
 - **No Wine gate** for `larp-gpu` — the host-side arm is compiled, not exercised.
-- **No evaluation of the emitted predicates.** The shape test counts comparisons; it does not show
-  that a dword of `0` makes both paths fall through at run time.
+- **No evaluation of the emitted predicates at run time.** Six synthetic programs reach the six
+  guarded sites — the data read, the narrow d8/d16 read, the plain raw read, the typed-format read, the
+  plain raw store and the atomic — and each site has a test whose mutation kills it (§2, §5.1). What no
+  test does is *evaluate* the emitted predicate: that a slot's dword of `0` makes every path fall
+  through in the hardware is the run's to show, not the host's.
 - **Whether the title's heap-indexed CBVs are materialized at all** on the paths that matter (a draw
   mirroring the slot vs. not). If they are not, the risk above is live for CBV reads and the run's
   cull-instance reading is what settles it. Upstream's `5414ec2` carries the same shape, with the same
   open question.
-- **The `d16`/narrow path** (site 2) and the **plain raw path** (site 3) are compiled and their guards
-  are in the emitted code for programs that reach them, but neither test program reaches them: only
-  site 1 is exercised by the translator test.
+- **A refused store or atomic leaves no count** (§5.2, note 4): the refusal is a per-lane decision on
+  the card, and nothing in this lane observes it.

@@ -14532,11 +14532,24 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            // A `tbuffer_load_format_*` through a slot the program picks from the
+            // view heap is a raw read too — the handle is a raw SRV's, the format
+            // only says how the bytes are cut — so it runs only where the host's
+            // table calls the slot a buffer view, as the other raw paths do
+            // (`Self::heap_raw_guard`): a typed-format load through a slot holding
+            // a `Texture2D` or a constant buffer is the same `SQ_IMG_RSRC` read
+            // through `SQ_BUF_RSRC` that faults on RDNA, and the values outside
+            // are 0, which is what a null descriptor reads as.
+            let heap_guard = self.heap_raw_guard(used.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(heap_guard);
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let zero = self.s.m.i32(0);
+            let vals = self.format_load(h, off, f, count)?;
+            let pairs: Vec<(V, V)> = vals.into_iter().map(|x| (x, zero)).collect();
+            for (k, x) in self.end_guarded(at, &pairs).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -16650,11 +16663,34 @@ mod slot_kind_tests {
         heap_cs(&mubuf(op, 1, 8, 0))
     }
 
-    /// [`heap_cs`] writing one value through the descriptor with a MUBUF store.
+    /// MTBUF `op vdata, vaddr, s[srsrc:srsrc+3], off` of `format` (a GFX10 buffer
+    /// format number): `soffset` 0, no `offen`.
+    const fn mtbuf(op: u16, vdata: u8, srsrc: u8, format: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x3A << 26
+                | (format as u32) << 19
+                | (op as u32 & 0x7) << 16
+                | (byte_off as u32 & 0xFFF),
+            0x80 << 24
+                | (op as u32 >> 3 & 1) << 21
+                | ((srsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8,
+        ]
+    }
+
+    /// [`heap_cs`] reading one value of the descriptor's data with a MUBUF load
+    /// (`op`: `buffer_load_dword`, `buffer_load_ubyte`).
     fn heap_mubuf_store_cs() -> NativeProgram {
         let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the value stored
         access.extend_from_slice(&mubuf(0x01c, 1, 8, 0));
         heap_cs(&access)
+    }
+
+    /// [`heap_cs`] reading one channel of the descriptor's data as a typed format
+    /// (`tbuffer_load_format_x`, 32-bit float): format 22 is `32_FLOAT`
+    /// (`buffer_format`: the third family's third numeric).
+    fn heap_mtbuf_load_cs() -> NativeProgram {
+        heap_cs(&mtbuf(0x000, 1, 8, 22, 0))
     }
 
     /// [`heap_cs`] adding to a dword through the descriptor with a MUBUF atomic.
@@ -16887,6 +16923,12 @@ mod slot_kind_tests {
     #[test]
     fn a_heap_slots_byte_load_is_guarded_on_a_buffer_view() {
         let (dxil, ops) = translate(heap_mubuf_load_cs(0x008));
+        guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_typed_format_load_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mtbuf_load_cs());
         guarded_raw_access(&dxil, &ops, "rawBufferLoad");
     }
 

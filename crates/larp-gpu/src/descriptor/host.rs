@@ -192,17 +192,20 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// so written into the table of strides with the CBV sentinel
 /// (`larp_shader::emit::SLOT_STRIDE_CBV`), since the start. A shader that reads
 /// a descriptor's **data** through such a slot takes `cbufferLoadLegacy`, and
-/// the heap pass over buffer views does not make the slot: unless a draw
-/// mirrored it, it holds a null CBV and the read gives 0. This number, beside
-/// the buffer views the pass looks at, tells "no heap-indexed constant buffers"
-/// from "heap-indexed constant buffers read as 0".
+/// the heap pass over buffer views does not make the slot: it holds a null CBV
+/// and the read gives 0 unless a draw mirrored the slot, whose making is the
+/// draw's. This number, beside the buffer views the pass looks at, tells "no
+/// heap-indexed constant buffers" from "heap-indexed constant buffers read as
+/// 0".
 pub(crate) static CBV_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Buffer views whose structure stride is at or above the CBV sentinel and were
-/// written as `0` instead ([`HostHeap::note_buffer`]), since the start: such a
-/// stride would name the slot a constant buffer view to a shader that reads its
-/// data, and the shader would take the constant buffer path on a buffer — the
-/// mirror of the fault the sentinel closes.
+/// Buffer views whose structure stride is at or above the CBV sentinel, since
+/// the start: [`HostHeap::note_buffer`] publishes a stride of `0` for them
+/// instead (with the view's kind marks, if any, as any other slot's dword has
+/// them). Such a stride would name the slot a constant buffer view to a shader
+/// that reads its data, and the shader would take the constant buffer path on a
+/// buffer — the mirror of the fault the sentinel closes. Published as "no
+/// buffer view", the slot is read by neither path.
 pub(crate) static WIDE_STRIDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Slots of a view heap the title gave back to its pool
@@ -1405,8 +1408,9 @@ impl HostHeap {
         // `SQ_IMG_RSRC` descriptor read through `SQ_BUF_RSRC`, which faults on
         // RDNA hardware. A stride at or above the sentinel is no stride a view
         // has (a structure stride is at most 2048): it would name the slot a
-        // constant buffer view, so it is counted and written as `0` — read by
-        // neither path, rather than by the wrong one.
+        // constant buffer view, so it is counted and published with a stride of
+        // `0` (the view's kind marks kept) — read by neither path, rather than
+        // by the wrong one.
         let stride_val = match (stride, view) {
             (Some(s), _) => {
                 if s >= larp_shader::emit::SLOT_STRIDE_CBV {
