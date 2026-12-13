@@ -599,10 +599,13 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
-            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
-            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
+            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_PRELOAD_THREADS", "LARP_KEEP_GRAPHICS_PIPELINES",
+            "LARP_KEEP_DRAWN_PIPELINES", "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT",
+            "LARP_PIPELINE_BLOBS_MEMORY_MB", "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY",
+            "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST",
+            "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
+            "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
+            "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -625,16 +628,236 @@ mod tests {
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
     /// variable a blob's name follows from: the translator's switches, the
-    /// shader replacements, or the blobs' own switch.
+    /// shader replacements, or the blobs' own switch. A name written in
+    /// another case matches nothing at all (`affects_blobs` upper-cases the
+    /// variable and compares it to these), and a prefix may not sit over one.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
-        for input in inputs {
+        let inputs = description_inputs();
+        for input in inputs.iter().copied() {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
+            assert!(!RUNTIME_ONLY_PREFIXES.iter().any(|prefix| input.starts_with(prefix)), "{input} is under a runtime-only prefix");
         }
-        for knob in RUNTIME_ONLY {
+        for knob in RUNTIME_ONLY.iter().copied() {
+            assert_eq!(knob, knob.to_ascii_uppercase(), "{knob} is not upper case, so no variable matches it");
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        for prefix in RUNTIME_ONLY_PREFIXES.iter().copied() {
+            assert_eq!(prefix, prefix.to_ascii_uppercase(), "{prefix} is not upper case, so no variable matches it");
+            assert!(prefix.ends_with('_'), "{prefix} does not end at a name's own end");
+        }
+    }
+
+    /// What a blob's name (`blobs::name`) is a hash of, as the names of the
+    /// switches that feed it: the four parts are the kind, the root signature,
+    /// the translated code and the state's text.
+    fn description_inputs() -> Vec<&'static str> {
+        let mut inputs = larp_shader::SWITCHES.to_vec();
+        inputs.extend(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS", "LARP_NVIDIA_SHADOW_REPLACE"]);
+        inputs.extend(DESCRIPTION_INPUTS.iter().map(|(input, _)| *input));
+        inputs.sort_unstable();
+        inputs.dedup();
+        inputs
+    }
+
+    /// Names a launcher exports that DO change what a pipeline is described as,
+    /// each with the reason it does: they stay in the identity. A name here is
+    /// a claim, and `every_switch_our_launchers_export_is_classified` checks it
+    /// against `affects_blobs`; a name with no reason is refused.
+    const DESCRIPTION_INPUTS: &[(&str, &str)] = &[(
+        "LARP_SHADER_REPLACE",
+        "the folder of replacement shaders a translation takes; a replacement's bytes are a name's `code` part",
+    )];
+
+    /// Whether `name` is one of the variables a blob's name cannot follow from.
+    fn runtime_only(name: &str) -> bool {
+        RUNTIME_ONLY.contains(&name) || RUNTIME_ONLY_PREFIXES.iter().any(|prefix| name.starts_with(*prefix))
+    }
+
+    /// Those of `names` neither runtime-only nor asserted a description input:
+    /// what a reader has to classify before the identity can be trusted across
+    /// a change of the launcher's settings.
+    fn unclassified<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut left = Vec::new();
+        for name in names {
+            if !runtime_only(name) && !DESCRIPTION_INPUTS.iter().any(|(input, _)| *input == name) {
+                left.push(name);
+            }
+        }
+        left
+    }
+
+    /// `play.sh`, whose `compose()` is the environment a run is started in.
+    const PLAY_SH: &str = include_str!("../../../../play.sh");
+    /// `linux/run.sh`, which adds the host's own facts to it.
+    const RUN_SH: &str = include_str!("../../../../linux/run.sh");
+
+    /// The `LARP_…` names in `text` that the byte `after` follows (a `=` for a
+    /// `compose()`'s `NAME=value` words), sorted and without repeats.
+    fn names_in(text: &'static str, after: u8) -> Vec<&'static str> {
+        let bytes = text.as_bytes();
+        let mut names = Vec::new();
+        let mut i = 0;
+        while let Some(at) = text[i..].find("LARP_") {
+            let start = i + at;
+            let mut end = start + "LARP_".len();
+            while end < bytes.len() && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&after) {
+                names.push(&text[start..end]);
+            }
+            i = end;
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// The switches `play.sh` exports: the `NAME=` words of its `compose()`,
+    /// the array its `exec env` hands the run.
+    fn play_sh_exports() -> Vec<&'static str> {
+        let open = "compose() {";
+        let start = PLAY_SH.find(open).expect("play.sh's compose()") + open.len();
+        let end = start + PLAY_SH[start..].find("\nprint_cmd() {").expect("the function after compose()");
+        names_in(&PLAY_SH[start..end], b'=')
+    }
+
+    /// The switches `linux/run.sh` exports, with or without a value on the line.
+    fn run_sh_exports() -> Vec<&'static str> {
+        let mut names = Vec::new();
+        let mut i = 0;
+        while let Some(at) = RUN_SH[i..].find("export LARP_") {
+            let start = i + at + "export ".len();
+            let bytes = RUN_SH.as_bytes();
+            let mut end = start + "LARP_".len();
+            while end < bytes.len() && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                end += 1;
+            }
+            names.push(&RUN_SH[start..end]);
+            i = end;
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Both launchers' exports, one name each.
+    fn launcher_exports() -> Vec<&'static str> {
+        let mut names = play_sh_exports();
+        names.extend(run_sh_exports());
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// What `Parts::identity` feeds its hasher as the environment's part: the
+    /// count, then each name and value with its length.
+    fn env_part(env: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(env.len() as u64).to_le_bytes());
+        for (key, value) in env {
+            for part in [key, value] {
+                bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(part);
+            }
+        }
+        bytes
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        blob_env(vars.iter().map(|(key, value)| (OsString::from(key), OsString::from(value))))
+    }
+
+    /// Every switch a launcher exports is either runtime-only — its value
+    /// cannot reach what a pipeline is described as — or named in
+    /// [`DESCRIPTION_INPUTS`] with the reason it is an input. One that is
+    /// neither fails here, instead of invalidating the manifest silently at the
+    /// next A/B arm (register S20: 62,335 pipelines described again because a
+    /// run's `LARP_DSTORAGE_WORKERS` was in the identity).
+    #[test]
+    fn every_switch_our_launchers_export_is_classified() {
+        let (play, run) = (play_sh_exports(), run_sh_exports());
+        // The scans must find the composed environment: a rename in either
+        // script would otherwise leave this test passing on nothing.
+        assert!(play.len() >= 12, "play.sh's compose() exports {} names: {play:?}", play.len());
+        assert!(run.len() >= 12, "run.sh exports {} LARP_ names: {run:?}", run.len());
+        for anchor in ["LARP_DSTORAGE_WORKERS", "LARP_KEPT_MIPS_MB", "LARP_RUN_NAME", "LARP_TEX_DEDUPE"] {
+            assert!(play.contains(&anchor), "play.sh exports {anchor}, but the scan of its compose() did not find it: {play:?}");
+        }
+        for anchor in ["LARP_LINUX_LOG", "LARP_MEMORY_USED_MB", "LARP_SHADER_REPLACE"] {
+            assert!(run.contains(&anchor), "run.sh exports {anchor}, but the scan did not find it: {run:?}");
+        }
+        let left = unclassified(launcher_exports());
+        assert!(
+            left.is_empty(),
+            "exported by play.sh or run.sh and neither runtime-only nor asserted a description input — add it to \
+             RUNTIME_ONLY, or to DESCRIPTION_INPUTS with the reason it changes what a pipeline is described as: {left:?}"
+        );
+        // The net itself: a switch no one classified is caught, so this test
+        // cannot pass because `DESCRIPTION_INPUTS` is short.
+        assert_eq!(unclassified(["LARP_SHADER_OPT"]), ["LARP_SHADER_OPT"]);
+        for &(input, reason) in DESCRIPTION_INPUTS {
+            assert!(!reason.is_empty(), "{input} is asserted an input with no reason");
+            assert!(!runtime_only(input), "{input} is listed runtime-only and asserted a description input");
+            assert!(affects_blobs(OsStr::new(input)), "{input} is asserted a description input, but the identity leaves it out");
+        }
+    }
+
+    /// Two runs of one build whose environments differ only in what the
+    /// launchers export, or in another name the list holds, are one identity:
+    /// the manifest one writes is read by the other, entries and all.
+    #[test]
+    fn two_configs_differing_only_by_a_launcher_knob_share_the_identity() {
+        let base: &[(&str, &str)] = &[("LARP_SHADER_OPT", "31"), ("LARP_FRAME_RATE", "60"), ("LARP_LOG", "info")];
+        let mut one = parts();
+        one.env = env_of(base);
+        let file = encode(&one.identity(), vec![(name(1), name(2))]);
+
+        let mut knobs: Vec<&str> = launcher_exports()
+            .into_iter()
+            .filter(|name| !DESCRIPTION_INPUTS.iter().any(|(input, _)| *input == *name))
+            .collect();
+        knobs.extend(RUNTIME_ONLY.iter().copied());
+        knobs.sort_unstable();
+        knobs.dedup();
+
+        for knob in knobs {
+            let mut changed = base.to_vec();
+            match changed.iter().position(|(key, _)| *key == knob) {
+                Some(at) => changed[at].1 = "9",
+                None => changed.push((knob, "1")),
+            }
+            let mut other = parts();
+            other.env = env_of(&changed);
+            assert_eq!(env_part(&other.env), env_part(&one.env), "{knob} reaches the identity");
+            assert_eq!(other.identity(), one.identity(), "{knob} changed the identity");
+            let entries = decode(&file, &other.identity()).unwrap_or_else(|| panic!("{knob} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)), "{knob} lost the entry");
+        }
+        // The sweep read both scripts, not an empty list of knobs.
+        assert!(launcher_exports().len() >= 24, "{:?}", launcher_exports());
+    }
+
+    /// The converse: a config differing only by a description input is another
+    /// identity, so a blob made under one is never read under the other.
+    #[test]
+    fn a_config_differing_only_by_a_description_input_gets_another_identity() {
+        let base: &[(&str, &str)] = &[("LARP_SHADER_OPT", "31"), ("LARP_FRAME_RATE", "60")];
+        let mut one = parts();
+        one.env = env_of(base);
+        let file = encode(&one.identity(), vec![(name(1), name(2))]);
+        for input in description_inputs() {
+            let mut changed = base.to_vec();
+            match changed.iter().position(|(key, _)| *key == input) {
+                Some(at) => changed[at].1 = "1",
+                None => changed.push((input, "1")),
+            }
+            let mut other = parts();
+            other.env = env_of(&changed);
+            assert_ne!(other.identity(), one.identity(), "{input} left the identity alone");
+            assert_eq!(decode(&file, &other.identity()), None, "{input} read another config's manifest");
         }
     }
 
