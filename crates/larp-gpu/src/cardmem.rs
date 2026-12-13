@@ -565,4 +565,95 @@ mod tests {
         }
         assert!(Rule::of(parse_alias_share_override(Some(OsStr::new("auto")))).decide(Some(0)), "an 8 GiB card shares");
     }
+
+    /// What [`share_decision`] answers for a card's budget.
+    fn shares(asked: Option<bool>, budget: Option<u64>, wine: bool) -> Option<bool> {
+        share_decision(asked, budget, wine).map(|d| d.share)
+    }
+
+    /// The threshold is the card's budget against the host's line: 16 GiB
+    /// under Wine, 10 GiB natively, and strictly under it shares. The two
+    /// absolute asserts are the figures `environment-variables.md` names, so
+    /// a threshold drifted off one fails here whatever the comparisons do.
+    #[test]
+    fn alias_pool_shares_below_16_gib_under_wine_and_below_10_gib_natively() {
+        let gib = |n: u64| n << 30;
+        assert_eq!(share_under(true), 16 << 30, "the sixteen GiB the docs name for Wine/Proton");
+        assert_eq!(share_under(false), 10 << 30, "the ten GiB they name for native Windows");
+        // Wine: a 12 GiB card (a budget near 10.3 GB, then a full 12) shares.
+        assert_eq!(shares(None, Some(gib(10) + (300 << 20)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(12)), true), Some(true));
+        assert_eq!(shares(None, Some(gib(16) - 1), true), Some(true));
+        // Wine: this box's card, 15.15 GB, and a 16 GB card's budget, which
+        // is under its size (about 15.5 GiB): both share.
+        assert_eq!(shares(None, Some(15_150_000_000), true), Some(true), "a 15.15 GB budget");
+        assert_eq!(shares(None, Some(gib(15) + (512 << 20)), true), Some(true), "a 16 GB card's budget");
+        // Wine: a budget of 16 GiB, exactly the line, and larger (a 24 GB
+        // card) keep a host copy of their own for each resource.
+        assert_eq!(shares(None, Some(gib(16)), true), Some(false), "exactly the Wine threshold");
+        assert_eq!(shares(None, Some(gib(24)), true), Some(false));
+        // Native: unchanged. 12 GiB does not share; the 10 GiB line is as it
+        // was, and strict.
+        assert_eq!(shares(None, Some(gib(12)), false), Some(false));
+        assert_eq!(shares(None, Some(gib(10)), false), Some(false), "exactly the native threshold");
+        assert_eq!(shares(None, Some(gib(10) - 1), false), Some(true));
+        assert_eq!(shares(None, Some(gib(8)), false), Some(true));
+        // No figures and nothing above them to go by: undecided, so the
+        // caller says no and asks again (a card is not shared before one is
+        // seen).
+        assert_eq!(shares(None, None, true), None);
+        assert_eq!(shares(None, None, false), None);
+    }
+
+    /// The run's word is the share, whatever the card and whichever host:
+    /// `1` on a 16 EiB budget shares, `0` on an empty one does not. Kills an
+    /// override read after the budget (either direction) and an override
+    /// whose answer is inverted.
+    #[test]
+    fn alias_pool_override_wins_both_ways() {
+        let gib = |n: u64| n << 30;
+        for wine in [false, true] {
+            for budget in [None, Some(0), Some(gib(8)), Some(gib(12)), Some(gib(24)), Some(u64::MAX)] {
+                assert_eq!(shares(Some(true), budget, wine), Some(true), "{wine} {budget:?}");
+                assert_eq!(shares(Some(false), budget, wine), Some(false), "{wine} {budget:?}");
+            }
+        }
+    }
+
+    /// The one line the run reads names the arm that decided it: the word,
+    /// or the budget against the threshold in force on this host. Kills a
+    /// source that always says one arm, and a budget decision that reports
+    /// the other host's threshold.
+    #[test]
+    fn alias_pool_decision_names_what_decided_it() {
+        let gib = |n: u64| n << 30;
+        let source = |asked, budget, wine| share_decision(asked, budget, wine).map(|d| d.source);
+        assert_eq!(source(Some(true), Some(gib(8)), true), Some(ShareSource::Override));
+        assert_eq!(source(Some(false), None, false), Some(ShareSource::Override), "the word, before the figures");
+        assert_eq!(
+            source(None, Some(gib(12)), true),
+            Some(ShareSource::Budget { budget: gib(12), threshold: gib(16) })
+        );
+        assert_eq!(
+            source(None, Some(gib(12)), false),
+            Some(ShareSource::Budget { budget: gib(12), threshold: gib(10) })
+        );
+        assert_eq!(source(None, None, true), None);
+    }
+
+    /// No word — unset, blank, or none of the eight — leaves the budget to
+    /// decide in both directions, and no figures yet is undecided rather
+    /// than a share. Kills a reader that takes a blank or unrecognised value
+    /// as the run's word.
+    #[test]
+    fn alias_share_no_word_leaves_the_budget_to_decide() {
+        let gib = |n: u64| n << 30;
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            let asked = parse_alias_share_override(auto.map(OsStr::new));
+            assert_eq!(asked, None, "{auto:?}");
+            assert_eq!(shares(asked, Some(gib(8)), false), Some(true), "a small card shares, {auto:?}");
+            assert_eq!(shares(asked, Some(gib(24)), true), Some(false), "a large one does not, {auto:?}");
+            assert_eq!(shares(asked, None, true), None, "{auto:?}");
+        }
+    }
 }
