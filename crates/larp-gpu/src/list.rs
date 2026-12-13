@@ -310,9 +310,10 @@ const fn room(kept: usize, held: u64, bytes: u64) -> bool {
 
 /// Whether the host lists of a title list of `kind` are compute ones
 /// (`crate::host::HostList::compute`): the type of the queue it is
-/// submitted to ([`crate::queues::allocator_kind`]).
+/// submitted to, asked of the queue and not re-derived (the one place the
+/// title's kind is read is [`crate::queues::for_kind`]).
 fn compute_for(kind: u32) -> bool {
-    crate::queues::allocator_kind(kind == 2) == crate::queues::COMPUTE
+    crate::queues::for_kind(kind) == crate::queues::COMPUTE
 }
 
 /// The most host lists kept idle, and the most upload memory they may keep
@@ -3328,6 +3329,20 @@ mod idle_pool_tests {
 
     #[test]
     fn the_pool_counts_and_sizes_both_types_together() {
+        // Which type a title list's host lists are: the key the pool is split
+        // by. The frames below set the flag themselves, so this is the only
+        // thing that reads what chooses it — an inverted key, or one copied
+        // from the routing instead of asked of it, is red here. That the
+        // title list's creation passes the answer on (`list::new_list`'s
+        // `new_list_for(compute_for(kind))`, never a `false`) is its call
+        // site's, and no test here reaches it: it needs a host.
+        if std::env::var_os("LARP_ONE_QUEUE").is_none() {
+            assert!(compute_for(2), "a compute title list is given a compute list");
+            assert!(
+                !compute_for(0) && !compute_for(1),
+                "a graphics title list is given a graphics list"
+            );
+        }
         assert_eq!(kept(&[vec![0u8; 3], vec![0u8; 2]]), 5, "the count of both pools");
         assert!(room(IDLE_MOST.0 - 1, 0, 1), "the count's last place is room");
         assert!(!room(IDLE_MOST.0, 0, 1), "one list past the count is not");
