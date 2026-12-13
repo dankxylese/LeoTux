@@ -373,7 +373,6 @@ pub(crate) struct Input {
 
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
-const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
@@ -1133,8 +1132,16 @@ impl HostPipeline {
 /// rectangles and quads draw as triangles (`crate::draw`), so the pass-name
 /// line names the type the pipeline was made with and not the title's number.
 pub(crate) fn topology_type(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
+    // The console's own topology values, as `draw` reads them for the same
+    // decision (`RECTANGLES` is 17, `QUADS` 19) — the module-level constants
+    // above are a *different* pair (19 and 32), and comparing against those
+    // left a rectangle pipeline printed as `type 17`, which the gate's test
+    // caught. Which pair a console PSO description actually carries is open;
+    // the layer's drawing paths use these two.
+    const CONSOLE_RECTANGLES: i32 = crate::draw::RECTANGLES as i32;
+    const CONSOLE_QUADS: i32 = crate::draw::QUADS as i32;
     match g.topology.0 {
-        RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        CONSOLE_RECTANGLES | CONSOLE_QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         _ => g.topology,
     }
 }
