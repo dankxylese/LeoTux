@@ -41,6 +41,9 @@ pub enum Shape {
     /// layer does not read; `records` is how many records the execution was
     /// given (`None`: as many as the arguments' counter buffer says).
     Indirect { records: Option<u32> },
+    /// A mesh dispatch (`DispatchMesh`): there are no vertices to count —
+    /// the geometry is made on the card from the groups asked for.
+    Mesh { groups: u32 },
 }
 
 /// The draws of one program pair since the last report.
@@ -60,6 +63,9 @@ pub struct Pass {
     /// arguments' own count, on the card).
     pub indirect_draws: u32,
     pub records: u32,
+    /// Mesh dispatches, and the groups they asked for.
+    pub mesh_dispatches: u32,
+    pub groups: u64,
     /// The first topology seen, and whether another one came after it.
     pub topology: u32,
     pub other_topologies: bool,
@@ -89,6 +95,10 @@ impl Pass {
                 self.indirect_draws = self.indirect_draws.saturating_add(1);
                 self.records = self.records.max(records.unwrap_or(0));
             }
+            Shape::Mesh { groups } => {
+                self.mesh_dispatches = self.mesh_dispatches.saturating_add(1);
+                self.groups = self.groups.saturating_add(u64::from(groups));
+            }
         }
     }
 
@@ -111,8 +121,51 @@ impl Pass {
         self.instances = self.instances.saturating_add(other.instances);
         self.indirect_draws = self.indirect_draws.saturating_add(other.indirect_draws);
         self.records = self.records.max(other.records);
+        self.mesh_dispatches = self.mesh_dispatches.saturating_add(other.mesh_dispatches);
+        self.groups = self.groups.saturating_add(other.groups);
         self.other_topologies |= other.other_topologies;
     }
+}
+
+/// What a list's marks do with a draw's work, `LARP_PASS_NAME`'s decision
+/// apart from the marks themselves, so that it can be tested without a device
+/// and a command list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A mark of its own: the draw's counts start its tally.
+    Take,
+    /// The mark already open is this pipeline's: the draw's counts join that
+    /// tally. One pipeline drawn many times on is one mark and many draws.
+    Again,
+    /// Nowhere: the list's marks are full, so no mark is taken and the key
+    /// goes with it. The next draw of that pipeline must come back here
+    /// rather than joining the last mark's tally, which is another
+    /// pipeline's.
+    Full,
+    /// The key is the last mark's, but no tally of it is open any more (other
+    /// work came between): there is nothing to add to, and no mark to take
+    /// either.
+    Nothing,
+}
+
+/// Where work of `key` goes among a list's marks, and the key the marks are
+/// left holding. `last` is the key the marks hold (0: none), `room` whether
+/// the list can take another mark, and `open` whether the last mark's tally
+/// is this work's own. The key left is 0 whenever no mark stands for the
+/// work, so that a key without a mark behind it cannot be matched again.
+pub fn place(key: u64, last: u64, room: bool, open: bool) -> (Place, u64) {
+    let place = if last != key {
+        if room { Place::Take } else { Place::Full }
+    } else if open {
+        Place::Again
+    } else {
+        Place::Nothing
+    };
+    let holding = match place {
+        Place::Full => 0,
+        _ => key,
+    };
+    (place, holding)
 }
 
 /// A render target of a pipeline, as [`Formats`] takes it.
@@ -329,6 +382,14 @@ fn counts(pass: &Pass, frames: f64) -> String {
         clauses.push(format!(
             "counts not knowable for {:.1} indirect draws a frame (the arguments are on the card, {records})",
             f64::from(pass.indirect_draws) / frames
+        ));
+    }
+    if pass.mesh_dispatches > 0 {
+        clauses.push(format!(
+            "{} groups a frame in {:.1} mesh dispatches ({} a dispatch)",
+            a_frame(pass.groups, frames),
+            f64::from(pass.mesh_dispatches) / frames,
+            a_draw(pass.groups, pass.mesh_dispatches)
         ));
     }
     clauses.join(" and ")
