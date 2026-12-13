@@ -960,9 +960,10 @@ impl Xma {
         // the words this take reads and writes (`step` and `publish` move them),
         // so each is read once, here, before any of the take's own writes: the
         // figure below is what the take *found*. The format fields ride in the
-        // same word 1, read under this lock because the mixer writes its bit.
+        // same word 1, read under this lock because the mixer writes its bit —
+        // and only under the switch, so a take with it off is one load as before.
         let words0 = context.get(0);
-        let words1 = context.get(1);
+        let words1 = if begun.is_some() { context.get(1) } else { 0 };
         let size = (words0 >> 22) & 0x1f;
         // The ring's size as the title has it: a 0 is "not decodable yet"
         // (`step`), and the arithmetic below needs a span instead.
