@@ -73,14 +73,15 @@ runs. **prep · copies · GPU** are the medians of the layer's own split, in ms,
 **Worst** is the longest single frame in the run; a number over 600 ms is an entry or load stall
 unless the note says otherwise.
 
-### Base larpcity/larp `645cc19` + our delta — the instrument batch and the stutter hunt (2026-12-11, master `ac69dbf4`)
+### Base larpcity/larp `645cc19` + our delta — the instrument batch, the stutter hunt and the lanes (2026-12-11 → 13, masters `b88388cc` … `a03ab279`)
 
-The night this table exists for: the instruments' first live runs, the coalescing A/B, and the pad.
+The arc this table exists for: the instruments' first live runs and the coalescing A/B on 12-11; the
+allocator and pipeline lanes, the uncapped baseline and the contention arm on 12-12/13.
 Read the rows for the *shape*, not as a comparison — the launch config differs per row (switches), and
 the instrument runs are not the game's experience. The stutter itself: see
 `docs/knowledge-base/logs/2026-12-11-stutter-handoff.md`.
 
-| Run | Started | Commit | Launch config and levers | Median ms | fps | Worst ms | >60 S/I | Draws | prep · copies · GPU | Verdict |
+| Run | Started | Commit | Launch config and levers | Median ms | fps | Samples | >60 S/I | Draws | prep · copies · GPU | Verdict |
 |---|---|---|---|---|---|---|---|---|---|---|
 | run-instruments-live | 2026-12-10 21:29 | `b88388cc` | release; `LARP_FEED_CHECK=1 LARP_UNDECLARED=1 LARP_READ_COST=1` | 35.9 | 27.9 | 1,324 | 3/3 | — | — | diagnostic — the three instruments live; feed oracle's differing ranges benign; read cost within 1% |
 | run-feed-control | 2026-12-10 21:29 | `b88388cc` | `LARP_FEED_CHECK=1 LARP_FEED_DROP=flip` | 53.5 | 18.7 | 5,374 | 12/12 | — | — | void control — `flip` kept 0 announcements |
@@ -110,16 +111,18 @@ the instrument runs are not the game's experience. The stutter itself: see
 | play-1212d-stock | 2026-12-12 01:17 | stock `645cc19` (`a1f4dca1…`) | plain upstream binary in place, same save, no switches | 41.5 | 24.1 | — | — | 7,592 | — · — · — | not recorded — read live, log overwritten; the control: ours 26.0 fps against this 24.1 on a *denser* route (5,400 against 7,592 draws); not a win, not a loss |
 | entry-clears | 2026-12-12 01:26 | `2a56f9dd` | release; the `clears` instrument's first read | 39.0 | 25.6 | — | — | 5,400 | 5.1 · 0.2 · 0.1 | not recorded — read live, log overwritten; the entry flush is **2,259 clears of 178 MB in one submit, costing 29 ms**; the flush is not the spike |
 | entry-named | 2026-12-12 01:32 | `49ce9b70` | release; `clears` + slow-call naming + `ce8bda10` | 32.8 | 30.5 | 3,010 | 4/4 | 5,700 | 5.1 · 0.2 · 0.1 | valid-world-run — 36 min, 403 in-world samples; **`ce8bda10`'s fill batching may be why no entry spike appeared**; one 1,272 ms `list.Reset (inside an open)` mid-city |
-| **alloc-fix-1** | 2026-12-12 02:37 | `b89d7b8f` | release; same switches; **the allocator policy** (a pool whose lists landed, reset at claim, grown past the caps) | **31.0** | **32.2** | 3,110 | 9/9 | 5,795 | 5.1 · 0.2 · 0.1 | **best run so far** — 2 h, 1,511 in-world samples, p1 17.6 fps, 8 samples under 15 fps; one 1,356 ms `list.Reset` in two hours; the allocator line still reads **218 of 230 opens/frame onto a pool whose lists may still be on the card**, so the mechanism is rarer, not gone |
-| keptmips2048-3 | 2026-12-12 15:32 | `b89d7b8f` | release, the same binary as `alloc-fix-1`; `LARP_KEPT_MIPS_MB=2048` and the three switches | 32.3 | 31.0 | 21 | 2/2 | 6,151 | 5.1 · 0.3 · 0.1 | **partial** — the player stopped it after 3.3 min (a 6.1 s world-entry stall, then travel stutter); the store arm is the reading: **2,047 MiB of 2,048 with zero drops while filling**, 3.6 a frame in the last third against `alloc-fix-1`'s (1,024 MiB) 6.75 mean / 201 max. `keptmips2048-1` and `-2` are void: a switch was never exported, then a stray launch truncated the log |
+| **alloc-fix-1** | 2026-12-12 02:37 | `b89d7b8f` | release; same switches; **the allocator policy** (a pool whose lists landed, reset at claim, grown past the caps) | **31.0** | **32.2** | 1,511 | 9/9 | 5,795 | 5.1 · 0.2 · 0.1 | **best run so far** — 2 h, 1,511 in-world samples, p1 17.6 fps, 8 samples under 15 fps, worst frame 3,109.9 ms; one 1,356 ms `list.Reset` in two hours; the allocator line still reads **218 of 230 opens/frame onto a pool whose lists may still be on the card**, so the mechanism is rarer, not gone |
+| keptmips2048-3 | 2026-12-12 15:32 | `b89d7b8f` | release, the same binary as `alloc-fix-1`; `LARP_KEPT_MIPS_MB=2048` and the three switches | 32.3 | 31.0 | 21 | 2/2 | 6,151 | 5.1 · 0.3 · 0.1 | **partial** — the player stopped it after 3.3 min (a 6.1 s world-entry stall, then travel stutter; worst frame 4,286.4 ms); the store arm is the reading: **2,047 MiB of 2,048 with zero drops while filling**, 3.6 a frame in the last third against `alloc-fix-1`'s (1,024 MiB) 6.75 mean / 201 max. `keptmips2048-1` and `-2` are void: a switch was never exported, then a stray launch truncated the log |
 | **fourlanes-2** | 2026-12-12 16:22 | `7118393b` | release; four lanes merged (alloc-supply, alloc-demand, audio-deadline, run-log); `LARP_STALL_S=1 LARP_CARD_TIMES=1 LARP_STORE_STATS=1 LARP_AUDIO_DEADLINE=1 LARP_KEPT_MIPS_MB=2048` | **33.0** | **30.4** | 670 | 15/15 | 4,854 | 5.1 · 0.1 · 0.2 | **valid-world-run** — 2 h 45 m; p90 41.3 ms, worst frame 3,506.5 ms, 12 stall reports in two families (new-area pipeline waits; process-wide streaming stops with the pool idle). **The supply lane read its falsifier**: peak **588** opens in one frame against the 300 constant, `alive` **1,035** over 948, share path non-zero in 3,200 of 9,486 windows (max 9.3). Mip store pinned at 2,048 MiB: drops mean 1.80, max 456, 1,071 windows. Eight slow `list.Reset` 83–588 ms. Audio `late` up to 241/window under the old (idle-counting) rule |
 | eightlanes-1 | 2026-12-12 20:22 | `43debaf3` | release; eight lanes; `LARP_KEPT_MIPS_MB=512` (the mem arm) + `LARP_TEX_DEDUPE=1 LARP_DSTORAGE_COALESCE=1 VKD3D_DEBUG=err` + all instruments | **33.0** | 30.3 | 485 | 5/5 | — | — | **the arm is falsified**: the store at 509-512 of 512 threw away 15-134 mips a frame continuously (2,048's mean was 1.80) and road textures stayed low-resolution for seconds while those minutes read 17-24 fps. Sampler: up to **14,490 major faults/s**, PSI some 7 %, 5.0-5.3 GB in swap at swappiness 80. Coalescing did merge (1,000→952 etc.); dedupe did not (4.2-4.7 laid out per byte, above the 3.7 baseline) |
 | **eightlanes-2** | 2026-12-12 22:00 | `43debaf3` | release; eight lanes; mip ceiling 2,048 + `LARP_TEX_DEDUPE=1 LARP_DSTORAGE_COALESCE=1 VKD3D_DEBUG=err`, all instruments, sampler | **30.4** | **32.9** | 2,017 | 13/13 | — | — | **best gated run so far** — 2 h 30 m. Three questions settled: **`may still be on the card` read 0.0 in all 12,019 windows** (218 a frame on 2026-12-10), peak **588** opens/frame against the 588 constant, alive 1,252 under 1,764, forced path never fired; the 2,048 mip ceiling holds (drops mean 3.64, max 262, vs 512's 15-134 and the road blur); coalescing is inert on this traffic (median merge 1.008). Worst frame 4,312.9 ms, 12 stalls; audio late ≤23/window under the per-voice rule |
 | **ninelanes-2** | 2026-12-13 01:39 | `50b1534e` | release; nine lanes; **first uncapped run** (a systemd user scope, `memory.max=max`); mips 2,048, dedupe+coalesce, `LARP_PIPELINE_WAIT_MS=8`, sampler, `VKD3D_DEBUG=err` | **33.4** | **29.9** | 729 | **0/0** | 7,348 | — | **the day's baseline, and the tail is clean**: worst frame **435.9 ms**, zero samples over 60 ms (capped `eightlanes-2`: 13 over 60 ms, worst 4,312.9). Two stalls, both at world entry; no PipelineWait stall, budget bounded at 8.7 ms with 6 windows of dropped draws; supply zero in 1,109 windows; sampler swap 0, PSI 1 %, RSS 8.2 GB. The 4 GiB Hermes scope was the memory family all along |
-| **tenlanes-1** | 2026-12-13 02:52 | `a03ab279` | release; thirteen lanes; **contention arm** — `LARP_DSTORAGE_WORKERS=4 LARP_DSTORAGE_PRIORITY=below`, everything else as `ninelanes-2`; uncapped scope | **31.1** | **32.2** | 364 | **0/0** | 4,777 | — | **best run so far** — p90 37.9, p99 42.2, p99.9 44.6 ms, zero samples over 60 ms, worst single frame 547.3 ms once at entry; two stalls, both entry; no pipeline or reset stall; supply 0.0 in 1,956 windows; preparing 4.5 ms median (`/emit` 0.85 of `copies` 1.15 = the driver's per-copy floor). Audio late median 3/s with a FULL ring (23/23) at the late takes — the title's mixer's cadence |
+| **tenlanes-1** | 2026-12-13 02:52 | `a03ab279` | release; the 12-12/13 lane batch; **contention arm** — `LARP_DSTORAGE_WORKERS=4 LARP_DSTORAGE_PRIORITY=below`, everything else as `ninelanes-2`; uncapped scope | **31.1** | **32.2** | 364 | **0/0** | 4,777 | — | **best run so far** — p90 37.8, p99 42.2, max 44.6 ms, zero samples over 60 ms, worst single frame 547.3 ms once at entry; one stall at entry (3.0 s, reported at 1 s and 3 s); no pipeline or reset stall; supply 0.0 in 1,956 windows; preparing 4.6 ms median (`/emit` 0.85 of `copies` 1.15 = the driver's per-copy floor). Audio late median 3/s with a FULL ring (23/23) at the late takes — the title's mixer's cadence |
 
-**Worst** is the record's `worst_frame_ms`, and **>60 S/I** its `samples_over_ms` / `intervals_over_ms`
-counts: the stall runs do sample over 60 ms, because a 5 s mean carrying a 3 s freeze is over it — the
+**Samples** is the run's in-world sample count (each a ~1 s mean); every row's worst single frame is
+in its verdict, and the record's `worst_frame_ms` is the authority. **>60 S/I** is the record's
+`samples_over_ms` / `intervals_over_ms` counts: the stall runs do sample over 60 ms, because a 5 s mean
+carrying a 3 s freeze is over it — the
 stall notes, not the sample statistics, say what the frame was. The em dashes in **Draws** and
 **prep · copies · GPU** are *not tracked* for these rows: the harness reads both from the run's log and
 the record has no field for either, so neither is invented here (see
@@ -334,7 +337,7 @@ wait budget cut the one large frame by a third and removed the >600 ms interval,
 frame-weighted mean; the 128 MiB staging buffer produced the worst tail of the three. With zero
 samples over 60 ms in each of three consecutive runs at this spot, the class S1 was opened for is
 now rare here; what is left is a single frame in the 0.5-1.1 s range whose presence varies run to
-run, which one 4-minute run per arm cannot resolve. **Defaults stay** (wait budget unset, staging
+run, which one 4-minute run per arm cannot resolve. **Defaults as of that night stayed** (wait budget unset, staging
 32); the budget would have to win two more alternating pairs before it is worth its mean.
 
 ### run run3-halvesum — 2026-12-06 — the masked wave-sum port; mouth correct
@@ -427,6 +430,7 @@ except a cherry-pick with its provenance in the message.
 - **S1 — closed at the variable level (2026-12-06).** Three runs at the reference spot (50/53/47
   samples) each show 0 samples over 60 ms; what remains is one frame of 0.5–1.1 s, varying run to
   run. `LARP_PIPELINE_WAIT_MS=8` cut it 739 → 475 ms for ~1 ms of frame-weighted mean;
-  `LARP_DSTORAGE_STAGING_MB=128` had the worst tail of the three (1,108 ms). Defaults stay. The
+  `LARP_DSTORAGE_STAGING_MB=128` had the worst tail of the three (1,108 ms). Defaults stayed then; the pipeline
+wait budget's launcher default became 8 ms with the 2026-12-12 pipeline-wait lane. The
   remaining first-use events are S2/S3 work, not an environment variable.
 - **F1 — frame generation** and **F2 — RT parity** (there is no `LARP_RT` switch: RT is inherent to the series-x profile; F2 compares the base against `709b8be`, below), each stating the switch state.

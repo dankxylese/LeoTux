@@ -16,9 +16,10 @@ game.
 
 One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), Proton Experimental through
 umu-launcher. In-world, `series-x` 3840×2160, the upscaler off, ray tracing auto, frame generation
-off, 60 fps cap, alias sharing on — and the run started **outside any memory cgroup cap** (see the
-last of the known issues: a capped container is the one way to make this layer look broken).
-Seventeen maintenance lanes are merged on the base: the allocator supply, the opens split by kind, the
+off, 60 fps cap, alias sharing on — and the run started **outside any memory cgroup cap** (see
+**A memory-capped container makes this layer stutter**, below: it is the one way to make this layer
+look broken).
+The 2026-12-12/13 lane batch is merged on the base: the allocator supply, the opens split by kind, the
 per-voice audio deadline, the pipeline wait budget, the dstorage handle and coalescing work, the
 texture-copy accounting, the run log's naming, the memory-pressure sampler and the cgroup-aware RAM
 gates.
@@ -29,13 +30,13 @@ The best run on this fork so far — `tenlanes-1`, master `a03ab279`, the build 
 | | |
 |---|---|
 | Frame, median | **31.1 ms / 32.2 fps** at 4,777 draws a frame; the unweighted mean is 29.5 ms and the frame-weighted mean 27.4 ms |
-| Frame, tail | p90 **37.9 ms** · p99 **42.2 ms** · p99.9 **44.6 ms** (= the maximum, at 364 samples) |
+| Frame, tail | p90 **37.8 ms** · p99 **42.2 ms** · max **44.6 ms** (lower-neighbour ranks over 364 samples; the max is one sample) |
 | Frames over 60 ms | **0 of 364 samples**; worst single frame 547.3 ms, once, at world entry |
 | Dense scenes | up to 11,208 draws at ~90 % GPU busy: the floor is draws and pixels, not the layer |
-| Layer cost | preparing 4.5 ms a frame (median), 11.9 ms at worst; of `small_send`'s copies, 74 % is the driver's per-copy calls |
-| Memory | no swap, PSI at or under 1 %, no cgroup cap; sampler beside every run |
+| Layer cost | preparing 4.6 ms a frame (median), 11.9 ms at worst; of `small_send`'s copies, 74 % is the driver's per-copy calls |
+| Memory | no swap, PSI ~1 % (peak 1.4 %), no cgroup cap; sampler beside every run |
 | Allocator supply | `may still be on the card` **0.0 in all 1,956 windows** — no open hands the card a pool it may still be reading |
-| Stalls | two, both at world entry; no pipeline stall and no reset stall in the run |
+| Stalls | one, at world entry (3.0 s, reported at 1 s and at 3 s); no pipeline stall and no reset stall in the run |
 
 The 1–2 s command-pool freeze the 2026-12-10/12 records chased is closed: the supply is sized to the
 lists in flight and a 2.5-hour run never took that path. What remains is first-use work — a pipeline
@@ -98,12 +99,13 @@ which does not answer `D3D12_OPTIONS5`, and ray tracing is part of the series-x 
   is the wall (690 ms in one measured case, 45 ms in another). The launcher budgets **every** ask
   with `LARP_PIPELINE_WAIT_MS=8`: a draw whose pipeline is not ready is dropped and counted instead of
   waited for, so a compile costs a second or two of a missing effect rather than a frozen frame.
-  `LARP_PIPELINE_WAIT_MS=0` restores the old unbounded wait for an A/B, and the frame line prints `U`
-  (draws dropped for a pipeline still being made) and `W` (the longest wait) beside it.
+  `LARP_PIPELINE_WAIT_MS=0` restores the old unbounded wait for an A/B, and the frame line says so:
+  `N with its pipeline still being made … (the longest pipeline wait N ms)`.
   `LARP_KEEP_WORLD_LOAD=1` is the other half — it keeps the pipelines the world's own load creates, so
   the first in-world seconds do not compile them again at their draws.
-- **Audio crackle below ~30 fps.** A voice's ring (92 ms on this title) runs dry about once a second
-  when its mixer is descheduled. That mixer is the title's own thread at Windows priority 15, and the
+- **Audio crackle below ~30 fps.** A voice's ring (92 ms on this title) runs dry a few times a second
+  when its mixer is descheduled — median 3 a second in the best run — and the late takes find the ring
+  **full**, which is the mixer's absence rather than a starved decoder. That mixer is the title's own thread at Windows priority 15, and the
   layer's share of a take is 0.1 ms; the crackle thins as frames rise and is audible mostly while a
   heavy area loads. `LARP_AUDIO_DEADLINE=1` prints the ring, the gap and which voice missed.
 - **End-of-intro streaming.** Textures arrive slowly and characters are briefly low-poly after the
