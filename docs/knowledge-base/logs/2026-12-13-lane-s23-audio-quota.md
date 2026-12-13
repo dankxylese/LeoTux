@@ -47,6 +47,14 @@ bound the process already holds is lowered; a reported minimum at or past the ce
 asked. The 1 GiB lock cap is unchanged, the switch is still off by default, and nothing here can fail
 a run.
 
+**Why the maximum is not lowered, and not invented.** The maximum is the process's own unless the new
+minimum passes it, in which case it is the minimum (a pair with max < min is invalid): `min == max` is
+the classic "hold this much resident, trim the rest" shape, and with `HARDWS_MIN_ENABLE` the pages
+inside the minimum are the ones that cannot be trimmed — so the heap stays and whatever is above the
+minimum is what a pressured system goes for, which it would have gone for anyway. Raising the maximum
+above what the process reported would be a second policy this switch has no business setting, and
+today's per-block code's `max = min + need` had nothing behind it either.
+
 **The ceilings, stated.** The headroom is 64 MiB; the ask never exceeds the heap's own bytes plus that
 headroom above the reported minimum, and never exceeds 2 GiB in total. 2 GiB is chosen so a full 1 GiB
 lock + the headroom + the process's own resident set fit under it; the test
@@ -98,7 +106,8 @@ numbers a run pays for, and both are pinned there.
 |---|---|
 | `6b1f0809` | `test(audio)`: the four pure tests alone, with the RED below measured before the implementation existed |
 | `ecaebdc2` | `feat(audio)`: the one-time raise, the line, the fail-open fallback, the `LARP_AUDIO_LOCK` row in `docs/environment-variables.md`, two over-long test lines wrapped |
-| this file's commit | `docs(knowledge-base)`: the record (it cannot name itself) |
+| `513351e2` | `docs(knowledge-base)`: the record (it cannot name itself) |
+| this commit | `docs(knowledge-base)`: the record's two omissions — why the maximum stands where it is, and what has no test |
 
 ## The measured RED
 
@@ -154,6 +163,10 @@ rustfmt-clean); the two hunks this lane added were wrapped to the tree's 100 col
   pages are host pages under Wine, and a host under memory pressure can still reclaim them. So a
   successful call is not a proof of residence, only of the quota the guest asked for.
 * **That the tests pass.** No Wine test gate here; the gate compiles them, the orchestrator runs them.
+* **`raise_working_set` itself.** It is the three Windows calls and the two log lines; no test drives
+  it, by construction. The numbers it passes are `working_set_ask`'s and `quota_plan`'s, which are
+  tested; the calls around them are compiled only — so a wrong *argument type* would be caught by the
+  gate and a wrong *call* would not be caught by anything here.
 * **Whether the 2 GiB ceiling is the right size.** It is a judgement: 1 GiB of lock cap, 64 MiB of
   headroom and the process's own resident set. Nothing here measured at what minimum Windows or Wine
   starts refusing the *set*, which is the other number a bigger ceiling would have to respect.
