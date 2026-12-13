@@ -14,7 +14,341 @@
 //! one program pair, and [`heaviest`] prints the most expensive of them.
 //! `crates/larp-gpu` feeds it; the tests below are the line's contract.
 
-// (the tests come first: nothing below them exists yet)
+/// The pipeline's formats were not recorded for its draws (the switch was
+/// off when it was made): part of a pair's line where [`Formats`] would be.
+pub const NOT_RECORDED: &str = "the pipeline's formats were not recorded";
+
+/// One draw as the layer recorded it: the title's primitive topology and
+/// what the record asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drawn {
+    /// The title's primitive topology, by its `D3D12_PRIMITIVE_TOPOLOGY`
+    /// number, as the title set it (the console's own topologies included:
+    /// rectangles, quads, a line loop).
+    pub topology: u32,
+    /// What one record of the draw asks for.
+    pub shape: Shape,
+}
+
+/// What one record of a draw asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Vertices, and instances (`DrawInstanced`).
+    Vertices { count: u64, instances: u32 },
+    /// Indices, and instances (`DrawIndexedInstanced`).
+    Indices { count: u64, instances: u32 },
+    /// `ExecuteIndirect`: the counts are in arguments on the card, which the
+    /// layer does not read; `records` is how many records the execution was
+    /// given (`None`: as many as the arguments' counter buffer says).
+    Indirect { records: Option<u32> },
+}
+
+/// The draws of one program pair since the last report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Draws, over every kind.
+    pub draws: u32,
+    /// Indexed draws, and the indices they drew.
+    pub indexed_draws: u32,
+    pub indices: u64,
+    /// Draws that were not indexed, and the vertices they drew.
+    pub vertex_draws: u32,
+    pub vertices: u64,
+    /// Instances, over all draws.
+    pub instances: u64,
+    /// Indirect draws, and the most records one of them asked for (0: the
+    /// arguments' own count, on the card).
+    pub indirect_draws: u32,
+    pub records: u32,
+    /// The first topology seen, and whether another one came after it.
+    pub topology: u32,
+    pub other_topologies: bool,
+}
+
+impl Pass {
+    /// Adds one draw of the pair.
+    pub fn add(&mut self, drawn: Drawn) {
+        if self.draws == 0 {
+            self.topology = drawn.topology;
+        } else if drawn.topology != self.topology {
+            self.other_topologies = true;
+        }
+        self.draws = self.draws.saturating_add(1);
+        match drawn.shape {
+            Shape::Vertices { count, instances } => {
+                self.vertex_draws = self.vertex_draws.saturating_add(1);
+                self.vertices = self.vertices.saturating_add(count);
+                self.instances = self.instances.saturating_add(u64::from(instances));
+            }
+            Shape::Indices { count, instances } => {
+                self.indexed_draws = self.indexed_draws.saturating_add(1);
+                self.indices = self.indices.saturating_add(count);
+                self.instances = self.instances.saturating_add(u64::from(instances));
+            }
+            Shape::Indirect { records } => {
+                self.indirect_draws = self.indirect_draws.saturating_add(1);
+                self.records = self.records.max(records.unwrap_or(0));
+            }
+        }
+    }
+}
+
+/// One render target of a pipeline, as [`Formats`] takes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    /// The target's format, by its `DXGI_FORMAT` number.
+    pub format: u32,
+    /// The write mask the pipeline gives it.
+    pub write_mask: u8,
+    /// Blending, if the pipeline enables it for this target.
+    pub blend: Option<Blend>,
+}
+
+/// A target's blending: the factors and operations, by their
+/// `D3D12_BLEND`/`D3D12_BLEND_OP` numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blend {
+    pub src: u32,
+    pub dst: u32,
+    pub op: u32,
+    pub op_alpha: u32,
+}
+
+/// What a pipeline writes into and how: the formats half of a pair's line.
+#[derive(Clone, Debug)]
+pub struct Formats<'a> {
+    /// The pipeline's `D3D12_PRIMITIVE_TOPOLOGY_TYPE`, by number.
+    pub topology_type: u32,
+    /// Every render target, in the pipeline's order.
+    pub targets: &'a [Target],
+    /// The depth (and stencil) format, by its `DXGI_FORMAT` number; 0 for
+    /// none.
+    pub depth: u32,
+    /// The sample count.
+    pub samples: u32,
+    /// The pipeline's key: the name its created state is filed under.
+    pub key: &'a str,
+}
+
+/// One program pair's line input: what it is, what it draws, and what it
+/// costs.
+#[derive(Clone, Debug)]
+pub struct Pair<'a> {
+    /// The pair's name: the draws, their programs ([`crate::passname`]'s
+    /// caller names them).
+    pub name: &'a str,
+    /// The pipeline's formats ([`pipeline_text`]), or [`NOT_RECORDED`].
+    pub formats: &'a str,
+    pub pass: Pass,
+    /// The card's time in the pair's draws, in milliseconds a frame.
+    pub ms: f64,
+}
+
+/// A format's name, or `None` for one this does not name.
+pub fn format_name(format: u32) -> Option<&'static str> {
+    Some(match format {
+        0 => return None,
+        2 => "R32G32B32A32_FLOAT",
+        3 => "R32G32B32A32_UINT",
+        10 => "R16G16B16A16_FLOAT",
+        11 => "R16G16B16A16_UNORM",
+        16 => "R32G32_FLOAT",
+        20 => "D32_FLOAT_S8X24_UINT",
+        24 => "R10G10B10A2_UNORM",
+        26 => "R11G11B10_FLOAT",
+        28 => "R8G8B8A8_UNORM",
+        29 => "R8G8B8A8_UNORM_SRGB",
+        30 => "R8G8B8A8_UINT",
+        34 => "R16G16_FLOAT",
+        35 => "R16G16_UNORM",
+        40 => "D32_FLOAT",
+        41 => "R32_FLOAT",
+        42 => "R32_UINT",
+        45 => "D24_UNORM_S8_UINT",
+        55 => "D16_UNORM",
+        61 => "R8_UNORM",
+        62 => "R8_UINT",
+        87 => "B8G8R8A8_UNORM",
+        _ => return None,
+    })
+}
+
+/// A primitive topology's name, or `None` for one this does not name. The
+/// console's own topologies are named as the layer reads them.
+pub fn topology_name(topology: u32) -> Option<&'static str> {
+    Some(match topology {
+        1 => "point list",
+        2 => "line list",
+        3 => "line strip",
+        4 => "triangle list",
+        5 => "triangle strip",
+        6 => "triangle fan",
+        10 => "line list with adjacency",
+        11 => "line strip with adjacency",
+        12 => "triangle list with adjacency",
+        13 => "triangle strip with adjacency",
+        17 => "rectangles",
+        18 => "line loop",
+        19 => "quads",
+        20 => "quad strip",
+        _ => return None,
+    })
+}
+
+/// A pipeline's topology type's name, or `None` for one this does not name.
+pub fn topology_type_name(topology: u32) -> Option<&'static str> {
+    Some(match topology {
+        1 => "point",
+        2 => "line",
+        3 => "triangle",
+        4 => "patch",
+        _ => return None,
+    })
+}
+
+/// A blend operation's name, or `None` for one this does not name.
+pub fn blend_op_name(op: u32) -> Option<&'static str> {
+    Some(match op {
+        1 => "add",
+        2 => "subtract",
+        3 => "reverse subtract",
+        4 => "min",
+        5 => "max",
+        _ => return None,
+    })
+}
+
+/// A format's name, or its number where this does not name it.
+fn named(format: u32) -> String {
+    format_name(format).map_or_else(|| format!("format {format}"), str::to_owned)
+}
+
+/// A blend operation's name, or its number where this does not name it
+/// (blending off is `None`).
+fn op_named(op: u32) -> String {
+    blend_op_name(op).map_or_else(|| format!("{op}"), str::to_owned)
+}
+
+/// A topology's name, or its number where this does not name it.
+fn topology_named(topology: u32) -> String {
+    topology_name(topology).map_or_else(|| format!("{topology}"), str::to_owned)
+}
+
+/// A pipeline's formats as a pair's line gives them: every target with its
+/// blend and write mask, the depth format, the sample count, and the key.
+pub fn pipeline_text(formats: &Formats<'_>) -> String {
+    let targets = if formats.targets.is_empty() {
+        "targets none".to_owned()
+    } else {
+        let each: Vec<String> = formats
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let blend = match &t.blend {
+                    None => "blend off".to_owned(),
+                    Some(b) => format!(
+                        "blend on src {} dst {} op {} alpha-op {}",
+                        b.src,
+                        b.dst,
+                        op_named(b.op),
+                        op_named(b.op_alpha)
+                    ),
+                };
+                format!("{i} {} {blend} mask {:#x}", named(t.format), t.write_mask)
+            })
+            .collect();
+        format!("targets {}: {}", formats.targets.len(), each.join(", "))
+    };
+    let depth = match formats.depth {
+        0 => "depth none".to_owned(),
+        depth => format!("depth {}", named(depth)),
+    };
+    let kind = topology_type_name(formats.topology_type)
+        .map_or_else(|| format!("type {}", formats.topology_type), |kind| format!("type {kind}"));
+    format!("{targets}; {depth}; {kind}; samples {}; key {}", formats.samples.max(1), formats.key)
+}
+
+/// A count a frame, rounded to a whole number: a draw's indices are whole.
+fn a_frame(count: u64, frames: f64) -> u64 {
+    (count as f64 / frames).round() as u64
+}
+
+/// A count a draw: the average over the draws that drew that kind of thing.
+fn a_draw(count: u64, draws: u32) -> u64 {
+    (count as f64 / f64::from(draws.max(1))).round() as u64
+}
+
+/// What a pair draws, a frame: its indices, its vertices, and plainly that
+/// an indirect draw's counts are not knowable here rather than a zero.
+fn counts(pass: &Pass, frames: f64) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    if pass.indexed_draws > 0 {
+        clauses.push(format!(
+            "{} indices a frame in {:.1} indexed draws ({} a draw)",
+            a_frame(pass.indices, frames),
+            f64::from(pass.indexed_draws) / frames,
+            a_draw(pass.indices, pass.indexed_draws)
+        ));
+    }
+    if pass.vertex_draws > 0 {
+        clauses.push(format!(
+            "{} vertices a frame in {:.1} draws ({} a draw)",
+            a_frame(pass.vertices, frames),
+            f64::from(pass.vertex_draws) / frames,
+            a_draw(pass.vertices, pass.vertex_draws)
+        ));
+    }
+    if pass.indirect_draws > 0 {
+        let records = match pass.records {
+            0 => "as many records as its arguments' counter there says".to_owned(),
+            n => format!("up to {n} records each"),
+        };
+        clauses.push(format!(
+            "counts not knowable for {:.1} indirect draws a frame (the arguments are on the card, {records})",
+            f64::from(pass.indirect_draws) / frames
+        ));
+    }
+    clauses.join(" and ")
+}
+
+/// One pair's line: its name, what it costs and draws, its topology, and
+/// its pipeline's formats.
+pub fn pair_text(pair: &Pair<'_>, frames: f64) -> String {
+    let frames = if frames < 1.0 { 1.0 } else { frames };
+    let pass = &pair.pass;
+    let mut text = format!(
+        "{} {:.3} ms a frame, {:.1} draws a frame",
+        pair.name,
+        pair.ms,
+        f64::from(pass.draws) / frames
+    );
+    let counts = counts(pass, frames);
+    if !counts.is_empty() {
+        text.push_str(", ");
+        text.push_str(&counts);
+    }
+    // A frame's instances are worth saying only where they are not the
+    // draws themselves, and only where the draws said how many (an
+    // indirect record's are on the card).
+    if pass.instances != 0 && pass.instances != u64::from(pass.draws) {
+        text.push_str(&format!(", {} instances a frame", a_frame(pass.instances, frames)));
+    }
+    text.push_str("; topology ");
+    text.push_str(&topology_named(pass.topology));
+    if pass.other_topologies {
+        text.push_str(" (and others)");
+    }
+    text.push_str("; ");
+    text.push_str(pair.formats);
+    text
+}
+
+/// The heaviest `top` pairs' lines, heaviest first.
+pub fn heaviest(mut pairs: Vec<Pair<'_>>, frames: f64, top: usize) -> Vec<String> {
+    pairs.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    pairs.iter().take(top).map(|pair| pair_text(pair, frames)).collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -182,7 +516,10 @@ mod tests {
             5.0,
         );
         assert!(
-            text.starts_with("d 1.000 ms a frame, 2.2 draws a frame, 2200 indices a frame in 2.2 indexed draws (1000 a draw), 4 instances a frame;"),
+            text.starts_with(
+                "d 1.000 ms a frame, 2.2 draws a frame, 2200 indices a frame in 2.2 indexed draws (1000 a draw), \
+                 4 instances a frame;"
+            ),
             "{text}"
         );
         // One instance a draw: nothing to add.
