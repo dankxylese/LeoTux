@@ -97,12 +97,13 @@ the prune becomes the page that breaks the gate.
 - **Nothing was measured.** The seven open items are re-ordered from the owner's decisions and the
   2026-12-13 handoff, not from a new run. No frame number in `TODO.md` is new; each is quoted from a
   tracker row or a session log.
-- **`../NOTES.md` is outside the repository and was not edited.** It says the launcher's last line is
-  "dedupe 1", which the tree contradicts (dedupe is off by default since `6a1d0cd1`); the owner's file,
-  and one word to fix there.
-- **The three scout ranges are unread.** The clones' heads (`462460c0`, `3b762b7`, `ad61e45`) are the
-  cleanup log's figures; what is inside `94d17b1..462460c0` and the other two ranges is unknown, which
-  is why the tracker's row now says so instead of implying a judgement.
+- **`../NOTES.md` is outside the repository and was not edited by this lane.** It said the launcher's last
+  line was "dedupe 1" when this lane read it; the owner corrected it to "off" at 15:03, a minute after this
+  lane's last commit, so the sentence is true again — recorded here so the next reader does not go looking
+  for a defect that is closed.
+- **The three scout ranges are unread** *by this lane*: the clones' heads (`462460c0`, `3b762b7`,
+  `ad61e45`) were the cleanup log's figures. Read later the same day by three scout agents — the register's
+  S rows and `../run-dirs/fleet/2026-12-13-scout-*.md` are the result.
 - **The dir audits' own claim is unverified.** `tests/test_docs_repo_paths.py` reads untracked files
   too, so a page written against a future file would pass until the file is committed; this lane's new
   pages name only files that exist now.

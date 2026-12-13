@@ -19,7 +19,7 @@ re-litigated.
 | # | item | kind | evidence | artefact | status |
 |---|---|---|---|---|---|
 | C1 | **Allocator supply** — ceiling sized to the lists in flight, exact alive count, per-thread caps gone | code, merged | `alloc-fix-1` still read 218 of 230 opens a frame onto a pool the card might hold; `fourlanes-2` read peak 588 against a 300 constant | `37f5a071`, `b29ad755`; [`logs/2026-12-12-lane-alloc-supply.md`](logs/2026-12-12-lane-alloc-supply.md) | **done**: `may still be on the card` **0.0 in 1,956 windows** (`tenlanes-1`) and in all 12,019 of `eightlanes-2` |
-| C2 | **The read-path stutter programme, S1–S3** — pool width, read size, priority, libdeflate, mimalloc, the second SSD | measurement, closed | `stutter-workers16`, `-staging128` (void), `-phases`, `-cpu2`, `-sda`, `-prio`, the two same-binary A/Bs | `run-performance-tracker.md` rows 12-11; [`logs/2026-12-11-stutter-handoff.md`](logs/2026-12-11-stutter-handoff.md) | **done, all eight arms negative or superseded**: the read path was per-call and I/O-blocked, and what remained of the tail was the cgroup (C5) |
+| C2 | **The read-path stutter programme, S1–S3** — pool width, read size, priority, libdeflate, mimalloc, the second SSD | measurement, closed on the binary then in the tree | `stutter-workers16`, `-phases`, `-cpu2`, `-sda`, `-prio`, the two same-binary A/Bs; `-staging128` was **void** (both arms ran 128 MiB) | `run-performance-tracker.md` rows 12-11; [`logs/2026-12-11-stutter-handoff.md`](logs/2026-12-11-stutter-handoff.md) | **done**: seven arms negative or superseded; the read size is still unread (row 9) — and **re-openable**: the 2026-12-13 scout found `3771517c` (#6267), which fixes a `metadata()`-per-read regression that the range check we took (`2983973f`, upstream `9344c6e`, #5914) introduced, measured upstream at 0.051 → 1.756 ms a read under Wine — see row 10 |
 | C3 | **F3's long run** | run | 4h17m on the stage-sweep binary, VRAM flat, last twenty minutes better than the first | `run-performance-tracker.md`; `fourlanes-2` 2h45m and `eightlanes-2` 2h30m beside it | **done**: no layer fault in any of the three; the 4h17m run ended on Wine's X11 RandR query |
 | C4 | **The launcher as the reference configuration** — workers, priority, mips, coalesce, dedupe | code + docs | `tenlanes-1` was launched with five arms exported by hand while `play.sh` set none of them | `e4270bc5` (RED, 18 of 104 checks failing), `fccb6756` (GREEN, 104 ok); [`logs/2026-12-13-launcher-defaults-and-the-cleanup.md`](logs/2026-12-13-launcher-defaults-and-the-cleanup.md) | **done, unproven in a run** — see row 1 |
 | C5 | **The memory-cgroup family** — the 4 GiB cap was the harness's | system + code | 5.7 GB in swap, 773,239 reclaim events, 14,000 major faults/s inside `memory.max = 4 GiB`; 0 swap and PSI 1 % uncapped | [`logs/2026-12-13-lane-mem-split.md`](logs/2026-12-13-lane-mem-split.md), `lane/mem-gates` (`LARP_MEMORY_LIMIT_MB`), `scripts/larp_mem_sample.py` | **done**: `ninelanes-2` is the first run with zero samples over 60 ms |
@@ -35,13 +35,51 @@ re-litigated.
 | 4 | **The world-entry frame as a split** — 547.3 ms in the best run, 435.9 ms in `ninelanes-2`, never attributed | measurement | the frame line splits preparing/copies/GPU/copy-back, and at the entry second nobody has read them beside the maker-gap six-interval split | [`logs/2026-12-12-entry-burst.md`](logs/2026-12-12-entry-burst.md) is the only per-second entry read; no build needed | **queued** |
 | 5 | **The per-copy floor** — `copies` 1.15 ms a frame, `/emit` 0.85: 4,302 `CopyBufferRegion` at 1.61 µs | dig, then code | `tenlanes-1`'s frame line; the cost is the driver's own, per call | a `heapfeed` dig, not yet written: what decides the 4,302 and whether the feed merges before the copy loop | **queued** |
 | 6 | **`LARP_AUDIO_LOCK=1`** — `audio-lock-1`, switch only; reads `late`, the ring's blocks at a late take (today 23 of 23 — full), and the crackle by ear | run, switch only | the mixer is thread 484 at priority 15 and Wine maps ≥ normal to nice 0, so no priority arm of ours can reach it; the layer's share of a take is 0.1 ms | `docs/environment-variables.md`'s row; same binary as row 1 | **queued**, runs back to back with rows 1 and 2 |
-| 7 | **The three upstream scouts' findings** — refresh all three clones, read what moved since `94d17b1` / `6b5c936` / `8c65543`, judge correctness first | scout, read-only | clones at `462460c0`, `3b762b7`, `ad61e45`; nothing read since 12-11, 12-08 and 12-11; larp's `2e1e205`, `58a733c`, `fdfe2bd` and `e33e369` are the named unread items | `../NOTES.md` (last-scouted table and the refresh commands), `run-performance-tracker.md`'s *Upstream watch* row, updated in the same pass | **queued** |
+| 7 | **The three upstream scouts' findings** — refresh all three clones, read what moved since `94d17b1` / `6b5c936` / `8c65543`, judge correctness first | scout, read-only | clones at `462460c0`, `3b762b7`, `ad61e45`; nothing read since 12-11, 12-08 and 12-11; the register's named unread items `2e1e205` (read: a config-parse fix, nothing to run), `58a733c` (a `lod_scale` feature in our delta's file — pick only if `lod_scale` matters) and `e33e369` (the descriptor stage-table sweep — the one with performance relevance); `fdfe2bd` resolves in no ref of the 12-13 clone and is dropped | **done 2026-12-13**: three reports in `../run-dirs/fleet/2026-12-13-scout-{larp,larp-amd,vodka}.md`; last-scouted advanced to `65c6dc55` / `3b762b7` / `ad61e45`; the picks and their statuses are the S rows below |
 | 8 | **Lazy open** — do not open the 38.2 a frame that record nothing | code, priced | 16.9 % of opens, ~0.47 ms a frame, 115 sites | [`logs/2026-12-12-lane-alloc-demand.md`](logs/2026-12-12-lane-alloc-demand.md) | **parked**: priced, and its price is the reason it is not now |
 | 9 | **The staging-size and worker-count rows** of the end-switches queue | measurement | both were superseded by the supply and the coalescing work; the staging arm was void the first time (the launcher already set 128) | `run-dirs/fleet/queue-2026-12-12-end-switches.md`, dated status block | **parked**: neither prices a frame |
 | 10 | **Frame generation** | run | FSR FG works and shows artifacts on quick camera moves | `run-performance-tracker.md`, TODO's *Parked* | **parked** until upstream or `larp-amd` fixes the artifacts |
 | 11 | **`larp-amd`'s correctness picks** — view-heap size, 64-lane compute programs, BVH atomic UAV fences | scout, code | 223 commits of its own, never judged; they are the ones that matter on a 7900 XTX | `upstream-checks/report-larp-amd.md` | **parked** behind rows 1–4 |
 | 12 | **The warm pipeline manifest** (vodka v0.5.5) | scout | same idea as row 3, at startup instead of per area load | — | **parked** behind row 3, the cheaper half |
 | 13 | **`LARP_UNDECLARED` and `LARP_SAFECOPY_SPLIT` owed a reading** | run, switch only | the undeclared sweep has never had a subject; the safecopy split has never printed in a recorded run | both documented in `docs/environment-variables.md`; ride any profile run | **queued**, riding whatever carries the other instruments |
+
+## The scouts' picks (2026-12-13) — rows S1–S21
+
+Three read-only scouts walked `65c6dc55` (larp, 594 commits), `3b762b7` (larp-amd, 3 commits — 4.7.x) and
+`ad61e45` (vodka, 43 commits). Full reports: `../run-dirs/fleet/2026-12-13-scout-{larp,larp-amd,vodka}.md`.
+Statuses here are the triage, not a green light; a pick is its own lane and its own gate.
+
+| # | item | kind | why here (our evidence) | port | status |
+|---|---|---|---|---|---|
+| S1 | `3771517c` (#6267) — a file's length asked once, not before every read | fix | repairs a regression **our** range check (`2983973f` = upstream `9344c6e`, #5914) put under the read path: upstream measures 0.051 → 1.756 ms a read under Wine with ten workers. Our read phase measured 2,649 µs a read (`stutter-phases`) | near-clean, ~20 lines + a `OnceLock` | **queued, first among code** — C2's closure was measured on a binary carrying this |
+| S2 | `134918fa` (#6276) — GPU memory released after the locks, not under them | fix | the allocator's supply is closed (`0.0` in 1,956 windows); what is left there is serialization, and `mips::read_into` zeroes under `MIPS` | near-clean (`ownedslab.rs` identical) | **queued** |
+| S3 | `8a462bc6` (#3700) — a full heap refuses a texture without walking its free pieces | fix | at entry we place hundreds of textures (547 ms frame); a refusal in a 32k-piece heap costs ~300× | 4 files, `texheap.rs` hand-fit | **queued** |
+| S4 | `88394f66` (#6123) — no D3D12 device init during early CPU fence waits | fix | 2 functional lines on the startup/first-frame path; `host_if_initialized()` already exists here | near-clean | **queued** |
+| S5 | `7ef5a17b` (#5996) — RTAS copy-stage barriers on Wine | fix | host ray tracing is live here; unbarriered RTAS copies present as an entry device loss | near-clean | **queued** |
+| S6 | `d09d7bbb` (#2095) — RDNA2 bitwise abs/neg, `v_cvt_rpi_i32_f32` double-rounding, `v_interp_*_f16`, `image_get_lod` | fix | our host **is** RDNA 2; silent wrong values, not crashes | hand port, 4 hunks | **queued**, needs a visual A/B |
+| S7 | `bd6d34c2` (#6148) — alias pool shared below 16 GiB under Wine | fix/perf | fires on our 15.15 GB card where today it does not; ~1.5–2.5 GiB of VRAM back, and it retires the hand-set `LARP_ALIAS_SHARE=1` | near-clean (`cardmem.rs` 8 lines) | **queued** |
+| S8 | `8a16dd97` (#6433) — owned-copy slab heaps created outside the slab mutex | perf | the copy path opens a slab per owned copy, on the same path as the 4,302 copies | near-clean | **queued** |
+| S9 | `7b84ad19` (#6200) — fed-heap copies sent early after prior readers retire | perf | bounded by `copies` 1.15 ms here (upstream's 5 ms is a PCIe-3 laptop card) | hand port, ordering-sensitive | **queued behind row 5's dig** |
+| S10 | `11994edc` (#5655) — views made before their readers | fix | descriptor lifetimes are our #1 hazard class, but the port is invasive and adds a drain per view on a stack whose tail is clean | hand port, 856 lines drift | **parked** |
+| S11 | `e33e369` (#3986) — descriptor stage tables swept incrementally outside the submit lock | perf | a submission-stage cost we have measured | hand port | **queued**, low |
+| S12 | `608a6c70` (#4434) — pipeline workers stop compiling the same shader twice | perf | first-use is our path, but the win is CPU-side and the commit forked 718 behind | will not apply | **parked** |
+| S13 | `5414ec2` (larp-amd 4.7) — CBV vs buffer-view slot discrimination | **fix** | reading a texture/null descriptor as a CBV **faults on RDNA**; our `lower.rs` carries the pre-fix code verbatim, so the hole is open here | near-clean, ~40 lines | **queued, top correctness pick** |
+| S14 | `5414ec2` — globally coherent UAVs for a compute program that reads views across `s_barrier` | fix | names our own `0aa793` (mouth tearing); our base emits a UAV-flavoured barrier after `s_barrier`, so the gain may be nil, and vkd3d must carry the DXIL coherence into SPIR-V | near-clean, 10 lines | **queued after S13**; changes shader cache keys |
+| S15 | `5414ec2` — `LARP_FED_GPU_UPLOAD`: write the fed heap in mapped `GPU_UPLOAD` memory | perf | deletes the 4,302 copies / 0.85 ms `/emit` instead of cheapening them; we already create `GPU_UPLOAD` heaps | hand port (shadow/feed/fallback) | **queued**, probe `D3D12_OPTIONS16::GPUUploadHeapSupported` first |
+| S16 | `3b762b7` — a hold that never ends gives up after 180 s and says why | diagnostic | our `wait_until_all_made` is an unbounded `while WAITING > 0` on the entry path | hand port, ~50 lines | **queued** (no FPS expected) |
+| S17 | `5414ec2` — `LARP_BARRIER_MERGE`: dedup and subsumption of global barriers | perf | our `barriers.rs` has no dedup at all; `NO_ACCESS` never unioned | near-clean addition, kill switch | **queued** |
+| S18 | `3db3d95` (vodka) — `preload_on_creation`: warm keyed on pipeline kind, not load window | policy | the same first-use hole row 3 addresses, with a smaller answer (classify by kind) and their rationale (compute dispatches are synchronous) | hand port, ~10 lines | **queued as an input to row 3** |
+| S19 | `c0014e1` (vodka, LarpCity #5706) — `LARP_SUBMIT_AHEAD`: title queue calls on a layer thread | perf | our own card split was ~13 ms of a 28.3 ms frame across submit fields | hand port; prefer the LarpCity cherry-pick | **queued** |
+| S20 | `a446760` (vodka) — `RUNTIME_ONLY` manifest identity list, 15 → 85 entries | data | **our 15-entry list predates the switches we export**, so changing any arm of an A/B invalidates our manifest and re-describes every pipeline next start | applies clean; curate against our switches | **queued, cheapest row on the list** |
+| S21 | `ad61e45` (vodka) — idle list pool split by list type; `mark_waiting` one-condition race; `behind_copies` on `execute_own` | fix | the same allocator list pool we measure (104 lists, 21.2 ms a frame upstream) and a submission-release race | clean-ish / one condition / audit first | **queued**, three small ones |
+| S22 | `LARP_RADV_TRANSFER_QUEUE=1` — already wired in `linux/run.sh:290-293`, never run | switch | the copy queue stops serialising against graphics; our copy path is 4,302 copies a frame | none — one env var | **queued**, switch-only arm |
+
+**Recorded as not applicable** (checked so nobody re-checks): the amdxc64 workarounds and RX-6000 gates
+(Windows UMD / not our generation), DLSS/RR/Frame Warp, `drivercache.rs`, `LARP_VIEW_STRIPES` (ours is
+`LARP_DESCRIPTOR_STRIPES`), the warm manifest itself (we have `warm-manifest-v1.bin`; only S20's list is
+new), vodka's Linux scripts (ours, returned), the inflate cache (the read path closed as a negative
+programme), and `1a4d2dc5` — the RDNA 2 world-entry crash fix — which is **already in our base**
+(`SHIFT_STRUCTURE` and `shows_structure` are at `645cc19`), so a future scout should not re-find it.
 
 ## The order I would run them
 
@@ -57,6 +95,20 @@ re-litigated.
 5. **Row 7** last, when the entry work has stopped producing runs: a scout's yield is judged against
    what is still open, and the entry path is what is open.
 
+6. **S1 first among code**, immediately after rows 1/2/6: it repairs a `metadata()`-per-read regression that
+   our own imported range check (`2983973f`) put under the read path, and it re-opens C2's reading — C2's
+   seven arms were measured on a binary carrying it. Its acceptance is the read path's own figure
+   (`dstorage: read the source`, quiet floor 110–142 µs a read).
+7. **S20 with S1** (one data change, no run): our 15-entry `RUNTIME_ONLY` list predates the switches we
+   export, so every A/B arm we run silently invalidates the warm manifest and re-describes every pipeline
+   on the next start — a confound on every startup number we compare.
+8. **S13 then S14** (correctness, then the coherence mark — the second recompiles the shader cache), then
+   S3/S5/S4, which all sit on the entry path rows 3 and 4 are about; the rest of S2/S7/S8/S11/S17/S19/S21
+   as they price.
+9. **S22 is a switch-only arm** that rides any run: `LARP_RADV_TRANSFER_QUEUE=1` is already wired in
+   `linux/run.sh` and has never been taken, and it is the cheapest test of whether our 4,302 copies a
+   frame serialise against graphics.
+
 ## What would make this register wrong
 
 - If row 1's pool start line reads anything but four workers at `below`, or `--show` and the log
@@ -71,6 +123,12 @@ re-litigated.
   under CPU pressure and closes as accepted behaviour, with row 5 the only CPU lever left.
 - If row 7 returns nothing that touches the entry path or a crash class, the queue is rows 1–6 and the
   scout's next interval can be a month.
+- **If S1 does not move the read path's own figure (`read the source`) toward the quiet floor of
+  110–142 µs a read, the regression was not ours** (or not this one), C2 stands as closed, and the
+  read-size row 9 stays parked.
+- **If S22 (`LARP_RADV_TRANSFER_QUEUE=1`) leaves `copies` and the frame time unchanged**, the copy queue is
+  not what our 4,302 copies wait behind, and S15's premise weakens to "writes in place" rather than
+  "removes a queue wait".
 - If a run is launched inside a capped scope, or its log is overwritten by the next launch, that run is
   void and not evidence — both have already cost this project a measurement, which is why C5 and C6
   exist.

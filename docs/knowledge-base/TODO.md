@@ -9,7 +9,8 @@ the stutter hunt; its open rows are re-cut here, and the rows it closed are not 
 ## Where the tree stands
 
 The runtime is larpcity/larp `645cc19` plus our delta, and the policy is cherry-picks, never a base
-move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `6a1d0cd1`; the build
+move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `4c6bfe5b` (`6a1d0cd1` in
+code, this page's own commits on top); the build
 any number is judged by is `a03ab279`, which `best-run` points at — `larp-gpu` 720 passed / 0 failed /
 35 ignored and `larp-hle` 402 / 0 / 8 under the Wine gate, 1,122 tests.
 
@@ -52,8 +53,10 @@ every ask (`=0` restores the old wait for an A/B) so a 690 ms driver create cost
 instead of a frozen frame. S3's answer is the 2026-12-11/12 runs: the layer's dstorage path was reading
 ~50 MB/s of source off a device that does 520 MB/s, per call and not per byte, and the workers sat in
 kernel `D` at 4 % CPU; moving the title's data to a second SSD bought +78 % on the median and left the
-class intact; the pool width, the read size, the priority, libdeflate and mimalloc were each measured
-and each is not the wall. What was left of that family was the process's own memory, and it was the
+class intact; the pool width, the priority, libdeflate and mimalloc were each measured and each is not
+the wall, and the read size's only arm was **void** (the launcher already set 128 MiB, so both arms ran
+128) — it is still unread, parked with the worker-count row. What was left of that family was the
+process's own memory, and it was the
 cgroup. `docs/knowledge-base/2026-12-06-s2-pipeline-coverage.md` holds S2;
 [`logs/2026-12-11-stutter-handoff.md`](logs/2026-12-11-stutter-handoff.md) the night's evidence.
 

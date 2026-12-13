@@ -48,8 +48,8 @@ and the three upstream clones. What went, and why:
 | `.../home/cache/pipelines/blobs-6ce595769368cdbe` | 5.9 GB | a stale cache identity; the current one (`blobs-2ab804739faadbd8`) and both `created-*.bin` are kept |
 | `leotux-check-target/` | 5.3 GB | a second, duplicate `CARGO_TARGET_DIR`; `LeoTux/target` is the one in use |
 | `fork-reviews/` | 1.2 GB | the fork-divergence study; its conclusions are in `2026-12-06-rebase-to-larp.md` |
-| `leonida-wine/`, `victory-proton-umu/`, `wine-patches/`, `wine-proton-dlls/`, `tuxbox-xwin/` | 9.4 GB | the retired sideline's Wine prefixes and build patches; nothing in this tree reads them |
-| `leonida-work/`, `leonida-triage/`, `leonida-pg-backup/`, `GTA6-btw-logs/`, `victory-cache/` | ~75 MB | the retired sideline's working dirs, logs and the pre-larp runtime's cache |
+| the retired sideline's five Wine prefixes and build patches | 9.4 GB | nothing in this tree reads them |
+| its working dirs, logs and the pre-larp runtime's cache | ~75 MB | nothing current reads them |
 | `docs/`, `archive/`, the 12-11 cleanup files, three loose `.exe` | ~1 MB + 52 MB | the sideline's pages (three markdown files kept in `retired/`), retired patches, superseded notes; the `.exe` files moved to `run-dirs/leotux-645cc19/bin/` where the A/B binaries live |
 | `larpcity-main/` | 835 MB | replaced by clean clones of all three upstreams: `larp/` (`462460c0`), `larp-amd/` (`3b762b7`), `vodka/` (`ad61e45`) — all heads moved since the tracker's last scout, recorded in `NOTES.md` |
 
