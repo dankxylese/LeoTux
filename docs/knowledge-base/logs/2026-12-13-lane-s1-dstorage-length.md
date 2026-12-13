@@ -1,7 +1,8 @@
 # Lane s1-dstorage-length — a file's length asked once, not before every read
 
 Branch `lane/s1-dstorage-length`, worktree `worktrees/s1-dstorage-length`, cut from master `264c7a77`.
-Two commits and this record. Port of upstream `3771517c` (#6267) onto our
+Four commits and this record (the port, the record, and the verifier's two rounds on the
+wording). Port of upstream `3771517c` (#6267) onto our
 `crates/larp-hle/src/modules/dstorage.rs`, which differs from upstream's parent: the range check is
 ours, at our own call site.
 
