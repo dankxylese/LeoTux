@@ -18,21 +18,24 @@ One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), Proton Experiment
 umu-launcher. In-world, `series-x` 3840×2160, the upscaler off, ray tracing auto, frame generation
 off, 60 fps cap, alias sharing on — and the run started **outside any memory cgroup cap** (see the
 last of the known issues: a capped container is the one way to make this layer look broken).
-Thirteen maintenance lanes are merged on the base: the allocator supply, the opens split by kind, the
+Seventeen maintenance lanes are merged on the base: the allocator supply, the opens split by kind, the
 per-voice audio deadline, the pipeline wait budget, the dstorage handle and coalescing work, the
-texture-copy accounting, the memory-pressure sampler and cgroup-aware RAM gates.
+texture-copy accounting, the run log's naming, the memory-pressure sampler and the cgroup-aware RAM
+gates.
 
-The best run on this fork so far (`tenlanes-1`, master `a03ab279`; `best-run` points at its build):
-**30 fps steady**, dipping to about 25 fps for a few seconds while a heavy location loads, then
-recovering. The last fully recorded run, `ninelanes-2`, on the same build family:
+The best run on this fork so far — `tenlanes-1`, master `a03ab279`, the build `best-run` points at,
+364 in-world samples, dstorage at four workers at `below` priority:
 
 | | |
 |---|---|
-| Frame | **33.4 ms / 29.9 fps** (median) at 7,348 draws a frame; p90 43.2 ms |
-| Frames over 60 ms | **0 of 729 samples**; worst frame 435.9 ms (world entry) |
-| Dense scenes | 12,635 draws, ~90 % GPU busy: the floor is draws and pixels, not the layer |
-| Memory | 8.2 GB host resident, no swap, no cgroup cap |
-| Allocator supply | `may still be on the card` **0.0 in 1,109 windows** — no open hands the card a pool it may still be reading |
+| Frame, median | **31.1 ms / 32.2 fps** at 4,777 draws a frame; the unweighted mean is 29.5 ms and the frame-weighted mean 27.4 ms |
+| Frame, tail | p90 **37.9 ms** · p99 **42.2 ms** · p99.9 **44.6 ms** (= the maximum, at 364 samples) |
+| Frames over 60 ms | **0 of 364 samples**; worst single frame 547.3 ms, once, at world entry |
+| Dense scenes | up to 11,208 draws at ~90 % GPU busy: the floor is draws and pixels, not the layer |
+| Layer cost | preparing 4.5 ms a frame (median), 11.9 ms at worst; of `small_send`'s copies, 74 % is the driver's per-copy calls |
+| Memory | no swap, PSI at or under 1 %, no cgroup cap; sampler beside every run |
+| Allocator supply | `may still be on the card` **0.0 in all 1,956 windows** — no open hands the card a pool it may still be reading |
+| Stalls | two, both at world entry; no pipeline stall and no reset stall in the run |
 
 The 1–2 s command-pool freeze the 2026-12-10/12 records chased is closed: the supply is sized to the
 lists in flight and a 2.5-hour run never took that path. What remains is first-use work — a pipeline
