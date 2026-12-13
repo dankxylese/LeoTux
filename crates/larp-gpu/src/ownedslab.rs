@@ -13,9 +13,11 @@
 //! starts with zeroed bytes, as a committed buffer did. When a copy does not
 //! fit, a new heap is made and the last one is let go here: each placed copy
 //! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
-//! copy in it, after the card is done with that copy. A copy larger than
-//! [`LARGEST`] is committed as before, and so is one whose heap or placement
-//! the host refuses.
+//! copy in it, after the card is done with that copy. The heap let go is
+//! handed back by [`place`] and released once the lock is let go: its release
+//! can wait in the driver, and every other placement waits on that lock. A
+//! copy larger than [`LARGEST`] is committed as before, and so is one whose
+//! heap or placement the host refuses.
 //!
 //! **What heaps keep.** A copy that lives on keeps its whole heap, with the
 //! ranges of copies gone before it. So the bytes of the copies alive
@@ -114,13 +116,26 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// What a placement gave: the heap, the offset and the place to keep with
+/// the copy (`None`: commit it on its own), and the heap placed in before,
+/// if it was let go, to drop once the lock is let go: it may be the last
+/// reference to the heap, and its release waits in the driver.
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    /// `size` bytes, made by `make` if the last does not hold it; no
+    /// placement for a copy to commit on its own.
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        let mut out = Placing {
+            placed: None,
+            gone: None,
+        };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -133,17 +148,21 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            out.placed = Some((n.heap.clone(), at, placed));
+            return out;
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. Its book
+        // goes now (an atomic); the heap after the lock.
+        out.gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return out;
         }
-        let heap = make()?;
+        let Some(heap) = make() else { return out };
+        let Some((at, end)) = fit(0, bytes) else {
+            return out;
+        };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -154,8 +173,28 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        out.placed = Some((heap, at, placed));
+        out
     }
+}
+
+/// A placement in `slabs`: the lock, the placement, the unlock, and the heap
+/// the placement let go only then — it may be the heap's last reference, and
+/// its release waits in the driver while every other placement waits on that
+/// lock. Every caller of [`Slabs::place`] goes through here, so the guard's
+/// lifetime is one function's.
+fn place_locked<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    let p = slabs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, make);
+    // After the lock: the heap let go may be released here.
+    drop(p.gone);
+    p.placed
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -167,10 +206,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+    place_locked(&SLABS, size, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -206,6 +242,9 @@ fn make() -> Option<ID3D12Heap> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
 
     fn counts() -> &'static Counts {
@@ -240,20 +279,175 @@ mod tests {
             counts: c,
             now: None,
         };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        let a = slabs.place(1, || Some(1)).placed.unwrap();
+        let b = slabs.place(ALIGN + 1, || unreachable!()).placed.unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(slabs.place(LARGEST + 1, || unreachable!()).placed.is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// A stand-in heap that says where it was let go: while the allocator's
+    /// lock was held, or after it.
+    struct Stand {
+        probe: Arc<Probe>,
+    }
+
+    impl Clone for Stand {
+        fn clone(&self) -> Self {
+            Stand {
+                probe: self.probe.clone(),
+            }
+        }
+    }
+
+    impl Drop for Stand {
+        fn drop(&mut self) {
+            self.probe.say();
+        }
+    }
+
+    /// Counts the stand-in heaps let go under the allocator's lock, and after
+    /// it: `try_lock` on that lock answers `WouldBlock` while this thread
+    /// holds it, as it would waiting for another holder. A stand-in heap is
+    /// all a release can be seen through, so the probe holds the lock weakly
+    /// and looks at it from the heap's `Drop`.
+    struct Probe {
+        lock: Weak<Mutex<Slabs<Stand>>>,
+        under: AtomicU32,
+        outside: AtomicU32,
+    }
+
+    impl Probe {
+        fn say(&self) {
+            let held = self
+                .lock
+                .upgrade()
+                .is_some_and(|slabs| slabs.try_lock().is_err());
+            let count = if held { &self.under } else { &self.outside };
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A heap let go for a new one is released after the lock, not under it:
+    /// it may be the heap's last reference, and its release then waits in the
+    /// driver while every other placement waits on the lock (upstream
+    /// `134918fa`, #6276). Both ways a placement lets one go are driven —
+    /// a new heap made, and the bound refusing one — through the allocator's
+    /// own `place_locked`, not a copy of it, so an edit that held the guard
+    /// across either release reds here.
+    #[test]
+    fn the_heap_let_go_is_released_after_the_lock() {
+        // Sixteen copies of the largest size fill a heap exactly; the two
+        // counts below rest on it.
+        const { assert!(HEAP == 16 * LARGEST) };
+        // The allocator outlives the heaps, as `SLABS` does.
+        let counts = counts();
+        let slabs = Arc::new(Mutex::new(Slabs { counts, now: None }));
+        let probe = Arc::new(Probe {
+            lock: Arc::downgrade(&slabs),
+            under: AtomicU32::new(0),
+            outside: AtomicU32::new(0),
+        });
+        let stand = || Stand {
+            probe: probe.clone(),
+        };
+        // Sixteen fill a heap; the seventeenth is placed in a second, and the
+        // first is let go.
+        let mut kept = Vec::new();
+        for n in 0..16 {
+            let placed = place_locked(&slabs, LARGEST, || Some(stand()));
+            assert!(
+                placed.is_some(),
+                "copy {n} of the largest size into a fresh heap"
+            );
+            kept.push(placed.unwrap());
+        }
+        let placed = place_locked(&slabs, LARGEST, || Some(stand()));
+        assert!(placed.is_some(), "the first copy of a second heap");
+        assert_eq!(
+            (probe.under.load(Relaxed), probe.outside.load(Relaxed)),
+            (0, 1),
+            "the heap let go for a new one is released once, outside the lock"
+        );
+        // The copies still in it keep it, and the last of them goes outside
+        // the lock too.
+        kept.push(placed.unwrap());
+        // The other way a heap is let go: the bound reached, so no third heap
+        // may be made and the placement is refused. The second heap, full,
+        // is handed back all the same, and outside the lock.
+        counts.kept.store(4 * HEAP + SLACK, Relaxed);
+        for n in 0..15 {
+            let placed = place_locked(&slabs, LARGEST, || Some(stand()));
+            assert!(placed.is_some(), "copy {n} into the second heap");
+            kept.push(placed.unwrap());
+        }
+        let outside = probe.outside.load(Relaxed);
+        let refused = place_locked(&slabs, LARGEST, || Some(stand()));
+        assert!(refused.is_none(), "the bound refuses a third heap");
+        assert_eq!(
+            (probe.under.load(Relaxed), probe.outside.load(Relaxed)),
+            (0, outside + 1),
+            "the heap a refused placement lets go is released once, outside the lock"
+        );
+        drop(kept);
+        assert_eq!(
+            probe.under.load(Relaxed),
+            0,
+            "a heap was released under the lock"
+        );
+    }
+
+    /// The heap let go for a new one comes back to the caller, to be let go
+    /// after the lock, also when no new heap may be made: its share of the
+    /// heaps kept goes at once, and a placement the bound refuses keeps no
+    /// share it has to give back (upstream `134918fa`, #6276).
+    #[test]
+    fn the_heap_let_go_is_handed_back() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        let first = slabs.place(LARGEST, || Some(1));
+        assert!(first.gone.is_none(), "nothing is let go for the first heap");
+        let (_, _, keep) = first.placed.unwrap();
+        // Fill its heap; the next placement makes a second, and hands the
+        // first back.
+        let mut alive = vec![keep];
+        while slabs
+            .now
+            .as_ref()
+            .is_some_and(|n| fit(n.next, LARGEST).is_some())
+        {
+            alive.push(slabs.place(LARGEST, || unreachable!()).placed.unwrap().2);
+        }
+        let second = slabs.place(LARGEST, || Some(2));
+        assert_eq!(second.gone, Some(1));
+        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+        drop(alive);
+        drop(second);
+        // With no new heap allowed (nothing alive, the bound reached) the
+        // heap let go still comes back.
+        c.kept.store(4 * HEAP + SLACK, Relaxed);
+        while slabs
+            .now
+            .as_ref()
+            .is_some_and(|n| fit(n.next, LARGEST).is_some())
+        {
+            drop(slabs.place(LARGEST, || unreachable!()));
+        }
+        let refused = slabs.place(LARGEST, || unreachable!());
+        assert!(refused.placed.is_none());
+        assert_eq!(refused.gone, Some(2));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
@@ -272,7 +466,7 @@ mod tests {
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match slabs.place(ALIGN, || Some(n)).placed {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
