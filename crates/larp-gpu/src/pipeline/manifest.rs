@@ -16,6 +16,11 @@
 //! passed over by the manifest still has its blob checked on disk
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
 //!
+//! Of the environment's switches, the ones a blob's name provably cannot
+//! follow from are [`RUNTIME_ONLY`] and its prefixes — the list our launchers'
+//! own knobs are curated into, so that an A/B arm of one of them does not
+//! start over. Everything else named `LARP_` or `VKD3D_` is in the identity.
+//!
 //! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
@@ -46,9 +51,21 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-/// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// Variables of these names change nothing a blob's name follows from: a name
+/// is a hash of the title pipeline's kind, its root signature, the translated
+/// code and the state's text ([`super::blobs`]'s `name`), and none of these is
+/// in any of the four.
+///
+/// The list is curated against what our launchers export
+/// (`every_switch_our_launchers_export_is_classified`): a switch `play.sh` or
+/// `linux/run.sh` sets and this list omits makes every A/B arm of it start
+/// over — measured, 62,335 pipelines described again and the entry frame
+/// 506 ms -> 4,594 ms between two runs differing only in runtime knobs
+/// (register S20). A name that can reach one of the four stays out; the
+/// launcher's own such names are in [`DESCRIPTION_INPUTS`].
+const RUNTIME_ONLY: &[&str] = &[
+    // The pipeline cache's own behaviour — what is waited for, held resident
+    // and kept, and this manifest's own switch.
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -59,14 +76,84 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
+    "LARP_WARM_MANIFEST",
+    // Logging and instrumentation: every one of these prints or counts, and a
+    // line is not a description.
     "LARP_LOG",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
-    "LARP_WARM_MANIFEST",
+    "LARP_STORE_STATS",
+    "LARP_READ_COST",
+    "LARP_UNDECLARED",
+    "LARP_FEED_CHECK",
+    "LARP_STALL_S",
+    "LARP_STALL_STACKS",
+    "LARP_SAFECOPY_SPLIT",
+    // Storage and streaming: threads, priorities, the device's answer, read
+    // merging and its bounds, the decoded store, the mip cache and the
+    // inflater. These decide how bytes are read and kept, not what is
+    // described.
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_DSTORAGE_STAGING_MB",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_DEVICE",
+    "LARP_DSTORAGE_SEEK_PENALTY",
+    "LARP_DSTORAGE_COALESCE",
+    "LARP_DSTORAGE_COALESCE_KB",
+    "LARP_DSTORAGE_COALESCE_WAIT_US",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_TEX_DEDUPE",
+    "LARP_INFLATE",
+    // The memory gates: the cgroup's ceiling and used figure, which the
+    // launcher exports and which move between runs, and the RAM floor. They
+    // choose when a copy is made, not how a pipeline is described.
+    "LARP_MEMORY_LIMIT_MB",
+    "LARP_MEMORY_USED_MB",
+    "LARP_MEMORY_CGROUP_DIR",
+    "LARP_HOST_RAM_FLOOR_MB",
+    // Presentation: the frame interval, generated frames, the upscaler and its
+    // render scale, the output size and the panel. A name holds no size and no
+    // interval (viewport and scissor are dynamic state, and the formats are
+    // the title's own), and these are the launcher's A/B arms.
+    "LARP_FRAME_RATE",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_RESOLUTION",
+    "LARP_PERF_OVERLAY",
+    "LARP_REFLEX",
+    // Audio: the APU heap's lock and the titles' own audio counters and haptics
+    // routing. Nothing here is described.
+    "LARP_AUDIO_LOCK",
+    "LARP_AUDIO_DEADLINE",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_HAPTICS_LOG",
+    "LARP_PAD_EFFECTS_LOG",
+    // Paths and names the launcher owns: where the cache, the data and NGX's
+    // models are, and what the run's log is called. The blobs' own folder is
+    // already the identity's first part ([`Parts::dir`]).
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_RUN_NAME",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do those with these prefixes: the preload run's own knobs, the log's,
+/// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
+/// `linux/run.sh` before the layer starts and never reaches it.
+const RUNTIME_ONLY_PREFIXES: &[&str] = &["LARP_PRELOAD_", "LARP_LOG_", "LARP_LINUX_"];
+
+/// The names our launchers export that DO change what a pipeline is described
+/// as, each with the reason it does: they stay in the identity, and this is
+/// the only way a launcher's export may
+/// (`every_switch_our_launchers_export_is_classified`).
+const DESCRIPTION_INPUTS: &[(&str, &str)] = &[(
+    "LARP_SHADER_REPLACE",
+    "the folder of replacement shaders a translation takes; a replacement's bytes are a name's `code` part",
+)];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,11 +264,18 @@ pub(crate) fn load() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
+    let word = identity_word(&identity);
     if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(entries = count, identity = %word, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::debug!(file = found, identity = %word, ?mode, ms, "pipeline warm manifest: no entries");
     }
+}
+
+/// The identity's first 16 hex digits: enough for two runs' lines to be held
+/// against each other, and short enough to read out of a log.
+fn identity_word(identity: &[u8; IDENTITY]) -> String {
+    identity[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -527,12 +621,16 @@ fn module(name: &str) -> Vec<u8> {
     out
 }
 
+/// Whether the (upper-case) variable `key` changes nothing a blob's name
+/// follows from.
+fn runtime_only(key: &str) -> bool {
+    RUNTIME_ONLY.contains(&key) || RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
-        && !RUNTIME_ONLY.contains(&key.as_str())
-        && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+    (key.starts_with("LARP_") || key.starts_with("VKD3D_")) && !runtime_only(&key)
 }
 
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
@@ -661,23 +759,11 @@ mod tests {
         inputs
     }
 
-    /// Names a launcher exports that DO change what a pipeline is described as,
-    /// each with the reason it does: they stay in the identity. A name here is
-    /// a claim, and `every_switch_our_launchers_export_is_classified` checks it
-    /// against `affects_blobs`; a name with no reason is refused.
-    const DESCRIPTION_INPUTS: &[(&str, &str)] = &[(
-        "LARP_SHADER_REPLACE",
-        "the folder of replacement shaders a translation takes; a replacement's bytes are a name's `code` part",
-    )];
-
-    /// Whether `name` is one of the variables a blob's name cannot follow from.
-    fn runtime_only(name: &str) -> bool {
-        RUNTIME_ONLY.contains(&name) || RUNTIME_ONLY_PREFIXES.iter().any(|prefix| name.starts_with(*prefix))
-    }
-
-    /// Those of `names` neither runtime-only nor asserted a description input:
-    /// what a reader has to classify before the identity can be trusted across
-    /// a change of the launcher's settings.
+    /// Those of `names` that are neither runtime-only nor named in
+    /// [`DESCRIPTION_INPUTS`] (the launcher exports that do change a
+    /// description, each with its reason): what a reader has to classify
+    /// before the identity can be trusted across a change of the launcher's
+    /// settings.
     fn unclassified<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         let mut left = Vec::new();
         for name in names {
