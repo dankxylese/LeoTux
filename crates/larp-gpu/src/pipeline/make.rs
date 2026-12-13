@@ -4000,6 +4000,44 @@ mod tests {
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
     }
+
+    #[test]
+    fn a_lane_says_how_many_it_holds_and_how_long_it_has_been_filled() {
+        // The three lanes the line names ([`Lanes`]) and the age it gives each: a lane counts
+        // what it holds, names the key at its front, and says how long it has been filled — so
+        // its front has waited at most that long. A lane that drains forgets its time; one
+        // that keeps something keeps its time.
+        let before = Instant::now();
+        let mut queue = Queue::new();
+        let [v, c, r] = [
+            pending("vertex", "v"),
+            pending("compute", "c"),
+            pending("pixel", "r"),
+        ];
+        // Queued: the graphics one in `queued`, the compute one in `compute_queued`; and one a
+        // draw has asked for, ahead of the queued.
+        assert_eq!(queue.push(&v, QUEUED), Some(true));
+        assert_eq!(queue.push(&c, QUEUED), Some(true));
+        assert_eq!(queue.push(&r, REQUESTED), Some(true));
+        let lanes = queue.lanes(before);
+        assert_eq!(lanes.waiting, [1, 1, 1]);
+        assert_eq!(lanes.front[0].as_deref(), Some(r.key()));
+        assert_eq!(lanes.front[1].as_deref(), Some(c.key()));
+        assert_eq!(lanes.front[2].as_deref(), Some(v.key()));
+        let later = before + Duration::from_secs(90);
+        for (i, age) in queue.lanes(later).filled_for.into_iter().enumerate() {
+            let age = age.unwrap_or_else(|| panic!("lane {i} was filled"));
+            assert!(age > Duration::from_secs(89) && age <= later - before, "lane {i}: {age:?}");
+        }
+        // The requested lane drains: its time is forgotten, and the other lanes keep theirs.
+        assert!(queue.pop(0).is_some());
+        let lanes = queue.lanes(before + Duration::from_secs(120));
+        assert_eq!(lanes.waiting, [0, 1, 1]);
+        assert_eq!(lanes.front[0], None);
+        assert_eq!(lanes.filled_for[0], None);
+        assert!(lanes.filled_for[1].is_some_and(|age| age > Duration::from_secs(119)));
+        assert!(lanes.filled_for[2].is_some_and(|age| age > Duration::from_secs(119)));
+    }
 }
 
 #[cfg(test)]
