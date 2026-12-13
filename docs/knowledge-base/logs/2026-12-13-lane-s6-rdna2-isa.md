@@ -1,7 +1,8 @@
 # Lane s6-rdna2-isa — four RDNA 2 ISA translator fixes, the host's own ISA
 
-Branch `lane/s6-rdna2-isa`, worktree `worktrees/s6-rdna2-isa`, cut from master `c0940b50`. Five commits:
-the tests alone (measured RED), then one per fix. Port of upstream `d09d7bbb` (#2095), hand-fitted — this
+Branch `lane/s6-rdna2-isa`, worktree `worktrees/s6-rdna2-isa`, cut from master `c0940b50`. Seven commits:
+the tests alone (measured RED), one per fix, the masks and the level query's coordinates pinned (after the
+verifier found those two holes), and this record. Port of upstream `d09d7bbb` (#2095), hand-fitted — this
 tree's `crates/larp-shader/src/emit/lower.rs` has drifted (17.0k lines against upstream's 21.6k at that
 commit), and one of the four hunks needed the `src`/`src_bits` split that upstream had already made.
 
@@ -45,16 +46,17 @@ which the emitter and the pass already carry.
 
 All four in `crates/larp-shader/src/emit/lower.rs`, `mod int_image_load_tests` — host tests, run with
 `cargo test -p larp-shader`. The module gains a pixel harness beside its compute one
-(`emit_image_get_lod_ps(input_addr, body)`, `image_get_lod_2d_array(vdata, vaddr, srsrc, dmask)`) and a
-`dxil_predicates` reader, because a level query is a pixel program's instruction and its failure is a
-refusal rather than a shape.
+(`emit_image_get_lod_ps(input_addr, body)`, `image_get_lod_2d_array(vdata, vaddr, srsrc, dmask)`) and three
+readers of the emitted module (`dxil_predicates` for `INST_CMP2`, and from `41d1aeb3` `dxil_masks` for
+`INST_BINOP` against the constant pool and `dxil_level_queries` for the level calls), because a level query
+is a pixel program's instruction and its failure is a refusal rather than a shape.
 
 | test | commit | measurement before | measurement after |
 |---|---|---|---|
-| `v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs` | `3cf4cbdb` | `dx.op.unary.f32` in the module (the `fabs`) | absent |
+| `v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs` | `3cf4cbdb`, masks pinned in `41d1aeb3` | `dx.op.unary.f32` in the module (the `fabs`) | absent, one `and 0x7FFFFFFF` and one `xor 0x80000000` on the operand read |
 | `v_cvt_rpi_i32_f32_rounds_the_fraction_up_without_adding_half` | `13b3b5a2` | compares `[33]` — no `oge`, the half is added before the floor | compares include `3` |
-| `v_cndmask_b32_abs_neg_moves_sign_bits_without_float_unary_abs` | `377c8c54` | `dx.op.unary.f32` in the module | absent |
-| `image_get_lod_reads_spatial_coordinates_only` | `692d4252` | `lower: Unsupported { offset: 32, what: "pull-model barycentrics" }` | lowers, `dx.op.calculateLOD.f32` emitted, no `textureLoad` |
+| `v_cndmask_b32_abs_neg_moves_sign_bits_without_float_unary_abs` | `377c8c54`, masks pinned in `41d1aeb3` | `dx.op.unary.f32` in the module | absent, two `and 0x7FFFFFFF` and two `xor 0x80000000` (both operands) |
+| `image_get_lod_reads_spatial_coordinates_only` | `692d4252`, coordinates pinned in `41d1aeb3` | `lower: Unsupported { offset: 32, what: "pull-model barycentrics" }` | lowers, `dx.op.calculateLOD.f32` emitted, no `textureLoad`, and the query's x and y are the values read from the address VGPRs |
 
 The RED commit is `d80535f0`, the four tests alone, on base `c0940b50`: `cargo test -p larp-shader` reads
 **62 passed; 4 failed; 4 ignored** — the four failures being exactly those four names. After each fix the
@@ -65,38 +67,67 @@ count moves one further green (63, 64, 65) and the last commit reads **66 passed
 From the worktree root, the brief's xwin environment (`CC_x86_64_pc_windows_msvc` /
 `CXX_x86_64_pc_windows_msvc` through `scripts/clang-cl-xwin`, `AR_…=llvm-lib`, `lld-link`, the three `LIB`
 paths), `CARGO_BUILD_JOBS=1 nice -n 19 rustup run 1.98.1-x86_64-unknown-linux-gnu`, `--locked`, no
-`CARGO_TARGET_DIR`, no `leotux*` unit active:
+`CARGO_TARGET_DIR`, no `leotux*` unit active. Every arm asked for, each crate on its own:
 
-| gate | tree | result |
-|---|---|---|
-| `cargo check -p larp-shader -p larp-gpu --target x86_64-pc-windows-msvc --tests` | `692d4252` (cold) | **rc=0**, 1 m 44 s, 0 warnings, 0 errors |
-| the same, warm | `692d4252` | **rc=0**, 0.06 s, 0 warnings |
-| the same without `--tests` | `692d4252` | **rc=0**, 12.9 s, 0 warnings |
-| `cargo test -p larp-shader` (host) | `692d4252` | **rc=0**, 66 passed, 0 failed, 4 ignored (the 4 are master's own ignored tests), plus the crate's own `tests/` targets: 2 passed, 0 passed, 1 passed |
-| the Windows test binary, and any run of these four tests | — | **not run** (a lane may not; see below) |
+| crate | arm (`cargo check --locked -p <crate> --target x86_64-pc-windows-msvc …`) | tree | result |
+|---|---|---|---|
+| — | both crates, `--tests`, cold | `692d4252` | **rc=0**, 1 m 44 s, 0 warnings, 0 errors |
+| `larp-shader` | plain | `41d1aeb3` | **rc=0**, warm, 0 warnings, 0 errors |
+| `larp-shader` | `--tests` | `41d1aeb3` | **rc=0**, 2 s, 0 warnings, 0 errors |
+| `larp-shader` | `--features diagnostics` | `41d1aeb3` | **rc=0**, 1 s, 0 warnings, 0 errors |
+| `larp-shader` | `--tests --features diagnostics` | `41d1aeb3` | **rc=0**, 2 s, 0 warnings, 0 errors |
+| `larp-gpu` | plain | `41d1aeb3` | **rc=0**, 9 s, 0 warnings, 0 errors |
+| `larp-gpu` | `--tests` | `41d1aeb3` | **rc=0**, 8 s, 0 warnings, 0 errors |
+| `larp-gpu` | `--features diagnostics` | `41d1aeb3` | **rc=0**, 4 s, 0 warnings, 0 errors |
+| `larp-gpu` | `--tests --features diagnostics` | `41d1aeb3` | **rc=0**, 7 s, 0 warnings, 0 errors |
+| — | `cargo test -p larp-shader` (host) | `41d1aeb3` | **rc=0**, 66 passed, 0 failed, 4 ignored (the 4 are master's own ignored tests), plus the crate's own `tests/` targets: 2 passed, 0 passed, 1 passed |
+| — | `tests/test_docs_*.py`, nine checkers | `41d1aeb3` (+ this record staged) | **rc=0** each, `OK` each, 29 tests: cli flags 4, design rows 4, links 7, list items 3, pr template 2, repeated lines 2, repo paths 3, table ids 2, table rows 2 |
+| — | `tests/test_check_no_game_data.py` | the same | **rc=0**, `OK`, 8 tests |
+| — | `python3 -I scripts/check_no_game_data.py` | the same | **rc=0** |
+| — | the Windows test binary, and any run of these four tests | — | **not run** (a lane may not; see below) |
 
 The four tests are `#[test]`s in a `#[cfg(test)]` module, so they exist only in the test targets the
-`--tests` check type-checks; none of them is in the crate's other targets.
+`--tests` checks type-check; none of them is in the crate's other targets.
 
-## What could not be pinned, and why
+## What the tests pin, and what stays unpinned
 
-None of the four went unpinned, but two of the pins are narrower than the fix, and saying which is part of
-the change:
+The verifier found two holes here after the first pass — a `modified_src_bits` cut back to a bare
+`src_bits` read (the modifiers dropped, `-|x|` coming out unsigned) and a `read_coords = 0` (a level query
+asked with what it never read) both left the suite green, because the tests asserted only that
+`dx.op.unary.f32` had gone and that the query lowered at all. `41d1aeb3` closes them, and each mutation was
+measured against the five fixes as they stand:
 
-- **The `image_get_lod` test pins the read, not a value.** The query discards the extra coordinate a few
-  lines after reading it (`cs[spatial..] = fu`), so where that register happens to read as zero the two
-  sides of the fix differ by one register read and emit identical DXIL — no assertion can separate them.
-  The test therefore has to reach a shader where the read *does* something: the address sits on two
-  interpolated-input VGPRs and the third dword on the first VGPR of a pull-model barycentric, which has no
-  host mode, so the read is a refusal. That is the real failure this fixes — a shader refused over a
-  register it never passed — and the test's name says so. What it cannot show is a shader whose third
-  dword reads zero and translated fine before.
-- **Three of the four are emission-shape assertions, not arithmetic.** No host here executes DXIL, so what
-  is pinned is that the float unary is not emitted, that the fraction is compared, and that the query
-  lowers at all. That the masked bits, the fraction compare and the two-coordinate read are *numerically*
-  right is the upstream argument and this lane's reading of the ISA, not a measurement. (The alternative —
-  a value-level test — would need a DXIL interpreter hung off the bitcode emitter, which is a project of
-  its own and not this lane's.)
+| mutation | what the suite reads |
+|---|---|
+| `modified_src_bits`'s body replaced by `self.src_bits(inst, k, op)` | `v_mov_b32_abs_neg…` and `v_cndmask_b32_abs_neg…` both fail: `one and 0x7FFFFFFF per modified source for abs: []` (`0` against `1`, and against `2`) |
+| `read_coords = if op == 81 { 0 } else { coords }` | `image_get_lod_reads_spatial_coordinates_only` fails: `the query's two coordinates must be the values read from the address VGPRs, not an undef: [[false, false]]` |
+
+How each pin reads the emitted module (`crates/larp-shader/src/emit/lower.rs`, `mod int_image_load_tests`):
+
+- `dxil_masks` reads the `INST_BINOP` records (`[lhs, rhs, opcode]`; `and` is 10, `xor` 12) and resolves
+  each operand against the module's constant pool (`slot_kind_tests::dxil_pool`, now `pub(super)`; an
+  operand is the distance back to the value read, so an id inside the pool is a constant and one past it is
+  an instruction's result). Both abs/neg tests then assert an `and 0x7FFFFFFF` and an `xor 0x80000000` per
+  modified source, each masking a value the function computed rather than another constant.
+- `dxil_level_queries` finds the `dx.op.calculateLOD.f32` calls by the module's symbol table
+  (`VALUE_SYMTAB_BLOCK`, `[val_id, chars…]`) and asserts that each one's x and y — the fourth and third
+  operands from the end of `[0, 1<<15, type, callee, opcode, h, sh, x, y, z, clamped]` — are function
+  values, not constants and not undef.
+
+Two limits remain, and they are the fix's, not the tests':
+
+- **The values are still not measured.** No host here executes DXIL: what is pinned is the shape — the
+  masks are there and move the bits of the operand read, the fraction is compared rather than the value
+  offset, the query is asked with both coordinates read. That those forms are *numerically* what the
+  console computes is the upstream argument and this lane's reading of the ISA. (A value-level test would
+  need a DXIL interpreter hung off the bitcode emitter: a project of its own.)
+- **The `image_get_lod` test still pins the read, not a value.** The query discards the slice a few lines
+  after reading it (`cs[spatial..] = fu`), so where that register happens to read as zero the two sides of
+  the fix differ by one register read and emit the same DXIL — no assertion can separate them. The test
+  therefore reaches a shader where the read *does* something: the address sits on two interpolated-input
+  VGPRs and the third dword on the first VGPR of a pull-model barycentric, which has no host mode, so the
+  read is a refusal. What it cannot show is a shader whose third dword reads zero and translated fine
+  before — that case has no observable at all.
 
 Two smaller notes for whoever reads the diff:
 
@@ -146,9 +177,11 @@ Branch `lane/s6-rdna2-isa` on base `c0940b50`:
 | `13b3b5a2` | `fix(shader/isa)`: `v_cvt_rpi_i32_f32` from the fraction | 1 file changed, 10 insertions(+), 3 deletions(-) |
 | `377c8c54` | `fix(shader/isa)`: `v_cndmask_b32` sign-bit moves | 1 file changed, 3 insertions(+), 6 deletions(-) |
 | `692d4252` | `fix(shader/isa)`: `image_get_lod` spatial coordinates only | 1 file changed, 9 insertions(+), 2 deletions(-) |
+| `41d1aeb3` | `test(shader/isa)`: the masks and the level query's coordinates pinned, with the two mutations measured | 1 file changed, 124 insertions(+), 4 deletions(-) |
 | this commit | `docs(knowledge-base)`: this record | 1 file changed |
 
-Every fix commit carries the provenance line in its body:
+The provenance rides in each commit's **body**, as its last line, not in the subject — the merge carries
+`(upstream d09d7bbb, #2095)` in its own subject:
 
 ```
 cherry-pick(shader/isa): RDNA 2 abs/neg, rpi rounding, f16 interp modifiers, image_get_lod slice (upstream d09d7bbb, #2095)
