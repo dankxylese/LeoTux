@@ -15919,6 +15919,8 @@ mod int_image_load_tests {
     };
     use crate::{io, ir, resource, structure};
 
+    use super::slot_kind_tests::dxil_pool;
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
@@ -16621,6 +16623,108 @@ mod int_image_load_tests {
         preds
     }
 
+    /// The `and`/`xor` instructions of the emitted function one operand of which
+    /// is an integer constant, as `(opcode, the constant, whether the other
+    /// operand is the function's own value rather than another constant)`.
+    /// `and` is 10 and `xor` 12 (`emit::bitcode`'s `Bin`).
+    ///
+    /// An operand is the distance back to the value read (`inst - abs`,
+    /// `dxil_records`), so an id in the module's constant pool is a constant and
+    /// one past the pool is an instruction's result.
+    fn dxil_masks(dxil: &[u8]) -> Vec<(u64, i64, bool)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(12) || code != 2 || ops.len() < 3 || !matches!(ops[2], 10 | 12) {
+                return;
+            }
+            for (k, &operand) in ops[..2].iter().enumerate() {
+                let Some(abs) = inst.checked_sub(operand) else {
+                    continue;
+                };
+                let Some(idx) = abs.checked_sub(pool_start) else {
+                    continue;
+                };
+                let Some(Some(constant)) = values.get(idx as usize) else {
+                    continue;
+                };
+                let other = inst.checked_sub(ops[1 - k]).is_some_and(|id| id >= first_value);
+                out.push((ops[2], *constant, other));
+            }
+        });
+        out
+    }
+
+    /// The module's symbol table: each named value's id (`VALUE_SYMTAB_BLOCK`,
+    /// `[val_id, chars...]`).
+    fn dxil_symbols(dxil: &[u8]) -> Vec<(u64, String)> {
+        let mut syms = Vec::new();
+        dxil_records(dxil, |blk, code, ops, _| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                syms.push((ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect()));
+            }
+        });
+        syms
+    }
+
+    /// The level queries of the emitted function (`dx.op.calculateLOD`), each as
+    /// whether its x and its y argument is a function value — an instruction's
+    /// result — rather than a constant, an undef included.
+    ///
+    /// A call's record is `[0, 1 << 15, the function's type, the callee, the
+    /// DXIL opcode, the arguments]`, so with the query's `[h, sh, x, y, z,
+    /// clamped]` its x and y are the fourth and third operands from the end.
+    fn dxil_level_queries(dxil: &[u8]) -> Vec<[bool; 2]> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
+        let Some(callee) = dxil_symbols(dxil)
+            .into_iter()
+            .find(|(_, name)| name == "dx.op.calculateLOD.f32")
+            .map(|(id, _)| id)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(12) || code != 34 || ops.len() < 7 {
+                return;
+            }
+            if inst.checked_sub(ops[3]) != Some(callee) {
+                return;
+            }
+            let read = |operand: u64| inst.checked_sub(operand).is_some_and(|id| id >= first_value);
+            out.push([read(ops[ops.len() - 4]), read(ops[ops.len() - 3])]);
+        });
+        out
+    }
+
+    /// The sign-bit moves a bitwise `abs`/`neg` makes, asserted the same way by
+    /// the two tests that have one: an `and` against `0x7FFF_FFFF` and an `xor`
+    /// against `0x8000_0000`, `2 * ones` of them for two modified sources, each
+    /// masking a value the function computed (the operand read), not a constant.
+    fn assert_sign_bit_moves(dxil: &[u8], ones: usize) {
+        let masks = dxil_masks(dxil);
+        let of = |op: u64, mask: u32| {
+            masks
+                .iter()
+                .filter(|&&(o, c, from_value)| {
+                    o == op && c as u32 == mask && from_value
+                })
+                .count()
+        };
+        assert_eq!(
+            of(10, 0x7FFF_FFFF),
+            ones,
+            "one `and 0x7FFFFFFF` per modified source for abs: {masks:?}"
+        );
+        assert_eq!(
+            of(12, 0x8000_0000),
+            ones,
+            "one `xor 0x80000000` per modified source for neg: {masks:?}"
+        );
+    }
+
     #[test]
     fn v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs() {
         // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0 = 1, neg bit 0 = 1).
@@ -16629,11 +16733,13 @@ mod int_image_load_tests {
         // or quiet.
         let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8);
         let w1 = (1u32 << 29) | (256 + 5);
-        let names = dxil_names(&emit_image_load_cs(&[w0, w1]));
+        let dxil = emit_image_load_cs(&[w0, w1]);
+        let names = dxil_names(&dxil);
         assert!(
             !names.iter().any(|n| n == "dx.op.unary.f32"),
             "abs/neg on v_mov_b32 must stay bitwise, not emit a float unary: {names:?}"
         );
+        assert_sign_bit_moves(&dxil, 1);
     }
 
     #[test]
@@ -16658,11 +16764,14 @@ mod int_image_load_tests {
         let cmp = (0x3Eu32 << 25) | 0x004u32 << 17 | (256 + 2) << 9 | (256 + 1);
         let w0 = (0x35u32 << 26) | (0x101u32 << 16) | (0b11u32 << 8);
         let w1 = (0b11u32 << 29) | 106 << 18 | (256 + 2) << 9 | (256 + 1);
-        let names = dxil_names(&emit_image_load_cs(&[cmp, w0, w1]));
+        let dxil = emit_image_load_cs(&[cmp, w0, w1]);
+        let names = dxil_names(&dxil);
         assert!(
             !names.iter().any(|n| n == "dx.op.unary.f32"),
             "abs/neg on v_cndmask_b32 must stay bitwise, not emit a float unary: {names:?}"
         );
+        // Both operands carry both modifiers: two `and`s and two `xor`s.
+        assert_sign_bit_moves(&dxil, 2);
     }
 
     #[test]
@@ -16674,9 +16783,20 @@ mod int_image_load_tests {
         // coordinate it pulls that interpolant in — here `v6`, the first VGPR
         // of a pull-model barycentric, which has no host mode — and the
         // translation refuses the shader over a value the query discards.
-        let names = dxil_names(&emit_image_get_lod_ps(0b1111, &image_get_lod_2d_array(0, 4, 16, 0b11)));
+        let dxil = emit_image_get_lod_ps(0b1111, &image_get_lod_2d_array(0, 4, 16, 0b11));
+        let names = dxil_names(&dxil);
         assert!(names.iter().any(|n| n == "dx.op.calculateLOD.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        // The two spatial coordinates are the values read from the address
+        // VGPRs — an instruction's result, not an undef and not a constant.
+        // The slice and the level's `z` are the query's own undef.
+        let queries = dxil_level_queries(&dxil);
+        assert!(!queries.is_empty(), "no level query in the module: {names:?}");
+        assert!(
+            queries.iter().all(|&[x, y]| x && y),
+            "the query's two coordinates must be the values read from the address VGPRs, \
+             not an undef: {queries:?}"
+        );
     }
 }
 
@@ -16974,7 +17094,7 @@ mod slot_kind_tests {
     /// The module's constant pool: where its ids begin (`globals + functions`,
     /// the first constant's id) and each constant's value — integers only, `None`
     /// for an undef, a float and an aggregate.
-    fn dxil_pool(dxil: &[u8]) -> (u64, Vec<Option<i64>>) {
+    pub(super) fn dxil_pool(dxil: &[u8]) -> (u64, Vec<Option<i64>>) {
         let (mut globals, mut funcs) = (0u64, 0u64);
         let mut values: Vec<Option<i64>> = Vec::new();
         dxil_records(dxil, |blk, code, ops, _| match (blk, code) {
