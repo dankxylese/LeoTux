@@ -178,6 +178,25 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
+/// A placement in `slabs`: the lock, the placement, the unlock, and the heap
+/// the placement let go only then — it may be the heap's last reference, and
+/// its release waits in the driver while every other placement waits on that
+/// lock. Every caller of [`Slabs::place`] goes through here, so the guard's
+/// lifetime is one function's.
+fn place_locked<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    let p = slabs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place(size, make);
+    // After the lock: the heap let go may be released here.
+    drop(p.gone);
+    p.placed
+}
+
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &COUNTS,
     now: None,
@@ -187,13 +206,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    let p = SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make);
-    // After the lock: the heap let go may be released here.
-    drop(p.gone);
-    p.placed
+    place_locked(&SLABS, size, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
