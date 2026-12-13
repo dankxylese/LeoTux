@@ -153,7 +153,9 @@ pub enum Place {
 /// the list can take another mark, and `open` whether the last mark's tally
 /// is this work's own. The key left is 0 whenever no mark stands for the
 /// work, so that a key without a mark behind it cannot be matched again.
-
+///
+/// The rule under [`Ledger`], which is what keeps it true: a key is only ever
+/// written by a mark being opened, or here to 0.
 fn place(key: u64, last: u64, room: bool, open: bool) -> (Place, u64) {
     let place = if last != key {
         if room { Place::Take } else { Place::Full }
@@ -167,6 +169,120 @@ fn place(key: u64, last: u64, room: bool, open: bool) -> (Place, u64) {
         _ => key,
     };
     (place, holding)
+}
+
+/// The draws one mark holds (`LARP_PASS_NAME`): the pipeline's formats and the
+/// counts of every draw the mark's stretch holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tally {
+    /// The mark's place among the list's marks.
+    pub mark: usize,
+    /// The pipeline's formats ([`pipeline_text`]), made once for the pipeline
+    /// and kept: two draws are one tally only when their formats are the same
+    /// allocation.
+    pub formats: &'static str,
+    pub pass: Pass,
+}
+
+/// A list's marks, as the instrument's bookkeeping keeps them: the key the
+/// marks end on, the marks themselves (the caller's own data for each), and
+/// the draws each holds. `crates/larp-gpu`'s `cardzones` drives it — [`arrive`]
+/// for the work as it is recorded, [`open`] for the mark that work needs — so
+/// that the rule the counts rest on is here, in one place, and tested without
+/// a device: **a key only ever names a mark that exists**, written when a mark
+/// is opened and nowhere else ([`Self::arrive`] writes only 0, for work it
+/// takes no mark for).
+///
+/// [`arrive`]: Self::arrive
+/// [`open`]: Self::open
+pub struct Ledger<M> {
+    /// The key of the mark the list's marks end on (0: none).
+    key: u64,
+    /// How many marks the list can take.
+    limit: u32,
+    marks: Vec<M>,
+    tallies: Vec<Tally>,
+}
+
+impl<M> Ledger<M> {
+    /// A ledger for a list that can take `limit` marks.
+    pub fn new(limit: u32) -> Self {
+        Ledger { key: 0, limit: limit.max(1), marks: Vec::new(), tallies: Vec::new() }
+    }
+
+    /// The key the marks end on (0: none): what the next work is compared
+    /// against.
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// The marks, in the order they were opened.
+    pub fn marks(&self) -> &[M] {
+        &self.marks
+    }
+
+    /// The marks taken.
+    pub fn taken(&self) -> u32 {
+        self.marks.len() as u32
+    }
+
+    /// The marks the list can take.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// The draws of the marks that are a draw's, in the order of their marks.
+    pub fn tallies(&self) -> &[Tally] {
+        &self.tallies
+    }
+
+    /// Work of `key` arrived, with the formats and the counts it draws when it
+    /// is a draw's. A draw of the mark already open adds its counts to that
+    /// mark's tally — the mark's stretch holds it too — and a list that is
+    /// full is answered [`Place::Full`], with the key dropped so that the next
+    /// draw of that pipeline comes back here rather than into the tally of a
+    /// mark which is another pipeline's. A mark of its own is left to
+    /// [`Self::open`]: the key is not written until that mark exists.
+    pub fn arrive(&mut self, key: u64, formats: Option<&'static str>, drawn: Option<Drawn>) -> Place {
+        let last = self.marks.len().wrapping_sub(1);
+        let mut open = false;
+        if let (Some(formats), Some(drawn)) = (formats, drawn)
+            && let Some(tally) = self
+                .tallies
+                .last_mut()
+                .filter(|tally| tally.mark == last && tally.formats.as_ptr() == formats.as_ptr())
+        {
+            tally.pass.add(drawn);
+            open = true;
+        }
+        let (place, holding) = place(key, self.key, self.taken() < self.limit, open);
+        if place != Place::Take {
+            self.key = holding;
+        }
+        place
+    }
+
+    /// Opens a mark for work of `key`: the caller's data for it, the key the
+    /// marks now end on, and — for a draw's mark — the tally the draw that
+    /// opened it starts.
+    pub fn open(&mut self, key: u64, mark: M, formats: Option<&'static str>, drawn: Option<Drawn>) {
+        let at = self.marks.len();
+        self.marks.push(mark);
+        self.key = key;
+        if let (Some(formats), Some(drawn)) = (formats, drawn) {
+            let mut pass = Pass::default();
+            pass.add(drawn);
+            self.tallies.push(Tally { mark: at, formats, pass });
+        }
+    }
+
+    /// For a list taken into use again: its marks, their tallies and the key
+    /// are dropped.
+    pub fn reset(&mut self) {
+        self.marks.clear();
+        self.tallies.clear();
+        self.key = 0;
+    }
 }
 
 /// A render target of a pipeline, as [`Formats`] takes it.
