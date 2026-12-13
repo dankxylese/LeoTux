@@ -56,9 +56,33 @@ run").
 **Why `smaps_rollup` is off by default.** It walks the target's page tables
 under the mapping's lock at 9 GB and 131 threads. A sampler that takes that
 lock every ten seconds, while the title is faulting into those same mappings,
-is a candidate cause of the thing it measures; `--smaps-interval-sec N` turns it
-on when the composition of the 9 GB (Pss by anon/file/shmem) is worth a run of
-its own, and `smaps_age_sec` then says how stale the last read is.
+is a candidate cause of the thing it measures; `--smaps` (or
+`--smaps-interval-sec N`) turns it on when the composition of the 9 GB (Pss by
+anon/file/shmem, plus huge pages) is worth a run of its own, and
+`smaps_age_sec` then says how stale the last read is.
+
+**Why the cgroup is not optional.** Every number above is read as if the
+process were free to use the box; a memory cgroup cap makes that false, and
+the falsehood is invisible from every other column. The 2026-12-13 runs were
+launched from a Hermes background terminal, which puts the process in a
+`hermes-worker-proc_<session>.scope` with `memory.max = 4294967296`:
+`ninelanes-1` sat pinned at the 4 GiB cap with 5.7 GB of its own anon pages
+forced into swap, 8,600 major faults a second and PSI 21 % — while the box
+reported 20 GB available, which is exactly what a per-cgroup cap looks like
+from inside and why three runs were read as "the layer's memory cost". The
+run launched uncapped (`systemd-run --user --scope -p MemoryMax=infinity`)
+shows none of it. So four columns are read every row, unconditionally:
+`cgroup_memory_max_bytes` (empty = unlimited, which `cgroup_memory_current_bytes`
+tells apart from "not read"), `cgroup_memory_current_bytes`, its
+`cgroup_memory_swap_current_bytes` and `cgroup_memory_events_max` (how many
+times a charge was throttled at the cap — a run that never hit one leaves it
+flat). Four small file reads; `cgroup_path` and the cap are in the summary.
+
+**`--top-mappings M`** names the `M` largest mappings by `Rss` once a minute,
+into a sibling `<stem>.mappings.log` (one JSON object a line), because a CSV
+column cannot hold a list and the row's shape must not move. It reads the whole
+`smaps`, so it is off unless asked for; `mappings_age_sec` says how stale the
+last read is.
 
 Every cell is a number or empty. Empty means "not read", never zero: a field
 the kernel does not print stays empty, and a counter that resets — or a first
@@ -76,10 +100,15 @@ import os
 import signal
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA = "leotux-memory-pressure@1"
+#: The row shape's name. `@2` adds the four cgroup columns (every row, so a
+#: reader can tell a capped run from an uncapped one), the smaps split's shmem,
+#: Rss and huge-page columns, and the mappings-age column; a `@1` file has none
+#: of them, which is exactly how the 2026-12-13 runs hid their 4 GiB cap.
+SCHEMA = "leotux-memory-pressure@2"
 
 #: `/proc/<pid>/status`, kB-valued, as bytes. The five composition fields say
 #: whether the 9 GB is anonymous (heap, the mip store, a copy), file-backed
@@ -156,6 +185,22 @@ SECTOR_BYTES = 512
 
 PROC = Path("/proc")
 SYS_BLOCK = Path("/sys/class/block")
+
+#: cgroup v2's mount point: `/proc/<pid>/cgroup`'s `0::` path is relative to it.
+CGROUP = Path("/sys/fs/cgroup")
+
+#: How often the largest mappings are named, in seconds: once a minute, because
+#: reading a whole `smaps` walks every page table the process has.
+MAPPINGS_EVERY_SEC = 60.0
+
+#: The cgroup columns: the cap and what it did, read every row and never
+#: switched off (the module docstring says why the 2026-12-13 runs needed them).
+CGROUP_COLUMNS = (
+    "cgroup_memory_max_bytes",
+    "cgroup_memory_current_bytes",
+    "cgroup_memory_swap_current_bytes",
+    "cgroup_memory_events_max",
+)
 
 #: Set by a signal, read by the capture loop: the row in hand is written and
 #: the summary closed, so a stopped sampler leaves complete evidence.
@@ -291,6 +336,95 @@ def parse_swaps(text):
             continue
         names.append(parts[0])
     return names
+
+
+def parse_cgroup_path(text):
+    """`/proc/<pid>/cgroup`'s cgroup-v2 path, from its `0::` line; else `None`.
+
+    A hybrid host prints a v1 line per controller and the unified one last
+    (`0::/user.slice/...`); only the unified line's path is where
+    `memory.max` lives. A pid not in cgroup v2 at all is `None`, not "/".
+    """
+    for line in text.splitlines():
+        hierarchy, separator, rest = line.partition(":")
+        if not separator or hierarchy.strip() != "0":
+            continue
+        controllers, separator, path = rest.partition(":")
+        if not separator or controllers.strip():
+            continue
+        return path.strip() or "/"
+    return None
+
+
+def parse_memory_max(text):
+    """`memory.max`: bytes, or `None` for the literal `max` (no cap) and for
+    anything unreadable. A cap of zero is a real cap and stays zero."""
+    value = text.strip()
+    if not value or value == "max":
+        return None
+    number = parse_integer(value)
+    return None if number is None or number < 0 else number
+
+
+def parse_smaps_mappings(text):
+    """Every mapping of a `smaps` text: `(start, end, rss_bytes, name)`.
+
+    A mapping's line is `start-end perms offset dev inode  name`, the name
+    optional; its `Rss:` line is kB, like every kB-valued procfs field. A
+    mapping without `Rss:` (the kernel always prints one) is `rss` `None`, and
+    it is kept: a mapping that is not resident is still a mapping.
+    """
+    out = []
+    start = end = name = None
+    rss = None
+    for line in text.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) >= 5 and "-" in parts[0] and set(parts[1]) <= set("rwxsp-"):
+            if start is not None:
+                out.append((start, end, rss, name))
+            bounds = parts[0].split("-", 1)
+            start = parse_integer(_hexadecimal(bounds[0]))
+            end = parse_integer(_hexadecimal(bounds[1]))
+            name = parts[5].strip() if len(parts) == 6 else ""
+            rss = None
+            continue
+        if start is None:
+            continue
+        field, separator, raw = line.partition(":")
+        if separator and field.strip() == "Rss":
+            values = raw.split()
+            if len(values) >= 2 and values[1].lower() == "kb":
+                number = parse_integer(values[0])
+                rss = None if number is None else number * 1024
+    if start is not None:
+        out.append((start, end, rss, name))
+    return out
+
+
+def _hexadecimal(digits):
+    """A hex address as a decimal string, for `parse_integer`; else the text."""
+    try:
+        return str(int(digits, 16))
+    except (TypeError, ValueError):
+        return digits
+
+
+def top_mappings(mappings, count):
+    """The `count` largest mappings by `Rss`, largest first.
+
+    Ties keep the mapping's own order (a stable sort), so two reads of the same
+    tree name the same mappings in the same order. A mapping with no `Rss`
+    counts as zero — the question is what is resident, and it is not.
+    """
+    if count <= 0:
+        return []
+    ranked = sorted(mappings, key=lambda one: -(one[2] or 0))[:count]
+    out = []
+    for start, end, rss, name in ranked:
+        size = None if start is None or end is None else max(0, end - start)
+        out.append({"start": start, "end": end, "size_bytes": size,
+                    "rss_bytes": rss, "name": name})
+    return out
 
 
 def block_name(path):
@@ -436,15 +570,23 @@ SYSTEM_COLUMNS = (
     "pgsteal_direct_per_sec",
     "oom_kill_per_sec",
     *(psi_key(kind, metric) for kind in PSI_KINDS for metric in PSI_METRICS),
+    *CGROUP_COLUMNS,
 )
 
 SMAPS_COLUMNS = (
+    "smaps_rss_bytes",
     "smaps_pss_bytes",
     "smaps_pss_anon_bytes",
     "smaps_pss_file_bytes",
+    "smaps_pss_shmem_bytes",
+    "smaps_anon_huge_bytes",
     "smaps_swap_bytes",
     "smaps_locked_bytes",
     "smaps_age_sec",
+)
+
+MAPPINGS_COLUMNS = (
+    "mappings_age_sec",
 )
 
 DISK_COLUMNS = (
@@ -465,7 +607,7 @@ def disk_columns(disks):
                  for name in disks for field in DISK_COLUMNS)
 
 
-def csv_fields(disks, smaps=False):
+def csv_fields(disks, smaps=False, mappings=False):
     """The header, in order. `sample_ms` is the sampler's own cost for the row."""
     return (
         "timestamp_utc",
@@ -474,6 +616,7 @@ def csv_fields(disks, smaps=False):
         *PROCESS_COLUMNS,
         *SYSTEM_COLUMNS,
         *(SMAPS_COLUMNS if smaps else ()),
+        *(MAPPINGS_COLUMNS if mappings else ()),
         *disk_columns(disks),
         "sample_ms",
     )
@@ -487,15 +630,20 @@ def blank_row(fields):
 # ---------------------------------------------------------------- one sample
 
 def collect_sample(pid, proc_root, state, elapsed_sec, page_size, clock_ticks,
-                   disks, smaps=None, smaps_columns=False):
+                   disks, smaps=None, smaps_columns=False, cgroup=None,
+                   mappings_age=None, mappings_columns=False):
     """Read one row's worth of procfs.
 
     `state` is the previous sample's cumulative counters (or `None`, the first
     row, whose rates are empty by construction); the returned state is this
     one's, for the next call. A missing target `status` raises
     FileNotFoundError — the process is gone.
+
+    `cgroup` is this row's four figures ([`cgroup_sample`]) and
+    `mappings_age` the staleness of the last [`mappings_sample`]; both are the
+    caller's reads, because both need the pid only the capture has resolved.
     """
-    row = blank_row(csv_fields(disks, smaps_columns))
+    row = blank_row(csv_fields(disks, smaps_columns, mappings_columns))
     process_root = proc_root / str(pid)
     try:
         status_text = (process_root / "status").read_text(
@@ -530,6 +678,10 @@ def collect_sample(pid, proc_root, state, elapsed_sec, page_size, clock_ticks,
     row.update(psi)
     if smaps is not None:
         row.update(smaps)
+    if cgroup is not None:
+        row.update(cgroup)
+    if mappings_age is not None:
+        row["mappings_age_sec"] = mappings_age
     rates = disk_rates(None if state is None else state["disk"], disk_fields, elapsed)
     for name, entry in rates.items():
         for field, value in entry.items():
@@ -545,17 +697,71 @@ def collect_sample(pid, proc_root, state, elapsed_sec, page_size, clock_ticks,
 
 
 def smaps_sample(pid, proc_root, age_sec):
-    """`/proc/<pid>/smaps_rollup`'s composition — off unless asked for."""
-    parsed = parse_kb_fields(read_text(proc_root / str(pid) / "smaps_rollup"),
-                             {"Pss", "Pss_Anon", "Pss_File", "Swap", "Locked"})
+    """`/proc/<pid>/smaps_rollup`'s composition — off unless asked for.
+
+    `Pss_Anon` / `Pss_File` / `Pss_Shmem` is the split the 2026-12-13 question
+    needed (what of the resident set is heap, what is mapped file, what is
+    shared memory) and the rollup's own `Rss` is a second opinion on VmRSS,
+    taken by the walk rather than from the counters. `AnonHugePages` is here
+    because a 2 MB fault is a different allocation order from a 4 KB one.
+    """
+    parsed = parse_kb_fields(
+        read_text(proc_root / str(pid) / "smaps_rollup"),
+        {"Rss", "Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "AnonHugePages",
+         "Swap", "Locked"})
     return {
+        "smaps_rss_bytes": parsed["Rss"],
         "smaps_pss_bytes": parsed["Pss"],
         "smaps_pss_anon_bytes": parsed["Pss_Anon"],
         "smaps_pss_file_bytes": parsed["Pss_File"],
+        "smaps_pss_shmem_bytes": parsed["Pss_Shmem"],
+        "smaps_anon_huge_bytes": parsed["AnonHugePages"],
         "smaps_swap_bytes": parsed["Swap"],
         "smaps_locked_bytes": parsed["Locked"],
         "smaps_age_sec": age_sec if parsed["Pss"] is not None else None,
     }
+
+
+def mappings_sample(pid, proc_root, count):
+    """The `count` largest mappings by `Rss`, or `None` when smaps is unreadable.
+
+    `None` and `[]` are two facts: a process with no readable `smaps` (gone,
+    or not ours) is not a process with nothing mapped.
+    """
+    text = read_text(proc_root / str(pid) / "smaps")
+    if not text:
+        return None
+    return top_mappings(parse_smaps_mappings(text), count)
+
+
+# ---------------------------------------------------------------- cgroup
+
+def cgroup_path(pid, proc_root=PROC):
+    """The cgroup-v2 path `pid` is in, or `None` when it cannot be read."""
+    return parse_cgroup_path(read_text(proc_root / str(pid) / "cgroup"))
+
+
+def cgroup_sample(path, root=CGROUP):
+    """The scope's four figures, from the cgroup v2 tree at `root`.
+
+    `memory.max` empty means *no cap* (the kernel prints `max`) and is
+    deliberately not zero; `cgroup_memory_current_bytes` non-empty beside it
+    is what tells "unlimited" from "not read". `memory.events`'s `max` is the
+    count of times a charge was throttled at the cap — the figure that says a
+    run was capped *and* hit it.
+    """
+    out = {column: None for column in CGROUP_COLUMNS}
+    if path is None:
+        return out
+    base = root if path in ("", "/") else root / path.lstrip("/")
+    out["cgroup_memory_max_bytes"] = parse_memory_max(read_text(base / "memory.max"))
+    out["cgroup_memory_current_bytes"] = parse_integer(
+        read_text(base / "memory.current").strip())
+    out["cgroup_memory_swap_current_bytes"] = parse_integer(
+        read_text(base / "memory.swap.current").strip())
+    out["cgroup_memory_events_max"] = parse_counter_fields(
+        read_text(base / "memory.events"), {"max"})["max"]
+    return out
 
 
 # ---------------------------------------------------------------- the target
@@ -685,6 +891,8 @@ MIB_PEAKS = (
     ("process_rss_bytes", "peak_process_rss_mib"),
     ("process_swap_bytes", "peak_process_swap_mib"),
     ("system_swap_used_bytes", "peak_system_swap_used_mib"),
+    ("cgroup_memory_current_bytes", "peak_cgroup_memory_current_mib"),
+    ("cgroup_memory_swap_current_bytes", "peak_cgroup_memory_swap_mib"),
 )
 
 
@@ -711,7 +919,8 @@ def note(peaks, floors, row, disks):
                 peaks.get("peak_disk_in_flight_any", 0), in_flight)
 
 
-def summarize(pid, samples, elapsed_sec, stop_reason, peaks, floors, cost, disks):
+def summarize(pid, samples, elapsed_sec, stop_reason, peaks, floors, cost, disks,
+              cgroup=None):
     """The sibling JSON: what the capture saw at its worst, for the record."""
     summary = {"schema": SCHEMA,
                "pid": pid,
@@ -732,6 +941,17 @@ def summarize(pid, samples, elapsed_sec, stop_reason, peaks, floors, cost, disks
     summary["min_system_mem_available_mib"] = (
         round(floors["min_system_mem_available_mib"], 1)
         if "min_system_mem_available_mib" in floors else None)
+    # The cap, in the summary and not only per row: "was this run capped?" is
+    # the first question of every memory reading, and the 2026-12-13 runs were
+    # read as the layer's cost because no artefact answered it.
+    cgroup = cgroup or {}
+    summary["cgroup_path"] = cgroup.get("cgroup_path")
+    summary["cgroup_memory_max_bytes"] = cgroup.get("cgroup_memory_max_bytes")
+    summary["cgroup_limited"] = cgroup.get("cgroup_memory_max_bytes") is not None
+    summary["cgroup_read"] = bool(cgroup.get("cgroup_read", False))
+    summary["cgroup_memory_events_max"] = cgroup.get("cgroup_memory_events_max")
+    summary["cgroup_memory_events_max_climbed"] = cgroup.get(
+        "cgroup_memory_events_max_climbed", False)
     return summary
 
 
@@ -739,8 +959,9 @@ def summarize(pid, samples, elapsed_sec, stop_reason, peaks, floors, cost, disks
 
 def run_capture(output, pid=None, name=None, wait_sec=300.0, duration_sec=0.0,
                 interval_sec=1.0, smaps_interval_sec=0.0, disks=(), paths=(),
-                proc_root=PROC, sys_block=SYS_BLOCK, clock=time.monotonic,
-                sleep=time.sleep):
+                top_mappings_count=0, mappings_every_sec=MAPPINGS_EVERY_SEC,
+                proc_root=PROC, sys_block=SYS_BLOCK, cgroup_root=CGROUP,
+                clock=time.monotonic, sleep=time.sleep):
     """Sample once an interval into `output`, with a sibling `<stem>.summary.json`.
 
     `duration_sec` 0 means "until the target exits"; the summary's
@@ -748,16 +969,24 @@ def run_capture(output, pid=None, name=None, wait_sec=300.0, duration_sec=0.0,
     `duration_reached`, `stopped` (SIGTERM or SIGINT) or `no_process` (the
     wait ran out with nothing to attach to, which is a named failure and not an
     empty CSV pretending to be a measurement).
+
+    `smaps_interval_sec` > 0 adds the resident set's split; `top_mappings_count`
+    > 0 names that many largest mappings every `mappings_every_sec` into
+    `<stem>.mappings.log`. The cgroup is read every row unless `cgroup_root` is
+    `None` (a host without cgroup v2, and the tests that want it off).
     """
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     summary_path = output.with_name(f"{output.stem}.summary.json")
+    mappings_path = output.with_name(f"{output.stem}.mappings.log")
     names = list(disks)
     if not names:
         names, notes = resolve_disks(output, proc_root, sys_block, paths)
     else:
         notes = []
-    fields = csv_fields(names, smaps=smaps_interval_sec > 0)
+    smaps_on = smaps_interval_sec > 0
+    mappings_on = top_mappings_count > 0
+    fields = csv_fields(names, smaps=smaps_on, mappings=mappings_on)
     page_size = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
     clock_ticks = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     started = clock()
@@ -765,7 +994,11 @@ def run_capture(output, pid=None, name=None, wait_sec=300.0, duration_sec=0.0,
     if pid is None:
         already = {found for found, _ in running(proc_root)}
 
-    with output.open("w", encoding="utf-8", newline="") as stream:
+    with ExitStack() as opened:
+        stream = opened.enter_context(output.open("w", encoding="utf-8", newline=""))
+        log = (opened.enter_context(mappings_path.open("w", encoding="utf-8",
+                                                       newline=""))
+               if mappings_on else None)
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         stream.flush()
@@ -781,7 +1014,11 @@ def run_capture(output, pid=None, name=None, wait_sec=300.0, duration_sec=0.0,
         cost = {"sum": 0.0, "max": 0.0}
         next_at = started
         smaps_values, smaps_at = None, None
-        smaps_on = smaps_interval_sec > 0
+        mappings_at = None
+        cgroup = cgroup_path(pid, proc_root) if (pid is not None
+                                                and cgroup_root is not None) else None
+        cgroup_figures = {"cgroup_path": cgroup}
+        events_first = None
         while pid is not None:
             now = clock()
             if STOP:
@@ -796,11 +1033,55 @@ def run_capture(output, pid=None, name=None, wait_sec=300.0, duration_sec=0.0,
             if smaps_values is not None:
                 smaps = dict(smaps_values)
                 smaps["smaps_age_sec"] = round(now - smaps_at, 3)
+            mappings_age = None
+            if log is not None:
+                if mappings_at is None or now - mappings_at >= mappings_every_sec:
+                    named = mappings_sample(pid, proc_root, top_mappings_count)
+                    if named is not None:
+                        log.write(json.dumps({
+                            "timestamp_utc": datetime.now(timezone.utc).isoformat(
+                                timespec="milliseconds").replace("+00:00", "Z"),
+                            "elapsed_sec": round(now - started, 3),
+                            "pid": pid,
+                            "mappings": named,
+                        }) + "\n")
+                        log.flush()
+                        mappings_at = now
+                if mappings_at is not None:
+                    mappings_age = round(now - mappings_at, 3)
+            current = None
+            if cgroup is not None:
+                current = cgroup_sample(cgroup, cgroup_root)
+                if all(value is None for value in current.values()):
+                    # The scope may have been entered after the attach (a
+                    # launcher wrapping the title in `systemd-run --scope`):
+                    # ask once more rather than report the cap as absent.
+                    again = cgroup_path(pid, proc_root)
+                    if again != cgroup:
+                        cgroup = again
+                        cgroup_figures["cgroup_path"] = cgroup
+                        current = cgroup_sample(cgroup, cgroup_root)
+                # A reading that answered stands, and a scope that stops
+                # answering (the process exited, its cgroup went with it) does
+                # not erase the cap this run had: last non-empty wins.
+                for column in ("cgroup_memory_max_bytes",
+                               "cgroup_memory_events_max"):
+                    if current[column] is not None:
+                        cgroup_figures[column] = current[column]
+                if current["cgroup_memory_current_bytes"] is not None:
+                    cgroup_figures["cgroup_read"] = True
+                if events_first is None:
+                    events_first = current["cgroup_memory_events_max"]
+                cgroup_figures["cgroup_memory_events_max_climbed"] = (
+                    current["cgroup_memory_events_max"] is not None
+                    and events_first is not None
+                    and current["cgroup_memory_events_max"] > events_first)
             took = clock()
             try:
                 row, state = collect_sample(
                     pid, proc_root, state, now - started, page_size, clock_ticks,
-                    names, smaps, smaps_columns=smaps_on)
+                    names, smaps, smaps_columns=smaps_on, cgroup=current,
+                    mappings_age=mappings_age, mappings_columns=mappings_on)
             except (FileNotFoundError, ProcessLookupError):
                 stop_reason = "process_exited"
                 break
@@ -825,12 +1106,14 @@ def run_capture(output, pid=None, name=None, wait_sec=300.0, duration_sec=0.0,
                 sleep(max(0.0, next_at - after))
 
     summary = summarize(pid or 0, samples, clock() - started, stop_reason, peaks,
-                        floors, cost, names)
+                        floors, cost, names, cgroup_figures)
     summary["device_notes"] = notes
     summary["attached_after_sec"] = (None if attached is None
                                      else round(attached, 3))
     summary["interval_sec"] = interval_sec
     summary["smaps_interval_sec"] = smaps_interval_sec
+    summary["top_mappings"] = top_mappings_count
+    summary["mappings_every_sec"] = mappings_every_sec if mappings_on else None
     summary_path.write_text(json.dumps(summary, indent=2) + "\n",
                             encoding="utf-8", newline="\n")
     return summary
@@ -859,9 +1142,17 @@ def build_parser():
                              "process exits")
     parser.add_argument("--interval-sec", type=float, default=1.0,
                         help="sample interval (default 1)")
-    parser.add_argument("--smaps-interval-sec", type=float, default=0.0,
-                        help="also read smaps_rollup every N seconds (default 0, "
-                             "off: it takes the target's mapping lock)")
+    parser.add_argument("--smaps", action="store_true",
+                        help="read smaps_rollup for the resident set's split "
+                             "(Pss by anon/file/shmem, huge pages); walks the "
+                             "target's page tables, so off by default")
+    parser.add_argument("--smaps-interval-sec", type=float, default=None,
+                        help="how often --smaps reads it in seconds (default 10); "
+                             "a value on its own turns the split on")
+    parser.add_argument("--top-mappings", type=int, default=0, metavar="M",
+                        help="name the M largest mappings by Rss once a minute, "
+                             "into a sibling <stem>.mappings.log (default 0, off: "
+                             "it reads the whole smaps)")
     parser.add_argument("--disk", action="append", default=[], metavar="NAME",
                         help="a /proc/diskstats device to watch, repeatable; "
                              "default: the swap devices and --path")
@@ -872,6 +1163,20 @@ def build_parser():
     return parser
 
 
+def smaps_interval(args):
+    """`--smaps`/`--smaps-interval-sec` as one number, in seconds.
+
+    `--smaps` alone is the 10 s the lane's record calls safe; an interval on
+    its own still turns the split on (the switch's original shape, which the
+    launchers and docs already use); both off is zero, the split off.
+    """
+    if args.smaps_interval_sec is None:
+        return 10.0 if args.smaps else 0.0
+    if args.smaps and args.smaps_interval_sec <= 0:
+        return 10.0
+    return args.smaps_interval_sec
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     for value, label in ((args.interval_sec, "--interval-sec"),
@@ -880,13 +1185,17 @@ def main(argv=None):
             print(f"larp_mem_sample: {label} must be a positive number",
                   file=sys.stderr)
             return 2
+    smaps_every = smaps_interval(args)
     for value, label in ((args.duration_sec, "--duration-sec"),
-                         (args.smaps_interval_sec, "--smaps-interval-sec")):
+                         (smaps_every, "--smaps-interval-sec")):
         if not math.isfinite(value) or value < 0:
             print(f"larp_mem_sample: {label} must be 0 or more", file=sys.stderr)
             return 2
     if args.pid is not None and args.pid <= 0:
         print("larp_mem_sample: --pid must be positive", file=sys.stderr)
+        return 2
+    if args.top_mappings < 0:
+        print("larp_mem_sample: --top-mappings must be 0 or more", file=sys.stderr)
         return 2
 
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -896,8 +1205,8 @@ def main(argv=None):
         summary = run_capture(
             args.output, pid=args.pid, name=args.process, wait_sec=args.wait_sec,
             duration_sec=args.duration_sec, interval_sec=args.interval_sec,
-            smaps_interval_sec=args.smaps_interval_sec, disks=tuple(args.disk),
-            paths=tuple(args.path))
+            smaps_interval_sec=smaps_every, disks=tuple(args.disk),
+            paths=tuple(args.path), top_mappings_count=args.top_mappings)
     except (OSError, ValueError) as error:
         print(f"larp_mem_sample: {error}", file=sys.stderr)
         return 2
