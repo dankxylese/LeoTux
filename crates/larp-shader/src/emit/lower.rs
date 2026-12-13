@@ -16002,10 +16002,23 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
+    /// The module's blocks, by id, and the records that matter here
+    /// (`emit::bitcode`'s, which keeps them private).
+    const MODULE_BLOCK: u64 = 8;
+    const CONSTANTS_BLOCK: u64 = 11;
+    const FUNCTION_BLOCK: u64 = 12;
+    const TYPE_BLOCK: u64 = 17;
+
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
-    /// (unabbreviated LLVM 3.7 records).
-    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    /// (unabbreviated LLVM 3.7 records), and with the number of the value the
+    /// record makes (0 outside a function, and for a record that makes none:
+    /// a store, a call whose return type is void, a terminator).
+    ///
+    /// The number is what resolves an operand: the writer writes each as the
+    /// distance back to it (`inst - abs`), so `inst - operand` is the id of the
+    /// value read — a constant of the module's pool, or a function's value.
+    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64], u64)) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -16049,6 +16062,13 @@ mod int_image_load_tests {
         }
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
+        // The module's value numbering, as the writer assigns it: the globals,
+        // then the functions, then the constants ([`MODULE_BLOCK`] records 7 and
+        // 8, [`CONSTANTS_BLOCK`] 3/4/6/7, [`TYPE_BLOCK`] the types), then a
+        // number for every value an instruction makes.
+        let (mut globals, mut funcs, mut consts) = (0u64, 0u64, 0u64);
+        let mut void: Vec<bool> = Vec::new();
+        let mut inst_id = 0u64;
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -16064,6 +16084,9 @@ mod int_image_load_tests {
                     let new_width = b.vbr(4) as usize;
                     b.align32();
                     let _len_words = b.read(32);
+                    if id == FUNCTION_BLOCK {
+                        inst_id = globals + funcs + consts;
+                    }
                     stack.push((id, new_width));
                 }
                 3 => {
@@ -16073,7 +16096,32 @@ mod int_image_load_tests {
                     for _ in 0..n {
                         ops.push(b.vbr(6));
                     }
-                    record(stack.last().map(|s| s.0), code, &ops);
+                    let blk = stack.last().map(|s| s.0);
+                    match (blk, code) {
+                        (Some(MODULE_BLOCK), 7) => globals += 1,
+                        (Some(MODULE_BLOCK), 8) => funcs += 1,
+                        // A type: `void` or not (`STRUCT_NAME`, 19, makes none).
+                        (Some(TYPE_BLOCK), 2) => void.push(true),
+                        (Some(TYPE_BLOCK), 3 | 4 | 7 | 8 | 11 | 18 | 20 | 21) => void.push(false),
+                        // A constant of the pool: undef, integer, float, aggregate.
+                        (Some(CONSTANTS_BLOCK), 3 | 4 | 6 | 7) => consts += 1,
+                        _ => {}
+                    }
+                    let id = if blk == Some(FUNCTION_BLOCK) && code != 1 {
+                        let id = inst_id;
+                        let makes_one = match code {
+                            10 | 11 | 44 => false,
+                            34 => !void.get(ops.get(2).copied().unwrap_or(u64::MAX) as usize).copied().unwrap_or(false),
+                            _ => true,
+                        };
+                        if makes_one {
+                            inst_id += 1;
+                        }
+                        id
+                    } else {
+                        0
+                    };
+                    record(blk, code, &ops, id);
                 }
                 _ => break,
             }
@@ -16085,7 +16133,7 @@ mod int_image_load_tests {
     /// casts and selects are other records).
     fn binops(dxil: &[u8]) -> usize {
         let mut n = 0;
-        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
+        dxil_records(dxil, |blk, code, _, _| n += usize::from(blk == Some(12) && code == 2));
         n
     }
 
@@ -16123,7 +16171,7 @@ mod int_image_load_tests {
     /// ([`dxil_records`]).
     fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
-        dxil_records(dxil, |blk, code, ops| {
+        dxil_records(dxil, |blk, code, ops, _| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {
                 // VALUE_SYMTAB_BLOCK: [val_id, chars...]
                 let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
@@ -16140,7 +16188,7 @@ mod int_image_load_tests {
     /// The `and` instructions of the emitted function.
     fn dxil_ands(dxil: &[u8]) -> usize {
         let mut ands = 0;
-        dxil_records(dxil, |blk, code, ops| {
+        dxil_records(dxil, |blk, code, ops, _| {
             // FUNCTION_BLOCK INST_BINOP: [lhs, rhs, opcode(, flags)], opcode 10 = and
             if blk == Some(12) && code == 2 && ops.get(2) == Some(&10) {
                 ands += 1;
@@ -16458,6 +16506,10 @@ mod slot_kind_tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
     /// The inline-constant operand that names no SGPR.
     const NULL: u8 = 125;
+    /// The module's blocks, by id (`emit::bitcode`'s, which keeps them private).
+    const MODULE_BLOCK: u64 = 8;
+    const CONSTANTS_BLOCK: u64 = 11;
+    const FUNCTION_BLOCK: u64 = 12;
 
     /// SMEM `op sdata, sbase, offset` with `soffset` = s`soffset` ([`NULL`]:
     /// none), as `gfx10::fields` decodes one.
@@ -16478,21 +16530,22 @@ mod slot_kind_tests {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
     }
 
-    /// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3]`.
-    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+    /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], off`: no `offen` (the address
+    /// is the offset alone), no `idxen`, `soffset` 0.
+    const fn mubuf(op: u16, vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
-            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x38 << 26 | (op as u32) << 18 | (byte_off as u32 & 0xFFF),
             0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
         ]
     }
 
-    /// A compute program that reads one dword of the **data** of the descriptor
-    /// it picks from the view heap at the byte offset `s2` holds (an index the
-    /// program takes from its root constants), and stores it to its UAV so the
-    /// read stands: `s0..s3` root constants, `s4:s5` the view heap, `s6:s7` a
-    /// UAV table, `s[8:11]` the descriptor read from the heap, `s16` the dword
-    /// read through it.
-    fn heap_data_cs() -> NativeProgram {
+    /// A compute program over the descriptor it picks from the view heap at the
+    /// byte offset `s2` holds (an index the program takes from its root
+    /// constants): `s0..s3` root constants, `s4:s5` the view heap, `s6:s7` a UAV
+    /// table, `s[8:11]` the descriptor read from the heap. `access` runs through
+    /// that descriptor and must leave what it read in `v1`; the program stores
+    /// `v1` to its UAV, so that nothing the access emitted is dropped.
+    fn heap_cs(access: &[u32]) -> NativeProgram {
         let mut words: Vec<u32> = Vec::new();
         // The high halves of the heap's and the table's addresses: no SGPRs of
         // their own (`s_mov_b32 s5, 0` and `s7, 0`, the inline constant 0).
@@ -16500,14 +16553,12 @@ mod slot_kind_tests {
         words.push(s_mov_b32(7, 0x80));
         // s[8:11] = the descriptor at heap byte s2 (slot s2 / 32).
         words.extend_from_slice(&smem(0x002, 8, 4, 2, 0));
-        // s16 = the dword at byte 8 of that descriptor's data.
-        words.extend_from_slice(&smem(0x008, 16, 8, NULL, 8));
         // s[12:15] = table[0]: the UAV the result goes to.
         words.extend_from_slice(&smem(0x002, 12, 6, NULL, 0));
-        words.push(vop1(0x001, 1, 16));
-        words.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        words.extend_from_slice(access);
+        words.extend_from_slice(&mubuf(0x01c, 1, 12, 0));
         words.push(S_ENDPGM);
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 4,
@@ -16552,13 +16603,40 @@ mod slot_kind_tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        native
+        }
+    }
+
+    /// [`heap_cs`] reading one dword of the descriptor's **data** with a scalar
+    /// buffer load (`s_buffer_load_dword`): `s16` = the dword at byte 8, `v1` =
+    /// it.
+    fn heap_data_cs() -> NativeProgram {
+        let mut access = smem(0x008, 16, 8, NULL, 8).to_vec();
+        access.push(vop1(0x001, 1, 16));
+        heap_cs(&access)
+    }
+
+    /// [`heap_cs`] reading one value of the descriptor's data with a MUBUF load
+    /// (`op`: `buffer_load_dword`, `buffer_load_ubyte`).
+    fn heap_mubuf_load_cs(op: u16) -> NativeProgram {
+        heap_cs(&mubuf(op, 1, 8, 0))
+    }
+
+    /// [`heap_cs`] writing one value through the descriptor with a MUBUF store.
+    fn heap_mubuf_store_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the value stored
+        access.extend_from_slice(&mubuf(0x01c, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    /// [`heap_cs`] adding to a dword through the descriptor with a MUBUF atomic.
+    fn heap_mubuf_atomic_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the value added
+        access.extend_from_slice(&mubuf(0x032, 1, 8, 0));
+        heap_cs(&access)
     }
 
     /// The program translated, and the `dx.op` calls it made, in order.
-    fn translate() -> (Vec<u8>, Vec<String>) {
-        let native = heap_data_cs();
+    fn translate(native: NativeProgram) -> (Vec<u8>, Vec<String>) {
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res =
@@ -16586,7 +16664,7 @@ mod slot_kind_tests {
     fn comparisons(dxil: &[u8]) -> (Vec<u64>, usize) {
         let mut preds = Vec::new();
         let mut ands = 0;
-        dxil_records(dxil, |blk, code, ops| {
+        dxil_records(dxil, |blk, code, ops, _| {
             if blk != Some(12) {
                 return;
             }
@@ -16599,6 +16677,51 @@ mod slot_kind_tests {
         });
         (preds, ands)
     }
+    /// The module's constant pool: where its ids begin (`globals + functions`,
+    /// the first constant's id) and each constant's value — integers only, `None`
+    /// for an undef, a float and an aggregate.
+    fn dxil_pool(dxil: &[u8]) -> (u64, Vec<Option<i64>>) {
+        let (mut globals, mut funcs) = (0u64, 0u64);
+        let mut values: Vec<Option<i64>> = Vec::new();
+        dxil_records(dxil, |blk, code, ops, _| match (blk, code) {
+            (Some(MODULE_BLOCK), 7) => globals += 1,
+            (Some(MODULE_BLOCK), 8) => funcs += 1,
+            (Some(CONSTANTS_BLOCK), 4) => {
+                // sign-rotated: the low bit says negative, the rest the size
+                let raw = ops.first().copied().unwrap_or(0);
+                let v = if raw & 1 == 1 { -((raw >> 1) as i64) } else { (raw >> 1) as i64 };
+                values.push(Some(v));
+            }
+            (Some(CONSTANTS_BLOCK), 3 | 6 | 7) => values.push(None),
+            _ => {}
+        });
+        (globals + funcs, values)
+    }
+
+    /// The comparisons of the emitted function one side of which is a constant,
+    /// as `(predicate, constant)`: 32 is `eq`, 33 `ne`.
+    ///
+    /// An operand is the distance back to the value read (`inst - abs`,
+    /// `dxil_records`), so the value's id is `inst - operand`; an id below the
+    /// pool's start is no constant and is passed over.
+    fn comparisons_with_constants(dxil: &[u8]) -> Vec<(u64, i64)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 28 || ops.len() < 3 {
+                return;
+            }
+            for &operand in &ops[..2] {
+                let Some(abs) = inst.checked_sub(operand) else { continue };
+                let Some(idx) = abs.checked_sub(pool_start) else { continue };
+                if let Some(Some(v)) = values.get(idx as usize) {
+                    out.push((ops[2], *v));
+                }
+            }
+        });
+        out
+    }
+
     /// The three things a dword of the host's table by heap slot can name.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Path {
@@ -16693,7 +16816,7 @@ mod slot_kind_tests {
     /// null descriptor's slot the constant buffer one.
     #[test]
     fn a_heap_slots_data_read_is_guarded_on_a_buffer_view_and_not_a_constant_buffer() {
-        let (dxil, ops) = translate();
+        let (dxil, ops) = translate(heap_data_cs());
         let (preds, ands) = comparisons(&dxil);
         // Two "not equal" (to 0 and to the sentinel) and one "equal" (the
         // sentinel), the first two combined by `and`; the address code around
@@ -16706,5 +16829,58 @@ mod slot_kind_tests {
         // not read, and it is what `cbufferLoadLegacy` here is.
         assert!(ops.iter().any(|o| o.starts_with("rawBufferLoad")), "{ops:?}");
         assert!(ops.iter().any(|o| o.starts_with("cbufferLoadLegacy")), "{ops:?}");
+        // And the guards compare the slot's dword against the sentinel and
+        // against 0 — the two halves of a buffer view's test — never against 0
+        // alone, which is what the constant buffer path was gated on before the
+        // sentinel existed.
+        let cmps = comparisons_with_constants(&dxil);
+        let sentinel = i64::from(super::super::shader::SLOT_STRIDE_CBV);
+        assert!(cmps.contains(&(32, sentinel)), "eq sentinel: {cmps:?}");
+        assert!(!cmps.contains(&(32, 0)), "eq 0: {cmps:?}");
+        assert!(cmps.contains(&(33, sentinel)), "ne sentinel: {cmps:?}");
+        assert!(cmps.contains(&(33, 0)), "ne 0: {cmps:?}");
+    }
+
+    /// The raw paths of the translator — a MUBUF load, a MUBUF store, a MUBUF
+    /// atomic, and the narrow byte load that reads a dword and shifts it — each
+    /// go through the slot's descriptor too, and each is guarded on the host's
+    /// table calling the slot a buffer view: the emitted module compares the
+    /// slot's dword against the sentinel (`ne`, the [`super::Lower::buffer_slot`]
+    /// test) and against 0, and the access's own `dx.op` is there. Delete any
+    /// one of those guards and its test below fails on the missing
+    /// `ne sentinel`.
+    #[test]
+    fn a_heap_slots_dword_load_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x00c));
+        guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_byte_load_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x008));
+        guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_store_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_store_cs());
+        guarded_raw_access(&dxil, &ops, "rawBufferStore");
+    }
+
+    #[test]
+    fn a_heap_slots_atomic_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_atomic_cs());
+        guarded_raw_access(&dxil, &ops, "atomicBinOp");
+    }
+
+    /// The assertions every raw access through a heap slot shares: the access
+    /// ran (`op`), and the guard it ran under is the host's table calling the
+    /// slot a buffer view.
+    fn guarded_raw_access(dxil: &[u8], ops: &[String], op: &str) {
+        assert!(ops.iter().any(|o| o.starts_with(op)), "{op} in {ops:?}");
+        let cmps = comparisons_with_constants(dxil);
+        let sentinel = i64::from(super::super::shader::SLOT_STRIDE_CBV);
+        assert!(cmps.contains(&(33, sentinel)), "ne sentinel: {cmps:?}");
+        assert!(cmps.contains(&(33, 0)), "ne 0: {cmps:?}");
     }
 }
