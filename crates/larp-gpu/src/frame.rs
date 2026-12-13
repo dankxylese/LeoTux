@@ -347,6 +347,10 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::stall::start();
+        // Which figure the memory gates use, and why, once a run: a capped
+        // scope and an uncapped one must be told apart from the log, because
+        // inside a cgroup the host's own available RAM is not the run's.
+        crate::host::memory_gates_say();
         crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.

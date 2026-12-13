@@ -1087,8 +1087,9 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`:
+/// the whole box's figure, which inside a cgroup is not the run's.
+fn host_available_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -1096,6 +1097,228 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
     ok.then_some(m.ullAvailPhys)
+}
+
+/// What a run's cgroup says its ceiling is, in the terms `memory.max` uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ceiling {
+    /// Not known: no launcher, no cgroup v2, a scope that could not be read.
+    /// The gates are then on the host's figure alone, exactly as before.
+    Unread,
+    /// `memory.max` reads `max`: the scope caps nothing.
+    Max,
+    /// A finite ceiling, in bytes.
+    At(u64),
+}
+
+impl Ceiling {
+    /// The ceiling in bytes, `None` where there is none to apply.
+    fn bytes(self) -> Option<u64> {
+        match self {
+            Ceiling::At(bytes) => Some(bytes),
+            Ceiling::Max | Ceiling::Unread => None,
+        }
+    }
+}
+
+/// [`Ceiling`] from `LARP_MEMORY_LIMIT_MB`, which `linux/run.sh` writes from
+/// the run's scope: a megabyte count, the word `max`, or nothing at all.
+///
+/// Empty, junk, a negative number and `0` all read as [`Ceiling::Unread`] — a
+/// ceiling of nothing is not a ceiling this gate may act on, and a value the
+/// launcher did not write must never shrink the gates. 16 TiB is past any
+/// scope and keeps the shift honest.
+fn ceiling_from(value: Option<&str>) -> Ceiling {
+    let Some(text) = value.map(str::trim) else {
+        return Ceiling::Unread;
+    };
+    if text.eq_ignore_ascii_case("max") {
+        return Ceiling::Max;
+    }
+    match text.parse::<u64>() {
+        Ok(mb) if mb > 0 => Ceiling::At(mb.min(1 << 24) << 20),
+        _ => Ceiling::Unread,
+    }
+}
+
+/// `memory.current`'s figure as the kernel writes it, in bytes: `max`, an
+/// empty read and junk are no figure at all.
+fn cgroup_bytes(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// `LARP_MEMORY_USED_MB` in bytes: what the scope held at the launch, which is
+/// the used figure when `memory.current` cannot be re-read from the guest.
+fn used_mb_from(value: Option<&str>) -> Option<u64> {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb.min(1 << 24) << 20)
+}
+
+/// What the memory gates may use, in bytes: the smaller of the host's available
+/// RAM and what the cgroup's ceiling has left (`ceiling - used`, never below
+/// zero — a scope already at its ceiling has nothing to give, however much of
+/// the box is free).
+///
+/// No ceiling is the host's figure alone; an unreadable host is what the
+/// ceiling leaves; a used figure nobody could read leaves the whole ceiling.
+fn gate_ram(host: Option<u64>, ceiling: Ceiling, used: Option<u64>) -> Option<u64> {
+    let Some(limit) = ceiling.bytes() else {
+        return host;
+    };
+    let left = limit.saturating_sub(used.unwrap_or(0));
+    Some(host.map_or(left, |host| host.min(left)))
+}
+
+/// The run's cgroup ceiling, as the launcher read it before the guest started.
+fn memory_ceiling() -> Ceiling {
+    static CEILING: OnceLock<Ceiling> = OnceLock::new();
+    *CEILING.get_or_init(|| ceiling_from(std::env::var("LARP_MEMORY_LIMIT_MB").ok().as_deref()))
+}
+
+/// The run's scope, as a path the guest can open (`Z:\sys\fs\cgroup\…`):
+/// `linux/common.sh` resolves `/proc/self/cgroup`'s unified line to the
+/// directory and `linux/run.sh` exports it, because the guest cannot read
+/// `/proc` itself — it reads Windows paths, and the launcher is the only side
+/// that knows the scope.
+fn cgroup_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var("LARP_MEMORY_CGROUP_DIR")
+            .ok()
+            .map(|d| d.trim_end_matches('\\').to_owned())
+            .filter(|d| !d.is_empty())
+    })
+    .as_deref()
+}
+
+/// What the run's cgroup holds, and where the figure came from.
+#[derive(Clone, Copy, Debug)]
+struct Used {
+    bytes: Option<u64>,
+    /// `memory.current` read from the scope, rather than [`used_mb_from`]'s
+    /// figure from the launch.
+    live: bool,
+}
+
+/// What the run's cgroup holds now, in bytes: `memory.current` under
+/// [`cgroup_dir`], re-read at most once a second.
+///
+/// A second is the right age: the gates' own thresholds are 2–10 s
+/// ([`ram_idle_ms`], the host RAM floor's idle sweep), so a figure a second old
+/// cannot outlive the decision it feeds, while a cache that lived longer would
+/// carry a load's peak into the quiet minute after it and start refusing copies
+/// the run has room for. The read is 20.7 µs measured on the host (2,000 reads
+/// of a scope's `memory.current`), against this function being asked on every
+/// submission.
+///
+/// Where the file cannot be read — Wine refusing the path, a scope removed —
+/// [`used_mb_from`]'s launch-time figure stands in, and `None` where neither
+/// can be had.
+fn cgroup_used() -> Used {
+    static CACHE: Mutex<Option<(u64, Used)>> = Mutex::new(None);
+    let second = now_ms() / 1_000;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *cache
+        && at == second
+    {
+        return used;
+    }
+    let live = cgroup_dir()
+        .and_then(|dir| std::fs::read_to_string(format!("{dir}\\memory.current")).ok())
+        .and_then(|text| cgroup_bytes(&text));
+    let used = match live {
+        Some(bytes) => Used { bytes: Some(bytes), live: true },
+        None => Used {
+            bytes: used_mb_from(std::env::var("LARP_MEMORY_USED_MB").ok().as_deref()),
+            live: false,
+        },
+    };
+    *cache = Some((second, used));
+    used
+}
+
+/// Available physical RAM the memory gates may use, in bytes: the host's
+/// [`host_available_ram`], lowered to what the run's cgroup leaves of its
+/// `memory.max` when that is the smaller.
+///
+/// **Why the host's figure is not enough** (2026-12-13,
+/// `run-dirs/fleet/2026-12-13-memory-split-dig.md` §5 f2): inside a cgroup with
+/// `memory.max` set, `GlobalMemoryStatusEx` answers for the *host*. Measured on
+/// a 4 GiB scope, the process sat at `memory.current` 4.29 GB with 5.7 GB of
+/// its own pages in swap and 773,239 charges throttled at the cap while this
+/// function read **20 GB available** — so [`ram_idle_ms`] kept its 10 s idle
+/// sweep and the `LARP_HOST_RAM_FLOOR_MB` gate went on saying there was room at
+/// the one moment neither was true (the same 4 GiB handed 14 of a run's 17
+/// stops a reclaim loop to sit in; uncapped the same binary swapped nothing).
+/// Uncapped the two figures agree and this is exactly the host's, as before.
+///
+/// The ceiling comes from the launcher, the `LARP_DSTORAGE_DEVICE` pattern: the
+/// host can read the cgroup and the guest cannot. `linux/common.sh`
+/// `larp_memory_cgroup_facts` resolves `/proc/self/cgroup`'s unified line to the
+/// scope's directory and `linux/run.sh` exports `LARP_MEMORY_LIMIT_MB` (its
+/// `memory.max` — a megabyte count, `max`, or nothing when unreadable),
+/// `LARP_MEMORY_USED_MB` (`memory.current` at the launch) and
+/// `LARP_MEMORY_CGROUP_DIR` (the scope, so [`cgroup_used`] re-reads the figure
+/// as the run grows). Absent variables, an unreadable scope or a `max` ceiling
+/// leave every gate on the host's figure: no cgroup is no ceiling, never a
+/// ceiling of nothing, and a launch never fails because of this.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    let ceiling = memory_ceiling();
+    // The used figure is only worth a file read when there is a ceiling it
+    // comes off; an uncapped run is on the host's figure alone either way.
+    let used = match ceiling {
+        Ceiling::At(_) => cgroup_used().bytes,
+        Ceiling::Max | Ceiling::Unread => None,
+    };
+    gate_ram(host_available_ram(), ceiling, used)
+}
+
+/// Which figure the memory gates use, and why, as one clause of a line:
+/// `host available 20480 MB, cgroup limit 4096 MB of 3900 MB used
+/// (memory.current), the gates use 196 MB`.
+///
+/// A run must be able to tell from one line whether it was capped: a scope
+/// whose ceiling is `max` says so, and a scope nobody could read says that
+/// instead of passing for an uncapped one.
+pub(crate) fn memory_gates_text() -> String {
+    let host = host_available_ram();
+    let ceiling = memory_ceiling();
+    let used = match ceiling {
+        Ceiling::At(_) => cgroup_used(),
+        Ceiling::Max | Ceiling::Unread => Used { bytes: None, live: false },
+    };
+    let gates = gate_ram(host, ceiling, used.bytes);
+    let host_text = host.map_or("unknown".to_owned(), |b| format!("{} MB", b >> 20));
+    let limit_text = match ceiling {
+        Ceiling::At(limit) => {
+            let held = match (used.bytes, used.live) {
+                (Some(bytes), true) => format!("{} MB used (memory.current)", bytes >> 20),
+                (Some(bytes), false) => format!(
+                    "{} MB used (LARP_MEMORY_USED_MB: memory.current could not be read)",
+                    bytes >> 20
+                ),
+                (None, _) => "an unknown amount used (memory.current could not be read)".to_owned(),
+            };
+            format!("cgroup limit {} MB of {held}", limit >> 20)
+        }
+        Ceiling::Max => "cgroup limit max (the scope caps nothing)".to_owned(),
+        Ceiling::Unread => {
+            "cgroup limit unknown (no cgroup, or none the launcher could read)".to_owned()
+        }
+    };
+    let gates_text = gates.map_or("unknown".to_owned(), |b| format!("{} MB", b >> 20));
+    format!("host available {host_text}, {limit_text}, the gates use {gates_text}")
+}
+
+/// The one release line at the run's start: which figure the memory gates use
+/// and why, so a log says whether the run was capped. Said once.
+pub(crate) fn memory_gates_say() {
+    static SAID: OnceLock<()> = OnceLock::new();
+    if SAID.set(()).is_ok() {
+        tracing::info!("memory gates: {}", memory_gates_text());
+    }
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
