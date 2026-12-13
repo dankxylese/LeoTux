@@ -15161,6 +15161,14 @@ struct Meter {
     /// microseconds: a single frame can be seconds while its window's mean
     /// stays under any threshold, so the worst window is chosen by it too.
     gap_worst_us: u32,
+    /// Draws and dispatches dropped with their pipeline still being made,
+    /// those dropped because its make failed, and the longest wait a
+    /// budgeted ask spent (µs), summed since the last logged line
+    /// (`pipeline::take_waits`): the figures beside that line's dropped
+    /// count that say what `LARP_PIPELINE_WAIT_MS` cost and bounded.
+    pipe_unmade: u64,
+    pipe_failed: u64,
+    pipe_longest_us: u64,
 }
 
 /// One frame-rate window, as the frame line's figures for about a second:
@@ -15197,6 +15205,9 @@ impl Meter {
             plots: Plots::new(),
             worst: None,
             gap_worst_us: 0,
+            pipe_unmade: 0,
+            pipe_failed: 0,
+            pipe_longest_us: 0,
         }
     }
 
@@ -15297,6 +15308,12 @@ impl Meter {
             self.worst = Some(window);
         }
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        // What the pipeline budget cost and bounded in this second: the two
+        // counts and the longest ask, summed into the logged line's window.
+        let (unmade, failed, longest_wait_us) = crate::pipeline::take_waits();
+        self.pipe_unmade += unmade;
+        self.pipe_failed += failed;
+        self.pipe_longest_us = self.pipe_longest_us.max(longest_wait_us);
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -15610,10 +15627,20 @@ impl Meter {
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 std::mem::take(&mut self.headline).figures();
+            // What the pipeline budget cost, over the same frames, and what
+            // it bounded: draws and dispatches dropped with their pipeline
+            // still being made and those whose make failed, and the longest
+            // an ask actually waited for one (about
+            // `LARP_PIPELINE_WAIT_MS` when the budget held).
+            let pipe_unmade = std::mem::take(&mut self.pipe_unmade) as f64 / line_frames;
+            let pipe_failed = std::mem::take(&mut self.pipe_failed) as f64 / line_frames;
+            let pipe_longest_ms = std::mem::take(&mut self.pipe_longest_us) as f64 / 1e3;
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}",
+                 {dropped:.0} without a host pipeline ({making} being made), {pipe_unmade:.1} with its pipeline still \
+                 being made and {pipe_failed:.1} whose make failed (the longest pipeline wait {pipe_longest_ms:.1} ms); \
+                 {indirect:.0} indirect executions; {busy}",
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );

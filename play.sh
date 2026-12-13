@@ -24,7 +24,7 @@
 #   scale native|ultra-quality|quality|balanced|performance
 #   fg off|2x|3x|4x             generator fsr|dlss|mvfg|ditto
 #   overlay 0|1                 cap 30|40|60
-#   preload auto|1..32          budget off|ms (first-use pipeline wait, 8)
+#   preload auto|1..32          budget off|ms (pipeline wait budget, every ask, 8)
 #   extra: space-separated argv words
 #
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
@@ -287,8 +287,8 @@ compose() {
   # One-shot warm run: compile the pipelines earlier runs listed and leave
   # before input. Never written to play.conf, so the next start is a normal run.
   [ "${WARM:-0}" = 1 ] && ENVV+=( "LARP_PRELOAD=1" )
-  # Bounds the wait for a first-use pipeline: the draw is dropped once
-  # instead of the frame freezing. off/0 exports nothing.
+  # Bounds the wait for a pipeline on every ask: the draw is dropped (and
+  # counted) instead of the frame freezing. off/0 exports nothing.
   case "${CFG[budget]}" in
     off|0) ;;
     *) ENVV+=( "LARP_PIPELINE_WAIT_MS=${CFG[budget]}" ) ;;
@@ -351,9 +351,9 @@ show() {
     printf "preload     auto (larp's, by CPU and memory)\n"
   fi
   if [ "${CFG[budget]}" = off ] || [ "${CFG[budget]}" = 0 ]; then
-    printf 'budget      off (a first-use pipeline holds the frame until it is made)\n'
+    printf 'budget      off (a pipeline not made holds the frame until it is made, every ask)\n'
   else
-    printf 'budget      %s ms a frame for a first-use pipeline, then that draw is dropped once (LARP_PIPELINE_WAIT_MS)\n' "${CFG[budget]}"
+    printf 'budget      %s ms a frame for any pipeline not made, then that draw is dropped (LARP_PIPELINE_WAIT_MS)\n' "${CFG[budget]}"
   fi
   if [ "${WARM:-0}" = 1 ]; then
     printf 'warm run    on for this run only (LARP_PRELOAD=1: compile the listed pipelines, then exit before input)\n'
@@ -395,7 +395,7 @@ menu() {
   7 frame generation   8 frame generator   9 overlay at start
  10 frame cap         11 preload threads  12 extra larp args
  13 warm cache for this run (LARP_PRELOAD=1, exits before input; never saved)
- 15 first-use pipeline budget (off|4|8|12|16 ms)
+ 15 pipeline wait budget (off|4|8|12|16 ms)
   s save   r run   q quit   (ray tracing is automatic)
 EOF
     read -r -p "> " c || exit 0
@@ -414,7 +414,7 @@ EOF
       12) ask "extra larp args (space-separated, after --)" extra ;;
       13) if [ "${WARM:-0}" = 1 ]; then WARM=0; else WARM=1; fi
           [ "$WARM" = 1 ] && echo "warm cache for this run (LARP_PRELOAD=1)" || echo "warm cache off" ;;
-      15) ask "first-use pipeline budget (${BUDGETS[*]})" budget ;;
+      15) ask "pipeline wait budget, every ask (${BUDGETS[*]})" budget ;;
       s) save_conf; SAVED="$(snapshot)"; echo "saved to $CONF" ;;
       r) if is_dirty; then save_conf; SAVED="$(snapshot)"; echo "saved to $CONF"; fi
          [ -n "${CFG[game]}" ] || { echo "set the game folder first"; continue; }
@@ -715,7 +715,7 @@ self_test() {
     ok warm_not_saved
   fi
 
-  # The first-use pipeline budget: 8 ms by default, off exports nothing.
+  # The pipeline wait budget: 8 ms by default, spent on every ask; off exports nothing.
   expect_word   budget_default "LARP_PIPELINE_WAIT_MS=8" --print
   expect_absent budget_off "LARP_PIPELINE_WAIT_MS" --set budget=off --print
   expect_word   budget_4 "LARP_PIPELINE_WAIT_MS=4" --set budget=4 --print

@@ -65,11 +65,6 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,7 +100,6 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             base: None,
         }
     }
@@ -126,7 +120,6 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -642,31 +635,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_drawn(&p.key);
         }
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
-        match budgeted_wait(
+    let made = made_of(p.made.get());
+    if made != Made::Yes {
+        // Every ask is decided the same way, whatever a draw before it did:
+        // the budget bounds the second ask as it bounded the first
+        // (`ask_of`; it was lifted after one dropped draw, and a 690 ms
+        // driver compile then became a 1,637 ms frame stop).
+        match ask_of(
+            made,
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-            }
-            BudgetedWait::Wait(budget) => {
+            Ask::Draw | Ask::Failed => {}
+            Ask::Skip => start(p, REQUESTED),
+            Ask::Budget(budget) => {
+                start(p, REQUESTED);
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
-                }
             }
-            BudgetedWait::DefaultPath => {
+            Ask::Full => {
+                start(p, REQUESTED);
                 if waits_for_all() {
                     wait_for(p, frame);
                 } else {
@@ -681,37 +670,175 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// Where a pipeline stands when a draw or dispatch asks for it: what
+/// [`Pending::made`] holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BudgetedWait {
-    SkipQuadVariant,
-    Wait(Duration),
-    DefaultPath,
+enum Made {
+    /// Not made, and being made (a worker has it, or it is queued).
+    Making,
+    /// Made: the draw or dispatch runs.
+    Yes,
+    /// The make failed (a shader that does not translate, the host's
+    /// refusal): the answer is kept as it is, and no ask waits for it.
+    No,
 }
 
-/// A quad mask variant that is not lasting is never waited for unless
-/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
-/// wait budget: its draw has the base pipeline meanwhile
-/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
-/// into a target kept across frames) keeps the default wait: drawn whole
-/// there, the pixels the mask leaves out would stay.
-fn budgeted_wait(
+/// Where [`Pending::made`] leaves a pipeline.
+fn made_of(made: Option<&Option<HostPipeline>>) -> Made {
+    match made {
+        None => Made::Making,
+        Some(Some(_)) => Made::Yes,
+        Some(None) => Made::No,
+    }
+}
+
+/// What an ask for a pipeline does: the whole policy, from where the
+/// pipeline stands and the switches, with no clock in it. The budget is
+/// decided per ask and nothing remembers an earlier drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// Made already: nothing to wait for.
+    Draw,
+    /// Its make failed: this draw or dispatch is dropped in place, counted
+    /// apart ([`Missing::Failed`]), never waited for, and never drawn with
+    /// another pipeline's objects.
+    Failed,
+    /// A quad mask variant whose base pipeline draws the frame instead: no
+    /// wait, and no count, since a draw happens either way. Two routes reach
+    /// it — the variant's own wait switch is off (`!quad_variant_waits`), or
+    /// a budget is set, in which case that switch does not apply to it and it
+    /// does not spend the budget the other pipelines' draws need.
+    Skip,
+    /// Not made: wait up to this, and drop the draw or dispatch if it is
+    /// still not made then.
+    Budget(Duration),
+    /// Not made and no budget: wait until it is made. The A/B of
+    /// `LARP_PIPELINE_WAIT_MS=off` (`0`), and lasting work
+    /// ([`Pending::lasting`]).
+    Full,
+}
+
+/// What an ask does: where it stands, and how long it may wait.
+///
+/// A failed make is decided before anything else and waits for nothing: the
+/// frame draws without it and the next ask finds the same answer, which is
+/// the fail-closed half of the policy (a pipeline is never drawn with the
+/// wrong objects, and a failed one never costs a frame twice).
+fn ask_of(
+    made: Made,
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
-) -> BudgetedWait {
+) -> Ask {
+    match made {
+        Made::Yes => Ask::Draw,
+        Made::No => Ask::Failed,
+        Made::Making => wait_of(lasting, is_quad_variant, budget, quad_variant_waits),
+    }
+}
+
+/// How long an ask for a pipeline that is not made waits ([`ask_of`]).
+///
+/// The budget bounds every ask, not only the first: a draw it drops is one
+/// frame of a missing effect, and the next frame asks again — where waiting
+/// out a make is a frame the player sees stop. Lasting work keeps its
+/// unbounded wait, because a drop there is not a missing effect but a wrong
+/// one that outlives the frame (the title's decoration bake writes its
+/// characters' skin once, in a target kept across frames), and `off`/`0`
+/// restores the unbounded wait for everything as the A/B.
+fn wait_of(
+    lasting: bool,
+    is_quad_variant: bool,
+    budget: Option<Duration>,
+    quad_variant_waits: bool,
+) -> Ask {
     if lasting {
-        return BudgetedWait::DefaultPath;
+        return Ask::Full;
     }
     if is_quad_variant && !quad_variant_waits {
-        return BudgetedWait::SkipQuadVariant;
+        return Ask::Skip;
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
-        _ => BudgetedWait::DefaultPath,
+        Some(_) if is_quad_variant => Ask::Skip,
+        Some(d) => Ask::Budget(d),
+        None => Ask::Full,
     }
+}
+
+/// Which of the frame line's two counts a draw or dispatch that found no
+/// host pipeline goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Missing {
+    /// Its pipeline is still being made: this frame's draw is dropped, and
+    /// the next frame's ask draws it.
+    Unmade = 0,
+    /// Its make failed: this draw is dropped, and no later one is drawn
+    /// with the pipeline either.
+    Failed = 1,
+}
+
+/// The count a draw or dispatch that found no host pipeline goes to
+/// (`None`: the pipeline is there, and the draw ran).
+fn missing_of(made: Made) -> Option<Missing> {
+    match made {
+        Made::Making => Some(Missing::Unmade),
+        Made::No => Some(Missing::Failed),
+        Made::Yes => None,
+    }
+}
+
+/// The count a drop goes to when the pipeline is looked at a second time, in
+/// [`note_missing`], after the ask was decided.
+///
+/// That read can land nanoseconds after the make did, so it is not
+/// [`missing_of`]: a pipeline that was not there when the draw was dropped
+/// belongs in a count even if it arrived since, or the counters would not add
+/// up to the drops the frame line prints. Only which figure it lands in can
+/// move, and only in the two directions a single `OnceLock` write allows: a
+/// make that landed in that gap books `Unmade` (what was true when the ask was
+/// decided), and one that failed there books `Failed`. One drop's split, never
+/// a total.
+fn counted_as(made: Made) -> Missing {
+    missing_of(made).unwrap_or(Missing::Unmade)
+}
+
+/// Draws and dispatches dropped with their pipeline still being made, and
+/// those dropped because its make failed: the two figures beside the frame
+/// line's dropped count ([`take_waits`]), counted in release builds.
+static DROPPED_UNMADE: AtomicU64 = AtomicU64::new(0);
+static DROPPED_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// The longest a budgeted ask actually waited for a pipeline since the last
+/// [`take_waits`], in microseconds: what `LARP_PIPELINE_WAIT_MS` bounded in
+/// the window, so a run can read the budget holding (or not) beside the
+/// drops it caused.
+static LONGEST_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a draw or dispatch that found no host pipeline: with its pipeline
+/// still being made, or its make failed ([`counted_as`]), apart from each
+/// other. Two relaxed additions and a look at [`Pending::made`] — no lock, no
+/// allocation, on the path a dropped draw takes.
+pub(crate) fn note_missing(p: &Pending) {
+    match counted_as(made_of(p.made.get())) {
+        Missing::Unmade => DROPPED_UNMADE.fetch_add(1, Ordering::Relaxed),
+        Missing::Failed => DROPPED_FAILED.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
+/// The figures since the last call: draws and dispatches dropped with their
+/// pipeline still being made, those dropped because its make failed, and
+/// the longest wait a budgeted ask spent (µs).
+///
+/// Read by the frame line every second and printed over every frame since
+/// the last line, beside its dropped count: a run says "the freeze became N
+/// dropped draws" with the first, and "F whose make failed" with the second.
+pub(crate) fn take_waits() -> (u64, u64, u64) {
+    (
+        DROPPED_UNMADE.swap(0, Ordering::Relaxed),
+        DROPPED_FAILED.swap(0, Ordering::Relaxed),
+        LONGEST_WAIT_US.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -737,8 +864,10 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Opt-in wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for graphics pipelines
+/// that are not lasting, spent on **every** ask for one (`wait_of`), not
+/// only its first. Unset or `0` (`off` in the launcher) keeps the unbounded
+/// wait: the A/B of the budget, and of the frames it stops.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -746,7 +875,8 @@ fn pipeline_wait_budget() -> Option<Duration> {
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: every ask for a graphics pipeline is budgeted, and its draw dropped past it \
+                 (LARP_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -1342,7 +1472,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // under the commit guard). Without it, on a start with no list of
     // variants (a new install) each variant's first draw finds none: drawn
     // whole with its base pipeline until the workers have made it
-    // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
+    // (`Ask::Skip`, the dithered fade-in flickering), or
     // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
     // the queue hand back the one already queued or made, so a variant is
     // never queued twice.
@@ -1770,7 +1900,7 @@ fn run_with_frame_budget(
     budget: Duration,
     frame: u64,
     f: impl FnOnce(Duration),
-) {
+) -> Duration {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
@@ -1781,7 +1911,7 @@ fn run_with_frame_budget(
         left
     };
     if left.is_zero() {
-        return;
+        return Duration::ZERO;
     }
     let started = Instant::now();
     f(left);
@@ -1797,6 +1927,7 @@ fn run_with_frame_budget(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
+    whole
 }
 
 fn wait(p: &Pending, frame: u64) {
@@ -1804,7 +1935,9 @@ fn wait(p: &Pending, frame: u64) {
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    // What it took is not this wait's figure: the longest budgeted ask's is
+    // kept in `wait_budgeted` (`LONGEST_WAIT_US`).
+    let _ = run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -1817,12 +1950,17 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
+///
+/// What the wait actually took is kept as the window's longest
+/// ([`LONGEST_WAIT_US`]): the figure beside the frame line's dropped count
+/// that says whether the budget held.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, budget, frame, |left| {
+    let whole = run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
+    LONGEST_WAIT_US.fetch_max(whole.as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Where a pipeline stands with the makers.
@@ -3294,28 +3432,24 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_spend_it() {
         let b = Some(Duration::from_millis(8));
-        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the unbounded wait.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
-                }
+                assert_eq!(wait_of(lasting, is_quad, None, true), Ask::Full);
             }
         }
-        // Lasting pipelines keep the default wait path.
-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+        // Lasting pipelines keep the unbounded wait.
+        assert_eq!(wait_of(true, false, b, true), Ask::Full);
+        assert_eq!(wait_of(true, true, b, true), Ask::Full);
         // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        assert_eq!(wait_of(false, true, b, true), Ask::Skip);
+        // Normal non-lasting pipelines spend the budget on every ask.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
-            BudgetedWait::Wait(Duration::from_millis(8))
+            wait_of(false, false, b, true),
+            Ask::Budget(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -3331,18 +3465,16 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
-                // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
-            }
+            assert_eq!(wait_of(false, true, budget, false), Ask::Skip);
+            // A lasting variant (a bake target) keeps the unbounded wait.
+            assert_eq!(wait_of(true, true, budget, false), Ask::Full);
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(wait_of(false, false, None, false), Ask::Full);
+        assert_eq!(wait_of(true, false, None, false), Ask::Full);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
-            BudgetedWait::Wait(Duration::from_millis(8))
+            wait_of(false, false, b, false),
+            Ask::Budget(Duration::from_millis(8))
         );
     }
 
@@ -3353,7 +3485,7 @@ mod tests {
         // value used for the give-back would drop.
         static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
         let before = BLOCKED_US.load(Ordering::Relaxed);
-        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
+        let _ = run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
             std::thread::sleep(Duration::from_millis(20));
         });
@@ -4057,5 +4189,163 @@ mod take_tests {
         assert_eq!(stages[TAIL], [1_006_700, 1_006_800]);
         // No take reached the driver: no division by nothing.
         assert_eq!(means(&sums, &longest, 0)[POP], [200, 100]);
+    }
+}
+
+/// The wait policy as a table (`ask_of`, `missing_of`): no device, no clock,
+/// no pipeline. Every row of it, and the one this lane exists for — that the
+/// budget is spent on the second and third ask as it was on the first.
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    /// `LARP_PIPELINE_WAIT_MS=8`, the launcher's own value.
+    const BUDGET: Option<Duration> = Some(BUDGET_EIGHT);
+
+    const BUDGET_EIGHT: Duration = Duration::from_millis(8);
+
+    #[test]
+    fn the_decision_table() {
+        let [ready, waited, expired, failed] = [Made::Yes, Made::Yes, Made::Making, Made::No];
+        // (row, where it stands when asked, where it stands when the ask is
+        // over, what the ask does, the count its drop goes to)
+        let rows = [
+            ("ready", Made::Yes, ready, Ask::Draw, None),
+            (
+                "inside the budget",
+                Made::Making,
+                waited,
+                Ask::Budget(BUDGET_EIGHT),
+                None,
+            ),
+            (
+                "past the budget",
+                Made::Making,
+                expired,
+                Ask::Budget(BUDGET_EIGHT),
+                Some(Missing::Unmade),
+            ),
+            ("failed", failed, failed, Ask::Failed, Some(Missing::Failed)),
+        ];
+        for (row, asked, after, ask, drop) in rows {
+            assert_eq!(ask_of(asked, false, false, BUDGET, false), ask, "{row}");
+            assert_eq!(missing_of(after), drop, "{row}");
+        }
+        // The two counts are apart: one is a frame of a missing effect, the
+        // other is a pipeline that will never be made.
+        assert_ne!(missing_of(Made::Making), missing_of(Made::No));
+    }
+
+    #[test]
+    fn the_budget_bounds_every_ask_not_only_the_first() {
+        // The regression this lane exists for: a pipeline in flight past its
+        // budget used to lift the budget after the first dropped draw
+        // (`dropped_once`), and the next ask waited for the whole make — a
+        // 690 ms driver compile, a 1,637 ms frame. Now each ask is decided
+        // alone, and each one past the budget drops its own draw.
+        let mut made = Made::Making;
+        let mut dropped = [0u64; 2];
+        for nth in 1..=3 {
+            assert_eq!(
+                ask_of(made, false, false, BUDGET, false),
+                Ask::Budget(Duration::from_millis(8)),
+                "ask {nth} is budgeted as the first was"
+            );
+            // The make did not finish inside it: the draw is dropped and
+            // counted against the pipeline.
+            if let Some(which) = missing_of(made) {
+                dropped[which as usize] += 1;
+            }
+        }
+        assert_eq!(
+            dropped,
+            [3, 0],
+            "three asks past the budget are three dropped draws, counted"
+        );
+        // The make lands: the next ask draws, and nothing is counted.
+        made = Made::Yes;
+        assert_eq!(ask_of(made, false, false, BUDGET, false), Ask::Draw);
+        assert_eq!(missing_of(made), None);
+    }
+
+    #[test]
+    fn a_failed_make_fails_its_draw_and_is_never_waited_for() {
+        // Fail-closed, and decided before the budget, the quad mask variant
+        // and lasting work: no switch can turn a failed pipeline into a wait
+        // or a draw with another pipeline's objects.
+        for budget in [None, BUDGET] {
+            for lasting in [false, true] {
+                for is_quad in [false, true] {
+                    for quad_waits in [false, true] {
+                        assert_eq!(
+                            ask_of(Made::No, lasting, is_quad, budget, quad_waits),
+                            Ask::Failed
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(missing_of(Made::No), Some(Missing::Failed));
+    }
+
+    #[test]
+    fn no_budget_is_the_unbounded_wait_the_ab_restores() {
+        // `LARP_PIPELINE_WAIT_MS=off` (`0`) exports nothing, which is this:
+        // an ask for a pipeline that is not made waits for the make, however
+        // long (today's behaviour, and the A/B of the budget).
+        for lasting in [false, true] {
+            assert_eq!(ask_of(Made::Making, lasting, false, None, false), Ask::Full);
+        }
+        // The quad mask variant is the one ask that never waits: its base
+        // pipeline draws the frame either way.
+        assert_eq!(ask_of(Made::Making, false, true, None, false), Ask::Skip);
+        assert_eq!(ask_of(Made::Making, true, true, None, false), Ask::Full);
+    }
+
+    #[test]
+    fn a_made_pipeline_leaves_nothing_to_wait_for_or_count() {
+        for budget in [None, BUDGET] {
+            for lasting in [false, true] {
+                for is_quad in [false, true] {
+                    for quad_waits in [false, true] {
+                        assert_eq!(
+                            ask_of(Made::Yes, lasting, is_quad, budget, quad_waits),
+                            Ask::Draw
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(missing_of(Made::Yes), None);
+    }
+
+    #[test]
+    fn a_drop_reaches_the_figures_and_the_read_clears_them() {
+        // How a drop reaches the two figures the frame line prints, and that
+        // the read empties them so the next window starts from nothing. The
+        // once-per-drop property belongs to the three call sites (draw.rs's
+        // prepare_for, dispatch and execute_indirect), which no unit test can
+        // reach without a device; see the record's gate section.
+        let p = Pending::new_described(Vec::new(), None, "");
+        let _ = take_waits();
+        note_missing(&p);
+        let (unmade, failed, _) = take_waits();
+        assert_eq!(
+            (unmade, failed),
+            (1, 0),
+            "a drop with its pipeline in flight"
+        );
+        let (unmade, failed, _) = take_waits();
+        assert_eq!((unmade, failed), (0, 0), "the read took it");
+        // A make that failed is counted apart, and once.
+        assert!(p.made.set(None).is_ok(), "the first answer");
+        note_missing(&p);
+        let (unmade, failed, _) = take_waits();
+        assert_eq!((unmade, failed), (0, 1), "a drop whose make failed");
+        assert_eq!(counted_as(Made::No), Missing::Failed);
+        // A make that landed between the drop and the note still counts as
+        // the drop it was: the counters add up to the frame line's own.
+        assert_eq!(counted_as(Made::Yes), Missing::Unmade);
+        assert_eq!(counted_as(Made::Making), Missing::Unmade);
     }
 }

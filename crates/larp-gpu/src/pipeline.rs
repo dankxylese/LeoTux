@@ -620,6 +620,25 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Counts a draw or dispatch of `this` that found no host pipeline: with its
+/// pipeline still being made, or its make failed (`make::note_missing`).
+/// Beside the frame line's own dropped count, so a run can say how much of
+/// that count is the pipeline budget's doing.
+pub(crate) fn note_missing_pipeline(this: This) {
+    if this.is_null() {
+        return;
+    }
+    make::note_missing(&pipeline(this).host);
+}
+
+/// What the pipeline budget cost and what it bounded since the last call:
+/// draws and dispatches dropped with their pipeline still being made, those
+/// dropped because its make failed, and the longest wait a budgeted ask
+/// spent (µs) (`make::take_waits`).
+pub(crate) fn take_waits() -> (u64, u64, u64) {
+    make::take_waits()
+}
+
 /// The takes' line, with the frame's (`LARP_CARD_TIMES`): where a second
 /// between a worker taking a pipeline and the driver's create went
 /// (`make::maker_line`).
