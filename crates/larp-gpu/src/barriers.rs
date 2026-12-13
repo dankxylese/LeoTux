@@ -1953,13 +1953,19 @@ mod merge_tests {
         assert!(sync_covers(SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING));
         assert!(!sync_covers(SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING));
         assert!(!sync_covers(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING, SYNC_ALL_SHADING));
-        // COMMON is a wildcard for specific accesses, never for NO_ACCESS.
+        // COMMON is a wildcard for specific accesses, never for NO_ACCESS, and
+        // a specific access never covers any access (COMMON as the covered
+        // side means the set of all writes before and every layout-compatible
+        // access after: no narrower mask implies it).
         assert!(access_covers(ACCESS_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE));
         assert!(access_covers(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE));
         assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
         assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS));
         assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
         assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS));
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
+        assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_COMMON));
+        assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_COMMON));
         // NO_ACCESS never merges; COMMON absorbs a specific access.
         assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE), None);
         assert_eq!(merge_access(ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS), None);
@@ -2035,6 +2041,14 @@ mod merge_tests {
         dedup_globals_with(&mut keep_no_access, true);
         assert_eq!(keep_no_access, vec![no_acc, common]);
 
+        // `FULL` drops only what it covers: a NO_ACCESS entry is not covered
+        // by any access, so it stays beside `FULL`. (`Read::host_access`
+        // rewrites such a pair away before the pass, so this is the invariant
+        // being held, not a reachable title call.)
+        let mut full_beside_no_access = vec![no_acc, FULL];
+        dedup_globals_with(&mut full_beside_no_access, true);
+        assert_eq!(full_beside_no_access, vec![FULL, no_acc]);
+
         // Split halves are never merged (identical sync, unionable accesses)
         // and never dropped, even beside a broader non-split entry; a split
         // entry is also never a coverer for a narrower non-split entry.
@@ -2048,13 +2062,130 @@ mod merge_tests {
         let mut split_beside_broad = vec![split_a, broad];
         dedup_globals_with(&mut split_beside_broad, true);
         assert_eq!(split_beside_broad, vec![split_a, broad]);
-        let mut split_not_coverer = vec![narrow, split_a];
+        // A split entry that would cover a narrower non-split one if it were
+        // allowed to (`ALL` after, any access) is not allowed to: the narrower
+        // entry survives on either side of it.
+        let split_broad = Global { sync: [SYNC_ALL, SYNC_ALL | SYNC_SPLIT], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let mut split_not_coverer = vec![narrow, split_broad];
         dedup_globals_with(&mut split_not_coverer, true);
-        assert_eq!(split_not_coverer, vec![narrow, split_a]);
+        assert_eq!(split_not_coverer, vec![narrow, split_broad]);
+        let mut split_first = vec![split_broad, narrow];
+        dedup_globals_with(&mut split_first, true);
+        assert_eq!(split_first, vec![split_broad, narrow]);
         // FULL collapses non-split entries but keeps split halves.
         let mut full_with_split = vec![narrow, FULL, split_a];
         dedup_globals_with(&mut full_with_split, true);
         assert_eq!(full_with_split, vec![FULL, split_a]);
+    }
+
+    /// A shader-read barrier is strictly weaker than one that names any access,
+    /// on both sides: whichever order they arrive in, the any-access entry must
+    /// survive, or a call loses the flush it asked for.
+    #[test]
+    fn a_specific_access_never_covers_any_access() {
+        let any = Global { sync: [SYNC_DRAW, SYNC_DRAW], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let specific = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
+
+        let mut any_first = vec![any, specific];
+        dedup_globals_with(&mut any_first, true);
+        assert_eq!(any_first, vec![any, specific], "the any-access entry must not be dropped by a shader-read one");
+
+        let mut specific_first = vec![specific, any];
+        dedup_globals_with(&mut specific_first, true);
+        assert!(specific_first.contains(&any), "the any-access entry must survive in either order: {specific_first:?}");
+        assert_eq!(specific_first.len(), 2, "{specific_first:?}");
+    }
+
+    /// The invariant the pass exists to keep: an entry it drops is ordered by
+    /// an entry it keeps, so no call loses a flush. Walked over several
+    /// thousand calls in the space the pass actually sees — `Read::take` has
+    /// already dropped the NONE sides and turned anything outside the title's
+    /// sync mapping into `FULL`, and `Read::host_access` has already rewritten
+    /// every access pair D3D12 refuses (which is every `NO_ACCESS` pair) to
+    /// any access.
+    #[test]
+    fn dedup_globals_never_drops_an_entry_nothing_covers() {
+        const SYNC_BITS: [u32; 11] = [
+            SYNC_ALL,
+            SYNC_DRAW,
+            SYNC_INDEX_INPUT,
+            SYNC_VERTEX_SHADING,
+            SYNC_PIXEL_SHADING,
+            SYNC_DEPTH_STENCIL,
+            SYNC_RENDER_TARGET,
+            SYNC_COMPUTE_SHADING,
+            SYNC_COPY,
+            SYNC_EXECUTE_INDIRECT,
+            SYNC_ALL_SHADING,
+        ];
+        const ACCESS_BITS: [u32; 10] = [
+            ACCESS_COMMON,
+            ACCESS_NO_ACCESS,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_COPY_DEST,
+            ACCESS_COPY_SOURCE,
+            ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_RTAS_READ,
+            ACCESS_RTAS_WRITE,
+        ];
+
+        // xorshift64*, so the walk is the same on every run and every host.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut calls = 0;
+        let mut entries = 0;
+        let mut dropped = 0;
+        let mut violations = 0;
+        let mut first: Option<(Vec<Global>, Vec<Global>, Global)> = None;
+        for _ in 0..4000 {
+            let count = 1 + (next() % 6) as usize;
+            let mut read: Vec<Global> = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut sync = [0; 2];
+                for side in &mut sync {
+                    // The title ORs its pending syncs: one to three bits a side.
+                    for _ in 0..1 + next() % 3 {
+                        *side |= SYNC_BITS[(next() % SYNC_BITS.len() as u64) as usize];
+                    }
+                }
+                let mut g = Global {
+                    sync,
+                    access: [ACCESS_BITS[(next() % ACCESS_BITS.len() as u64) as usize]; 2],
+                };
+                g.access[1] = ACCESS_BITS[(next() % ACCESS_BITS.len() as u64) as usize];
+                if !g.global_takes() {
+                    g.access = [ACCESS_COMMON, ACCESS_COMMON];
+                }
+                read.push(g);
+            }
+            let mut kept = read.clone();
+            dedup_globals_with(&mut kept, true);
+            assert!(!kept.is_empty(), "a call of {} entries recorded no global barrier: {read:?}", read.len());
+            for g in &read {
+                if kept.contains(g) {
+                    continue;
+                }
+                dropped += 1;
+                if !kept.iter().copied().any(|k| covers(k, *g)) {
+                    violations += 1;
+                    if first.is_none() {
+                        first = Some((read.clone(), kept.clone(), *g));
+                    }
+                }
+            }
+            calls += 1;
+            entries += read.len();
+        }
+        assert_eq!(calls, 4000, "the walk did not run");
+        println!("{calls} calls, {entries} entries, {dropped} dropped by the pass, {violations} uncovered");
+        assert_eq!(violations, 0, "of {calls} calls ({entries} entries), {violations} dropped an entry nothing kept covers; first: {first:?}");
     }
 
     /// Two distinct entries can cover each other: `DRAW` and
