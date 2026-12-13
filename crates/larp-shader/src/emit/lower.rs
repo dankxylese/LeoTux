@@ -16464,7 +16464,8 @@ mod slot_kind_tests {
         let native = heap_data_cs();
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
         let (l, ops) = super::super::shader::recording(|| {
             super::lower(&super::Parts {
@@ -16501,6 +16502,90 @@ mod slot_kind_tests {
         });
         (preds, ands)
     }
+    /// The three things a dword of the host's table by heap slot can name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Path {
+        /// A buffer view: its stride.
+        Buffer,
+        /// A constant buffer view: [`super::super::shader::SLOT_STRIDE_CBV`].
+        Constant,
+        /// Neither: no view, a texture's descriptor, or a null one (`0`).
+        Neither,
+    }
+
+    /// [`Path`] of one dword of the host's table, on the CPU: what
+    /// [`super::Lower::buffer_slot`] and [`super::Lower::cbv_slot`] compute in
+    /// the emitted guards, for the dword
+    /// [`super::Lower::slot_stride`] hands them (the bits below
+    /// [`super::super::shader::VIEW_STRIDE_BITS`]).
+    fn path_of(dword: u32) -> Path {
+        let stride = dword & super::super::shader::VIEW_STRIDE_BITS;
+        if stride == 0 {
+            Path::Neither
+        } else if stride == super::super::shader::SLOT_STRIDE_CBV {
+            Path::Constant
+        } else {
+            Path::Buffer
+        }
+    }
+
+    /// Every dword the host can write for a slot: a stride (0 to 2048) with the
+    /// marks a typed integer view adds (`VIEW_INTEGER`, `VIEW_SIGNED`), and the
+    /// sentinel.
+    fn dwords() -> impl Iterator<Item = u32> {
+        let marks = [0, 1 << 31, 1 << 30, (1 << 31) | (1 << 30)];
+        (0..=2048u32)
+            .flat_map(move |stride| marks.map(move |mark| stride | mark))
+            .chain([super::super::shader::SLOT_STRIDE_CBV])
+    }
+
+    #[test]
+    fn a_buffer_view_is_read_as_raw_bytes() {
+        for stride in [1u32, 4, 12, 16, 2048] {
+            for mark in [0, 1 << 31, 1 << 30] {
+                assert_eq!(path_of(stride | mark), Path::Buffer, "{:#x}", stride | mark);
+            }
+        }
+        // A buffer view's stride is never the sentinel: `path_of` says so of
+        // every dword the host writes for one.
+        let cbv = super::super::shader::SLOT_STRIDE_CBV;
+        for dword in dwords() {
+            if path_of(dword) == Path::Buffer {
+                assert_ne!(dword & super::super::shader::VIEW_STRIDE_BITS, cbv);
+            }
+        }
+    }
+
+    #[test]
+    fn a_constant_buffer_view_is_read_with_cbuffer_loads() {
+        assert_eq!(path_of(super::super::shader::SLOT_STRIDE_CBV), Path::Constant);
+        // The sentinel is the only dword that says constant buffer: no stride a
+        // buffer view has falls on it, so a buffer view is never read through
+        // `cbufferLoadLegacy`.
+        let sentinel = super::super::shader::SLOT_STRIDE_CBV;
+        let constants: Vec<u32> = dwords().filter(|&d| path_of(d) == Path::Constant).collect();
+        assert_eq!(constants, vec![sentinel], "{constants:x?}");
+    }
+
+    #[test]
+    fn a_null_or_texture_descriptor_is_read_by_neither_path() {
+        // The host writes 0 for a slot holding no buffer view and no constant
+        // buffer view: a texture's descriptor, a null descriptor, nothing.
+        assert_eq!(path_of(0), Path::Neither);
+        for mark in [1 << 31, 1 << 30] {
+            assert_eq!(path_of(mark), Path::Neither, "{mark:#x}");
+        }
+        // And the three are a partition of what the host writes.
+        let cbv = super::super::shader::SLOT_STRIDE_CBV;
+        for dword in dwords() {
+            let path = path_of(dword);
+            let stride = dword & super::super::shader::VIEW_STRIDE_BITS;
+            assert_eq!(path == Path::Buffer, stride != 0 && stride != cbv, "{dword:#x}");
+            assert_eq!(path == Path::Constant, stride == cbv, "{dword:#x}");
+            assert_eq!(path == Path::Neither, stride == 0, "{dword:#x}");
+        }
+    }
+
     /// The program translated reads one dword of its heap slot's data. Both
     /// paths are emitted, each under its own guard: the raw one on
     /// [`super::Lower::buffer_slot`] (the dword is a buffer view's stride), the
