@@ -190,6 +190,67 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     Some([count, pooled, all])
 }
 
+/// The allocator's search, for the tests: a heap on one of its virtual blocks
+/// (`d3d12ma/test_shim.cpp`), which carries the same metadata a heap of a device's does and needs
+/// neither a device nor memory. The crate's `test-shim` feature compiles those helpers and its own
+/// dev-dependency turns it on for the tests alone; no build of the layer holds either.
+#[cfg(all(test, feature = "test-shim"))]
+mod testheap {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        /// A heap of `pieces` pieces of `piece` bytes, every other one free.
+        fn larp_d3d12ma_test_heap(pieces: u32, piece: u64) -> *mut c_void;
+        /// `rounds` requests for `bytes` on `align`, each given back: how many were refused.
+        fn larp_d3d12ma_test_ask(heap: *mut c_void, bytes: u64, align: u64, rounds: u32) -> u32;
+        /// A heap of the pieces `sizes`, in that order, those with their bit set in `holes` free.
+        fn larp_d3d12ma_test_heap_of(sizes: *const u64, count: u32, holes: u32) -> *mut c_void;
+        /// Where one request for `bytes` on `align`, by the allocator's strategy `flags`, was
+        /// placed; `u64::MAX` where the heap refused it.
+        fn larp_d3d12ma_test_place(heap: *mut c_void, bytes: u64, align: u64, flags: u32) -> u64;
+        /// The heap's pieces, and the block itself.
+        fn larp_d3d12ma_test_heap_free(heap: *mut c_void);
+    }
+
+    /// A heap of `pieces` pieces of `piece` bytes with every other one free: half of it free, and no
+    /// free range larger than one piece.
+    pub(super) fn fragmented(pieces: u32, piece: u64) -> *mut c_void {
+        // SAFETY: a function of the shim's that makes a block and its pieces; no device is used.
+        let heap = unsafe { larp_d3d12ma_test_heap(pieces, piece) };
+        assert!(!heap.is_null(), "the allocator made no virtual block for the test's heap");
+        heap
+    }
+
+    /// A heap of the pieces `sizes`, in that order, those with a bit set in `holes` given back: free
+    /// ranges of chosen sizes at chosen offsets, and no free end.
+    pub(super) fn of(sizes: &[u64], holes: u32) -> *mut c_void {
+        // SAFETY: the shim reads the sizes before it returns; the block is the shim's to free.
+        let heap = unsafe { larp_d3d12ma_test_heap_of(sizes.as_ptr(), sizes.len() as u32, holes) };
+        assert!(!heap.is_null(), "the allocator made no virtual block for the test's heap");
+        heap
+    }
+
+    /// How many of `rounds` requests for `bytes` on `align` the heap refuses; each piece taken is
+    /// given back, so the heap is as it was between them.
+    pub(super) fn refused(heap: *mut c_void, bytes: u64, align: u64, rounds: u32) -> u32 {
+        // SAFETY: `heap` is live until `freed`, and the requests are made one at a time.
+        unsafe { larp_d3d12ma_test_ask(heap, bytes, align, rounds) }
+    }
+
+    /// The offset one request for `bytes` on `align`, by the allocator's strategy `flags`, is placed
+    /// at, the piece given back; `u64::MAX` where the heap refuses it.
+    pub(super) fn place(heap: *mut c_void, bytes: u64, align: u64, flags: u32) -> u64 {
+        // SAFETY: `heap` is live until `freed`.
+        unsafe { larp_d3d12ma_test_place(heap, bytes, align, flags) }
+    }
+
+    /// The heap's pieces, and the block itself.
+    pub(super) fn freed(heap: *mut c_void) {
+        // SAFETY: made by this module, and freed once.
+        unsafe { larp_d3d12ma_test_heap_free(heap) }
+    }
+}
+
 #[cfg(test)]
 mod search_tests {
     //! The allocator's own search of one heap (`BlockMetadata_TLSF::CreateAllocationRequest`), on
