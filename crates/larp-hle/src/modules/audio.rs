@@ -2615,8 +2615,9 @@ mod tests {
     }
 
     /// The fail-open rule, as a decision: an unreadable quota is never
-    /// written, a refused one is not retried as if it had taken, and either
-    /// way each block keeps growing the quota exactly as before.
+    /// written, a refused one is answered `PerBlock` rather than as if it had
+    /// taken, and either way each block grows the quota itself, under the same
+    /// ceiling.
     #[test]
     fn a_refused_or_unreadable_raise_leaves_the_per_block_growth_in_place() {
         let heap = 403 << 20;
@@ -2632,7 +2633,8 @@ mod tests {
         assert_eq!(quota_plan(None, heap, false), (Quota::PerBlock, None));
         assert_eq!(quota_plan(None, heap, true), (Quota::PerBlock, None));
 
-        // The call was refused: the ask is still reported, the path is unchanged.
+        // The call was refused: the ask is still reported, and the per-block
+        // growth (clamped by the ceiling) is what runs.
         let (quota, ask) = quota_plan(read, heap, false);
         assert_eq!(quota, Quota::PerBlock);
         assert!(ask.is_some(), "the refused ask is still reported");

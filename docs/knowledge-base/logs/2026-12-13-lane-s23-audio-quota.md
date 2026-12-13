@@ -146,6 +146,7 @@ the hinge: the ceiling, the headroom and the block's growth are the three number
 | `1cee43a2` | `test(audio)`: the per-block growth's size and the maximum's slack, alone, with the second RED below |
 | `f13f664c` | `fix(audio)`: the decision through `quota_plan` and `Quota` in the lock path, the one growth and one retry, the maximum's slack, the four log variants, the `LARP_AUDIO_LOCK` row |
 | this record's commit | `docs(knowledge-base)`: the verifier's round folded in (it cannot name itself) |
+| the last one | `style(hle/audio)`: the fallback's own test docstring and comment say what the fallback is now — clamped and slacker, not "exactly as before" — and the gate table is the final run's |
 
 ## The measured RED
 
@@ -182,10 +183,10 @@ All four arms, after the fix, from the worktree root with the brief's environmen
 
 | gate | result |
 |---|---|
-| `cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc` (**lib**) | **exit 0**, **0 warnings** (`Finished dev profile … in 0.85s`) |
-| the same with `--tests` | **exit 0**, **0 warnings** (`in 1.38s`) |
-| the same with `--features diagnostics` (**lib**) | **exit 0**, **0 warnings** (`in 2.63s`) |
-| the same with `--tests --features diagnostics` | **exit 0**, **0 warnings** (`in 1.43s`) |
+| `cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc` (**lib**) | **exit 0**, **0 warnings** (`Finished dev profile … in 0.85s`, warm, `Checking larp-hle` in the log) |
+| the same with `--tests` | **exit 0**, **0 warnings** (`in 1.16s`) |
+| the same with `--features diagnostics` (**lib**) | **exit 0**, **0 warnings** (`in 0.81s`) |
+| the same with `--tests --features diagnostics` | **exit 0**, **0 warnings** (`in 1.12s`) |
 | a deliberate bad line in the file, through the `--tests` gate | `error[E0308]: expected u8, found &str` — the gate does compile this file; reverted |
 | `objdump -p` on both Proton wine builds' kernel32 (`files/lib/wine/x86_64-windows/kernel32.dll`) | `GetProcessWorkingSetSizeEx` and `SetProcessWorkingSetSizeEx` are exported by both (proton-cachyos 11.0-20260429 and 11.0-20260703) — the import cannot fail at load |
 | `python3 -I tests/test_docs_repo_paths.py` | 3 tests, OK |
