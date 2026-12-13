@@ -185,7 +185,7 @@ exists in `cardzones`. Three mutations of the ledger now, each measured:
 |---|---|
 | `Ledger::open` no longer writes the key (the equivalent of dropping the old `cardzones.rs:450` store) | **3 failed, 12 passed**: `the_recording_of_a_list_takes_again_and_full_in_turn` `left: (1, 0)` / `right: (1, 17)`; `the_key_names_a_mark_that_exists_or_nothing` `left: 0` / `right: 17`; `a_tally_of_another_pipelines_formats_takes_no_counts` `left: Take` / `right: Nothing` (the key is 0, so the same pipeline arrives as a new one) |
 | `arrive` writes the key on the take path too (`if place != Place::Take` dropped — the old defect's shape) | **1 failed, 14 passed**: `the_key_names_a_mark_that_exists_or_nothing` `left: 17` / `right: 0` |
-| the formats guard in `arrive` dropped (`tally.formats.as_ptr() == formats.as_ptr()`) | **2 failed, 13 passed**: `a_tally_of_another_pipelines_formats_takes_no_counts` `left: Nothing`… `left: 3` / `right: 1`; and the sequence test's `Place::Nothing` case |
+| the formats guard in `arrive` dropped (`tally.formats.as_ptr() == formats.as_ptr()`) | **2 failed, 13 passed**: `a_tally_of_another_pipelines_formats_takes_no_counts` `left: Again` / `right: Nothing`; and the sequence test's `tallies()[1].pass.draws` `left: 3` / `right: 1` (the last mark's tally is its own draw's) |
 
 Each restored: 94 passed, 0 failed.
 
