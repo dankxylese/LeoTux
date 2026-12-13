@@ -187,7 +187,9 @@ from the title's own words, for two loads.
 |---|---|
 | `396a9ad1` | `test(audio)`: three tests alone — `held_blocks`/`held_words` (including the full/empty alias and the took-nothing case), the late take through `advance_read` recording the position **before** it (2 of 4, where reading it after would say 1), and the fresh thread's first take being named `title: mixes`; plus the line-shape test's new clause. Nothing else. Predicted RED in §5. |
 | `0e38153e` | `feat(audio)`: `held_blocks`/`held_words`, `MIN_LATE_HELD`, `DeadlineWindow::held`, the line's clause, the take's two words read at the top, the naming call, `larp_gpu::name_this_thread` beside `thread_name`, and the instrument's doc comment with §0's finding. |
-| this file's commit | `docs(knowledge-base)`: the record. |
+| `462d8483` | `fix(audio)`: the switch-off arm reads the ring's second word not at all — the writable bit has to be read before the take sets it, but only when the take is timed, so a take with `LARP_AUDIO_DEADLINE` off stays one load and no clock. |
+| `d85aa1b9` | `docs(environment-variables)`: the `LARP_AUDIO_DEADLINE` row quotes the line, so it gains §3's clause, the two witnesses' reading, the taker's ownership, and the two `audio.rs` line numbers the change moved. |
+| `7bec96ee`, `fb5f05c9` | `docs(knowledge-base)`: this record; the second says its counts are of a live log and each denominator says so. |
 
 ## 5. The predicted RED, and what was not measured
 
