@@ -4966,6 +4966,26 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
+    /// modifiers (sign-bit moves that preserve denormals and NaN payloads).
+    fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.src_bits(inst, k, op)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+
     /// The SDWA operand selection of source `k`: a byte or word of the
     /// dword, zero- or sign-extended (none: the whole dword).
     fn sdwa_src(inst: &Inst, k: usize) -> Option<(u8, bool)> {
@@ -5064,14 +5084,19 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let op = v.src.get(k).ok_or("a missing operand")?;
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k, op)
+    }
+
+    /// The raw selected operand before applying any source modifiers.
+    fn src_bits(&mut self, inst: &Inst, k: usize, op: &Operand) -> Result<V, Why> {
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
-                let x = self.operand(inst, &op)?;
+                let x = self.operand(inst, op)?;
                 Ok(match Self::sdwa_src(inst, k) {
                     Some((sel, sext)) => self.select_bits(x, sel, sext),
                     None => x,
@@ -10751,11 +10776,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
+                let a = self.modified_src_bits(inst, 0)?;
+                if v.clamp || v.omod != 0 {
+                    let a = self.as_float(a);
                     return float(self, a);
                 }
-                let a = s(self, 0)?;
                 int(self, a)
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
@@ -11027,10 +11052,17 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
+                    // Floor the exact `x + 0.5`: an f32 addition first rounds
+                    // values just below 0.5 (e.g. 0.49999997) up to 1.0 and
+                    // shifts odd integers in [2^23, 2^24) by +1.
+                    let down = self.unary(27, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, down);
                     let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    let up = self.s.m.cmp(c, pred::OGE, frac, h);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, down, one);
+                    a = self.s.m.select(c, up, next, down);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -11262,12 +11294,9 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                    let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
-                }
-                let (a, bb) = (s(self, 0)?, s(self, 1)?);
+                // Sign-bit moves on the bits a select passes through
+                // (a host `fabs`/`fneg` may flush a denormal or quiet an sNaN).
+                let (a, bb) = (self.modified_src_bits(inst, 0)?, self.modified_src_bits(inst, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
                 int(self, r)
             }
@@ -13451,9 +13480,12 @@ impl<'a> Lower<'a> {
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
+            // A level query (`image_get_lod`, op 81) takes only spatial
+            // coordinates — no array slice VGPR is passed by the shader.
+            let read_coords = if op == 81 { spatial } else { coords };
             let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
                 let mut cs = vec![fu; 4];
-                for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+                for (k, slot) in cs.iter_mut().enumerate().take(read_coords) {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
@@ -13481,7 +13513,11 @@ impl<'a> Lower<'a> {
                 }
                 cs
             };
-            let coord_regs = if *a16 { coords.div_ceil(2) } else { coords };
+            let coord_regs = if *a16 {
+                read_coords.div_ceil(2)
+            } else {
+                read_coords
+            };
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -15883,6 +15919,8 @@ mod int_image_load_tests {
     };
     use crate::{io, ir, resource, structure};
 
+    use super::slot_kind_tests::dxil_pool;
+
     const S_ENDPGM: u32 = 0xBF81_0000;
 
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
@@ -16042,6 +16080,119 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    const fn image_get_lod_2d_array(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x60 << 18 | 5 << 3 | (dmask as u32 & 0xF) << 8,
+            ((srsrc as u32 + 4) >> 2 & 0x1F) << 21
+                | ((srsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8
+                | vaddr as u32,
+        ]
+    }
+
+    /// [`emit_image_load_cs_with`]'s program as a pixel shader, ending in its
+    /// export: a level query is a pixel shader's instruction only. `input_addr`
+    /// is the program's `SPI_PS_INPUT_ADDR` word, whose bits say which of
+    /// `v0` up are interpolated inputs ([`crate::io`]'s `PS_VGPRS`).
+    fn emit_image_get_lod_ps(input_addr: u32, body: &[u32]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[0xF800_1803, 0x0001_0000, S_ENDPGM]);
+
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
     }
 
     /// The module's blocks, by id, and the records that matter here
@@ -16457,6 +16608,196 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    // ---- the four RDNA 2 ISA fixes (upstream d09d7bbb, #2095) ----
+
+    /// The predicates of the emitted function's comparisons (`INST_CMP2`
+    /// records, `[lhs, rhs, predicate]`).
+    fn dxil_predicates(dxil: &[u8]) -> Vec<u64> {
+        let mut preds = Vec::new();
+        dxil_records(dxil, |blk, code, ops, _| {
+            if blk == Some(12) && code == 28 {
+                preds.push(ops[2]);
+            }
+        });
+        preds
+    }
+
+    /// The `and`/`xor` instructions of the emitted function one operand of which
+    /// is an integer constant, as `(opcode, the constant, whether the other
+    /// operand is the function's own value rather than another constant)`.
+    /// `and` is 10 and `xor` 12 (`emit::bitcode`'s `Bin`).
+    ///
+    /// An operand is the distance back to the value read (`inst - abs`,
+    /// `dxil_records`), so an id in the module's constant pool is a constant and
+    /// one past the pool is an instruction's result.
+    fn dxil_masks(dxil: &[u8]) -> Vec<(u64, i64, bool)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(12) || code != 2 || ops.len() < 3 || !matches!(ops[2], 10 | 12) {
+                return;
+            }
+            for (k, &operand) in ops[..2].iter().enumerate() {
+                let Some(abs) = inst.checked_sub(operand) else {
+                    continue;
+                };
+                let Some(idx) = abs.checked_sub(pool_start) else {
+                    continue;
+                };
+                let Some(Some(constant)) = values.get(idx as usize) else {
+                    continue;
+                };
+                let other = inst.checked_sub(ops[1 - k]).is_some_and(|id| id >= first_value);
+                out.push((ops[2], *constant, other));
+            }
+        });
+        out
+    }
+
+    /// The module's symbol table: each named value's id (`VALUE_SYMTAB_BLOCK`,
+    /// `[val_id, chars...]`).
+    fn dxil_symbols(dxil: &[u8]) -> Vec<(u64, String)> {
+        let mut syms = Vec::new();
+        dxil_records(dxil, |blk, code, ops, _| {
+            if blk == Some(14) && code == 1 && ops.len() > 1 {
+                syms.push((ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect()));
+            }
+        });
+        syms
+    }
+
+    /// The level queries of the emitted function (`dx.op.calculateLOD`), each as
+    /// whether its x and its y argument is a function value — an instruction's
+    /// result — rather than a constant, an undef included.
+    ///
+    /// A call's record is `[0, 1 << 15, the function's type, the callee, the
+    /// DXIL opcode, the arguments]`, so with the query's `[h, sh, x, y, z,
+    /// clamped]` its x and y are the fourth and third operands from the end.
+    fn dxil_level_queries(dxil: &[u8]) -> Vec<[bool; 2]> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
+        let Some(callee) = dxil_symbols(dxil)
+            .into_iter()
+            .find(|(_, name)| name == "dx.op.calculateLOD.f32")
+            .map(|(id, _)| id)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(12) || code != 34 || ops.len() < 7 {
+                return;
+            }
+            if inst.checked_sub(ops[3]) != Some(callee) {
+                return;
+            }
+            let read = |operand: u64| inst.checked_sub(operand).is_some_and(|id| id >= first_value);
+            out.push([read(ops[ops.len() - 4]), read(ops[ops.len() - 3])]);
+        });
+        out
+    }
+
+    /// The sign-bit moves a bitwise `abs`/`neg` makes, asserted the same way by
+    /// the two tests that have one: an `and` against `0x7FFF_FFFF` and an `xor`
+    /// against `0x8000_0000`, `2 * ones` of them for two modified sources, each
+    /// masking a value the function computed (the operand read), not a constant.
+    fn assert_sign_bit_moves(dxil: &[u8], ones: usize) {
+        let masks = dxil_masks(dxil);
+        let of = |op: u64, mask: u32| {
+            masks
+                .iter()
+                .filter(|&&(o, c, from_value)| {
+                    o == op && c as u32 == mask && from_value
+                })
+                .count()
+        };
+        assert_eq!(
+            of(10, 0x7FFF_FFFF),
+            ones,
+            "one `and 0x7FFFFFFF` per modified source for abs: {masks:?}"
+        );
+        assert_eq!(
+            of(12, 0x8000_0000),
+            ones,
+            "one `xor 0x80000000` per modified source for neg: {masks:?}"
+        );
+    }
+
+    #[test]
+    fn v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs() {
+        // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0 = 1, neg bit 0 = 1).
+        // The modifiers are sign-bit moves: an `and`/`xor` on the bits, not
+        // `fabs`/`fneg`, which a host may run through the float path and flush
+        // or quiet.
+        let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8);
+        let w1 = (1u32 << 29) | (256 + 5);
+        let dxil = emit_image_load_cs(&[w0, w1]);
+        let names = dxil_names(&dxil);
+        assert!(
+            !names.iter().any(|n| n == "dx.op.unary.f32"),
+            "abs/neg on v_mov_b32 must stay bitwise, not emit a float unary: {names:?}"
+        );
+        assert_sign_bit_moves(&dxil, 1);
+    }
+
+    #[test]
+    fn v_cvt_rpi_i32_f32_rounds_the_fraction_up_without_adding_half() {
+        // VOP1 `v_cvt_rpi_i32_f32 v0, v5` (opcode 0x00c). Rounding half up is
+        // `floor(x)` then `+1` when `x - floor(x) >= 0.5`: an f32 addition of
+        // 0.5 first rounds 0.49999997 up to 1.0 and shifts odd integers in
+        // [2^23, 2^24) by one. So the emitted code compares the fraction.
+        let preds = dxil_predicates(&emit_image_load_cs(&[vop1(0x00c, 0, 256 + 5)]));
+        assert!(
+            preds.contains(&3),
+            "v_cvt_rpi_i32_f32 must compare the fraction against 0.5 (oge), not add 0.5 first: {preds:?}"
+        );
+    }
+
+    #[test]
+    fn v_cndmask_b32_abs_neg_moves_sign_bits_without_float_unary_abs() {
+        // v_cmp_gt_f32 v1, v2 (VCC); v_cndmask_b32_e64 v0, -|v1|, -|v2|, vcc
+        // (op 0x101, abs bits 0-1, neg bits 0-1). The halves of a packed f16
+        // result are picked and signed this way; a float `fabs`/`fneg` before
+        // the select may flush a denormal or quiet an sNaN.
+        let cmp = (0x3Eu32 << 25) | 0x004u32 << 17 | (256 + 2) << 9 | (256 + 1);
+        let w0 = (0x35u32 << 26) | (0x101u32 << 16) | (0b11u32 << 8);
+        let w1 = (0b11u32 << 29) | 106 << 18 | (256 + 2) << 9 | (256 + 1);
+        let dxil = emit_image_load_cs(&[cmp, w0, w1]);
+        let names = dxil_names(&dxil);
+        assert!(
+            !names.iter().any(|n| n == "dx.op.unary.f32"),
+            "abs/neg on v_cndmask_b32 must stay bitwise, not emit a float unary: {names:?}"
+        );
+        // Both operands carry both modifiers: two `and`s and two `xor`s.
+        assert_sign_bit_moves(&dxil, 2);
+    }
+
+    #[test]
+    fn image_get_lod_reads_spatial_coordinates_only() {
+        // A pixel program asking a 2D array for its level of detail, with the
+        // coordinates in `v4` and `v5` of the interpolated inputs: the shader
+        // passes no array slice, so the third address dword of the encoding is
+        // a register the program never set up for the query. Read as a
+        // coordinate it pulls that interpolant in — here `v6`, the first VGPR
+        // of a pull-model barycentric, which has no host mode — and the
+        // translation refuses the shader over a value the query discards.
+        let dxil = emit_image_get_lod_ps(0b1111, &image_get_lod_2d_array(0, 4, 16, 0b11));
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|n| n == "dx.op.calculateLOD.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+        // The two spatial coordinates are the values read from the address
+        // VGPRs — an instruction's result, not an undef and not a constant.
+        // The slice and the level's `z` are the query's own undef.
+        let queries = dxil_level_queries(&dxil);
+        assert!(!queries.is_empty(), "no level query in the module: {names:?}");
+        assert!(
+            queries.iter().all(|&[x, y]| x && y),
+            "the query's two coordinates must be the values read from the address VGPRs, \
+             not an undef: {queries:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -16753,7 +17094,7 @@ mod slot_kind_tests {
     /// The module's constant pool: where its ids begin (`globals + functions`,
     /// the first constant's id) and each constant's value — integers only, `None`
     /// for an undef, a float and an aggregate.
-    fn dxil_pool(dxil: &[u8]) -> (u64, Vec<Option<i64>>) {
+    pub(super) fn dxil_pool(dxil: &[u8]) -> (u64, Vec<Option<i64>>) {
         let (mut globals, mut funcs) = (0u64, 0u64);
         let mut values: Vec<Option<i64>> = Vec::new();
         dxil_records(dxil, |blk, code, ops, _| match (blk, code) {
