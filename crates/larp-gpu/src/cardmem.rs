@@ -625,4 +625,19 @@ mod tests {
             assert_eq!(shares(asked, None, true), None, "{auto:?}");
         }
     }
+
+    /// [`share_pool`]'s answer for a decision, both ways — the only thing its
+    /// two arms do with one. A decision's share is the answer; no decision
+    /// (no figures yet) is no. Kills a `decided` that inverts the share and
+    /// one that reads a missing decision as a share.
+    #[test]
+    fn share_pool_answers_a_decision_and_says_no_without_one() {
+        let by_budget = ShareSource::Budget { budget: 12 << 30, threshold: 16 << 30 };
+        assert!(!decided(None, true), "no figures yet: no share");
+        assert!(!decided(None, false), "no figures yet, on either host");
+        assert!(decided(Some(ShareDecision { share: true, source: by_budget }), true));
+        assert!(!decided(Some(ShareDecision { share: false, source: by_budget }), false));
+        assert!(!decided(Some(ShareDecision { share: false, source: ShareSource::Override }), true));
+        assert!(decided(Some(ShareDecision { share: true, source: ShareSource::Override }), false));
+    }
 }
