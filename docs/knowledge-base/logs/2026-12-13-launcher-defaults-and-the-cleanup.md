@@ -126,3 +126,34 @@ Two process faults of my own, both fixed the same way: a stale `timed-run.sh` fr
 out its full window and stopped a later run with the same unit name (twice — the second time mid-mission,
 which read as a crash). `timed-run.sh` now puts its pid in the unit name and proves the unit's invocation id
 before stopping; the guard fired correctly on its next opportunity.
+
+## Wave 1 of the scout lanes (16:36 → 18:20): four lanes, ten verifier rounds
+
+Four implementation lanes, each with a fresh-context verifier that sent work back until the findings were
+cosmetic — and three of the four rounds found something a run would have paid for:
+
+| lane | commits | what the verifier caught | gate |
+|---|---|---|---|
+| `s1-dstorage-length` (S1, `3771517c` #6267) | 4 | the record claimed the test's seam would catch a *second* length ask; it catches a *replaced* call site, not an added one | `larp-hle` **403 / 0 / 8** |
+| `s20-warm-identity` (S20, the manifest list) | 7 | a `dead_code` warning on every real build (`DESCRIPTION_INPUTS` read only from tests), and the play.sh scan missing an `export` outside `compose()` | five cargo arms, 0 warnings |
+| `s24-pass-name` (S24, the dense-pass instrument) | 8 | a full mark list left the pipeline key in place, so the next draw filed its counts under the previous pipeline — silently wrong numbers in exactly the dense lists the line exists for; and the recording test re-implemented the rule instead of driving it | `larp-gpu` **727 / 0 / 35** after the fix below |
+| `s13-cbv-slot` (S13, the CBV sentinel) | 7 | `cbv_slot` unpinned (reverting it left the suite green), sites 2/3 unexercised, then a **sixth** and a **seventh** unguarded raw path, and a false "never refused" bound; the implementer found one of its own: a narrow read whose guard split the block and emitted loads into the pre-split one | `larp-shader` 62 / 0 / 4 host; four arms clean |
+
+What the verifier loop was worth, measured: two defects that would have shipped (the stale-key tally, the
+unpinned `cbv_slot`), two real gaps closed as a result (the sixth and seventh raw sites), one module the
+writer would have refused (the split narrow read), and a build warning no lane gate could see.
+
+**The gate caught one more that no lane could run.** With all four merged, `larp-gpu`'s suite read
+**726 passed / 1 failed**: `a_rectangle_pipeline_is_named_by_the_type_it_was_made_with`. `topology_type`
+matched `pipeline/host.rs`'s own `RECTANGLES = 19` / `QUADS = 32` while `draw.rs` — every drawing path —
+uses 17 and 19, so a rectangle pipeline was printed as `type 17` and only quads were mapped: the exact
+contradiction the round set out to remove. Fixed in `22476823` (draw's pair through `const` items — a cast
+cannot sit in a match pattern, which was the first attempt's compile error), plus the now-unused local
+`QUADS`. **Which pair a console PSO description carries is not settled by a test**; if 19/32 were right at
+`host.rs:979` and 17/19 here, one is wrong — register row S26, and a run with rectangles and quads and the
+geometry stage logged settles it.
+
+Merged master at the close of wave 1: `22476823`. `larp-gpu` **727 / 0 / 35**, `larp-hle` **403 / 0 / 8**.
+The lesson the batch leaves, in one line: a lane can compile a Windows test but cannot run it, so every
+test a lane adds is a claim until the orchestrator's gate executes it — and the gate has now earned that
+sentence twice in one afternoon.
