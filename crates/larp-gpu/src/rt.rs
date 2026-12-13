@@ -3726,6 +3726,20 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
+#[cfg(test)]
+mod structure_copy_tests {
+    use super::structure_copy_barriers;
+
+    /// The waits a structure copy records name the copy stage for a reason a
+    /// Windows run cannot show: there the UAV barriers around the copy reach
+    /// it, so nothing is recorded. Both halves are pinned here.
+    #[test]
+    fn a_structure_copy_records_its_waits_under_wine_only() {
+        assert!(structure_copy_barriers(true), "under Wine the copy stage must be named");
+        assert!(!structure_copy_barriers(false), "on Windows the UAV barriers are enough");
+    }
+}
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
