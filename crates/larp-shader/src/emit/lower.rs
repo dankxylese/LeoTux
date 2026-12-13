@@ -16044,6 +16044,119 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
+    const fn image_get_lod_2d_array(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | 0x60 << 18 | 5 << 3 | (dmask as u32 & 0xF) << 8,
+            ((srsrc as u32 + 4) >> 2 & 0x1F) << 21
+                | ((srsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8
+                | vaddr as u32,
+        ]
+    }
+
+    /// [`emit_image_load_cs_with`]'s program as a pixel shader, ending in its
+    /// export: a level query is a pixel shader's instruction only. `input_addr`
+    /// is the program's `SPI_PS_INPUT_ADDR` word, whose bits say which of
+    /// `v0` up are interpolated inputs ([`crate::io`]'s `PS_VGPRS`).
+    fn emit_image_get_lod_ps(input_addr: u32, body: &[u32]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[0xF800_1803, 0x0001_0000, S_ENDPGM]);
+
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
     /// The module's blocks, by id, and the records that matter here
     /// (`emit::bitcode`'s, which keeps them private).
     const MODULE_BLOCK: u64 = 8;
@@ -16456,6 +16569,78 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    // ---- the four RDNA 2 ISA fixes (upstream d09d7bbb, #2095) ----
+
+    /// The predicates of the emitted function's comparisons (`INST_CMP2`
+    /// records, `[lhs, rhs, predicate]`).
+    fn dxil_predicates(dxil: &[u8]) -> Vec<u64> {
+        let mut preds = Vec::new();
+        dxil_records(dxil, |blk, code, ops, _| {
+            if blk == Some(12) && code == 28 {
+                preds.push(ops[2]);
+            }
+        });
+        preds
+    }
+
+    #[test]
+    fn v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs() {
+        // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0 = 1, neg bit 0 = 1).
+        // The modifiers are sign-bit moves: an `and`/`xor` on the bits, not
+        // `fabs`/`fneg`, which a host may run through the float path and flush
+        // or quiet.
+        let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8);
+        let w1 = (1u32 << 29) | (256 + 5);
+        let names = dxil_names(&emit_image_load_cs(&[w0, w1]));
+        assert!(
+            !names.iter().any(|n| n == "dx.op.unary.f32"),
+            "abs/neg on v_mov_b32 must stay bitwise, not emit a float unary: {names:?}"
+        );
+    }
+
+    #[test]
+    fn v_cvt_rpi_i32_f32_rounds_the_fraction_up_without_adding_half() {
+        // VOP1 `v_cvt_rpi_i32_f32 v0, v5` (opcode 0x00c). Rounding half up is
+        // `floor(x)` then `+1` when `x - floor(x) >= 0.5`: an f32 addition of
+        // 0.5 first rounds 0.49999997 up to 1.0 and shifts odd integers in
+        // [2^23, 2^24) by one. So the emitted code compares the fraction.
+        let preds = dxil_predicates(&emit_image_load_cs(&[vop1(0x00c, 0, 256 + 5)]));
+        assert!(
+            preds.contains(&3),
+            "v_cvt_rpi_i32_f32 must compare the fraction against 0.5 (oge), not add 0.5 first: {preds:?}"
+        );
+    }
+
+    #[test]
+    fn v_cndmask_b32_abs_neg_moves_sign_bits_without_float_unary_abs() {
+        // v_cmp_gt_f32 v1, v2 (VCC); v_cndmask_b32_e64 v0, -|v1|, -|v2|, vcc
+        // (op 0x101, abs bits 0-1, neg bits 0-1). The halves of a packed f16
+        // result are picked and signed this way; a float `fabs`/`fneg` before
+        // the select may flush a denormal or quiet an sNaN.
+        let cmp = (0x3Eu32 << 25) | 0x004u32 << 17 | (256 + 2) << 9 | (256 + 1);
+        let w0 = (0x35u32 << 26) | (0x101u32 << 16) | (0b11u32 << 8);
+        let w1 = (0b11u32 << 29) | 106 << 18 | (256 + 2) << 9 | (256 + 1);
+        let names = dxil_names(&emit_image_load_cs(&[cmp, w0, w1]));
+        assert!(
+            !names.iter().any(|n| n == "dx.op.unary.f32"),
+            "abs/neg on v_cndmask_b32 must stay bitwise, not emit a float unary: {names:?}"
+        );
+    }
+
+    #[test]
+    fn image_get_lod_reads_spatial_coordinates_only() {
+        // A pixel program asking a 2D array for its level of detail, with the
+        // coordinates in `v4` and `v5` of the interpolated inputs: the shader
+        // passes no array slice, so the third address dword of the encoding is
+        // a register the program never set up for the query. Read as a
+        // coordinate it pulls that interpolant in — here `v6`, the first VGPR
+        // of a pull-model barycentric, which has no host mode — and the
+        // translation refuses the shader over a value the query discards.
+        let names = dxil_names(&emit_image_get_lod_ps(0b1111, &image_get_lod_2d_array(0, 4, 16, 0b11)));
+        assert!(names.iter().any(|n| n == "dx.op.calculateLOD.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
     }
 }
 
