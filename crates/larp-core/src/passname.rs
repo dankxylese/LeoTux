@@ -115,7 +115,7 @@ impl Pass {
     }
 }
 
-/// One render target of a pipeline, as [`Formats`] takes it.
+/// A render target of a pipeline, as [`Formats`] takes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Target {
     /// The target's format, by its `DXGI_FORMAT` number.
@@ -375,8 +375,8 @@ pub fn heaviest(mut pairs: Vec<Pair<'_>>, frames: f64, top: usize) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::{
-        Blend, Drawn, Formats, Pair, Pass, Shape, Target, blend_op_name, format_name, heaviest,
-        pair_text, pipeline_text, topology_name, topology_type_name,
+        Blend, Drawn, Formats, Pair, Pass, Place, Shape, Target, blend_op_name, counts, format_name,
+        heaviest, pair_text, pipeline_text, place, topology_name, topology_type_name,
     };
 
     /// A pass of indexed draws of one topology.
@@ -674,5 +674,89 @@ mod tests {
         assert_eq!((first.indices, first.vertices, first.instances), (72, 4, 4));
         assert_eq!(first.topology, 4);
         assert!(first.other_topologies, "5 came after 4");
+    }
+
+    /// A mesh dispatch has no vertices to count — its geometry is made on the
+    /// card from the groups asked for — so its line says the groups.
+    #[test]
+    fn a_mesh_dispatch_counts_its_groups() {
+        let mut pass = Pass::default();
+        pass.add(Drawn {
+            topology: 4,
+            shape: Shape::Mesh { groups: 304 },
+        });
+        pass.add(Drawn {
+            topology: 4,
+            shape: Shape::Mesh { groups: 1 },
+        });
+        assert_eq!((pass.draws, pass.mesh_dispatches, pass.groups), (2, 2, 305));
+        assert_eq!(
+            counts(&pass, 1.0),
+            "305 groups a frame in 2.0 mesh dispatches (153 a dispatch)"
+        );
+        // Merged with another list's, the same way.
+        let mut other = Pass::default();
+        other.add(Drawn {
+            topology: 4,
+            shape: Shape::Mesh { groups: 3 },
+        });
+        pass.merge(&other);
+        assert_eq!((pass.mesh_dispatches, pass.groups), (3, 308));
+    }
+
+    /// A draw of the pipeline whose mark is already open joins that mark's
+    /// tally: one pipeline drawn many times in a row is one mark, and every
+    /// draw is counted in it.
+    #[test]
+    fn a_draw_of_the_pipeline_already_open_joins_its_tally() {
+        assert_eq!(place(0x11, 0x11, true, true), (Place::Again, 0x11));
+        // Its mark is the last one but no tally of it is open any more:
+        // there is nothing to add to, and no mark to take either.
+        assert_eq!(place(0x11, 0x11, true, false), (Place::Nothing, 0x11));
+    }
+
+    /// A draw after another pipeline's, or after a mark that is no draw's
+    /// (the layer's own work), takes a mark of its own.
+    #[test]
+    fn a_draw_after_other_work_takes_a_mark_of_its_own() {
+        const LAYER: u64 = 0xdead;
+        assert_eq!(place(0x11, 0x22, true, true), (Place::Take, 0x11), "after another draw");
+        assert_eq!(place(0x11, LAYER, true, false), (Place::Take, 0x11), "after the layer's work");
+    }
+
+    /// A full list takes no mark for a draw, and leaves no key behind: the
+    /// next draw of that pipeline comes back here rather than joining the
+    /// last mark's tally, which is another pipeline's. (Keeping the key is
+    /// the wrong-counts defect this pins: the third assertion is what it read
+    /// as.)
+    #[test]
+    fn a_full_list_takes_no_mark_and_leaves_no_key() {
+        assert_eq!(place(0x33, 0x22, false, false), (Place::Full, 0), "no room: no mark, no key");
+        assert_eq!(place(0x33, 0, false, false), (Place::Full, 0), "the next draw of it comes back here");
+        assert_eq!(place(0x33, 0x33, false, true), (Place::Again, 0x33), "the key kept would join 0x22's tally");
+    }
+
+    /// The recording of one list, in the order the marks come: a draw, the
+    /// same pipeline again, a mark of the layer's own, the list filling, and
+    /// a draw with no room for a mark.
+    #[test]
+    fn the_recording_of_a_list_takes_again_and_full_in_turn() {
+        const LAYER: u64 = 0xdead;
+        let mut last = 0u64;
+        let mut step = |key: u64, room: bool, open: bool| {
+            let (place, holding) = place(key, last, room, open);
+            if place == Place::Take || place == Place::Again {
+                last = holding;
+            } else if place == Place::Full {
+                last = holding;
+            }
+            place
+        };
+        assert_eq!(step(0x11, true, false), Place::Take, "a draw of a new pipeline");
+        assert_eq!(step(0x11, true, true), Place::Again, "the same pipeline again");
+        assert_eq!(step(LAYER, true, false), Place::Take, "the layer's own mark comes between them");
+        assert_eq!(step(0x11, true, false), Place::Take, "so the pipeline's next draw is a mark again");
+        assert_eq!(step(0x22, false, false), Place::Full, "the list is full");
+        assert_eq!(step(0x22, false, false), Place::Full, "and stays full for the next draw of it");
     }
 }
