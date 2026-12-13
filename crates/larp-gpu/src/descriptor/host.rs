@@ -1379,7 +1379,19 @@ impl HostHeap {
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
-        let stride_val = stride.unwrap_or(0) | kind;
+        // The stride, or — for a genuine constant buffer view — the sentinel
+        // `SLOT_STRIDE_CBV`: a shader that reads a descriptor's data through a
+        // slot it picks from the view heap takes the raw path only where the
+        // dword is a buffer view's stride and the constant buffer path only
+        // where it is the sentinel. A texture's or null descriptor's slot (`0`)
+        // is taken by neither: reading it as a constant buffer is an
+        // `SQ_IMG_RSRC` descriptor read through `SQ_BUF_RSRC`, which faults on
+        // RDNA hardware.
+        let stride_val = match (stride, view) {
+            (Some(s), _) => s | kind,
+            (None, Some(View::Constant(..))) => larp_shader::emit::SLOT_STRIDE_CBV,
+            _ => 0,
+        };
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
