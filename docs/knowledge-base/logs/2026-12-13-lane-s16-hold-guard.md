@@ -174,7 +174,7 @@ minutes. It is followed by the phase line, whose text changes only in that case:
 pipelines: the title's render phases are built with pipelines still waiting, it went on without them   [queued_at_its_start=… still_waiting=… ms=…]
 ```
 
-In a run that is not stuck, that line is byte-identical to the one before this lane:
+In a run that is not stuck, that line is byte-identical to the one before this lane — **except after the merge**: `lane/s18-preload-kind` adds `skipped_warmed=` and `preloaded_on_creation=` to the same line, so the merged text carries both changes and a good run's line differs from `b806bc5e`'s only by those two counters (the merge resolved this file by hand, keeping the two-variant match and adding the counters to each):
 `pipelines: the title's render phases are built, it was held until every queued pipeline was made`.
 
 ## 4. Gates — what ran, and what did not
