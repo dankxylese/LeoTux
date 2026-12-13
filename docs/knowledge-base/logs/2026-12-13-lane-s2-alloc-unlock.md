@@ -22,17 +22,22 @@ rather than the crate's own binary.
 None`, and that drop happened where `SLABS` was held: it can be the heap's last reference, and its
 release then waits in the driver while every other placement waits on the lock. It now answers a
 `Placing<H>` — `placed`, the placement as before, and `gone`, the heap placed in before if it was let
-go — and the allocator's own `place(size)` is the only caller that sees both sides of the guard, so it
-is the one that drops `gone`, after the unlock:
+go — and the only code that sees both sides of the guard drops `gone`, after the unlock. Since the
+verifier's round that code is one function, `place_locked`, which every caller goes through and
+`place(size)` is that call on `SLABS` (`f77f29d3`, §2d):
 
 ```rust
-    let p = SLABS
+fn place_locked<H: Clone>(slabs: &Mutex<Slabs<H>>, size: u64, make: impl FnOnce() -> Option<H>)
+    -> Option<(H, u64, Placed)>
+{
+    let p = slabs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, make);
     // After the lock: the heap let go may be released here.
     drop(p.gone);
     p.placed
+}
 ```
 
 The guard is a temporary of that `let`, so it is released at the statement's end, before `drop(p.gone)`.
@@ -49,21 +54,23 @@ changes shape, only when its memory is made.
 
 ## 2. The test, and the RED
 
-`412825f4`, tests only, in `ownedslab.rs`'s `tests` module:
+`412825f4`, tests only, in `ownedslab.rs`'s `tests` module (extended by `605d3870`, §2d):
 
 - **`the_heap_let_go_is_released_after_the_lock`** — the invariant, through a Drop side effect. A
   stand-in heap (`Stand`) holds the allocator's lock **weakly** and, let go, asks it: `try_lock` on a
   lock this thread holds answers `WouldBlock`, so a release made under the lock is counted apart from
-  one made after it (`Probe::under` / `Probe::outside`). The place it goes through
-  (`place_under_the_lock`) has the allocator's own shape: the lock, the placement, the unlock, then the
-  heap. Sixteen copies of `LARGEST` fill a heap; the seventeenth is placed in a second and the first is
-  let go — asserted to be released **once, outside** the lock, and that nothing else is released under
-  it as the copies that keep it are dropped.
+  one made after it (`Probe::under` / `Probe::outside`). The placement goes through `place_locked` —
+  the production function (`f77f29d3`, §2d) — with the test's own allocator. Sixteen copies of
+  `LARGEST` fill a heap; the seventeenth is placed in a second and the first is let go — asserted to be
+  released **once, outside** the lock, and that nothing else is released under it as the copies that
+  keep it are dropped. Then the other way a heap is let go: `kept` raised past the bound, the second
+  heap filled, and a placement the bound refuses — its heap is handed back outside the lock too, which
+  is the path an unasserted drop could have hidden in.
 - **`the_heap_let_go_is_handed_back`** (upstream's own test, hand-fitted) — the heap comes back to the
   caller also when no new heap may be made (nothing alive, the bound reached), and a placement refused
   that way keeps no placement.
 
-### 2a. The measured RED
+### 2a. The measured REDs
 
 ```
 $ cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests     # at 412825f4
@@ -81,6 +88,14 @@ Nine, all in the lane's two tests: `Slabs::place` hands nothing back yet. The co
 run was seven; the two extra are the hand-back test's `first.placed` and `alive.push(...placed)` paths,
 which that count forgot.
 
+```
+$ the same command                                                        # at 605d3870, §2d
+error[E0425]: cannot find function `place_locked` in this scope
+   --> crates/larp-gpu/src/ownedslab.rs:354:26     (and 361:22, 376:26, 381:23)
+error: could not compile `larp-gpu` (lib test) due to 4 previous errors
+exit 101
+```
+
 ### 2b. The behavioural RED, on a host build of the same text
 
 A compile error says the field does not exist, not that the heap was released under the lock. The
@@ -88,28 +103,35 @@ question is answered here, because `larp-gpu`'s tests only build for the Windows
 may not run a Windows test binary:
 
 - `core` — the module's own text from `/// The bytes of a heap.` to the last line before `static
-  SLABS`, verbatim, from two places: master `3138e4eb` (the old `Slabs::place`) and upstream's `134918fa`
-  (the new one, which is what this lane's `ownedslab.rs` now is). The Windows-only statics (`SLABS`, `make`)
-  are replaced by a stand-in heap and a static allocator; nothing else is touched.
-- the test body is the committed test's, with `place` in the shape of the allocator's own — old code:
-  `SLABS.lock()…place(size, make)`; new code: the four lines of §1.
+  SLABS`, verbatim, from three places: master `3138e4eb` (the old `Slabs::place`), upstream's `134918fa`
+  (the new one), and this lane's `ownedslab.rs` as `f77f29d3` leaves it (with `place_locked`). The
+  Windows-only statics (`SLABS`, `make`) are replaced by a stand-in heap and a static allocator; nothing
+  else is touched.
+- the tests are the committed `tests` module, verbatim.
 
 | build | result |
 |---|---|
-| old `Slabs::place`, old `place` shape | **panicked** — `assertion left == right failed: the heap let go is released once, outside the lock  [under 1, outside 0]`, `left: (1, 0)` / `right: (0, 1)`, exit 101 |
-| new `Slabs::place`, new `place` shape | `PASS: under 0 outside 18`, exit 0 |
+| old `Slabs::place`, the old four lines copied into the harness | **panicked** — `the heap let go is released once, outside the lock  [under 1, outside 0]`, `left: (1, 0)` / `right: (0, 1)`, exit 101 |
+| `134918fa`'s `Slabs::place`, the four lines copied | `PASS: under 0 outside 18`, exit 0 |
+| the lane as `f77f29d3` — the tests against the production `place_locked` | **9 passed; 0 failed** in 0.20 s |
 
-Then the crate's **own** `tests` module — both lane tests and the seven it already had — was compiled
-against the new core as a host test binary (`rustc --edition 2024 --test`): **9 passed; 0 failed** in
-0.20 s. That is the committed text read green, which the Windows gate cannot do here.
+The first two rows are the round-one harness, superseded by §2d: what they exercised was a copy. The
+third is the committed text read green, which the Windows gate cannot do here.
 
-Mutation, same harness: `drop(p.gone)` moved under a held guard (`let mut held = slabs.lock()…; let
-p = held.place(…); drop(p.gone.take());`) — **8 passed, 1 failed**, the same panic `left: (1, 0)` /
-`right: (0, 1)`, so the test fails on the defect and not only on the missing field. Restored: 9 passed.
+Both mutations, on the lane's own text (`f77f29d3`):
 
-A first attempt at the mutation dropped `p.gone` while the guard was still a temporary of the same `let`
-— i.e. after the unlock — and passed. Worth recording: it is the shape of the fix too, and it says the
-guard's lifetime is doing half the work.
+| mutation | result |
+|---|---|
+| the lock held across the release **inside `place_locked`** — `let mut held = slabs.lock()…; let mut p = held.place(…); drop(p.gone.take())` | **8 passed, 1 failed**: `the heap let go for a new one is released once, outside the lock`, `left: (1, 0)` / `right: (0, 1)` |
+| the retire moved below the bound check, with `self.now = None` on the refused path — so a refused placement drops its heap under the lock | **7 passed, 2 failed**: the refused assertion `left: (1, 1)` / `right: (0, 2)`, and `the_heap_let_go_is_handed_back` `left: None` / `right: Some(2)` |
+| neither — the lane as it stands | 9 passed |
+
+Restored after each: 9 passed. The second is the coverage the verifier asked for: before it, the
+refused path's drop was unasserted, so hiding it there redded nothing.
+
+A first attempt at the first mutation dropped `p.gone` while the guard was still a temporary of the same
+`let` — i.e. after the unlock — and passed. Worth recording: it is the shape of the fix too, and it says
+the guard's lifetime is doing half the work.
 
 ### 2c. Why `mips` has no test
 
@@ -118,6 +140,26 @@ needs a probe on the lock, which needs `read_into` to run, which needs a mip han
 made with a host texture (`Hosted::for_handle`), so it needs a device. An unknown handle would drive it
 through the premise path and a `premise`-wrong warning in the gate log, which is a false alarm no
 reader of a gate log should have to triage. The change is compiled and review-only; §6 says so.
+
+**A revert reds nothing.** The change is a move of one statement's scope, with no test and no counter
+behind it: undoing it — zeroing back inside `with_mips` — leaves every gate green, every test passing and
+every line of output unchanged. Nothing in this tree will say if a later merge drops it. This page is the
+only record that it was made, and §4's `preparing` reading is the only thing that would show it working.
+
+### 2d. The verifier's round: the test drove a copy
+
+Round one's verdict was pass with notes, and the first was this: the probe called `place_under_the_lock`,
+a hand copy of the four lines that make a placement, so an edit that held the guard across the drop
+*inside* `place(size)` redded nothing — the copy was what was under test.
+
+Closed in two commits. `605d3870` (tests) points the probe at `place_locked` and adds the refused path:
+`kept` raised past the bound, the current heap filled, one more placement, the probe read again. Then
+`f77f29d3` factors the four lines out of `place(size)` into `place_locked<H: Clone>(slabs: &Mutex<Slabs<H>>,
+size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)>` — the lock, the placement, the
+unlock, the heap let go dropped only then — and `place(size)` is that call on `SLABS`. No behaviour
+changes: same lock, same order, same drop after the unlock. The face of the production path the probe
+drives is now one function's, and §2b's two mutations are the evidence that it is: the first holds the
+guard across the release inside it, the second hides the hand-back on the refused path.
 
 ## 3. The gates
 
@@ -131,8 +173,10 @@ environment of the brief; every cargo run `--locked`.
 | `7f3d92f1` | `cargo check … -p larp-gpu` / with `--features diagnostics` | **GREEN**: 2.35s and 3.28s, exit 0, 0 warnings |
 | `7f3d92f1` | `cargo check … --tests --features diagnostics` | **GREEN**: 4.11s, exit 0, 0 warnings |
 | `6c374f28` (mips) | the same four arms | **GREEN**: 2.51s, 3.11s, 3.30s, 3.89s — each exit 0, 0 warnings |
-| HEAD (the record's commit) | `--tests`, and `--tests --features diagnostics` | **GREEN**: 3.19s and 3.83s, exit 0 — no code differs from `6c374f28` |
-| `7f3d92f1`, `6c374f28` | `rustfmt --check crates/larp-gpu/src/ownedslab.rs` | clean at both |
+| `605d3870` (tests, §2d) | `cargo check … -p larp-gpu --tests` | **RED**: 4 × `E0425`: cannot find function `place_locked`, exit 101 |
+| `f77f29d3` (§2d) | the four arms, in order `""`, `--tests`, `--features diagnostics`, `--tests --features diagnostics` | **GREEN**: 2.59s, 3.16s, 3.62s, 4.33s — each exit 0, 0 warnings |
+| HEAD (the record's commit) | `--tests`, and `--tests --features diagnostics` | **GREEN**: exit 0 — no code differs from `f77f29d3` |
+| `7f3d92f1`, `6c374f28`, `f77f29d3` | `rustfmt --check crates/larp-gpu/src/ownedslab.rs` | clean at each |
 | `6c374f28` | `rustfmt --check crates/larp-gpu/src/mips.rs` | **not clean — and not asked to be**: the file carries hundreds of pre-existing formatting diffs at master (single-line struct literals, `let … else { return }`), so nothing was reformatted there; this lane's 4-line diff follows the file's own style |
 | HEAD | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | HEAD | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 exit 0 |
@@ -169,18 +213,21 @@ reads 0.0 in every window means the serialization was not this lock, and the nex
 | `412825f4` | `test(gpu/ownedslab)`: the retired heap is released after the lock (Drop probe), and handed back also when no new heap may be made — the measured RED of §2a |
 | `7f3d92f1` | `cherry-pick(gpu)`: `Placing`, `Slabs::place` handing the heap back, `place(size)` dropping it after the unlock, the kept share taken only once the placement is certain (`ownedslab.rs`) |
 | `6c374f28` | `cherry-pick(gpu/mips)`: `read_into` makes its buffer before the `MIPS` lock (`mips.rs`) |
-| this page | `docs(knowledge-base)`: the lane record |
+| `605d3870` | `test(gpu/ownedslab)`: the probe drives `place_locked` and both ways a heap is let go — the verifier's round, §2d (RED: `E0425`) |
+| `f77f29d3` | `cherry-pick(gpu)`: `place_locked`, the placement path's guard in one function; `place(size)` is that call on `SLABS` (§2d) |
+| this page | `docs(knowledge-base)`: the lane record, with the round after the verifier's notes |
 
 Nothing was merged, pushed or rewritten; the main checkout, `AGENTS.md`, `TODO.md`, the work register
-and the tracker are untouched. The lane's own two fix commits were re-pointed once, before this page, to
-rewrap one comment sentence in the module note of `ownedslab.rs` — no code changed in that rewrite — so
-the shas above are the final ones.
+and the tracker are untouched. The lane's own first two fix commits were re-pointed once, before this
+page, to rewrap one comment sentence in the module note of `ownedslab.rs` — no code changed in that
+rewrite — so the shas above are the final ones.
 
 ## 6. What could not be verified
 
 - **The two `larp-gpu` tests, in the crate.** Compiled, not executed: a subagent may not run a Windows
-  test binary. They read green on a host build of the same text (§2b), which is the nearest evidence
-  available here, and it is not the gate.
+  test binary. They read green on a host build of the same text, and their two mutations fail it (§2b) —
+  but that harness is the module's text compiled on the host, not the crate's test binary, and it is not
+  the gate.
 - **That the release now happens after the unlock in the running layer.** The shape is four lines and
   the guard is a temporary of the `let`, so it is read rather than measured; a device run's `cardcalls`
   longest and `preparing` are what would show it.
