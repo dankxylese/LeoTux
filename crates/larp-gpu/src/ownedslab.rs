@@ -206,6 +206,9 @@ fn make() -> Option<ID3D12Heap> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Weak;
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
 
     fn counts() -> &'static Counts {
@@ -254,6 +257,161 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// A stand-in heap that says where it was let go: while the allocator's
+    /// lock was held, or after it.
+    struct Stand {
+        probe: Arc<Probe>,
+    }
+
+    impl Clone for Stand {
+        fn clone(&self) -> Self {
+            Stand {
+                probe: self.probe.clone(),
+            }
+        }
+    }
+
+    impl Drop for Stand {
+        fn drop(&mut self) {
+            self.probe.say();
+        }
+    }
+
+    /// Counts the stand-in heaps let go under the allocator's lock, and after
+    /// it: `try_lock` on that lock answers `WouldBlock` while this thread
+    /// holds it, as it would waiting for another holder. A stand-in heap is
+    /// all a release can be seen through, so the probe holds the lock weakly
+    /// and looks at it from the heap's `Drop`.
+    struct Probe {
+        lock: Weak<Mutex<Slabs<Stand>>>,
+        under: AtomicU32,
+        outside: AtomicU32,
+    }
+
+    impl Probe {
+        fn say(&self) {
+            let held = self
+                .lock
+                .upgrade()
+                .is_some_and(|slabs| slabs.try_lock().is_err());
+            let count = if held { &self.under } else { &self.outside };
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The allocator's own place (`place`): the lock, the placement, the
+    /// unlock, and the heap the placement let go only then.
+    fn place_under_the_lock(
+        slabs: &Arc<Mutex<Slabs<Stand>>>,
+        size: u64,
+        make: impl FnOnce() -> Option<Stand>,
+    ) -> Option<(Stand, u64, Placed)> {
+        let p = slabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .place(size, make);
+        // After the lock: the heap let go may be released here.
+        drop(p.gone);
+        p.placed
+    }
+
+    /// A heap let go for a new one is released after the lock, not under it:
+    /// it may be the heap's last reference, and its release then waits in the
+    /// driver while every other placement waits on the lock (upstream
+    /// `134918fa`, #6276).
+    #[test]
+    fn the_heap_let_go_is_released_after_the_lock() {
+        // The allocator outlives the heaps, as `SLABS` does.
+        let slabs = Arc::new(Mutex::new(Slabs {
+            counts: counts(),
+            now: None,
+        }));
+        let probe = Arc::new(Probe {
+            lock: Arc::downgrade(&slabs),
+            under: AtomicU32::new(0),
+            outside: AtomicU32::new(0),
+        });
+        let stand = || Stand {
+            probe: probe.clone(),
+        };
+        // Sixteen copies of the largest size fill a heap; the seventeenth is
+        // placed in a second, and the first is let go.
+        let mut kept = Vec::new();
+        for n in 0..16 {
+            let placed = place_under_the_lock(&slabs, LARGEST, || Some(stand()));
+            assert!(
+                placed.is_some(),
+                "copy {n} of the largest size into a fresh heap"
+            );
+            kept.push(placed.unwrap());
+        }
+        let placed = place_under_the_lock(&slabs, LARGEST, || Some(stand()));
+        assert!(placed.is_some(), "the first copy of a second heap");
+        assert_eq!(
+            (probe.under.load(Relaxed), probe.outside.load(Relaxed)),
+            (0, 1),
+            "the heap let go is released once, outside the lock"
+        );
+        // The copies still in it keep it, and the last of them goes outside
+        // the lock too.
+        kept.push(placed.unwrap());
+        assert_eq!(
+            probe.under.load(Relaxed),
+            0,
+            "a heap was released under the lock"
+        );
+        drop(kept);
+        assert_eq!(
+            probe.under.load(Relaxed),
+            0,
+            "a heap was released under the lock"
+        );
+    }
+
+    /// The heap let go for a new one comes back to the caller, to be let go
+    /// after the lock, also when no new heap may be made: its share of the
+    /// heaps kept goes at once, and a placement the bound refuses keeps no
+    /// share it has to give back (upstream `134918fa`, #6276).
+    #[test]
+    fn the_heap_let_go_is_handed_back() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        let first = slabs.place(LARGEST, || Some(1));
+        assert!(first.gone.is_none(), "nothing is let go for the first heap");
+        let (_, _, keep) = first.placed.unwrap();
+        // Fill its heap; the next placement makes a second, and hands the
+        // first back.
+        let mut alive = vec![keep];
+        while slabs
+            .now
+            .as_ref()
+            .is_some_and(|n| fit(n.next, LARGEST).is_some())
+        {
+            alive.push(slabs.place(LARGEST, || unreachable!()).placed.unwrap().2);
+        }
+        let second = slabs.place(LARGEST, || Some(2));
+        assert_eq!(second.gone, Some(1));
+        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+        drop(alive);
+        drop(second);
+        // With no new heap allowed (nothing alive, the bound reached) the
+        // heap let go still comes back.
+        c.kept.store(4 * HEAP + SLACK, Relaxed);
+        while slabs
+            .now
+            .as_ref()
+            .is_some_and(|n| fit(n.next, LARGEST).is_some())
+        {
+            drop(slabs.place(LARGEST, || unreachable!()));
+        }
+        let refused = slabs.place(LARGEST, || unreachable!());
+        assert!(refused.placed.is_none());
+        assert_eq!(refused.gone, Some(2));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
