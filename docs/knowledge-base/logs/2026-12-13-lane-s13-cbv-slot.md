@@ -42,17 +42,17 @@ guard). Five sites call it, and each has a test that dies with it (§5):
 1. **the descriptor's data read** — `Lower::smem`'s `s_buffer_load_dword*` (`lower.rs:8480`): raw
    loads under `buffer_slot`, `cbufferLoadLegacy` under `cbv_slot`. Was `stride != 0` / `stride == 0`.
    This is the fault the brief names.
-2. **the narrow d8/d16 read** (`lower.rs:14278`): the two raw dword loads run under
+2. **the narrow d8/d16 read** (`lower.rs:14274`): the two raw dword loads run under
    `guard AND buffer_slot`; the value falls back to 0 where the slot is not a buffer view. Its loads
    are emitted into the block the guard **opened** — at `270ac629` they went into the block before the
    split, which the writer refuses (`forward reference outside a phi`, §5).
-3. **the plain raw read** (`lower.rs:14548`): a block ahead of the generic path, guarded on
+3. **the plain raw read** (`lower.rs:14550`): a block ahead of the generic path, guarded on
    `guard AND buffer_slot`, returning 0 where the slot is not a buffer view.
-4. **the plain raw store** and the **narrow read-modify-write** (`lower.rs:14339`, `:14528`): the
+4. **the plain raw store** and the **narrow read-modify-write** (`lower.rs:14524`, `:14329`): the
    `rawBufferStore`/`atomicBinOp` run only where the slot is a buffer view. A store or atomic the guard
    drops is a write the console would not have made either — the descriptor types do not match — so the
    drop is deliberate, and the same class as the reads, not a deliberate omission.
-5. **a `buffer_atomic_*` through a heap slot** (`lower.rs:14395`, and its typed-view branch): same.
+5. **a `buffer_atomic_*` through a heap slot** (`lower.rs:14389`, and its typed-view branch): same.
    An atomic's returned old value falls back to what the VGPR held.
 
 The host side does not change what it *makes*: `note_buffer` still keeps a `View::Constant` out of the
