@@ -26,12 +26,14 @@ hand-fit, not a paste.
 | an entry identical to one already kept goes; the first of two stays | `dedup_globals_with` step 2 | `dedup_globals_removes_duplicates_and_collapses_under_full` |
 | two entries with identical sync masks union both access slots into one barrier, taken only if the combined pair still passes `Global::global_takes()` | `merge_access`, step 1 | `dedup_globals_merges_same_sync_and_prunes_subsumed_safely` |
 | `COMMON` absorbs a specific access on either side | `merge_access` | `sync_and_access_covers_are_conservative`, `dedup_globals_subsumes_via_aggregates_and_common` |
-| a `NO_ACCESS` side is never unioned away — it flushes and invalidates nothing, so unioning invents work — and an entry naming it is covered only by itself, never subsumed | `merge_access`, `access_covers` | `dedup_globals_preserves_no_access_and_split_entries` |
+| the converse does not hold: a specific mask never covers `COMMON` ("any access"), which is the widest side and implied by no narrower one | `access_covers` | `sync_and_access_covers_are_conservative`, `a_specific_access_never_covers_any_access` |
+| a `NO_ACCESS` side is never unioned away — it flushes and invalidates nothing, so unioning invents work — and an entry naming it is covered only by itself, never subsumed, `FULL` included | `merge_access`, `access_covers` | `dedup_globals_preserves_no_access_and_split_entries` |
 | coverage needs *both* sync slots (`ALL`, or the spec's aggregates expanded: `DRAW` over INDEX_INPUT/VERTEX/PIXEL/DEPTH_STENCIL/RENDER_TARGET, `ALL_SHADING` over VERTEX/PIXEL/COMPUTE) and every bit of both access slots | `expand_sync`, `sync_covers`, `covers` | `expand_sync_covers_draw_and_all_shading_aggregates`, `sync_and_access_covers_are_conservative` |
 | an aggregate's constituents do not claim the aggregate bit back, so coverage stays conservative | `expand_sync` | the same test (DRAW must not claim compute shading; ALL_SHADING must not claim depth-stencil) |
 | split halves (`SYNC_SPLIT` either slot) are never merged, never coverers, never dropped, and keep their pairing beside a `FULL` | `has_split` | `dedup_globals_preserves_no_access_and_split_entries` |
-| `FULL` collapses the slice to itself | `dedup_globals_with` | `dedup_globals_removes_duplicates_and_collapses_under_full` |
+| `FULL` drops what it covers and nothing else: an entry naming `NO_ACCESS` is kept beside it | `dedup_globals_with` | `dedup_globals_preserves_no_access_and_split_entries`, `dedup_globals_removes_duplicates_and_collapses_under_full` |
 | two entries that cover each other (`DRAW` against `DRAW\|RENDER_TARGET`) leave one behind, never none | `dedup_globals_with` step 2 | `dedup_globals_keeps_one_of_two_entries_that_cover_each_other` |
+| no call loses a flush: every dropped entry is covered by a kept one, over a seeded walk of the space the pass sees | `dedup_globals_with`, `covers` | `dedup_globals_never_drops_an_entry_nothing_covers` |
 | the switch off is the identity, duplicates and a `FULL` beside others included | `barrier_merge_setting`, `barrier_merge_enabled` | `barrier_merge_kill_switch_restores_todays_behaviour` |
 
 The pass runs in `title_groups` after `read.widen()` and `read.host_access()`, so it merges the values that
@@ -95,11 +97,13 @@ absent:
 test module and the committed implementation out of `barriers.rs` **by marker, not by hand** (so the
 harness cannot drift from the file: line ranges are re-read on every run), compiles them for the host, and
 runs them as `#[test]`s. The *before* arm has no pass — `dedup_globals_with` is a no-op, which is exactly
-what today's `title_groups` does — and the three tests that name the pass's own helpers are dropped from
-it (they cannot be expressed against an absent API):
+what `title_groups` did before the pass — and the tests that name the pass's own helpers are dropped from
+it (they cannot be expressed against an absent API). **That arm belongs to `d289fe01` only**: once the
+pass is committed the file has no "absent API" version left to build, so a before arm at a later commit is
+not this measurement. It reported:
 
 ```
-test result: FAILED. 0 passed; 5 failed; 0 ignored
+test result: FAILED. 0 passed; 5 failed; 0 ignored      [at d289fe01]
   dedup_globals_keeps_one_of_two_entries_that_cover_each_other
   dedup_globals_merges_same_sync_and_prunes_subsumed_safely
   dedup_globals_preserves_no_access_and_split_entries
@@ -109,11 +113,15 @@ test result: FAILED. 0 passed; 5 failed; 0 ignored
 
 Each fails with its diff, e.g. the dedup test with five entries left where it wants two, the subsumption
 test with `[(VERTEX_SHADING, PIXEL_SHADING), (DRAW, DRAW)]` where it wants `[(DRAW, DRAW)]`. The *after*
-arm, same test bodies, same file:
+arm at the same commit, same test bodies:
 
 ```
-test result: ok. 8 passed; 0 failed; 0 ignored
+test result: ok. 8 passed; 0 failed; 0 ignored           [at d289fe01]
 ```
+
+The equivalent measurement for a later commit runs the *new* tests against the *old* implementation —
+`extract.py` takes a second file for the implementation region alone — which is how the verifier round's
+RED below was taken.
 
 ### The fork's step 2 drops both, measured on its own algorithm
 
@@ -135,6 +143,61 @@ brief named. Step 2 here walks the entries once, drops an entry only when a *kep
 drops a kept entry only in favour of one that covers it, so the recording is never emptied and every
 dropped entry's flush is still named by one that is kept.
 
+## The verifier round: `access_covers` read "any access" as covered by anything
+
+The first cut of this lane shipped a default-on correctness defect, found by the verifier before the
+merge. `access_covers`'s bitwise clause was `a & b == b`, which is **trivially true when `b` is
+`ACCESS_COMMON`** (0), so every specific access mask was read as covering "any access". Measured on
+`34a76dc5` with a probe over the committed text:
+
+```
+access_covers(SR,  COMMON) = true
+access_covers(UAV, COMMON) = true
+dedup([DRAW/any, ALL/SR])  = [Global { sync: [1, 1], access: [128, 128] }]
+the any-access entry survived: false
+```
+
+A call stating `{[DRAW,DRAW],[COMMON,COMMON]}` beside `{[ALL,ALL],[SR,SR]}` recorded only the shader-read
+entry: a strictly weaker barrier dropped the one that names any write before and any access after — the
+dropped-flush class this pass exists not to produce, and the opposite of what `merge_access` does, where
+`COMMON` absorbs. `Read::host_access` produces `[COMMON,COMMON]` entries on any call whose pair D3D12
+refuses, so this was routine, not exotic.
+
+The fix is the one the verifier specified: `a == b || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS) ||
+(a != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)`.
+
+Three more things the round changed, each with the measurement that shows it:
+
+1. **The pins the suite lacked.** `access_covers` had no case with the covered side any access; the
+   `FULL` branch dropped every non-split entry without consulting `covers`, so a `NO_ACCESS` entry went
+   beside a `FULL` (unreachable — `host_access` rewrites the pair first — but the opposite of the rule
+   stated in three places). `FULL` now keeps what it does not cover, and `{NO_ACCESS}` beside `FULL` is a
+   test.
+2. **The split guard was unpinned.** The old case put the narrow entry first and its split could not cover
+   anything, so deleting `!has_split(a)` from `covers` left all eight tests green. The pair is now a broad
+   split (`sync: [ALL, ALL|SPLIT]`, `access: [COMMON, COMMON]`) on either side of a narrower entry, and the
+   mutation is red: deleting the guard drops the narrower entry and the test fails
+   (`9 passed; 1 failed`, `left: [ALL, ALL|SPLIT]` alone where both are expected).
+3. **A walk of the space the pass sees.** `dedup_globals_never_drops_an_entry_nothing_covers` builds 4000
+   calls from a fixed-seed xorshift walk over `SYNC_IMAGE`'s bits (one to three a side, as the title ORs
+   its pending ones) and access pairs put through `Read::host_access`'s rewrite, asserts no call records
+   nothing, and asserts every dropped entry is covered by a kept one. Run against the pass as committed
+   before the fix — `extract.py` with the implementation region from `96f6dca5`'s parent — it reported
+   **13 of 4000 calls dropping an entry nothing kept covers**, and 1946 entries dropped in all; after the
+   fix, **0 uncovered** and 1272 dropped. The 674-entry difference is what the defect was silently
+   discarding.
+
+The same harness on the two trees:
+
+```
+before the fix (34a76dc5's pass, this round's tests):  FAILED. 6 passed; 4 failed
+    a_specific_access_never_covers_any_access                     (the any-access entry dropped)
+    sync_and_access_covers_are_conservative                       (!access_covers(SR, COMMON))
+    dedup_globals_preserves_no_access_and_split_entries            ([FULL] alone, NO_ACCESS gone)
+    dedup_globals_never_drops_an_entry_nothing_covers              (13 of 4000 uncovered)
+after the fix (96f6dca5):                              ok. 10 passed; 0 failed
+```
+
 ## Gates — what ran
 
 From the worktree root, the brief's xwin environment (`CC_x86_64_pc_windows_msvc` /
@@ -153,9 +216,17 @@ every run):
 | `--release`, no `--tests` | `34a76dc5` | **rc=0**, 0 warnings, 32.64 s |
 
 All five green arms were re-run after the `RUNTIME_ONLY` line landed: 8.03 s, 4.23 s, 8.52 s, 3.58 s and
-32.64 s (the release arm). At this record's tree, forced past the fingerprint so `Checking larp-gpu` prints,
-`--tests` took 5.65 s and `--tests --features diagnostics` 6.68 s — **rc=0 and 0 warnings in every arm**.
-The native harness at the same source: **8 passed, 0 failed**, before-arm **0 passed, 5 failed** (above).
+32.64 s (the release arm). At this record's tree (`96f6dca5`'s source, the fix in), forced past the
+fingerprint so `Checking larp-gpu` prints, the five arms came back **rc=0, 0 warnings** in 6.46 s
+(`--tests`), 2.77 s (library), 10.87 s (`--tests --features diagnostics`), 3.68 s (library, diagnostics)
+and 8.29 s (`--release`). A second run at this record's HEAD read 6.82 s, 2.40 s, 6.35 s, 2.83 s and
+9.83 s with the same rc and warnings (wall-clock, so the seconds move between runs; the rc and the warning
+count do not).
+
+The native harness at this record's source: **10 passed, 0 failed** — the eight of the first round, the
+specific-access pin and the walk (which reports `4000 calls, 13837 entries, 1272 dropped by the pass, 0
+uncovered`). The same harness against the pass as committed before the fix: **6 passed, 4 failed**
+(`13` uncovered). The before-arm `0 passed; 5 failed` figure is `d289fe01`'s, as stated above.
 
 The nine `tests/test_docs_*.py` gates were run after the docs row and again after this record was written:
 all OK.
@@ -167,8 +238,12 @@ Tests' names, for the gate run:
 `barriers::merge_tests::dedup_globals_subsumes_via_aggregates_and_common`,
 `barriers::merge_tests::dedup_globals_preserves_no_access_and_split_entries`,
 `barriers::merge_tests::dedup_globals_keeps_one_of_two_entries_that_cover_each_other`,
+`barriers::merge_tests::a_specific_access_never_covers_any_access`,
+`barriers::merge_tests::dedup_globals_never_drops_an_entry_nothing_covers`,
 `barriers::merge_tests::barrier_merge_kill_switch_restores_todays_behaviour`,
-`barriers::merge_tests::dedup_globals_removes_duplicates_and_collapses_under_full`.
+`barriers::merge_tests::dedup_globals_removes_duplicates_and_collapses_under_full` — ten in all;
+`a_specific_access_never_covers_any_access` and `dedup_globals_never_drops_an_entry_nothing_covers` are the
+verifier round's.
 
 `rustfmt --check` is not this file's gate: master's own lines do not pass it. The added lines follow the
 file's wrapping.
@@ -180,6 +255,9 @@ file's wrapping.
 | `d289fe01` | `test(gpu/barriers)`: the eight tests alone — the measured RED above |
 | `34a76dc5` | `feat(gpu/barriers)`: the pass, the six sync bits, the call site, the counter and its figure, the module doc, `LARP_BARRIER_MERGE` in `RUNTIME_ONLY` |
 | `1272891a` | `docs`: the switch's row in `docs/environment-variables.md` |
+| `e3ef4d18` | `test(gpu/barriers)`: the verifier round's pins and the walk of the space — 6 passed, 4 failed against `34a76dc5`'s pass |
+| `96f6dca5` | `fix(gpu/barriers)`: `access_covers` never lets a specific mask cover any access; the `FULL` branch keeps what it does not cover; both doc comments |
+| `2d8f311a` | `docs`: the switch's row states the invariant, not inputs that cannot reach the pass |
 | this file's commit | `docs(knowledge-base)`: this record (it cannot name itself) |
 
 ## What a run must read
@@ -207,15 +285,21 @@ unset, then `0`.
 
 ## What this lane could not verify
 
-- **That the eight tests pass as the crate's own tests.** No Windows test binary may be built or run here.
-  What is measured is that the test target does not build on `d289fe01` and does build on `34a76dc5`
-  (five arms, both feature sets, warning-free), plus the same test bodies and the same implementation text
-  run natively for the host — 0 passed / 5 failed before, 8 passed after. The three tests that name the
-  pass's helpers never ran in their before-form, because the API did not exist to run them against.
+- **That the ten tests pass as the crate's own tests.** No Windows test binary may be built or run here.
+  What is measured is that the test target does not build on `d289fe01`, builds on `34a76dc5` and on the
+  fix (five arms, both feature sets, warning-free), plus the same test bodies and the same implementation
+  text run natively for the host: `d289fe01`'s before arm 0 passed / 5 failed, the first round's pass 8
+  passed, the fix round 10 passed (and 4 of the 10 failing against `34a76dc5`'s pass). Nothing ran as the
+  crate's own `#[test]`s.
+- **That the walk's space is the title's.** It is the *pass's* input space as `Read::take` and
+  `Read::host_access` leave it — sync bits from the title's mapping, access pairs D3D12 accepts. It cannot
+  say the title's calls have the distribution the walk assumes, and it says nothing about `NO_ACCESS` or
+  `SYNC_SPLIT` inputs, which it never generates (they cannot reach the pass); those two are held by unit
+  pins instead, which is why the `FULL`-beside-`NO_ACCESS` case is a test and not part of the walk.
 - **That the pass helps anything on this box.** No run was taken, so there is no figure for how many
   entries a call holds before and after. The claim is structural: the title states duplicate and
   overlapping buffer entries per call (the diagnostics' value table is where a run reads it), and the pass
-  removes them. Whether that is a measurable frame-time change is exactly what item 2 and 1 of the
+  removes them. Whether that is a measurable frame-time change is exactly what items 1 and 2 of the
   acceptance are for.
 - **That a merged pair is legal for the runtime.** Every merged candidate passes `Global::global_takes()`,
   which is this file's model of the runtime's two known refusals, not the specification and not the debug
