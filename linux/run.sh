@@ -225,6 +225,39 @@ export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 # pool's start line then names as the reason for its read-handle arm.
 export LARP_DSTORAGE_DEVICE="${LARP_DSTORAGE_DEVICE:-$(larp_device_class "$GAME_DIR")}"
 
+# The run's own memory budget, asked here for the same reason: inside a cgroup
+# with `memory.max` set, the RAM the layer asks Windows for is the *host's*, and
+# every gate on it (the idle sweep for host copies, `LARP_HOST_RAM_FLOOR_MB`)
+# then decides on a figure the run cannot spend. Measured on a 4 GiB scope: 20 GB
+# read while the process sat pinned at the cap. `common.sh` holds the resolution
+# (`/proc/self/cgroup`'s unified line, then the scope's files); here it becomes
+# three facts for the layer — the ceiling, the used figure at the launch, and
+# the scope itself, as a path the guest can open, so `memory.current` is re-read
+# as the run grows. A value set by hand wins, as for `LARP_DSTORAGE_DEVICE`, and
+# `LARP_MEMORY_LIMIT_MB=0` says to ignore any ceiling. Nothing here can fail a
+# launch: an unreadable scope exports nothing and the gates read as they did.
+MEMORY_DIR=""
+MEMORY_LIMIT=""
+MEMORY_USED=""
+while IFS='=' read -r memory_key memory_value; do
+  case "$memory_key" in
+    dir) MEMORY_DIR="$memory_value" ;;
+    limit) MEMORY_LIMIT="$memory_value" ;;
+    used) MEMORY_USED="$memory_value" ;;
+  esac
+done < <(larp_memory_cgroup_facts)
+MEMORY_LIMIT="${LARP_MEMORY_LIMIT_MB:-$MEMORY_LIMIT}"
+MEMORY_USED="${LARP_MEMORY_USED_MB:-$MEMORY_USED}"
+if [[ -n "$MEMORY_LIMIT" ]]; then
+  export LARP_MEMORY_LIMIT_MB="$MEMORY_LIMIT"
+fi
+if [[ -n "$MEMORY_USED" ]]; then
+  export LARP_MEMORY_USED_MB="$MEMORY_USED"
+fi
+if [[ -n "$MEMORY_DIR" ]]; then
+  export LARP_MEMORY_CGROUP_DIR="${LARP_MEMORY_CGROUP_DIR:-$(larp_to_wine_path "$MEMORY_DIR")}"
+fi
+
 dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
@@ -323,6 +356,9 @@ LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_DSTORAGE_DEVICE:         $LARP_DSTORAGE_DEVICE
+LARP_MEMORY_LIMIT_MB:         ${LARP_MEMORY_LIMIT_MB:-}
+LARP_MEMORY_USED_MB:          ${LARP_MEMORY_USED_MB:-}
+LARP_MEMORY_CGROUP_DIR:       ${LARP_MEMORY_CGROUP_DIR:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LARP_RUN_NAME:                $RUN_NAME_SHOWN

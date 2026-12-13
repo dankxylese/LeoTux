@@ -84,6 +84,20 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
    with a warning on stderr and that run writes `play.log`. `./linux/run.sh --print-env` prints
    the path under `LOG_WIN`.
 
+   **The run's memory budget is asked on the host, and the log says which figure it found.** Inside a
+   cgroup with `memory.max` set — a `systemd-run --user --scope -p MemoryMax=…` launch, a container —
+   the RAM a Windows API reports is the *host's* available memory, so the layer's gates (the idle sweep
+   for host copies, `LARP_HOST_RAM_FLOOR_MB`) otherwise decide on memory the run cannot spend. The
+   launcher resolves `/proc/self/cgroup`'s unified line to the scope and exports the ceiling, the used
+   figure and the scope's path (`LARP_MEMORY_LIMIT_MB`, `LARP_MEMORY_USED_MB`,
+   `LARP_MEMORY_CGROUP_DIR`; `--print-env` shows all three), and the layer then gates on
+   `min(host available, ceiling − used)`. One line at the run's start — and the once-a-minute `memory:`
+   line — names which figure that is: `memory gates: host available 20480 MB, cgroup limit 4096 MB of
+   3900 MB used (memory.current), the gates use 196 MB`, `… cgroup limit max (the scope caps nothing),
+   the gates use 20480 MB` when nothing caps the scope, or `… cgroup limit unknown (no cgroup, or none
+   the launcher could read) …`. An unreadable scope is no answer and never a failed launch: the gates
+   then read exactly what they read before this existed.
+
 ---
 
 ## Persistent Configuration (`~/.config/larp/linux.env`)
