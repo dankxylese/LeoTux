@@ -2535,14 +2535,17 @@ mod tests {
         );
     }
 
-    /// Nothing is asked that lowers what the process already holds, and a
-    /// process at or past the ceiling is asked for nothing at all.
+    /// Nothing is asked that lowers what the process already holds, a process
+    /// at or past the ceiling is asked for nothing at all, and the maximum
+    /// keeps the slack base had: a want above the new minimum, not the minimum
+    /// itself.
     #[test]
     fn the_working_set_ask_never_lowers_the_bounds() {
         let (min, max) = (700 << 20, 900 << 20);
         let ask = working_set_ask(min, max, 200 << 20).expect("an ask");
         assert_eq!(ask.min, min + (200 << 20));
-        assert_eq!(ask.max, max);
+        assert_eq!(ask.max, max + (200 << 20));
+        assert_eq!(ask.max - ask.min, 200 << 20, "the slack above the floor");
         assert_eq!(working_set_ask(min, max, 0), None);
         assert_eq!(
             working_set_ask(WORKING_SET_CEILING, WORKING_SET_CEILING, 1 << 20),
@@ -2552,6 +2555,16 @@ mod tests {
             working_set_ask(WORKING_SET_CEILING + (1 << 30), 4 << 30, 1 << 20),
             None
         );
+    }
+
+    /// The per-block growth base had: twice the block, never under 64 MiB; it
+    /// is what a refused lock against the heap-sized quota is retried with.
+    #[test]
+    fn the_per_block_growth_is_twice_the_block_or_64_mb() {
+        assert_eq!(block_want(1 << 20), 64 << 20);
+        assert_eq!(block_want(32 << 20), 64 << 20);
+        assert_eq!(block_want(401 << 20), 802 << 20);
+        assert_eq!(block_want(usize::MAX), usize::MAX);
     }
 
     /// The fail-open rule, as a decision: an unreadable quota is never
