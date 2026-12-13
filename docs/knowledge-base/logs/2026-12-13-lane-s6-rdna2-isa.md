@@ -26,9 +26,10 @@ game data or shader disassembly was read into anything, nothing merged or pushed
 
 ## The change
 
-One file, `crates/larp-shader/src/emit/lower.rs`, 237 insertions and 16 deletions against `c0940b50`; the
-16 deletions are exactly the lines the four hunks replace, so no shader source moved a byte it did not have
-to (the sources are hashed verbatim for the cache key and pinned to LF):
+One file, `crates/larp-shader/src/emit/lower.rs`, 358 insertions and 17 deletions against `c0940b50`; the
+17 deletions are the lines the four hunks replace (16) plus one test's `let names = …` that
+`41d1aeb3` splits in two, so no shader source moved a byte it did not have to (the sources are hashed
+verbatim for the cache key and pinned to LF):
 
 | hunk | what |
 |---|---|
