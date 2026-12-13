@@ -1179,6 +1179,113 @@ mod host_ram_floor_tests {
         assert!(host_ram_ok_for(Some(0), 0));
         assert!(host_ram_ok_for(None, 0));
     }
+
+    // The cgroup, as the launcher hands it over: `LARP_MEMORY_LIMIT_MB` is the
+    // scope's `memory.max`, `LARP_MEMORY_USED_MB` its `memory.current` at the
+    // launch, and `LARP_MEMORY_CGROUP_DIR` the scope, so `memory.current` is
+    // re-read live. Before 2026-12-13 the gates had only the host's figure:
+    // inside a 4 GiB scope at its cap they read 20 GB, so `ram_idle_ms` kept
+    // its 10 s sweep and the floor said there was room.
+
+    #[test]
+    fn no_ceiling_is_the_hosts_figure_alone() {
+        let host = Some(20 << 30);
+        // No cgroup, no launcher, a scope nobody could read: today's value.
+        assert_eq!(gate_ram(host, Ceiling::Unread, None), host);
+        assert_eq!(gate_ram(host, Ceiling::Unread, Some(19 << 30)), host);
+        // A scope whose `memory.max` is `max` caps nothing, whatever it holds.
+        assert_eq!(gate_ram(host, Ceiling::Max, Some(19 << 30)), host);
+        // An unanswerable host stays unanswerable.
+        assert_eq!(gate_ram(None, Ceiling::Unread, None), None);
+        assert_eq!(gate_ram(None, Ceiling::Max, Some(1 << 30)), None);
+    }
+
+    #[test]
+    fn a_ceiling_leaves_only_what_it_has_not_used() {
+        // The dig's case: 20 GB on the box, a 4 GiB scope with 3,900 MiB in it
+        // (memory.current 4.29 GB at its cap, the rest of its heap in swap).
+        assert_eq!(
+            gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(3_900 << 20)),
+            Some(196 << 20)
+        );
+        // The scope's remainder is the smaller one, whatever the box has.
+        assert_eq!(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(3 << 30)), Some(1 << 30));
+        assert_eq!(gate_ram(Some(2 << 30), Ceiling::At(4 << 30), Some(3 << 30)), Some(1 << 30));
+        // An unreadable host leaves what the ceiling leaves.
+        assert_eq!(gate_ram(None, Ceiling::At(4 << 30), Some(3 << 30)), Some(1 << 30));
+        // A used figure nobody could read leaves the whole ceiling.
+        assert_eq!(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), None), Some(4 << 30));
+    }
+
+    #[test]
+    fn a_scope_at_or_past_its_ceiling_has_nothing_to_give() {
+        // `memory.current` at or past `memory.max`: the pages past it are in
+        // swap, and the scope has nothing left however free the box is.
+        assert_eq!(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(4 << 30)), Some(0));
+        assert_eq!(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(9 << 30)), Some(0));
+        assert_eq!(gate_ram(None, Ceiling::At(4 << 30), Some(5 << 30)), Some(0));
+    }
+
+    #[test]
+    fn the_ceiling_is_a_megabyte_count_the_word_max_or_nothing() {
+        assert_eq!(ceiling_from(None), Ceiling::Unread);
+        assert_eq!(ceiling_from(Some("max")), Ceiling::Max);
+        assert_eq!(ceiling_from(Some(" MAX ")), Ceiling::Max);
+        assert_eq!(ceiling_from(Some("4096")), Ceiling::At(4 << 30));
+        assert_eq!(ceiling_from(Some(" 8192 ")), Ceiling::At(8 << 30));
+        // Junk, empty, a negative and a zero are no ceiling: a value the
+        // launcher did not write must never shrink the gates.
+        for junk in ["", "   ", "soon", "-1", "0", "4096 MB", "maxx"] {
+            assert_eq!(ceiling_from(Some(junk)), Ceiling::Unread, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn the_used_figures_are_bytes_or_nothing() {
+        // `memory.current` as the kernel writes it.
+        assert_eq!(cgroup_bytes("4294766592\n"), Some(4_294_766_592));
+        assert_eq!(cgroup_bytes(" 0 "), Some(0));
+        for junk in ["max\n", "", "\n", "soon", "-1"] {
+            assert_eq!(cgroup_bytes(junk), None, "{junk:?}");
+        }
+        // The launch-time fallback, in MiB.
+        assert_eq!(used_mb_from(Some("3900")), Some(3_900 << 20));
+        assert_eq!(used_mb_from(Some(" 0 ")), Some(0));
+        assert_eq!(used_mb_from(Some("soon")), None);
+        assert_eq!(used_mb_from(Some("-1")), None);
+        assert_eq!(used_mb_from(None), None);
+    }
+
+    #[test]
+    fn the_floor_is_a_floor_under_a_ceiling() {
+        // A 4 GiB scope holding 3,900 MiB on a box with 20 GB free: 196 MB
+        // left, under the 768 MB floor, so no new card copy — where the host's
+        // own figure read as room. This is the reading the dig could not get.
+        let gates = gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(3_900 << 20));
+        assert!(!host_ram_ok_for(gates, 768));
+        // The same box uncapped is room, and so is a scope with room left.
+        assert!(host_ram_ok_for(gate_ram(Some(20 << 30), Ceiling::Unread, None), 768));
+        assert!(host_ram_ok_for(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(2 << 30)), 768));
+        // At the ceiling it is the measured death state, not room.
+        assert!(!host_ram_ok_for(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(4 << 30)), 768));
+    }
+
+    #[test]
+    fn ram_idle_ms_follows_the_figure_the_gates_got() {
+        // What the dig measured: the 10 s idle sweep inside a 4 GiB scope with
+        // 196 MB of its ceiling left, where the 2 s one was due.
+        let gates = gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(3_900 << 20));
+        assert_eq!(ram_idle_ms(gates), 2_000);
+        // 3 GiB of a 4 GiB ceiling left: the moderate 5 s, not the 10 s a
+        // 20 GB host figure would have given.
+        assert_eq!(
+            ram_idle_ms(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(1 << 30))),
+            5_000
+        );
+        // Nothing used, and no ceiling: the old 10 s, as before.
+        assert_eq!(ram_idle_ms(gate_ram(Some(20 << 30), Ceiling::At(4 << 30), Some(0))), 10_000);
+        assert_eq!(ram_idle_ms(gate_ram(Some(20 << 30), Ceiling::Unread, None)), 10_000);
+    }
 }
 
 /// How many references are held on a host object (its COM count): ours
