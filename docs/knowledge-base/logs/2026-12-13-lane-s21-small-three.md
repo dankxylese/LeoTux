@@ -26,9 +26,11 @@ graphics then compute, and the type travels on the list so that the pool it is g
 - `Host::new_list_for(compute)` / `new_closed_list_for(compute)`; `new_list()` stays the graphics type,
   which is every internal layer list's (present, rt, capture, passrec's, the small/copy lists').
 - `list`: `idle_list`/`fresh_list`/`spare_list` take the type; `compute_for(kind)` answers it for a title
-  list; `detach`/`detach_parts` read it off the list's own host list (or its queue's kind, where it has
-  none); a cut's part after the wait, and a part after a bottom-of-pipe write, are of the part before
-  it's type (`cut_with`/`end_at_write_with` take `FnOnce(bool)` now, so their tests still inject the list).
+  list by asking the queue (`queues::for_kind`), so the pool's key and the submission's queue cannot be two
+  readings of the title's kind — `kind == 2` is written once, in `for_kind`; `detach`/`detach_parts` read
+  the type off the list's own host list (or its queue's, where it has none); a cut's part after the wait,
+  and a part after a bottom-of-pipe write, are of the part before it's type
+  (`cut_with`/`end_at_write_with` take `FnOnce(bool)` now, so their tests still inject the list).
 
 **Where this deviates from upstream, and why.** Upstream's `allocator_kind` returns the *allocators* kind
 (`crate::allocators::DIRECT` or `COMPUTE`) and the pool is keyed on that. This tree has one allocator kind
@@ -118,7 +120,8 @@ audit is redone rather than the wait added.
 | `98068bea` | `fix(larp-gpu/list)`: the pool split, `HostList::compute`, `new_list_for`/`new_closed_list_for`, `queues::allocator_kind`, `kept`/`room` |
 | `df11d927` | `test(larp-gpu/queue)`: a queue's first fence wait is on the list `release_held` reads, registered once and taken off when the fence is reached. RED: `mark_waiting`/`QUEUE_TEST` do not exist |
 | `7ca4bafc` | `fix(larp-gpu/queue)`: `mark_waiting`, both registration sites on it, `QUEUE_TEST`, and the two tests that create a queue taking it |
-| this record | `docs(knowledge-base)`: this file |
+| `671de917` | verifier round: `compute_for` asks `for_kind` instead of re-deriving the routing, and the pool's second test asserts the key (a compute title list's host lists are compute ones, a graphics list's are not) |
+| this record | `docs(knowledge-base)`: this file, with the docs loop and `check_no_game_data` in §5 |
 
 Fix 3 has no commit (§3).
 
@@ -132,11 +135,19 @@ From the worktree root, with the xwin environment exported (`CC_x86_64_pc_window
 
 | tree | arm | result |
 |---|---|---|
-| `7ca4bafc` (this record's code) | `--tests` | `Checking larp-gpu v0.1.0` … `Finished in 7.08s` — `EXIT=0`, 0 warnings |
-| same | `--tests --features diagnostics` | `Checking larp-gpu v0.1.0` … `Finished in 9.57s` — `EXIT=0`, 0 warnings |
-| same | library | `Finished in 13.53s` — `EXIT=0`, 0 warnings |
-| same | library `--features diagnostics` | `Finished in 12.94s` — `EXIT=0`, 0 warnings |
+| `671de917` (this record's code) | `--tests` | `Checking larp-gpu v0.1.0` … `Finished in 6.88s` — `EXIT=0`, 0 warnings |
+| same | `--tests --features diagnostics` | `Checking larp-gpu v0.1.0` … `Finished in 9.09s` — `EXIT=0`, 0 warnings |
+| same | library | `Checking larp-gpu v0.1.0` … `Finished in 2.79s` — `EXIT=0`, 0 warnings |
+| same | library `--features diagnostics` | `Checking larp-gpu v0.1.0` … `Finished in 3.63s` — `EXIT=0`, 0 warnings |
+| `7ca4bafc` (before the verifier round) | `--tests` / `--tests --features diagnostics` / library / library `--features diagnostics` | 7.08 s / 9.57 s / 13.53 s / 12.94 s — `EXIT=0`, 0 warnings each |
 | baseline `b806bc5e`, before any commit | `--tests` | `Finished in 1m 49s` — `EXIT=0` |
+
+The checks that need no game, at the same tree (`AGENTS.md`'s list):
+
+| check | result |
+|---|---|
+| `for t in tests/test_*.py; do python3 -I "$t"; done` (the docs loop) | 11 files, `OK` each — 11 OK, 0 failed |
+| `python3 -I scripts/check_no_game_data.py` | `rc=0` — no game data in any tracked file |
 
 `diagnostics` is not a default feature, so the four arms are two feature sets × (`--tests`, library). Both
 feature sets matter here: `new_closed_list()` is the pass recorder's and compiles only under
@@ -183,7 +194,13 @@ cannot be measured against it. For fix 2 there is no behaviour to measure at all
   call by construction (mock lists, `HostList::release`/`clear` are CPU-side) but that is a reading, not
   a run.
 - **That `compute_for` routes as intended with `LARP_ONE_QUEUE=1`.** It follows `queues::one()`, which is
-  read once per process from the environment; no test sets it, so the one-queue arm is review-only.
+  read once per process from the environment, so the test can only pin the arm it runs in: the key's
+  assertions are under `LARP_ONE_QUEUE` unset (`compute_for(2)` true, `compute_for(0)`/`(1)` false), and
+  skip themselves when it is set. The one-queue arm — a compute title list recorded on the graphics host
+  queues, and so pooled with them — stays review-only.
+- **That the key reaches the lists.** The test asserts `compute_for`; the call site that uses it
+  (`list::new_list`'s `new_list_for(compute_for(kind))`) needs a host and is reached by no test here, so a
+  `false` hardcoded there would still be green (the test says so beside the assertion).
 - **Fix 2's item has no behavioural evidence on this tree** (§2): whether upstream's stall was ever
   reachable here is unanswered, and this lane's answer is that the mechanism it names (a count kept beside
   the list) does not exist.
