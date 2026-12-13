@@ -31,7 +31,7 @@ log's one thread dump (the stall note's, `larp: stacks of 111 threads`, 01:39:05
 |---|---|
 | start address `larp-image-b99f876b74d4a77f.dll+0x2215ea0` | the **title's** image. Every thread the layer creates starts at `larp.exe+0xab6d00` (Rust's thread start): `dstorage 0-9`, `larp-pipelines-0-7`, `larp-relay`, `larp-land`, `larp-textures`, `larp-reaper`, `larp-caption`, the card clocks, `larp XMA decoder`. 484 and the other unnamed pool threads (`432`–`480`, `492`, `576`–`584`, `720`–`748`) do not. |
 | Windows priority **15**, base 15 | the highest band there is (`THREAD_PRIORITY_TIME_CRITICAL`); the title raised it itself — the layer sets no thread to 15. Its pool peers sit at 10 (above normal) and it is one of three threads in the process at 15 (`424 title-main`, `588 title: presents`). |
-| it is the thread that makes the takes | `ADVANCE_XMA_READ` reaches `Xma::advance_read` only through `AcpHalSubmit` — the **title's** call into the layer (`xma_command` ← `submit`). No thread of ours calls it outside tests. Of the log's 1,374 worst-late windows, 1,372 name it as the taker (the other two name thread 804, the same pool). |
+| it is the thread that makes the takes | `ADVANCE_XMA_READ` reaches `Xma::advance_read` only through `AcpHalSubmit` — the **title's** call into the layer (`xma_command` ← `submit`). No thread of ours calls it outside tests. Of the 1,374 worst-late windows the log held when this was read, 1,372 name it as the taker (the other two name thread 804, the same pool). |
 
 So the mixer is a title thread doing a title thread's work, and the layer's take path inside it is
 `0.10 ms a second` in total. **No priority switch of ours can raise it, and the layer holds nothing of
@@ -65,7 +65,7 @@ denominator for that reason:
 | the mixer's own longest gap between two takes, a second | median **29.8 ms**, p90 50.2, p99 **106.6**, max 45,426 ms (a load stall) |
 | windows whose longest mixer gap exceeded the 92 ms ring | 40 of 1,766 |
 | the take path | median 0.09 ms a second, p90 0.14, max 0.84 |
-| the worst late take, when there is one | 1095 windows, 374 distinct values, all just past the ring: 92–136 ms |
+| the worst late take, when there is one | 1,095 windows, 374 distinct values, all just past the ring: 92–136 ms |
 | the ring | 92.0 ms in **every** window: 23 blocks of 128 samples at 32 kHz mono |
 
 And the scene, from the same seconds: `22.4 fps, 44.6 ms/frame (10.2 ms preparing …), 12635 draws/frame
