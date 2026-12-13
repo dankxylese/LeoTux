@@ -4,12 +4,15 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`passname`]: what a heavy draw pass is, as the text of the
+//!   `LARP_PASS_NAME` line.
 
 pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod nullskip;
 pub mod pad;
+pub mod passname;
 pub mod policy;
 pub mod switch;
 
