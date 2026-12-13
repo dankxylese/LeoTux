@@ -272,6 +272,79 @@ mod tests {
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
     }
 
+    /// One heap of headroom, and what the budget answers once it is taken: a
+    /// placement may make a heap while the heaps kept *and* the heaps being
+    /// made stay within twice the copies alive, the slack and the heap being
+    /// filled. 48 MiB kept leaves room for exactly one more heap inside the
+    /// 64 MiB slack.
+    #[test]
+    fn a_heap_being_made_counts_against_the_budget() {
+        let kept = 3 * HEAP;
+        assert!(
+            may_grow(0, pressure(kept, 0), ALIGN),
+            "the last heap of headroom"
+        );
+        assert!(
+            !may_grow(0, pressure(kept, HEAP), ALIGN),
+            "the same heap, already being made, is past the bound"
+        );
+        // Nothing reserved leaves the check as it was; a reserved heap counts
+        // as kept, never as nothing in flight.
+        assert_eq!(pressure(kept, 0), kept);
+        assert_eq!(pressure(kept, HEAP), kept + HEAP);
+    }
+
+    /// A burst of misses near the budget: the first takes the one heap of
+    /// headroom, the rest are refused, so the heaps committed at once stay
+    /// within the bound. Without the reservation every one of them would pass
+    /// [`may_grow`] with nothing counted in flight, and five 16 MiB heaps
+    /// would be committed at once — twice the slack over the bound.
+    #[test]
+    fn a_burst_of_misses_takes_the_budget_for_one_heap() {
+        let c = counts();
+        // The bound leaves one heap: 48 MiB kept, 64 MiB slack, nothing alive.
+        c.kept.store(3 * HEAP, Relaxed);
+        let taken: Vec<Option<Reservation>> = (0..5).map(|_| reserve(c, ALIGN)).collect();
+        assert_eq!(
+            taken.iter().filter(|r| r.is_some()).count(),
+            1,
+            "one heap of headroom, taken once"
+        );
+        let left = reserve(c, ALIGN);
+        assert!(left.is_none(), "the headroom is still taken");
+    }
+
+    /// The reservation is given back when it goes, so a heap that was never
+    /// made gives its budget back: the refused burst leaves nothing in
+    /// flight, and the next miss takes the headroom again.
+    #[test]
+    fn a_reservation_given_back_leaves_the_budget_as_it_was() {
+        let c = counts();
+        c.kept.store(3 * HEAP, Relaxed);
+        let first = reserve(c, ALIGN).expect("one heap of headroom");
+        assert!(reserve(c, ALIGN).is_none(), "the headroom is taken");
+        drop(first);
+        assert!(reserve(c, ALIGN).is_some(), "given back when let go");
+    }
+
+    /// A factory that unwinds leaves no reservation behind: the budget is not
+    /// a heap smaller for the rest of the run because one `CreateHeap`
+    /// panicked.
+    #[test]
+    fn a_reservation_released_by_a_panic_frees_the_budget() {
+        let c = counts();
+        c.kept.store(3 * HEAP, Relaxed);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = reserve(c, ALIGN).expect("one heap of headroom");
+            panic!("the heap's factory unwinds");
+        }));
+        assert!(unwound.is_err(), "the factory's panic is the test's");
+        assert!(
+            reserve(c, ALIGN).is_some(),
+            "the budget is as it was before the panic"
+        );
+    }
+
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
