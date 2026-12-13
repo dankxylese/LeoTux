@@ -785,7 +785,7 @@ self_test() {
   expect_word   priority_default "LARP_DSTORAGE_PRIORITY=below" --print
   expect_word   mips_default     "LARP_KEPT_MIPS_MB=2048" --print
   expect_word   coalesce_default "LARP_DSTORAGE_COALESCE=1" --print
-  expect_word   dedupe_default   "LARP_TEX_DEDUPE=1" --print
+  expect_word   dedupe_default   "LARP_TEX_DEDUPE=0" --print
   expect_absent workers_auto     "LARP_DSTORAGE_WORKERS" --set workers=auto --print
   expect_absent priority_auto    "LARP_DSTORAGE_PRIORITY" --set priority=auto --print
   expect_absent mips_auto        "LARP_KEPT_MIPS_MB" --set mips=auto --print
@@ -793,7 +793,7 @@ self_test() {
   expect_word   priority_normal  "LARP_DSTORAGE_PRIORITY=normal" --set priority=normal --print
   expect_word   mips_off         "LARP_KEPT_MIPS_MB=0" --set mips=0 --print
   expect_word   coalesce_off     "LARP_DSTORAGE_COALESCE=0" --set coalesce=0 --print
-  expect_word   dedupe_off       "LARP_TEX_DEDUPE=0" --set dedupe=0 --print
+  expect_word   dedupe_on        "LARP_TEX_DEDUPE=1" --set dedupe=1 --print
   expect        show_workers     "workers     4 (LARP_DSTORAGE_WORKERS" --show
   expect        show_mips        "kept mips   2048 MiB (LARP_KEPT_MIPS_MB" --show
   refuse bad_workers workers --set workers=0 --print
