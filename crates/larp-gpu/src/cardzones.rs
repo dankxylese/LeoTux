@@ -353,7 +353,12 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 #[inline(always)]
 pub(crate) fn mark_draw(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
     let extra = if pass_names() {
-        Extra { formats: p.pass, drawn: DRAWN.with(|d| d.replace(None)) }
+        // A pipeline whose formats were not recorded still makes a pair: one
+        // that is printed as such can never be read as a pass that is light.
+        Extra {
+            formats: Some(p.pass.unwrap_or(larp_core::passname::NOT_RECORDED)),
+            drawn: DRAWN.with(|d| d.replace(None)),
+        }
     } else {
         Extra::default()
     };
@@ -371,20 +376,31 @@ fn mark_of(list: &HostList, what: u64, extra: Extra, name: impl FnOnce() -> Cow<
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name(), extra);
-    } else if extra.formats.is_some() && extra.drawn.is_some() {
-        still(&list.zones, extra.drawn);
+    } else if let (Some(formats), Some(drawn)) = (extra.formats, extra.drawn) {
+        still(&list.zones, key, formats, drawn);
     }
 }
 
 /// A draw of the mark already open on `zones`: its counts go to that mark's
 /// tally, whose stretch holds it (`LARP_PASS_NAME`). A draw of the same
 /// pipeline running on is one mark and many draws.
-fn still(zones: &OnList, drawn: Option<larp_core::passname::Drawn>) {
-    let Some(drawn) = drawn else {
-        return;
-    };
+///
+/// The tally must be the last mark's *and* this pipeline's formats: a key
+/// that outlived its mark — a list that was full when the mark was asked for
+/// — must never put one pipeline's counts in another's line.
+fn still(zones: &OnList, key: u64, formats: &'static str, drawn: larp_core::passname::Drawn) {
     let mut m = zones.marks();
     let last = m.marks.len().wrapping_sub(1);
+    let mine = m
+        .tallies
+        .last()
+        .is_some_and(|tally| tally.mark == last && tally.formats.as_ptr() == formats.as_ptr());
+    // (The same key twice: the only question is whether the tally is still
+    // this pipeline's.)
+    let (place, _) = larp_core::passname::place(key, key, true, mine);
+    if place != larp_core::passname::Place::Again {
+        return;
+    }
     if let Some(tally) = m.tallies.last_mut().filter(|tally| tally.mark == last) {
         tally.pass.add(drawn);
     }
@@ -405,7 +421,6 @@ fn marked(
     name: Cow<'static, str>,
     extra: Extra,
 ) {
-    zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
@@ -414,11 +429,16 @@ fn marked(
             m.on = m.stamps.is_some();
         }
     }
-    if !m.on {
-        return;
-    }
-    if m.marks.len() == limit() {
-        FULL.fetch_add(1, Ordering::Relaxed);
+    // What the marks do with this work, and the key they are left holding: 0
+    // when no mark is taken for it, so that the next draw of this pipeline
+    // comes back here rather than joining the last mark's tally (`still`),
+    // which is another pipeline's.
+    let (place, holding) = larp_core::passname::place(key, zones.key.load(Ordering::Relaxed), m.marks.len() < limit(), false);
+    if !m.on || place == larp_core::passname::Place::Full {
+        zones.key.store(0, Ordering::Relaxed);
+        if m.on {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     let at = m.marks.len() as u32;
@@ -427,6 +447,7 @@ fn marked(
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
     m.marks.push(Mark { scope, name });
+    zones.key.store(holding, Ordering::Relaxed);
     if let (Some(formats), Some(drawn)) = (extra.formats, extra.drawn) {
         let mark = m.marks.len() - 1;
         let mut pass = larp_core::passname::Pass::default();
@@ -908,10 +929,10 @@ struct Sum {
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// The card's time and the draws of each program pair since the last report
-/// (`LARP_PASS_NAME`), per host queue: a pair is a name and a pipeline's
-/// formats, and a pipeline's name is made once and kept for the run
-/// ([`pipeline`]), so its address is the pair.
-static PAIRS: [Mutex<Vec<Found>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+/// (`LARP_PASS_NAME`), per host queue, by the pair's two strings — a name and
+/// a pipeline's formats, both made once and kept for the run ([`pipeline`],
+/// [`pipeline_pass`]), so the pair is their two addresses.
+static PAIRS: [Mutex<Option<std::collections::HashMap<(usize, usize), Found>>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// What one program pair came to since the last report.
 struct Found {
@@ -923,9 +944,11 @@ struct Found {
 }
 
 /// Adds a landed list's draws to the sums of `queue`: each draw mark's
-/// stretch under its name and its pipeline's formats, and its counts.
+/// stretch under its name and its pipeline's formats, and its counts. One
+/// hash lookup a draw mark, under the queue's lock.
 fn passes(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
     let mut pairs = PAIRS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let pairs = pairs.get_or_insert_with(Default::default);
     for tally in tallies {
         // (A draw's name is the pipeline's, kept for the run: a pair is two
         // addresses.)
@@ -934,15 +957,10 @@ fn passes(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
         };
         let ticks = t[tally.mark + 1].saturating_sub(t[tally.mark]);
         let found = pairs
-            .iter_mut()
-            .find(|found| found.name.as_ptr() == name.as_ptr() && found.formats.as_ptr() == tally.formats.as_ptr());
-        match found {
-            Some(found) => {
-                found.ticks = found.ticks.saturating_add(ticks);
-                found.pass.merge(&tally.pass);
-            }
-            None => pairs.push(Found { name, formats: tally.formats, ticks, pass: tally.pass }),
-        }
+            .entry((name.as_ptr() as usize, tally.formats.as_ptr() as usize))
+            .or_insert(Found { name, formats: tally.formats, ticks: 0, pass: larp_core::passname::Pass::default() });
+        found.ticks = found.ticks.saturating_add(ticks);
+        found.pass.merge(&tally.pass);
     }
 }
 
@@ -1209,11 +1227,13 @@ pub(crate) fn report() {
             else {
                 continue;
             };
-            pairs.extend(found.into_iter().map(|found| larp_core::passname::Pair {
-                name: found.name,
-                formats: found.formats,
-                pass: found.pass,
-                ms: found.ticks as f64 * 1e3 / hz as f64 / frames,
+            pairs.extend(found.into_iter().flat_map(|found| found.into_values()).map(|found| {
+                larp_core::passname::Pair {
+                    name: found.name,
+                    formats: found.formats,
+                    pass: found.pass,
+                    ms: found.ticks as f64 * 1e3 / hz as f64 / frames,
+                }
             }));
         }
         if !pairs.is_empty() {
@@ -1404,6 +1424,28 @@ mod passname_tests {
         ] {
             assert_eq!(passname::blend_op_name(op.0 as u32), Some(name), "op {}", op.0);
         }
+    }
+
+    /// The console's rectangles and quads are made as triangles, so the line
+    /// names the type the pipeline *was made with*: a rectangle pipeline
+    /// reads `type triangle`, never `type 17`, and the name cannot contradict
+    /// the pipeline it describes.
+    #[test]
+    fn a_rectangle_pipeline_is_named_by_the_type_it_was_made_with() {
+        use crate::pipeline::host::{GraphicsState, topology_type};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        };
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(crate::draw::RECTANGLES as i32);
+        assert_eq!(topology_type(&g).0, 3, "rectangles are made as triangles");
+        assert_eq!(passname::topology_type_name(topology_type(&g).0 as u32), Some("triangle"));
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(crate::draw::QUADS as i32);
+        assert_eq!(topology_type(&g).0, 3, "quads are made as triangles");
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        assert_eq!(topology_type(&g).0, 3);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        assert_eq!(topology_type(&g).0, 2, "a line pipeline is a line pipeline");
     }
 }
 

@@ -5160,6 +5160,10 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // What this mesh dispatch asks for, taken by its mark if the
+        // pass-name line is on: groups, not vertices — its geometry is made
+        // on the card.
+        let counted = crate::cardzones::drawn(self.topology, larp_core::passname::Shape::Mesh { groups: x });
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5186,6 +5190,9 @@ impl State {
                 }
                 Err(_) => false,
             };
+        if counted {
+            crate::cardzones::drawn_end();
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);

@@ -1006,10 +1006,7 @@ impl HostPipeline {
             IBStripCutValue: g.strip_cut,
             // The console's rectangle and quad types draw as triangles on
             // the host (see `draw`).
-            PrimitiveTopologyType: match g.topology.0 {
-                RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                _ => g.topology,
-            },
+            PrimitiveTopologyType: topology_type(g),
             NumRenderTargets: g.targets.NumRenderTargets,
             RTVFormats: g.targets.RTFormats,
             DSVFormat: g.depth_format,
@@ -1132,6 +1129,16 @@ impl HostPipeline {
     }
 }
 
+/// The topology type the host pipeline is made with: the console's
+/// rectangles and quads draw as triangles (`crate::draw`), so the pass-name
+/// line names the type the pipeline was made with and not the title's number.
+pub(crate) fn topology_type(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
+    match g.topology.0 {
+        RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        _ => g.topology,
+    }
+}
+
 /// The pipeline's formats for the pass-name line (`LARP_PASS_NAME`), or
 /// `None` when the switch is off: what it writes into and how, over the
 /// state the host is made with — every target with its blend and write
@@ -1158,7 +1165,7 @@ fn pass_name(g: &GraphicsState, key: &str) -> Option<&'static str> {
         })
         .collect();
     Some(crate::cardzones::pipeline_pass(
-        g.topology.0 as u32,
+        topology_type(g).0 as u32,
         &targets,
         g.depth_format.0 as u32,
         g.samples.Count.max(1),
