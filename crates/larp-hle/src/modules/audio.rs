@@ -3300,11 +3300,11 @@ mod tests {
             (Some(1_200_000), Some(1_500_000)),
             (Some(2_000), Some(500)),
         ] {
-            note_feed(voice, mixer, ring, 100, 0, true);
+            note_feed(voice, mixer, ring, 100, 0, true, 0);
         }
         // The mixer away for 2 s while this voice was taken 1 ms after its own
         // last: the mixer's figure moves, the late count does not.
-        note_feed(Some(1_000), Some(2_000_000), ring, 0, 0, true);
+        note_feed(Some(1_000), Some(2_000_000), ring, 0, 0, true, 0);
         let window = take_window();
         assert_eq!((window.feeds, window.late, window.idle), (7, 2, 0), "{window:?}");
         assert_eq!(window.mixer_gap_us, 2_000_000, "the mixer's own longest gap");
@@ -3327,7 +3327,7 @@ mod tests {
         // A 9 ms gap against this ring's 5.3 ms is late, in a window whose mixer
         // stopped for 8 ms of it, and the take before it was the one before the
         // line.
-        note_feed(Some(9_000), Some(8_000), ring, 10, 3, true);
+        note_feed(Some(9_000), Some(8_000), ring, 10, 3, true, 0);
         let window = take_window();
         assert_eq!((window.late, window.idle), (1, 0), "{window:?}");
         assert_eq!(window.worst.expect("late").index, 3, "the voice that was late");
@@ -3519,7 +3519,7 @@ mod tests {
     fn the_line_touches_nothing_with_the_switch_off() {
         let _serial = lock(&DEADLINE_TESTS);
         reset_deadline_for_test();
-        note_feed(Some(1_000), Some(1_000), pack_ring(4, 2, 48_000), 10, 0, true);
+        note_feed(Some(1_000), Some(1_000), pack_ring(4, 2, 48_000), 10, 0, true, 0);
         set_deadline_on_for_test(Some(false));
         deadline_report();
         let window = take_window();
@@ -3527,6 +3527,112 @@ mod tests {
         reset_deadline_for_test();
         assert_eq!(window.feeds, 1, "the tick with the switch off consumed nothing");
         assert_eq!(window.path_us, 10);
+    }
+
+    /// The blocks a take found waiting: the decoder's write position less the
+    /// read position the take came from, modulo the ring — and 0 for a ring
+    /// whose size could not be read. The figure a late take's line prints, so a
+    /// full ring (the mixer's own absence) cannot be read as an empty one (the
+    /// decoder's) — and a full ring, whose positions coincide, is the one case
+    /// the modulo alone would report as empty.
+    #[test]
+    fn the_blocks_a_take_found_waiting_are_the_ring_s_own_words() {
+        // Published to block 3, taking from block 1: two blocks waiting.
+        assert_eq!(held_blocks(4, 3, 1, true, 1), 2);
+        // Nothing published past the read position, and the decoder may write:
+        // an empty ring.
+        assert_eq!(held_blocks(4, 1, 1, true, 1), 0);
+        // The title's own ring, 23 blocks of 128 samples at 32 kHz mono, full:
+        // its write position is back on its read position (`publish` cleared the
+        // writable bit there), and it held all 23 blocks, not none.
+        assert_eq!(
+            held_blocks(23, 22, 22, true, 1),
+            0,
+            "the writer is at the reader, room to write"
+        );
+        assert_eq!(held_blocks(23, 22, 22, false, 1), 23, "caught up: the ring is full");
+        assert_eq!(held_blocks(23, 21, 22, true, 1), 22, "one behind the reader, modulo 23");
+        // The same words and a take that took nothing: nothing was ever
+        // published, and the figure is the decoder's silence, not a full ring.
+        assert_eq!(held_blocks(23, 22, 22, false, 0), 0);
+        // No size in the words: nothing was published, and the take is not
+        // judged at all (`deadline_of` reads 0).
+        assert_eq!(held_blocks(0, 5, 3, false, 1), 0);
+        // A write position read out of the field is reduced like the read one.
+        assert_eq!(held_blocks(4, 7, 1, true, 1), 2);
+        // The window's word: the figure in the high half, so a minimum over it
+        // is a minimum over the figure, and its ring rides whole.
+        let word = held_words(2, pack_ring(4, 2, 48_000));
+        assert_eq!((word >> 32) as u32, 2);
+        assert_eq!(unpack_ring(word), (4, 2, 48_000));
+        assert!(held_words(1, u64::MAX >> 32) < held_words(2, 0), "the fewer blocks win");
+    }
+
+    /// A late take keeps the blocks it found waiting, and the line prints them:
+    /// the one figure that says which side was late, since a take that missed
+    /// its ring with the ring full was the mixer's own absence and one that
+    /// found it empty was the decoder's (`LARP_XMA_PRIORITY`'s question). The
+    /// reading is the position *before* the take: voice 0's ring is four blocks,
+    /// the decoder had published to block 3 and the mixer was at block 1, so two
+    /// blocks were waiting — a take that recorded the position after it would
+    /// read one.
+    #[test]
+    fn a_late_take_records_the_blocks_the_ring_still_held() {
+        let _serial = lock(&DEADLINE_TESTS);
+        let _contexts = lock(&CONTEXT_TESTS);
+        reset_deadline_for_test();
+        set_deadline_on_for_test(Some(true));
+        let mut words = [0u32; 16];
+        let state = Xma { array: words.as_mut_ptr() as usize, slots: vec![Slot::default()] };
+        state.slots[0].state.store(SLOT_ACTIVE, Ordering::Release);
+        // Four blocks at 48 kHz stereo (5.3 ms), the write position at 3, the
+        // read position at 1, the format word as the decoder reads it.
+        state.context(0).unwrap().set(0, 1 << 20 | 4 << 22 | 3 << 27);
+        state.context(0).unwrap().set(1, 1 << 31 | 3 << 27 | 1 << 29);
+        state.context(0).unwrap().set(9, 1);
+        let _ = deadline_now_us();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let now = deadline_now_us();
+        assert!(now > 40_000, "only {now} us of clock");
+        // 30 ms since this voice's take, the mixer away for 35: late, and in
+        // play (the mixer's own stop carried it there).
+        state.slots[0]
+            .last_take_us
+            .store(now.saturating_sub(30_000), Ordering::Relaxed);
+        LAST_TAKE_US.store(now.saturating_sub(35_000), Ordering::Relaxed);
+        state.advance_read(0, 1);
+        let window = take_window();
+        let line = deadline_line(1.0, &window);
+        set_deadline_on_for_test(None);
+        reset_deadline_for_test();
+        assert_eq!((window.feeds, window.late, window.idle), (1, 1, 0), "{window:?}");
+        assert_eq!(window.held, Some((2, 4)), "the blocks waiting before the take");
+        assert!(
+            line.contains("the fewest blocks any late take found waiting in its ring: 2 of 4"),
+            "{line}"
+        );
+        // A window with nothing late says nothing about blocks: there was no
+        // take to read, and a 0 would read as an empty ring.
+        assert_eq!(take_window().held, None);
+    }
+
+    /// The first take names the thread that makes them, so the log says whose
+    /// thread the mixer is: thread 484 in the 2026-12-13 run had no name, and
+    /// the start address in the stall's dump was the only way to tell it from
+    /// one of ours. A fresh thread, so the name can only have come from this
+    /// take — a test's own thread may have taken for an earlier test.
+    #[test]
+    fn the_first_take_names_the_thread_that_makes_them() {
+        let _serial = lock(&DEADLINE_TESTS);
+        reset_deadline_for_test();
+        let name = std::thread::spawn(|| {
+            note_feed(Some(1_000), Some(1_000), pack_ring(4, 2, 48_000), 0, 0, true, 0);
+            larp_gpu::thread_name(thread_of_this())
+        })
+        .join()
+        .expect("the take's thread");
+        reset_deadline_for_test();
+        assert_eq!(name, "title: mixes", "the thread that takes is named for the log");
     }
 
     /// The line's answers, from one string: the window's takes, its late count
@@ -3559,13 +3665,15 @@ mod tests {
             path_us: 110,
             last_ring: ring,
             last_take_ago_ms: Some(0.2),
+            held: Some((4, 4)),
             worst: Some(worst),
         };
         assert_eq!(
             deadline_line(1.0, &busy),
             "audio deadline (LARP_AUDIO_DEADLINE), last 1.0 s: 2744 mixer takes, 3 late for their \
              voice, 0 of them to voices out of play, the longest gap between two takes 1204.6 ms; \
-             0.11 ms in the take path; the worst late take is a gap of 30.1 ms against 5.3 ms (the \
+             0.11 ms in the take path; the fewest blocks any late take found waiting in its \
+             ring: 4 of 4; the worst late take is a gap of 30.1 ms against 5.3 ms (the \
              ring it took from: 4 blocks of 128 samples at 48 kHz stereo) on voice 12, on thread \
              6120 \"title: mixer\", and the layer then: the submitting thread is preparing a \
              submission (of 32 lists) for 1236.9 ms, on thread 740 \"title: submits\""
@@ -3582,6 +3690,7 @@ mod tests {
             path_us: 110,
             last_ring: ring,
             last_take_ago_ms: Some(0.2),
+            held: None,
             worst: None,
         };
         assert_eq!(
@@ -3601,6 +3710,7 @@ mod tests {
             path_us: 80,
             last_ring: pack_ring(0, 2, 48_000),
             last_take_ago_ms: Some(0.1),
+            held: None,
             worst: None,
         };
         assert_eq!(
@@ -3620,6 +3730,7 @@ mod tests {
             path_us: 0,
             last_ring: ring,
             last_take_ago_ms: Some(3_456.7),
+            held: None,
             worst: None,
         };
         assert_eq!(
@@ -3636,6 +3747,7 @@ mod tests {
             path_us: 0,
             last_ring: 0,
             last_take_ago_ms: None,
+            held: None,
             worst: None,
         };
         assert_eq!(
