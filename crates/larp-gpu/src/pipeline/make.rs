@@ -1696,6 +1696,82 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// With pipelines waiting and none made for this long, [`wait_until_all_made`] gives up on them
+/// ([`StuckWatch`]) and the title goes on.
+///
+/// The hold had no limit of its own, so anything that keeps a pipeline from being made — a
+/// worker that does not come back from a driver's compile, a queue with no worker left to take
+/// it — kept the title on its loading screen for good, the count short of its end, with nothing
+/// in the log. Three minutes is far past what a batch of compiles takes between two of them,
+/// and short of a run given up on. Nothing here expects a frame per second from a stuck run: the
+/// bound ends a hang and says what it left waiting, and a draw of one of those pipelines is left
+/// out ([`ready`]) until a worker makes it.
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+
+/// What a hold that is making nothing says when it gives up ([`StuckWatch::look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StuckHold {
+    /// Pipelines still waiting, as they stood at the look that gave up.
+    waiting: u64,
+    /// How long nothing was made: since the last making, not since the hold began.
+    waited: Duration,
+}
+
+/// The watch [`wait_until_all_made`] keeps over a hold ([`HOLD_STUCK`]): what was made when one
+/// was last made, when that was, and whether this hold has been given up on.
+#[derive(Clone, Copy, Debug)]
+struct StuckWatch {
+    /// Pipelines made when one was last made ([`FINISHED`]).
+    made: u64,
+    /// Something was waiting at the last look: a queue that fills again after being empty
+    /// begins its hold there, so a batch queued long after the last making is not given up on
+    /// at the first look.
+    waiting: bool,
+    /// When that was, or when the watch began.
+    since: Instant,
+    /// This hold has been given up on: said once, not at every look after it.
+    said: bool,
+}
+
+impl StuckWatch {
+    /// A watch whose hold began at `now`, with `made` as [`FINISHED`] stood then. The hold is
+    /// under way: its caller looks only while something is waiting ([`wait_until_all_made`]),
+    /// and a look that finds nothing waiting begins a new hold.
+    fn new(made: u64, now: Instant) -> Self {
+        Self {
+            made,
+            waiting: true,
+            since: now,
+            said: false,
+        }
+    }
+
+    /// One look, with `made` (pipelines finished) and `waiting` (pipelines queued) as they stand
+    /// now: `Some` on the one look that finds nothing made for [`HOLD_STUCK`] with some still
+    /// waiting — the giving up — and `None` before it and after it, once per hold. A making, or
+    /// none waiting at all, begins the hold again.
+    fn look(&mut self, made: u64, waiting: u64, now: Instant) -> Option<StuckHold> {
+        if made != self.made || waiting == 0 || !self.waiting {
+            *self = Self {
+                made,
+                waiting: waiting > 0,
+                since: now,
+                said: false,
+            };
+            return None;
+        }
+        if self.said {
+            return None;
+        }
+        let waited = now.saturating_duration_since(self.since);
+        if waited < HOLD_STUCK {
+            return None;
+        }
+        self.said = true;
+        Some(StuckHold { waiting, waited })
+    }
+}
+
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
@@ -1704,7 +1780,8 @@ static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// Returns when no pipeline is queued or being made: called on the
+/// Returns when no pipeline is queued or being made, or when none has been made for
+/// [`HOLD_STUCK`] with some still waiting ([`StuckWatch`]): called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
 /// (`frame_render_phases_create`).
@@ -1721,16 +1798,37 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
+    let mut watch = StuckWatch::new(FINISHED.load(Ordering::Relaxed), began);
+    let mut gave_up = None;
+    loop {
+        let left = WAITING.load(Ordering::Relaxed);
+        if left == 0 {
+            break;
+        }
+        match watch.look(FINISHED.load(Ordering::Relaxed), left, Instant::now()) {
+            Some(report) => {
+                say_stuck(report);
+                gave_up = Some(report);
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
-    tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
-    );
+    match gave_up {
+        None => tracing::info!(
+            queued_at_its_start = waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        ),
+        Some(report) => tracing::info!(
+            queued_at_its_start = waiting,
+            still_waiting = report.waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting, it went on without them"
+        ),
+    }
     if keep_world_load() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
@@ -1738,6 +1836,29 @@ pub fn wait_until_all_made() {
             "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+}
+
+/// Says a hold that gave up ([`HOLD_STUCK`]) once: what is still waiting, what the workers are
+/// at, and which lane holds what — the counts, the key at each lane's front, and how long each
+/// lane has been filled. INFO, because it has to read in a release build; a run that is not
+/// stuck never says it.
+fn say_stuck(report: StuckHold) {
+    let lanes = stuck_lanes(Instant::now());
+    tracing::info!(
+        waiting = report.waiting,
+        waited_s = report.waited.as_secs(),
+        workers = WORKERS.load(Ordering::Relaxed),
+        workers_making = BUSY.load(Ordering::Relaxed),
+        title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+        lanes = ?lanes,
+        "pipelines: none was made for three minutes with some still waiting, so the title's render phases go on without them (a draw of one not made is left out until it is made)"
+    );
+}
+
+/// The queue's lanes as they stand, for [`say_stuck`].
+fn stuck_lanes(now: Instant) -> Lanes {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.lanes(now)
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -1971,6 +2092,19 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// What the queue's lanes hold, for [`say_stuck`]: in lane order `requested` (a draw asks for
+/// it now), `compute_queued`, `queued`.
+#[derive(Debug, Default)]
+struct Lanes {
+    /// Pipelines each lane holds.
+    waiting: [u64; 3],
+    /// How long each lane has been filled, `None` for an empty one: the front of a lane has
+    /// waited at most that long.
+    filled_for: [Option<Duration>; 3],
+    /// The key at each lane's front ([`Pending::key`]).
+    front: [Option<String>; 3],
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -1979,6 +2113,10 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// When each lane was last empty, while it is not, in [`Lanes`]' order: a lane that has
+    /// held something for minutes says how long its front has waited, at most ([`Queue::pop`],
+    /// [`Queue::push`]).
+    filled: [Option<Instant>; 3],
 }
 
 impl Queue {
@@ -1987,7 +2125,38 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            filled: [None; 3],
         }
+    }
+
+    /// Marks each lane with the time it was last empty, and forgets the time of one that is
+    /// empty again ([`Lanes::filled_for`]).
+    fn note_filled(&mut self) {
+        let filled = [
+            !self.requested.is_empty(),
+            !self.compute_queued.is_empty(),
+            !self.queued.is_empty(),
+        ];
+        for (since, filled) in self.filled.iter_mut().zip(filled) {
+            if filled {
+                since.get_or_insert_with(Instant::now);
+            } else {
+                *since = None;
+            }
+        }
+    }
+
+    /// What the lanes hold at `now`, and how long each has been filled: only a look, for a
+    /// hold that is giving up ([`say_stuck`]).
+    fn lanes(&self, now: Instant) -> Lanes {
+        let lanes = [&self.requested, &self.compute_queued, &self.queued];
+        let mut out = Lanes::default();
+        for (i, lane) in lanes.into_iter().enumerate() {
+            out.waiting[i] = lane.len() as u64;
+            out.filled_for[i] = self.filled[i].map(|since| now.saturating_duration_since(since));
+            out.front[i] = lane.front().map(|p| p.key().to_owned());
+        }
+        out
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2005,12 +2174,20 @@ impl Queue {
         } else {
             self.queued.push_back(p.clone());
         }
+        self.note_filled();
         Some(prev == NOT_QUEUED)
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        let taken = self.take(worker);
+        self.note_filled();
+        taken
+    }
+
+    /// The take [`Queue::pop`] makes, under the same lock: the lanes' times are marked after it.
+    fn take(&mut self, worker: usize) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -4014,28 +4191,38 @@ mod tests {
             pending("compute", "c"),
             pending("pixel", "r"),
         ];
-        // Queued: the graphics one in `queued`, the compute one in `compute_queued`; and one a
+        // Queued: the graphics ones in `queued`, the compute one in `compute_queued`; and one a
         // draw has asked for, ahead of the queued.
+        let v2 = pending("vertex", "v2");
         assert_eq!(queue.push(&v, QUEUED), Some(true));
+        assert_eq!(queue.push(&v2, QUEUED), Some(true));
         assert_eq!(queue.push(&c, QUEUED), Some(true));
         assert_eq!(queue.push(&r, REQUESTED), Some(true));
         let lanes = queue.lanes(before);
-        assert_eq!(lanes.waiting, [1, 1, 1]);
+        assert_eq!(lanes.waiting, [1, 1, 2]);
         assert_eq!(lanes.front[0].as_deref(), Some(r.key()));
         assert_eq!(lanes.front[1].as_deref(), Some(c.key()));
+        // The first queued, not the last: the front is what has waited longest.
         assert_eq!(lanes.front[2].as_deref(), Some(v.key()));
+        assert_ne!(v.key(), v2.key());
         let later = before + Duration::from_secs(90);
         for (i, age) in queue.lanes(later).filled_for.into_iter().enumerate() {
             let age = age.unwrap_or_else(|| panic!("lane {i} was filled"));
-            assert!(age > Duration::from_secs(89) && age <= later - before, "lane {i}: {age:?}");
+            assert!(
+                age > Duration::from_secs(89) && age <= later - before,
+                "lane {i}: {age:?}"
+            );
         }
-        // The requested lane drains: its time is forgotten, and the other lanes keep theirs.
+        // Two lanes drain: their time is forgotten, and the one that keeps something keeps its.
+        assert!(queue.pop(0).is_some());
         assert!(queue.pop(0).is_some());
         let lanes = queue.lanes(before + Duration::from_secs(120));
-        assert_eq!(lanes.waiting, [0, 1, 1]);
+        assert_eq!(lanes.waiting, [0, 0, 2]);
         assert_eq!(lanes.front[0], None);
+        assert_eq!(lanes.front[1], None);
+        assert_eq!(lanes.front[2].as_deref(), Some(v.key()));
         assert_eq!(lanes.filled_for[0], None);
-        assert!(lanes.filled_for[1].is_some_and(|age| age > Duration::from_secs(119)));
+        assert_eq!(lanes.filled_for[1], None);
         assert!(lanes.filled_for[2].is_some_and(|age| age > Duration::from_secs(119)));
     }
 }
@@ -4370,10 +4557,11 @@ mod ask_tests {
             None
         );
         // The look at it gives up, and says the count it saw and the time nothing was made.
-        assert_eq!(
-            watch.look(1_000, 5, now + HOLD_STUCK),
-            Some(StuckHold { waiting: 5, waited: HOLD_STUCK })
-        );
+        let expected = StuckHold {
+            waiting: 5,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(watch.look(1_000, 5, now + HOLD_STUCK), Some(expected));
     }
 
     #[test]
@@ -4390,17 +4578,19 @@ mod ask_tests {
                 said = Some(report);
             }
         }
-        assert_eq!(
-            said,
-            Some(StuckHold { waiting: 40_015, waited: Duration::from_secs(180) })
-        );
+        let expected = StuckHold {
+            waiting: 40_015,
+            waited: Duration::from_secs(180),
+        };
+        assert_eq!(said, Some(expected));
     }
 
     #[test]
     fn a_given_up_hold_is_said_once_and_a_making_begins_another() {
         let now = Instant::now();
         let mut watch = StuckWatch::new(10, now);
-        assert_eq!(watch.look(10, 3, now + HOLD_STUCK).map(|r| r.waiting), Some(3));
+        let at_bound = watch.look(10, 3, now + HOLD_STUCK).map(|r| r.waiting);
+        assert_eq!(at_bound, Some(3));
         // The same hold, looked at again and again: nothing more is said.
         assert_eq!(watch.look(10, 3, now + HOLD_STUCK * 4), None);
         assert_eq!(watch.look(10, 7, now + HOLD_STUCK * 5), None);
@@ -4411,18 +4601,21 @@ mod ask_tests {
             watch.look(11, 7, made_at + HOLD_STUCK - Duration::from_millis(1)),
             None
         );
-        assert_eq!(
-            watch.look(11, 7, made_at + HOLD_STUCK),
-            Some(StuckHold { waiting: 7, waited: HOLD_STUCK })
-        );
+        let expected = StuckHold {
+            waiting: 7,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(watch.look(11, 7, made_at + HOLD_STUCK), Some(expected));
         // Nothing waiting: no hold to end, and the next one begins with its first look.
         let emptied = made_at + HOLD_STUCK * 2;
         assert_eq!(watch.look(11, 0, emptied), None);
         assert_eq!(watch.look(11, 4, emptied + Duration::from_secs(1)), None);
-        assert_eq!(
-            watch.look(11, 4, emptied + Duration::from_secs(1) + HOLD_STUCK),
-            Some(StuckHold { waiting: 4, waited: HOLD_STUCK })
-        );
+        let expected = StuckHold {
+            waiting: 4,
+            waited: HOLD_STUCK,
+        };
+        let at_bound = watch.look(11, 4, emptied + Duration::from_secs(1) + HOLD_STUCK);
+        assert_eq!(at_bound, Some(expected));
     }
 
     #[test]
