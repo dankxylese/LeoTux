@@ -266,7 +266,7 @@ fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> b
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
-    // By the first figures there are, and then for the run: the budget
+    // By the first decision there is, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static DECIDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&share) = DECIDED.get() {
@@ -276,26 +276,35 @@ pub(crate) fn share_pool() -> bool {
     let asked = *ASKED;
     let budget = if asked.is_none() { figures().map(|f| f.budget) } else { None };
     let wine = crate::host::on_wine();
-    let Some(decision) = share_decision(asked, budget, wine) else {
-        // No figures yet: no, and the next call asks again.
-        return false;
-    };
-    *DECIDED.get_or_init(|| {
-        // Once, at info: which arm decided the run, and on what line.
-        let word = if decision.share { "on" } else { "off" };
-        match decision.source {
-            ShareSource::Override => {
-                tracing::info!("alias pool: host memory sharing {word} (LARP_ALIAS_SHARE set)");
-            }
-            ShareSource::Budget { budget, threshold } => tracing::info!(
-                "alias pool: host memory sharing {word} (card budget {} MB, threshold {} MB, wine {wine}); \
-                 LARP_ALIAS_SHARE=1 or 0 sets it",
-                budget >> 20,
-                threshold >> 20
-            ),
+    let decision = share_decision(asked, budget, wine);
+    match decision {
+        // No figures yet: no, and the next call asks again (nothing is
+        // kept).
+        None => decided(decision, wine),
+        Some(_) => *DECIDED.get_or_init(|| decided(decision, wine)),
+    }
+}
+
+/// [`share_pool`]'s answer for a [`share_decision`], and the one line the
+/// run reads its arm from: the decision's own share, or no when there is
+/// none yet (no figures). The answer is here, not in [`share_pool`], so a
+/// mutation of it is a test's rather than a line no test names.
+fn decided(decision: Option<ShareDecision>, wine: bool) -> bool {
+    let Some(d) = decision else { return false };
+    // Once for the run: which arm decided it, and on what line.
+    let word = if d.share { "on" } else { "off" };
+    match d.source {
+        ShareSource::Override => {
+            tracing::info!("alias pool: host memory sharing {word} (LARP_ALIAS_SHARE set)");
         }
-        decision.share
-    })
+        ShareSource::Budget { budget, threshold } => tracing::info!(
+            "alias pool: host memory sharing {word} (card budget {} MB, threshold {} MB, wine {wine}); \
+             LARP_ALIAS_SHARE=1 or 0 sets it",
+            budget >> 20,
+            threshold >> 20
+        ),
+    }
+    d.share
 }
 
 /// What decided [`share_pool`], for its one line.
