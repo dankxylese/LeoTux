@@ -3228,3 +3228,71 @@ mod pix_table_tests {
         assert_eq!(begins, ends);
     }
 }
+
+/// The idle pool is kept by the type of list (`IDLE`, vodka `ad61e45`, item
+/// 1): a list is only ever given to a title list of its own type, which is
+/// its queue's.
+#[cfg(test)]
+mod idle_pool_tests {
+    use super::*;
+
+    /// `IDLE` is one pool for the process: one test at a time on it.
+    static POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn empty() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0 = [Vec::new(), Vec::new()];
+        idle.1 = 0;
+    }
+
+    /// The lists kept, graphics then compute.
+    fn kept_now() -> (usize, usize) {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        (idle.0[0].len(), idle.0[1].len())
+    }
+
+    /// A mock host list of the type `compute` says, as a submission gives
+    /// one back.
+    fn given_back(compute: bool) -> Detached {
+        let (mut host, _log) = crate::host::pix_test_support::mock_host_list();
+        host.compute = compute;
+        Detached {
+            host,
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
+
+    #[test]
+    fn a_list_given_back_is_kept_by_its_queues_type_and_taken_only_for_it() {
+        let _guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::perf_flags::opt_list_reuse() {
+            // `recycle` keeps nothing with the pool off.
+            return;
+        }
+        empty();
+        recycle(vec![given_back(false)], &[0]);
+        recycle(vec![given_back(true)], &[0]);
+        assert_eq!(kept_now(), (1, 1), "each list kept in its own queue's pool");
+
+        let graphics = idle_list(false).expect("the graphics pool's list");
+        assert!(!graphics.compute, "a graphics title list was given a compute list");
+        let compute = idle_list(true).expect("the compute pool's list");
+        assert!(compute.compute, "a compute title list was given a graphics list");
+
+        // Each pool answers for its own type and for nothing else: a need
+        // with its pool run dry is not met from the other's.
+        assert!(idle_list(true).is_none(), "a compute title list was given the graphics pool's list");
+        assert!(idle_list(false).is_none(), "a graphics title list was given nothing and took a list");
+        assert_eq!(kept_now(), (0, 0));
+    }
+
+    #[test]
+    fn the_pool_counts_and_sizes_both_types_together() {
+        assert_eq!(kept(&[vec![0u8; 3], vec![0u8; 2]]), 5, "the count of both pools");
+        assert!(room(IDLE_MOST.0 - 1, 0, 1), "the count's last place is room");
+        assert!(!room(IDLE_MOST.0, 0, 1), "one list past the count is not");
+        assert!(room(0, IDLE_MOST.1 - 1, 1), "the budget's last byte is room");
+        assert!(!room(0, IDLE_MOST.1, 1), "one byte past the budget is not");
+    }
+}
