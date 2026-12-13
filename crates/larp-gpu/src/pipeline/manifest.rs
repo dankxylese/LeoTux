@@ -801,32 +801,56 @@ mod tests {
         names
     }
 
-    /// The switches `play.sh` exports: the `NAME=` words of its `compose()`,
-    /// the array its `exec env` hands the run.
-    fn play_sh_exports() -> Vec<&'static str> {
-        let open = "compose() {";
-        let start = PLAY_SH.find(open).expect("play.sh's compose()") + open.len();
-        let end = start + PLAY_SH[start..].find("\nprint_cmd() {").expect("the function after compose()");
-        names_in(&PLAY_SH[start..end], b'=')
-    }
-
-    /// The switches `linux/run.sh` exports, with or without a value on the line.
-    fn run_sh_exports() -> Vec<&'static str> {
+    /// The `LARP_…` names an `export` in `text` puts in the environment, with or
+    /// without a value on the line: an `export` anywhere in a script enters the
+    /// run's environment, so both scripts are read whole.
+    fn exported_names(text: &'static str) -> Vec<&'static str> {
         let mut names = Vec::new();
         let mut i = 0;
-        while let Some(at) = RUN_SH[i..].find("export LARP_") {
+        while let Some(at) = text[i..].find("export LARP_") {
             let start = i + at + "export ".len();
-            let bytes = RUN_SH.as_bytes();
+            let bytes = text.as_bytes();
             let mut end = start + "LARP_".len();
             while end < bytes.len() && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit() || bytes[end] == b'_') {
                 end += 1;
             }
-            names.push(&RUN_SH[start..end]);
+            names.push(&text[start..end]);
             i = end;
         }
         names.sort_unstable();
         names.dedup();
         names
+    }
+
+    /// `play.sh`'s `compose()`, which is where the array its `exec env` hands
+    /// the run is built: its `{` up to the function after it.
+    fn compose_body() -> std::ops::Range<usize> {
+        let open = "compose() {";
+        let start = PLAY_SH.find(open).expect("play.sh's compose()") + open.len();
+        let end = start + PLAY_SH[start..].find("\nprint_cmd() {").expect("the function after compose()");
+        start..end
+    }
+
+    /// The switches `play.sh` exports: the `NAME=` words of its `compose()` and
+    /// any `export LARP_…` anywhere in the script — an `export` outside
+    /// `compose()` reaches the run too, and the scan must not depend on where
+    /// the next setting is written.
+    fn play_sh_exports() -> Vec<&'static str> {
+        let mut names = names_in(&PLAY_SH[compose_body()], b'=');
+        names.extend(exported_names(PLAY_SH));
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// The switches `linux/run.sh` exports.
+    fn run_sh_exports() -> Vec<&'static str> {
+        exported_names(RUN_SH)
+    }
+
+    /// How many times a script writes to `ENVV`.
+    fn envv_writes(text: &str) -> usize {
+        text.matches("ENVV+=(").count() + text.matches("ENVV=(").count()
     }
 
     /// Both launchers' exports, one name each.
@@ -875,6 +899,12 @@ mod tests {
         for anchor in ["LARP_LINUX_LOG", "LARP_MEMORY_USED_MB", "LARP_SHADER_REPLACE"] {
             assert!(run.contains(&anchor), "run.sh exports {anchor}, but the scan did not find it: {run:?}");
         }
+        // The play.sh scan's scope is the whole environment, not just
+        // `compose()`: a name added to `ENVV` anywhere else reaches the run and
+        // the scan would not see it.
+        let body = compose_body();
+        assert_eq!(envv_writes(PLAY_SH), envv_writes(&PLAY_SH[body]), "play.sh adds a name to ENVV outside compose()");
+        assert!(envv_writes(PLAY_SH) > 0, "play.sh writes ENVV nowhere: the scan found no exports");
         let left = unclassified(launcher_exports());
         assert!(
             left.is_empty(),
