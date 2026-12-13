@@ -172,7 +172,8 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
             len_bytes: layout.size(),
         });
     }
-    let locked = lock_audio_pages(ptr, layout.size());
+    let heap_bytes = heap.sizes.iter().map(|&bytes| bytes as usize).sum();
+    let locked = lock_audio_pages(ptr, layout.size(), heap_bytes);
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
     heap.by_apu.insert(apu, ptr as usize);
@@ -235,7 +236,10 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 /// heap; when a long session has paged most of larp's committed memory out,
 /// a burst of new voices (a camera move) waits on those pages and the mixer
 /// misses its deadline, which is heard as crackle. Locking the heap keeps
-/// those pages resident. Off until asked; at most 1 GiB is locked.
+/// those pages resident. Off until asked; at most 1 GiB is locked, and the
+/// first lock raises this process's working-set minimum once, for the heap's
+/// own bytes and a headroom, under `WORKING_SET_CEILING` (a Wine or Windows
+/// refusal is logged and leaves the per-block locks as they were).
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
@@ -245,9 +249,206 @@ fn audio_lock() -> bool {
 static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const AUDIO_LOCK_CAP: usize = 1 << 30;
 
+/// The headroom the first lock puts above the heap's own bytes: room for the
+/// heap's other pages and larp's own, without being another heap.
+#[cfg(any(windows, test))]
+const WORKING_SET_HEADROOM: usize = 64 << 20;
+
+/// The most this process's working-set minimum is ever asked to be
+/// (`LARP_AUDIO_LOCK`). The lock itself is capped at 1 GiB, so this covers a
+/// full heap, the headroom and the process's own resident set, and is the
+/// fixed bound on every ask.
+#[cfg(any(windows, test))]
+const WORKING_SET_CEILING: usize = 2 << 30;
+
+/// A working-set minimum and maximum to ask the process for.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkingSetAsk {
+    min: usize,
+    max: usize,
+}
+
+/// What the per-block lock path does about the working-set quota.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quota {
+    /// The one-time raise took: the block locks against a quota sized for the
+    /// heap, and the per-block path does not grow it again.
+    HeapSized,
+    /// No raise was made, or it did not take (the bounds could not be read or
+    /// the call was refused): each block grows the quota itself, as before.
+    PerBlock,
+}
+
+/// The bounds to ask for: `want` bytes above the minimum the process reports,
+/// the minimum never past [`WORKING_SET_CEILING`] and never below the one the
+/// process already holds, the maximum a `want` of slack above the new minimum
+/// (which is what the per-block growth did before this lane). `None` when
+/// there is nothing to ask — nothing wanted, or a minimum already at the
+/// ceiling, which is not ours to lower.
+#[cfg(any(windows, test))]
+fn working_set_ask(current_min: usize, current_max: usize, want: usize) -> Option<WorkingSetAsk> {
+    if want == 0 || current_min >= WORKING_SET_CEILING {
+        return None;
+    }
+    let min = current_min.saturating_add(want).min(WORKING_SET_CEILING);
+    Some(WorkingSetAsk {
+        min,
+        // Never below what the process holds, and never pinned to the floor:
+        // the ceiling bounds the minimum, which is the bound this switch is
+        // about; the maximum is left room above it to grow into.
+        max: current_max.max(min).saturating_add(want),
+    })
+}
+
+/// What one block adds to the working-set minimum: twice the block, so the
+/// pages around it have room, and never less than 64 MiB — the growth the
+/// per-block path always had.
+#[cfg(any(windows, test))]
+fn block_want(size: usize) -> usize {
+    size.saturating_mul(2).max(64 << 20)
+}
+
+/// What the one-time raise asks for: the heap's own bytes and the headroom.
+#[cfg(any(windows, test))]
+fn heap_want(heap_bytes: usize) -> usize {
+    heap_bytes.saturating_add(WORKING_SET_HEADROOM)
+}
+
+/// How the quota stands after the one-time raise, from the bounds the process
+/// reported (`None` if they could not be read), the heap's bytes and whether
+/// the call was accepted. The ask is reported even when it was refused, so the
+/// log can name what was asked for; [`Quota::PerBlock`] is the fail-open
+/// answer and leaves the per-block path exactly as it was.
+#[cfg(any(windows, test))]
+fn quota_plan(
+    read: Option<(usize, usize)>,
+    heap_bytes: usize,
+    accepted: bool,
+) -> (Quota, Option<WorkingSetAsk>) {
+    let Some((min, max)) = read else {
+        return (Quota::PerBlock, None);
+    };
+    let ask = working_set_ask(min, max, heap_want(heap_bytes));
+    let quota = if accepted && ask.is_some() {
+        Quota::HeapSized
+    } else {
+        Quota::PerBlock
+    };
+    (quota, ask)
+}
+
+/// The quota the first audio lock works against, asked once: the first block to
+/// want the lock supplies the heap's declared bytes and its own size, and the
+/// answer is [`raise_working_set`]'s, cached for every block after it.
+#[cfg(windows)]
+fn quota_for_heap(heap_bytes: usize, block: usize) -> (Quota, Option<WorkingSetAsk>) {
+    static RAISED: OnceLock<(Quota, Option<WorkingSetAsk>)> = OnceLock::new();
+    *RAISED.get_or_init(|| raise_working_set(heap_bytes.max(block), heap_bytes))
+}
+
+/// The process's working-set bounds as it reports them, if it answers.
+#[cfg(windows)]
+fn working_set_bounds() -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: this process, two outputs for its quota, and the flags with them.
+    (unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags) } != 0)
+        .then_some((min, max))
+}
+
+/// Raises this process's minimum working set once, before the first
+/// `VirtualLock`, so the heap's pages have a quota to be held against:
+/// `SetProcessWorkingSetSizeEx` with `QUOTA_LIMITS_HARDWS_MIN_ENABLE`, by the
+/// heap's own bytes (`basis`: the declared size, or the first block's) and a
+/// headroom, under [`WORKING_SET_CEILING`]. Returns what [`quota_plan`] decided
+/// — [`Quota::PerBlock`] when the bounds could not be read or the call was
+/// refused, which is the fail-open answer — and what was asked for, refused or
+/// not, so the line can name it.
+#[cfg(windows)]
+fn raise_working_set(basis: usize, declared_heap: usize) -> (Quota, Option<WorkingSetAsk>) {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let process = unsafe { GetCurrentProcess() };
+    let read = working_set_bounds();
+    // The decision, called twice and the same function the tests pin: once for
+    // what to ask for (acceptance is not known yet), once for how it stands.
+    let planned = quota_plan(read, basis, false);
+    let Some(ask) = planned.1 else {
+        match read {
+            None => tracing::warn!(
+                "working set: the bounds could not be read ({}), so none were asked for; each block grows the quota itself (LARP_AUDIO_LOCK)",
+                std::io::Error::last_os_error()
+            ),
+            Some((min, max)) => tracing::info!(
+                "working set: the process reports min {} MB (max {} MB), at or past the {} MB ceiling, so nothing was asked and each block's own growth is clamped by the same ceiling — both inert here (LARP_AUDIO_LOCK)",
+                min >> 20,
+                max >> 20,
+                WORKING_SET_CEILING >> 20
+            ),
+        }
+        return planned;
+    };
+    // SAFETY: this process; the bounds are the ones just read, grown.
+    let accepted = unsafe {
+        SetProcessWorkingSetSizeEx(process, ask.min, ask.max, QUOTA_LIMITS_HARDWS_MIN_ENABLE)
+    } != 0;
+    let refused = (!accepted).then(std::io::Error::last_os_error);
+    // What the process reports after the call: the achieved bounds.
+    let reports = working_set_bounds().map_or_else(
+        || "nothing back".to_string(),
+        |(min, max)| format!("{} MB (max {} MB)", min >> 20, max >> 20),
+    );
+    let basis_says = if declared_heap == basis {
+        format!("the heap's {} MB", basis >> 20)
+    } else {
+        format!(
+            "this block's {} MB (the heap declared no size)",
+            basis >> 20
+        )
+    };
+    if let Some(err) = refused {
+        tracing::warn!(
+            "working set: asked for min {} MB (max {} MB), the call was refused ({err}), the process reports {reports}; each block grows the quota itself, under the same ceiling (LARP_AUDIO_LOCK)",
+            ask.min >> 20,
+            ask.max >> 20
+        );
+    } else {
+        tracing::info!(
+            "working set: asked for min {} MB (max {} MB), the process reports {reports}; the ask is {basis_says} plus {} MB of headroom, and the per-block quota growth is off while this holds (LARP_AUDIO_LOCK)",
+            ask.min >> 20,
+            ask.max >> 20,
+            WORKING_SET_HEADROOM >> 20
+        );
+    }
+    quota_plan(read, basis, accepted)
+}
+
+/// Grows the working-set minimum by one block's worth ([`block_want`]), under
+/// the same ceiling, and reports whether the call was accepted. False when the
+/// bounds cannot be read or there is nothing left to ask: the block then stays
+/// unlocked, which is the refusal it already was.
+#[cfg(windows)]
+fn grow_quota_by(size: usize) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    let Some((min, max)) = working_set_bounds() else {
+        return false;
+    };
+    let Some(ask) = working_set_ask(min, max, block_want(size)) else {
+        return false;
+    };
+    // SAFETY: this process; the bounds it reports, grown by the block.
+    (unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), ask.min, ask.max) }) != 0
+}
+
 /// Holds a newly allocated APU heap block in the working set; false if the
-/// switch is off, the cap is full, or Windows refused.
-fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+/// switch is off, the cap is full, or Windows refused. `heap_bytes` is the
+/// whole heap `ApuCreateHeap` sized (0 for a heap made by its first block).
+fn lock_audio_pages(ptr: *mut u8, size: usize, heap_bytes: usize) -> bool {
     if !audio_lock() || size == 0 {
         return false;
     }
@@ -259,25 +460,31 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Memory::VirtualLock;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
-        };
-        // Grow the working-set quota so VirtualLock can keep these pages.
-        let process = unsafe { GetCurrentProcess() };
-        let (mut min, mut max) = (0usize, 0usize);
-        // SAFETY: this process, and two outputs for its working-set quota.
-        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
-        if got {
-            let need = size.saturating_mul(2).max(64 << 20);
-            let min = min.saturating_add(need);
-            let max = max.max(min).saturating_add(need);
-            // SAFETY: this process; the sizes are the current quota plus the block.
-            unsafe { SetProcessWorkingSetSize(process, min, max) };
-        }
+        // The first block raises the quota for the whole heap, once. What that
+        // decided is what this block works against: a fail-open `PerBlock`
+        // grows the quota itself, as it always did; a `HeapSized` quota is
+        // tried as it stands, and a refusal is grown by this block and retried
+        // once (`ApuCreateHeap`'s sizes are not enforced, so a block can be
+        // bigger than the heap claimed).
+        let (quota, _) = quota_for_heap(heap_bytes, size);
+        let grown = quota == Quota::PerBlock && grow_quota_by(size);
         // SAFETY: a heap block we just allocated, of `size` bytes.
-        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        let mut ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        let mut retried = false;
+        if !ok && !grown && grow_quota_by(size) {
+            retried = true;
+            // SAFETY: as above, against the quota just grown.
+            ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        }
         if ok {
             AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            if retried {
+                tracing::info!(
+                    size,
+                    want_mb = block_want(size) >> 20,
+                    "VirtualLock of an audio heap block was refused, the working-set quota grew by the block and the retry took (LARP_AUDIO_LOCK)"
+                );
+            }
             if size >= 1 << 20 {
                 tracing::info!(
                     mb = size >> 20,
@@ -285,13 +492,13 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
                 );
             }
         } else {
-            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
+            tracing::warn!(size, retried, "VirtualLock of an audio heap block was refused");
         }
         ok
     }
     #[cfg(not(windows))]
     {
-        let _ = ptr;
+        let _ = (ptr, heap_bytes);
         false
     }
 }
@@ -2339,6 +2546,102 @@ mod tests {
         assert!(env_switch_on_value(Some("1")));
         assert!(env_switch_on_value(Some("on")));
         assert!(env_switch_on_value(Some("TRUE")));
+    }
+
+    /// The ask is the heap's own bytes plus a headroom above what the
+    /// process already reports, and its max is never below either.
+    #[test]
+    fn the_working_set_ask_grows_by_the_heap_and_its_headroom() {
+        let (min, max, heap) = (20 << 20, 60 << 20, 403 << 20);
+        let ask = working_set_ask(min, max, heap_want(heap)).expect("an ask");
+        assert_eq!(ask.min, min + heap + WORKING_SET_HEADROOM);
+        assert_eq!(ask.min - min, heap + WORKING_SET_HEADROOM);
+        assert!(ask.max >= ask.min, "max {} min {}", ask.max, ask.min);
+        assert!(ask.max >= max, "a max the process has is not lowered");
+    }
+
+    /// No heap, however large, asks past the ceiling: the ceiling is the
+    /// fixed bound, and it is above the lock cap plus the headroom so a full
+    /// heap's pages fit inside it.
+    #[test]
+    fn the_working_set_ask_stops_at_its_ceiling() {
+        assert!(WORKING_SET_CEILING >= AUDIO_LOCK_CAP + WORKING_SET_HEADROOM);
+        assert!(WORKING_SET_HEADROOM <= 256 << 20, "a small headroom");
+        assert!(WORKING_SET_CEILING <= 4 << 30, "a fixed ceiling");
+        let ask = working_set_ask(20 << 20, 60 << 20, heap_want(3 << 30)).expect("an ask");
+        assert_eq!(ask.min, WORKING_SET_CEILING);
+        assert_eq!(
+            working_set_ask(0, 0, usize::MAX).expect("an ask").min,
+            WORKING_SET_CEILING
+        );
+        // The per-block fallback is clamped by the same ceiling.
+        let near = WORKING_SET_CEILING - (1 << 20);
+        assert_eq!(
+            working_set_ask(near, near, 64 << 20).expect("an ask").min,
+            WORKING_SET_CEILING
+        );
+    }
+
+    /// Nothing is asked that lowers what the process already holds, a process
+    /// at or past the ceiling is asked for nothing at all, and the maximum
+    /// keeps the slack base had: a want above the new minimum, not the minimum
+    /// itself.
+    #[test]
+    fn the_working_set_ask_never_lowers_the_bounds() {
+        let (min, max) = (700 << 20, 900 << 20);
+        let ask = working_set_ask(min, max, 200 << 20).expect("an ask");
+        assert_eq!(ask.min, min + (200 << 20));
+        assert_eq!(ask.max, max + (200 << 20));
+        assert_eq!(ask.max - ask.min, 200 << 20, "the slack above the floor");
+        assert_eq!(working_set_ask(min, max, 0), None);
+        assert_eq!(
+            working_set_ask(WORKING_SET_CEILING, WORKING_SET_CEILING, 1 << 20),
+            None
+        );
+        assert_eq!(
+            working_set_ask(WORKING_SET_CEILING + (1 << 30), 4 << 30, 1 << 20),
+            None
+        );
+    }
+
+    /// The per-block growth base had: twice the block, never under 64 MiB; it
+    /// is what a refused lock against the heap-sized quota is retried with.
+    #[test]
+    fn the_per_block_growth_is_twice_the_block_or_64_mb() {
+        assert_eq!(block_want(1 << 20), 64 << 20);
+        assert_eq!(block_want(32 << 20), 64 << 20);
+        assert_eq!(block_want(401 << 20), 802 << 20);
+        assert_eq!(block_want(usize::MAX), usize::MAX);
+    }
+
+    /// The fail-open rule, as a decision: an unreadable quota is never
+    /// written, a refused one is answered `PerBlock` rather than as if it had
+    /// taken, and either way each block grows the quota itself, under the same
+    /// ceiling.
+    #[test]
+    fn a_refused_or_unreadable_raise_leaves_the_per_block_growth_in_place() {
+        let heap = 403 << 20;
+        let read = Some((20 << 20, 60 << 20));
+        let (quota, ask) = quota_plan(read, heap, true);
+        assert_eq!(quota, Quota::HeapSized);
+        assert_eq!(
+            ask.expect("an ask").min,
+            (20 << 20) + heap + WORKING_SET_HEADROOM
+        );
+
+        // The bounds could not be read: no ask, and no set of a min we cannot see.
+        assert_eq!(quota_plan(None, heap, false), (Quota::PerBlock, None));
+        assert_eq!(quota_plan(None, heap, true), (Quota::PerBlock, None));
+
+        // The call was refused: the ask is still reported, and the per-block
+        // growth (clamped by the ceiling) is what runs.
+        let (quota, ask) = quota_plan(read, heap, false);
+        assert_eq!(quota, Quota::PerBlock);
+        assert!(ask.is_some(), "the refused ask is still reported");
+
+        // At the ceiling there is nothing left to ask for.
+        let at = Some((WORKING_SET_CEILING, WORKING_SET_CEILING));
+        assert_eq!(quota_plan(at, heap, false), (Quota::PerBlock, None));
     }
 
     #[test]
