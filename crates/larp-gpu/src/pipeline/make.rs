@@ -4320,6 +4320,74 @@ mod ask_tests {
     }
 
     #[test]
+    fn a_hold_that_makes_nothing_gives_up_after_three_minutes() {
+        // The bound itself: one constant, three minutes, and nothing so short that a
+        // first-start build — minutes long — would trip it.
+        assert_eq!(HOLD_STUCK, Duration::from_secs(180));
+        let now = Instant::now();
+        let mut watch = StuckWatch::new(1_000, now);
+        // A look a tick short of the bound is a hold still going on.
+        assert_eq!(
+            watch.look(1_000, 5, now + HOLD_STUCK - Duration::from_millis(1)),
+            None
+        );
+        // The look at it gives up, and says the count it saw and the time nothing was made.
+        assert_eq!(
+            watch.look(1_000, 5, now + HOLD_STUCK),
+            Some(StuckHold { waiting: 5, waited: HOLD_STUCK })
+        );
+    }
+
+    #[test]
+    fn the_given_up_hold_says_what_is_still_waiting_and_for_how_long() {
+        // Ticks of twelve seconds with the title still queuing: the report is the count at
+        // the giving up, not the count the hold began with, and the time since the last
+        // making — not the time since the hold began.
+        let now = Instant::now();
+        let mut watch = StuckWatch::new(60_000, now);
+        let mut said = None;
+        for tick in 1..=16u32 {
+            let at = now + Duration::from_secs(12) * tick;
+            if let Some(report) = watch.look(60_000, 40_000 + u64::from(tick), at) {
+                said = Some(report);
+            }
+        }
+        assert_eq!(
+            said,
+            Some(StuckHold { waiting: 40_015, waited: Duration::from_secs(180) })
+        );
+    }
+
+    #[test]
+    fn a_given_up_hold_is_said_once_and_a_making_begins_another() {
+        let now = Instant::now();
+        let mut watch = StuckWatch::new(10, now);
+        assert_eq!(watch.look(10, 3, now + HOLD_STUCK).map(|r| r.waiting), Some(3));
+        // The same hold, looked at again and again: nothing more is said.
+        assert_eq!(watch.look(10, 3, now + HOLD_STUCK * 4), None);
+        assert_eq!(watch.look(10, 7, now + HOLD_STUCK * 5), None);
+        // One made: the hold begins again, from that making.
+        let made_at = now + HOLD_STUCK * 5;
+        assert_eq!(watch.look(11, 7, made_at), None);
+        assert_eq!(
+            watch.look(11, 7, made_at + HOLD_STUCK - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            watch.look(11, 7, made_at + HOLD_STUCK),
+            Some(StuckHold { waiting: 7, waited: HOLD_STUCK })
+        );
+        // Nothing waiting: no hold to end, and the next one begins with its first look.
+        let emptied = made_at + HOLD_STUCK * 2;
+        assert_eq!(watch.look(11, 0, emptied), None);
+        assert_eq!(watch.look(11, 4, emptied + Duration::from_secs(1)), None);
+        assert_eq!(
+            watch.look(11, 4, emptied + Duration::from_secs(1) + HOLD_STUCK),
+            Some(StuckHold { waiting: 4, waited: HOLD_STUCK })
+        );
+    }
+
+    #[test]
     fn a_drop_reaches_the_figures_and_the_read_clears_them() {
         // How a drop reaches the two figures the frame line prints, and that
         // the read empties them so the next window starts from nothing. The
