@@ -40,7 +40,7 @@ Before (`a4707d49`'s parent, `264c7a77`):
 
 ```
 RUNTIME_ONLY: 15 entries, 2 prefixes
-play.sh exports (17), run.sh exports (19), 28 names between them
+play.sh exports (17), run.sh exports (19) — 29 names, 7 in both scripts, 28 of them not description inputs
 launcher exports neither runtime-only nor asserted an input (25):
   LARP_CACHE_DIR  LARP_DATA_DIR  LARP_DLSS_PATH  LARP_DSTORAGE_CACHE_GB
   LARP_DSTORAGE_COALESCE  LARP_DSTORAGE_DEVICE  LARP_DSTORAGE_PRIORITY
@@ -49,16 +49,16 @@ launcher exports neither runtime-only nor asserted an input (25):
   LARP_LINUX_LOG  LARP_MEMORY_CGROUP_DIR  LARP_MEMORY_LIMIT_MB
   LARP_MEMORY_USED_MB  LARP_PERF_OVERLAY  LARP_REFLEX  LARP_RESOLUTION
   LARP_RUN_NAME  LARP_TEX_DEDUPE  LARP_UPSCALER  LARP_UPSCALER_SCALE
-25 of 28 switch the manifest invalidates
+25 of those 28 switch the manifest invalidates  [the harness counts the 28 non-input names]
 ```
 
-After (`64978286`): `56 entries, 3 prefixes`, **0** unclassified, **0 of 28** switch the manifest, and
-each description input still changes it:
+After (`64978286`, and the library arms at `830c7b3e`): `56 entries, 3 prefixes`, **0** unclassified,
+**0 of the 28** switch the manifest, and each description input still changes it:
 
 ```
 launcher exports neither runtime-only nor asserted an input (0):
 the net catches an input nobody classified: ["LARP_SHADER_OPT"]
-  0 of 28 switch the manifest invalidates
+  0 of the 28 switch the manifest invalidates
   LARP_SHADER_OPT / LARP_SHADER_REPLACE / LARP_PIPELINE_BLOBS /
   LARP_NVIDIA_SHADOW_REPLACE: env part differs from the base's, affects_blobs=true
 ```
@@ -84,7 +84,11 @@ reads at all.
 
 **`DESCRIPTION_INPUTS`** is the other side of the ledger: the launcher's export that *does* change a
 description, with the reason. It holds one name today, and a name there is checked against
-`affects_blobs`, so it cannot be used to paper over a name the identity drops.
+`affects_blobs`, so it cannot be used to paper over a name the identity drops. It is read in a run too:
+`identity_now` asserts once per load (a `debug_assert!`, so a debug build of a real run) that no name
+asserted an input is one the identity leaves out — which is also what keeps the const used in every
+profile. Before that it was read only from the tests, and every build that was not a test build
+carried `warning: constant DESCRIPTION_INPUTS is never used`.
 
 **The load line** now carries the identity's first 16 hex digits as an `identity` field, beside
 `entries`, on the "loaded" INFO line and on the "no entries" debug line. Before this, two starts could
@@ -116,7 +120,7 @@ A name can be listed only if none of those four can follow from it.
 
 | name | why |
 |---|---|
-| `LARP_LOG`, `LARP_LOG_FILE` (prefix) | the run's log filter and file |
+| `LARP_LOG`; the `LARP_LOG_` prefix | the run's log filter; the prefix is a namespace guard — no `LARP_LOG_` name is read today (`LARP_LOG_FILE` was in this row's first draft and is read nowhere: the run's log file is `LARP_LINUX_LOG`, set by `linux/run.sh`) |
 | `LARP_CARD_TIMES` | the per-second card-time split lines |
 | `LARP_TRACY_FINE`, `LARP_TRACY_WAIT` | Tracy zones' granularity and waits |
 | `LARP_STORE_STATS` | the streaming, phases and CPU lines |
@@ -219,7 +223,7 @@ manifest. That is the same one-time re-describe a new build always costs, and it
 | test | what it pins |
 |---|---|
 | `runtime_knobs_never_name_a_description_input` (extended) | no listed name and no prefix sits over a description input; every listed name is upper case (a lower-case entry matches no variable at all, since `affects_blobs` upper-cases the key) and every prefix ends at a `_` |
-| `every_switch_our_launchers_export_is_classified` (new) | every `NAME=` word of `play.sh`'s `compose()` and every `export LARP_…` of `linux/run.sh` is runtime-only or in `DESCRIPTION_INPUTS`; the scans are anchored (≥12 names each, four and three names asserted present), and `unclassified(["LARP_SHADER_OPT"])` must come back unsolved, so the test cannot pass on an empty scan or a short allowlist; a `DESCRIPTION_INPUTS` entry with no reason, or one the identity drops, fails |
+| `every_switch_our_launchers_export_is_classified` (new) | every `NAME=` word of `play.sh`'s `compose()` **and every `export LARP_…` in the whole of `play.sh`**, and every `export LARP_…` of `linux/run.sh`, is runtime-only or in `DESCRIPTION_INPUTS`; the scans are anchored (≥12 names each, four and three names asserted present), `unclassified(["LARP_SHADER_OPT"])` must come back unsolved, and every write to `ENVV` must lie inside `compose()` — so a name exported by another function or by a stray `export` fails here instead of hiding; a `DESCRIPTION_INPUTS` entry with no reason, or one the identity drops, fails |
 | `two_configs_differing_only_by_a_launcher_knob_share_the_identity` (new) | for every launcher export and every listed name, the environment's part of the identity is byte-identical, the identity is equal, and the manifest written by the base config decodes under the knob's — entries intact |
 | `a_config_differing_only_by_a_description_input_gets_another_identity` (new) | the converse: each of the nine inputs gets another identity and cannot read the base config's file |
 | `the_environment_leaves_out_runtime_knobs` (extended) | `blob_env` drops the launcher's names and keeps `LARP_SHADER_REPLACE` and `VKD3D_CONFIG` |
@@ -232,6 +236,8 @@ manifest. That is the same one-time re-describe a new build always costs, and it
 | `a4707d49` | `test(larp-gpu)`: the three new tests, the two extensions and the scans they read, alone — the RED above |
 | `64978286` | `feat(larp-gpu)`: the 56-name list in seven groups, the `LARP_LINUX_` prefix, `DESCRIPTION_INPUTS`, `runtime_only()`, the identity's word on the load line |
 | `73782681` | `docs`: the `LARP_WARM_MANIFEST` row names the list's home, its groups and the `identity` field |
+| `5774541e` | `test(larp-gpu)`: the `play.sh` scan reads the whole script and every `ENVV` write must be in `compose()` |
+| `830c7b3e` | `fix(larp-gpu)`: `DESCRIPTION_INPUTS` read by a `debug_assert!` in `identity_now`, so no build carries it unused |
 | this file's commit | `docs(knowledge-base)`: the record (it cannot name itself) |
 
 ## Gates — what ran
@@ -241,8 +247,10 @@ manifest. That is the same one-time re-describe a new build always costs, and it
 | `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` (test commit, old list) | **exit 0** — the tests type-check against the old list, so the RED is an assertion, not a build error |
 | the same, at `64978286` | **exit 0**, 0 warnings |
 | the same with `--features diagnostics` | **exit 0**, 0 warnings |
+| **the library arm — `cargo check`, no `--tests` — at `c79dcf81`** | **exit 0 and one warning** (`constant DESCRIPTION_INPUTS is never used`, `manifest.rs:153`); the same at `--release`. This lane gated only `--tests` and wrote "0 warnings", which was true of that arm and of no real build; the verifier found it, and it is the one defect this round repairs |
+| all five arms at `830c7b3e`: library, `--tests`, library with `--features diagnostics`, `--tests` with `--features diagnostics`, and `--release` | **exit 0, 0 warnings each**; the warning returns if the `debug_assert!` is removed (measured, both the debug and the release library arm) |
 | the crate's own tests under Wine | **not run** (lane rule: a subagent does not execute a Windows test binary) |
-| the extracted-logic harness, before / after | 25 of 28 → 0 of 28, 15 → 56 entries (output above) |
+| the extracted-logic harness, before / after | 25 of the 28 non-input names → 0, 15 → 56 entries (output above) |
 | `tests/test_docs_*.py` (nine files), `tests/test_check_no_game_data.py`, `scripts/check_no_game_data.py` | all OK, run after the docs edit and again after the record was written |
 | `bash -n play.sh`, `bash -n linux/run.sh` | exit 0 (unchanged by this lane; the tests read them, `include_str!` tracks them) |
 | a cold `cargo check` of the target | 1 m 34 s on this box (the brief's 20–40 min is the worst case; the tree had no target dir and this was the first build) |
@@ -274,9 +282,14 @@ the launcher's default already sets to a non-default value, and it was the arm t
   scans' anchors, `unclassified`, the manifest round trip — run for the first time at the
   orchestrator's gate. The scans were proved to find the same 17 and 19 names the harness found, but
   by the harness's copy of the same rule, not by the compiler.
+* **That the launcher scans have no third blind spot.** They cover the two ways these scripts export a
+  switch — a `NAME=value` in `play.sh`'s `ENVV` (with every `ENVV` write asserted to be inside
+  `compose()`) and an `export LARP_…` anywhere in either script. A later `env LARP_X=1 "$CMD"` written
+  inline into a command, or a variable inherited from `play.conf` without being exported, would not be
+  seen; neither form exists in the tree today.
 * **That `include_str!` of `play.sh` and `linux/run.sh` is acceptable to every build of this crate.**
-  It compiles here (`--tests`, both feature arms); a `cargo package` of `larp-gpu` alone would not
-  carry the scripts, which this workspace never does and no other crate depends on.
+  It compiles here (all five check arms, `--release` among them); a `cargo package` of `larp-gpu` alone
+  would not carry the scripts, which this workspace never does and no other crate depends on.
 * **That the presentation group cannot reach a description.** The argument is from the code: a name
   hashes the kind, the root signature, the translated code and `describe()`'s text, and `describe()`
   holds blend, sample mask, rasterizer, depth, strip cut, topology, input elements, the title's render
