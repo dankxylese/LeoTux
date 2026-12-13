@@ -15908,7 +15908,7 @@ mod int_image_load_tests {
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).
-    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -16334,5 +16334,195 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+/// A heap slot's kind, as the host's table of strides by slot tells it
+/// (`shader.rs` `SLOT_STRIDES`): a buffer view (its stride), a genuine
+/// constant buffer view (the sentinel `SLOT_STRIDE_CBV`), or neither (a
+/// texture or a null descriptor, `0`).
+///
+/// A program that reads a descriptor's **data** out of the view heap
+/// (`s_buffer_load`, which is how the meshlet culling reads its batch records,
+/// mesh headers and instance transforms) must take the raw-buffer path only
+/// for a buffer view and `cbufferLoadLegacy` only for a constant buffer view:
+/// a `Texture2D` or null descriptor read as a constant buffer is an
+/// `SQ_IMG_RSRC` descriptor read through `SQ_BUF_RSRC`, and that faults on
+/// RDNA hardware.
+#[cfg(test)]
+mod slot_kind_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    use super::int_image_load_tests::dxil_records;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    /// The inline-constant operand that names no SGPR.
+    const NULL: u8 = 125;
+
+    /// SMEM `op sdata, sbase, offset` with `soffset` = s`soffset` ([`NULL`]:
+    /// none), as `gfx10::fields` decodes one.
+    const fn smem(op: u16, sdata: u8, sbase: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (sdata as u32) << 6 | (sbase as u32 >> 1),
+            (offset & 0x1F_FFFF) | (soffset as u32) << 25,
+        ]
+    }
+
+    /// VOP1 `op vdst, src0` (`src0`: 0..=127 = SGPR, 128..=254 = constant, 256.. = VGPR).
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | src0 as u32 & 0x1FF
+    }
+
+    /// SOP1 `s_mov_b32 sdst, src0`.
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    /// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3]`.
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// A compute program that reads one dword of the **data** of the descriptor
+    /// it picks from the view heap at the byte offset `s2` holds (an index the
+    /// program takes from its root constants), and stores it to its UAV so the
+    /// read stands: `s0..s3` root constants, `s4:s5` the view heap, `s6:s7` a
+    /// UAV table, `s[8:11]` the descriptor read from the heap, `s16` the dword
+    /// read through it.
+    fn heap_data_cs() -> NativeProgram {
+        let mut words: Vec<u32> = Vec::new();
+        // The high halves of the heap's and the table's addresses: no SGPRs of
+        // their own (`s_mov_b32 s5, 0` and `s7, 0`, the inline constant 0).
+        words.push(s_mov_b32(5, 0x80));
+        words.push(s_mov_b32(7, 0x80));
+        // s[8:11] = the descriptor at heap byte s2 (slot s2 / 32).
+        words.extend_from_slice(&smem(0x002, 8, 4, 2, 0));
+        // s16 = the dword at byte 8 of that descriptor's data.
+        words.extend_from_slice(&smem(0x008, 16, 8, NULL, 8));
+        // s[12:15] = table[0]: the UAV the result goes to.
+        words.extend_from_slice(&smem(0x002, 12, 6, NULL, 0));
+        words.push(vop1(0x001, 1, 16));
+        words.extend_from_slice(&buffer_store_dword(1, 12, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1, // 7 user SGPRs: s0..s6
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        native
+    }
+
+    /// The program translated, and the `dx.op` calls it made, in order.
+    fn translate() -> (Vec<u8>, Vec<String>) {
+        let native = heap_data_cs();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let (l, ops) = super::super::shader::recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        (l.dxil, ops)
+    }
+
+    /// The predicates of the emitted function's comparisons (`INST_CMP2`
+    /// records), and how many `and` binary operations it holds.
+    fn comparisons(dxil: &[u8]) -> (Vec<u64>, usize) {
+        let mut preds = Vec::new();
+        let mut ands = 0;
+        dxil_records(dxil, |blk, code, ops| {
+            if blk != Some(12) {
+                return;
+            }
+            // INST_CMP2 [lhs, rhs, predicate]; INST_BINOP [lhs, rhs, opcode]
+            if code == 28 {
+                preds.push(ops[2]);
+            } else if code == 2 && ops.get(2) == Some(&10) {
+                ands += 1;
+            }
+        });
+        (preds, ands)
+    }
+    /// The program translated reads one dword of its heap slot's data. Both
+    /// paths are emitted, each under its own guard: the raw one on
+    /// [`super::Lower::buffer_slot`] (the dword is a buffer view's stride), the
+    /// constant buffer one on [`super::Lower::cbv_slot`] (the dword is the
+    /// sentinel). Before the sentinel existed the raw path was guarded on the
+    /// dword alone being non-zero and the constant buffer path on its being
+    /// zero, so a constant buffer slot took the raw path and a texture's or
+    /// null descriptor's slot the constant buffer one.
+    #[test]
+    fn a_heap_slots_data_read_is_guarded_on_a_buffer_view_and_not_a_constant_buffer() {
+        let (dxil, ops) = translate();
+        let (preds, ands) = comparisons(&dxil);
+        // Two "not equal" (to 0 and to the sentinel) and one "equal" (the
+        // sentinel), the first two combined by `and`; the address code around
+        // them adds one more of each kind.
+        assert_eq!(preds.iter().filter(|&&p| p == 33).count(), 3, "not-equal: {preds:?}");
+        assert_eq!(preds.iter().filter(|&&p| p == 32).count(), 1, "equal: {preds:?}");
+        assert_eq!(ands, 2, "the buffer predicate and one of the address code's");
+        // A read that is not through the heap's slot is guarded by neither: the
+        // constant buffer path would not be emitted at all were the slot's kind
+        // not read, and it is what `cbufferLoadLegacy` here is.
+        assert!(ops.iter().any(|o| o.starts_with("rawBufferLoad")), "{ops:?}");
+        assert!(ops.iter().any(|o| o.starts_with("cbufferLoadLegacy")), "{ops:?}");
     }
 }
