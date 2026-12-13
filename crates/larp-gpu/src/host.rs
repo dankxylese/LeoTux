@@ -3851,6 +3851,12 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// The type of host list this is, and so the pool `crate::list` keeps it
+    /// in when it has run: the type of the queue its title list is
+    /// submitted to ([`crate::queues::allocator_kind`]), graphics `false`,
+    /// compute `true`. A list is only ever given to a title list of its own
+    /// type, which is its queue's.
+    pub(crate) compute: bool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8321,27 +8327,49 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording on one of this thread's allocators.
+    /// A new list, open for recording on one of this thread's allocators, of
+    /// the graphics queue's type ([`Host::new_list_for`]).
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.new_list_for(false)
+    }
+
+    /// A new list, open for recording on one of this thread's allocators, of
+    /// the type a title list submitted to the compute host queue is given
+    /// (`compute`: [`crate::queues::allocator_kind`]). A list is only ever
+    /// given to a title list of its own type, which is its queue's, so the
+    /// type is carried on it for the pool it is given back to
+    /// ([`crate::list::recycle`]).
+    #[track_caller]
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(true, compute)
     }
 
     /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
+    /// ([`HostList::release`]): [`HostList::reset`] opens it. The pass
+    /// recorder's (`crate::passrec`, which saves on its own thread), and the
+    /// graphics queue's type.
+    #[cfg(feature = "diagnostics")]
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+        self.new_closed_list_for(false)
+    }
+
+    /// As [`Host::new_closed_list`], of the type `compute` says
+    /// ([`Host::new_list_for`]).
+    #[track_caller]
+    pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(false, compute)
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -8408,8 +8436,13 @@ impl Host {
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
+        // Both types take direct allocators and lists: the compute host queue
+        // is a second direct queue (`crate::queues::COMPUTE_TYPE`), so the
+        // type a list carries is its queue's and not its allocator's. A
+        // compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) is the change that
+        // makes them one: the allocator's kind here, and nothing else.
         let (lease, list) = if open {
             let (lease, list) = crate::allocators::create(
                 crate::allocators::DIRECT,
@@ -8428,6 +8461,7 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                compute,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -20443,6 +20477,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            compute: false,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

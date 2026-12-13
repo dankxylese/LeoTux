@@ -290,8 +290,31 @@ unsafe impl Send for Idle {}
 /// thrown away after its run: a hundred a frame in gameplay, each two
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
-/// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// graphics kernel's time to free them). Kept by type, graphics then
+/// compute ([`crate::host::HostList::compute`]): a list is only ever given
+/// to a title list of its own type, which is its queue's.
+static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
+    std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
+
+/// The host lists kept, of both types together: [`IDLE_MOST`]'s count is
+/// the pool's, not one type's.
+fn kept<T>(pools: &[Vec<T>; 2]) -> usize {
+    pools[0].len() + pools[1].len()
+}
+
+/// Whether the pool has room for one more list of `bytes` with `kept` lists
+/// and `held` bytes already kept ([`IDLE_MOST`]).
+const fn room(kept: usize, held: u64, bytes: u64) -> bool {
+    kept < IDLE_MOST.0 && held + bytes <= IDLE_MOST.1
+}
+
+/// Whether the host lists of a title list of `kind` are compute ones
+/// (`crate::host::HostList::compute`): the type of the queue it is
+/// submitted to, asked of the queue and not re-derived (the one place the
+/// title's kind is read is [`crate::queues::for_kind`]).
+fn compute_for(kind: u32) -> bool {
+    crate::queues::for_kind(kind) == crate::queues::COMPUTE
+}
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -316,18 +339,20 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list that has run and was given back ([`IDLE`]), if one of the
+/// type asked for (`compute`, as `crate::host::HostList::compute`) is kept.
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let Idle(list, bytes) = idle.0[usize::from(compute)].pop()?;
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// the part after a cut), of the type asked for (`compute`, as the part
+/// before it): one that has run, or a new one.
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             // The part of a title list a cut made, opened on the thread that
             // records it: counted under `Opened::Part`. The `None` arm below
@@ -338,7 +363,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(compute).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -347,12 +372,12 @@ fn fresh_list() -> Option<crate::host::HostList> {
 
 /// A closed host list on no allocator, for a title list whose host side a
 /// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+/// opens it on the thread that records ([`reset`]). Of the type asked for
+/// (`compute`, as the one it replaces); one that has run, or a new one.
+fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+    idle_list(compute).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for(compute).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -368,8 +393,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
-        let mut projected = idle_len;
+        let mut projected = kept(&IDLE.lock().unwrap_or_else(|e| e.into_inner()).0);
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
                 state.clear();
@@ -404,8 +428,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
+                let pool = usize::from(host.compute);
+                if room(kept(&idle.0), idle.1, bytes) {
+                    idle.0[pool].push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
                     #[cfg(feature = "diagnostics")]
@@ -431,7 +456,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if kept(&IDLE.lock().unwrap_or_else(|e| e.into_inner()).0) >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -440,9 +465,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
+        let pool = usize::from(host.compute);
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if room(kept(&idle.0), idle.1, bytes) {
+            idle.0[pool].push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
             #[cfg(feature = "diagnostics")]
@@ -481,7 +507,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(bool) -> Option<crate::host::HostList>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -497,7 +523,8 @@ fn cut_with(
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = make_fresh() else {
+    // The part after the wait is of the list's type, as the one before it.
+    let Some(fresh) = make_fresh(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -592,7 +619,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce(bool) -> Option<crate::host::HostList>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -611,7 +638,8 @@ fn end_at_write_with(
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = make_fresh() else {
+    // The part after the write is of the list's type, as the one before it.
+    let Some(fresh) = make_fresh(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -706,12 +734,18 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // The spare is of the list's type: its host list's, where it has one,
+        // and its queue's otherwise (`crate::queues::allocator_kind`).
+        let compute = list
+            .host
+            .as_ref()
+            .map_or_else(|| compute_for(list.kind), |host| host.compute);
+        let Some(fresh) = spare_list(compute) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -801,12 +835,18 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // The spare is of the list's type: its host list's, where it has one,
+        // and its queue's otherwise (`crate::queues::allocator_kind`).
+        let compute = list
+            .host
+            .as_ref()
+            .map_or_else(|| compute_for(list.kind), |host| host.compute);
+        let Some(fresh) = spare_list(compute) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -916,7 +956,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(compute_for(kind)) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
@@ -3053,7 +3093,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, |_| Some(part1));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -3083,7 +3123,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, DecodedMarker::end_event(), true);
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
-        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
+        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, |_| {
             Some(part2)
         });
 
@@ -3226,5 +3266,87 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+/// The idle pool is kept by the type of list (`IDLE`, vodka `ad61e45`, item
+/// 1): a list is only ever given to a title list of its own type, which is
+/// its queue's.
+#[cfg(test)]
+mod idle_pool_tests {
+    use super::*;
+
+    /// `IDLE` is one pool for the process: one test at a time on it.
+    static POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn empty() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.0 = [Vec::new(), Vec::new()];
+        idle.1 = 0;
+    }
+
+    /// The lists kept, graphics then compute.
+    fn kept_now() -> (usize, usize) {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        (idle.0[0].len(), idle.0[1].len())
+    }
+
+    /// A mock host list of the type `compute` says, as a submission gives
+    /// one back.
+    fn given_back(compute: bool) -> Detached {
+        let (mut host, _log) = crate::host::pix_test_support::mock_host_list();
+        host.compute = compute;
+        Detached {
+            host,
+            _uploads: Vec::new(),
+            _state: None,
+        }
+    }
+
+    #[test]
+    fn a_list_given_back_is_kept_by_its_queues_type_and_taken_only_for_it() {
+        let _guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::perf_flags::opt_list_reuse() {
+            // `recycle` keeps nothing with the pool off.
+            return;
+        }
+        empty();
+        recycle(vec![given_back(false)], &[0]);
+        recycle(vec![given_back(true)], &[0]);
+        assert_eq!(kept_now(), (1, 1), "each list kept in its own queue's pool");
+
+        let graphics = idle_list(false).expect("the graphics pool's list");
+        assert!(!graphics.compute, "a graphics title list was given a compute list");
+        let compute = idle_list(true).expect("the compute pool's list");
+        assert!(compute.compute, "a compute title list was given a graphics list");
+
+        // Each pool answers for its own type and for nothing else: a need
+        // with its pool run dry is not met from the other's.
+        assert!(idle_list(true).is_none(), "a compute title list was given the graphics pool's list");
+        assert!(idle_list(false).is_none(), "a graphics title list was given nothing and took a list");
+        assert_eq!(kept_now(), (0, 0));
+    }
+
+    #[test]
+    fn the_pool_counts_and_sizes_both_types_together() {
+        // Which type a title list's host lists are: the key the pool is split
+        // by. The frames below set the flag themselves, so this is the only
+        // thing that reads what chooses it — an inverted key, or one copied
+        // from the routing instead of asked of it, is red here. That the
+        // title list's creation passes the answer on (`list::new_list`'s
+        // `new_list_for(compute_for(kind))`, never a `false`) is its call
+        // site's, and no test here reaches it: it needs a host.
+        if std::env::var_os("LARP_ONE_QUEUE").is_none() {
+            assert!(compute_for(2), "a compute title list is given a compute list");
+            assert!(
+                !compute_for(0) && !compute_for(1),
+                "a graphics title list is given a graphics list"
+            );
+        }
+        assert_eq!(kept(&[vec![0u8; 3], vec![0u8; 2]]), 5, "the count of both pools");
+        assert!(room(IDLE_MOST.0 - 1, 0, 1), "the count's last place is room");
+        assert!(!room(IDLE_MOST.0, 0, 1), "one list past the count is not");
+        assert!(room(0, IDLE_MOST.1 - 1, 1), "the budget's last byte is room");
+        assert!(!room(0, IDLE_MOST.1, 1), "one byte past the budget is not");
     }
 }
