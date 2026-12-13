@@ -15963,10 +15963,15 @@ impl Meter {
             tracing::debug!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}; \
+                 slots noted as holding a constant buffer view, so far: {cbv} (read with cbufferLoadLegacy through \
+                 their slot, and not made by the pass: a null CBV, so a read there gives 0); buffer views whose stride \
+                 was at or above the CBV sentinel and written as 0, so far: {wide}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+                cbv = crate::descriptor::host::CBV_SLOTS.load(Ordering::Relaxed),
+                wide = crate::descriptor::host::WIDE_STRIDES.load(Ordering::Relaxed),
             );
             tracing::debug!(
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \

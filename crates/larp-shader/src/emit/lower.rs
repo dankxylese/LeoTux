@@ -9974,6 +9974,28 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(self.cur, pred::EQ, stride, cbv)
     }
 
+    /// The guard of a raw access — bytes through a raw handle, read or written —
+    /// that goes through a descriptor the program picks from the view heap at
+    /// an index it computes: `through_heap` says this access does, and the
+    /// host's table must then call the slot a **buffer view** as well
+    /// ([`Self::buffer_slot`]): a texture's, a null descriptor's or a constant
+    /// buffer view's slot has no raw view made for it, and on RDNA an access
+    /// through it is a descriptor type the hardware does not take (an
+    /// `SQ_IMG_RSRC` or `SQ_BUF_RSRC` mismatch, which faults). `None` where the
+    /// access goes through no such slot: a table entry the used-resource list
+    /// names, one whose stride the code already applied, or a typed access.
+    fn heap_raw_guard(&mut self, through_heap: bool, stride: Option<V>, guard: Option<V>) -> Option<V> {
+        if !through_heap {
+            return None;
+        }
+        let stride = stride?;
+        let is_buffer = self.buffer_slot(stride);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+            None => is_buffer,
+        })
+    }
+
     /// The bytes per element of the buffer view `src` names, if the program
     /// picks it from the view heap at an index it computes (root type
     /// `ResourceHeap`): read from the host's table by heap slot in the
@@ -14248,50 +14270,39 @@ impl<'a> Lower<'a> {
                 // A read-only raw load through a descriptor the program picks
                 // from the view heap runs only where the host's table calls
                 // the slot a buffer view (`t255`: neither 0 — a texture or
-                // null descriptor — nor `SLOT_STRIDE_CBV`): such a slot has no
-                // raw view made for it, and a constant buffer view's is not
-                // read as bytes here.
-                let load_guard = if !uav
-                    && !typed
-                    && used.is_none()
-                    && let Some(stride) = heap_stride
-                {
-                    let is_buffer = self.buffer_slot(stride);
-                    Some(match guard {
-                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
-                        None => is_buffer,
-                    })
-                } else {
-                    None
-                };
+                // null descriptor — nor `SLOT_STRIDE_CBV`).
+                let load_guard = self.heap_raw_guard(!uav && !typed && used.is_none(), heap_stride, guard);
                 let at = self.begin_guarded(load_guard);
+                // The block the guard opened: code emitted into `c` would land
+                // before the split and read what runs after it.
+                let b = self.cur;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
                     let r = l.s.op(
-                        c,
+                        b,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(c, r, 0);
+                    let f = l.s.m.extract(b, r, 0);
                     l.as_int(f)
                 };
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
                 if bits == 16 {
                     let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
+                    let high = self.s.m.select(b, straddles, high, zero);
+                    x = self.s.m.bin(b, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(c, Bin::And, x, ones);
+                x = self.s.m.bin(b, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(c, Bin::Shl, x, up);
-                    x = self.s.m.bin(c, Bin::AShr, x, up);
+                    x = self.s.m.bin(b, Bin::Shl, x, up);
+                    x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
                 let x = self.end_guarded(at, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
@@ -14311,7 +14322,12 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
-            let at = self.begin_guarded(guard);
+            // The read-modify-write through the slot's raw view runs only where
+            // the host's table calls the slot a buffer view, as the reads do
+            // ([`Self::heap_raw_guard`]): a write through a texture's or a
+            // constant buffer's slot is a descriptor mismatch that faults.
+            let store_guard = self.heap_raw_guard(!typed && used.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(store_guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
                 self.s
@@ -14364,7 +14380,14 @@ impl<'a> Lower<'a> {
                 }
                 _ => None,
             };
-            let at = self.begin_guarded(guard);
+            // An atomic through a slot the program picks from the view heap runs
+            // only where the host's table calls the slot a buffer view, as the
+            // reads do ([`Self::heap_raw_guard`]): a read-modify-write through a
+            // texture's, a null descriptor's or a constant buffer's slot is a
+            // descriptor mismatch that faults, and its bytes are not the
+            // program's.
+            let atomic_guard = self.heap_raw_guard(used.is_none() && index.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(atomic_guard);
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -14491,7 +14514,15 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
-            let at = self.begin_guarded(guard);
+            // A store through a slot the program picks from the view heap is
+            // written only where the host's table calls the slot a buffer view,
+            // as the reads are gated (`Self::heap_raw_guard`): a write through a
+            // texture's, a null descriptor's or a constant buffer's slot is a
+            // descriptor mismatch the hardware does not take, and the slot's
+            // bytes are not the program's to write. A store dropped here is a
+            // write the console would not have made either.
+            let store_guard = self.heap_raw_guard(!typed && used.is_none() && index.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(store_guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
@@ -14522,16 +14553,14 @@ impl<'a> Lower<'a> {
             && index.is_none()
             && !d16
             && !halves
-            && let Some(stride) = heap_stride
+            && heap_stride.is_some()
         {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
             let zero = self.s.m.i32(0);
-            let is_buffer = self.buffer_slot(stride);
-            let load_guard = match guard {
-                Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
-                None => is_buffer,
+            let Some(load_guard) = self.heap_raw_guard(true, heap_stride, guard) else {
+                return Err("a raw load through a heap slot");
             };
             let at = self.begin_guarded(Some(load_guard));
             let h = self.handle(site, src, false, (11 | u, 0))?;
