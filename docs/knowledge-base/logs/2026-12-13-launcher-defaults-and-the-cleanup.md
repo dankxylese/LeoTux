@@ -73,6 +73,29 @@ unread.
   been launched with it: the first run after this change is the proof that the launcher's defaults read
   back as the same configuration in the pool's start line and the mip store's line.
 
+## The verifier's verdict: PASS WITH NOTES, five findings, all fixed in the verifier-fix commit
+
+A fresh-context verifier read the diff, replayed the RED (`86 ok / 18 FAIL`, matching the commit) and
+mutation-tested the GREEN (a default removed fails 3 checks, a widened validator fails its refusal,
+a dropped export fails 2, a reworded `--show` line fails its own check), cross-checked every value
+against the layer's parsers, and replayed a pre-change `play.conf` through the new defaults. Its
+findings, all applied:
+
+1. **`mips=auto` is not the layer's card-derived ceiling on this install** — auto exports nothing, and
+   `~/.config/larp/linux.env` (which this change set to 2048) then decides. The `auto` wording in the
+   header, `--show` and the environment table now says what happens: run.sh and its env file choose,
+   and the 128–512 MiB applies only when neither sets it. The same caveat covers `workers=auto` and
+   `priority=auto`.
+2. **AGENTS.md attributed `LARP_DSTORAGE_STAGING_MB=128` to `play.sh`**, which never exports it; the
+   sentence now splits: `play.sh` sets workers/priority/mips, `linux/run.sh` sets staging.
+3. **"`auto` on any of them"** — coalesce and dedupe have no auto arm. Header and README now say
+   "on workers, priority and mips", with 0/1 for the other two.
+4. **"a run started from the launcher is the configuration this row measured"** overstated it: the
+   row's configuration includes the uncapped scope and the instruments, which are the run harness's.
+   README and tracker now say the launcher carries the five switches only.
+5. **The mip timeline named the wrong file** — 1024 was `~/.config/larp/linux.env`'s value, not the
+   launcher's (it had no mip setting before this change). The tracker row says so now.
+
 ## Pending game-run tests (none queued; each needs its own green light)
 
 Nothing is prepared and no run is waiting: the next two levers are code that does not exist yet (the

@@ -33,10 +33,12 @@
 # The defaults are the reference configuration — run `tenlanes-1`, the best
 # measured run (docs/knowledge-base/run-performance-tracker.md): four dstorage
 # workers at below priority, the mip cache at 2,048 MiB, coalescing and texture
-# dedupe on. `auto` on any of them hands the choice back to run.sh or the layer
-# (the pool's own count, the layer's priority, the card-derived 128-512 MiB).
-# Coalesce and dedupe were measured inert on this title; they are on because the
-# best run had them on, and either is one --set away from off.
+# dedupe on. `auto` on workers, priority and mips exports nothing, so
+# `linux/run.sh` and its environment file (~/.config/larp/linux.env) decide —
+# this box's env file sets the mip ceiling, and the card-derived 128-512 MiB
+# applies only when neither does. Coalesce and dedupe take 0/1 only; both were
+# measured inert on this title, are on because the best run had them on, and
+# either is one --set away from off.
 #
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
 # D3D12.X device, which answers D3D12_OPTIONS5 with E_NOTIMPL, and ray tracing
@@ -388,15 +390,15 @@ show() {
     printf 'budget      %s ms a frame for any pipeline not made, then that draw is dropped (LARP_PIPELINE_WAIT_MS)\n' "${CFG[budget]}"
   fi
   case "${CFG[workers]}" in
-    auto) printf 'workers     auto (run.sh counts: two thirds of the cores, clamped 4..16)\n' ;;
+    auto) printf 'workers     auto (nothing exported: run.sh counts two thirds of the cores, clamped 4..16, unless its env file says otherwise)\n' ;;
     *)    printf 'workers     %s (LARP_DSTORAGE_WORKERS)\n' "${CFG[workers]}" ;;
   esac
   case "${CFG[priority]}" in
-    auto) printf 'priority    auto (the layer default: normal)\n' ;;
+    auto) printf 'priority    auto (nothing exported: the layer default is normal)\n' ;;
     *)    printf 'priority    %s (LARP_DSTORAGE_PRIORITY, the pool'"'"'s workers)\n' "${CFG[priority]}" ;;
   esac
   case "${CFG[mips]}" in
-    auto) printf 'kept mips   auto (the layer'"'"'s card-derived ceiling: 128-512 MiB)\n' ;;
+    auto) printf 'kept mips   auto (nothing exported: run.sh and ~/.config/larp/linux.env decide; the card-derived 128-512 MiB only when neither sets it)\n' ;;
     *)    printf 'kept mips   %s MiB (LARP_KEPT_MIPS_MB)\n' "${CFG[mips]}" ;;
   esac
   printf 'coalesce    %s (LARP_DSTORAGE_COALESCE; measured inert on this title)\n' "${CFG[coalesce]}"

@@ -177,8 +177,8 @@ A run is a measurement with a protocol; none of it happens by accident:
   `linux/run.sh` as `LARP_CACHE_DIR`; `play.log` and the Wine prefix sit under the data dir
   (`~/.local/share/larp`, or `$LARP_HOME`). `LARP_HOME`/`LARP_CACHE_DIR` move them.
 - The launcher (`play.sh`) sets `LARP_DSTORAGE_WORKERS=4`, `LARP_DSTORAGE_PRIORITY=below` and
-  `LARP_KEPT_MIPS_MB=2048` — the arms of the best run (`tenlanes-1`) — as well as
-  `LARP_DSTORAGE_STAGING_MB=128`; `run.sh` alone gets two thirds of the cores clamped 4–16 and the
+  `LARP_KEPT_MIPS_MB=2048` — the arms of the best run (`tenlanes-1`); `linux/run.sh` separately sets
+  `LARP_DSTORAGE_STAGING_MB=128`, and on its own gets two thirds of the cores clamped 4–16 and the
   layer's `normal` priority. The layer's default for staging is the title's 32, so an arm that
   believes it is comparing 32 against 128 through `linux/run.sh` is comparing 128 against 128. The pool
   start line prints all of them, with their source; read it before believing any arm.

@@ -27,8 +27,9 @@ gates.
 The best run on this fork so far — `tenlanes-1`, master `a03ab279`, the build `best-run` points at,
 364 in-world samples, dstorage at four workers at `below` priority. **That run's arms are the
 launcher's defaults** (`play.sh`: `workers=4`, `priority=below`, `mips=2048`, `coalesce=1`,
-`dedupe=1`; each is a `--set` away from another arm, `auto` hands the choice back to `run.sh` or the
-layer), so a run started from the launcher is the configuration this row measured:
+`dedupe=1`; each is a `--set` away from another arm, and `auto` on the first three exports nothing so
+`run.sh` and its environment file choose), so a run started from the launcher carries this row's five
+switches — the uncapped scope and the instruments stay the run harness's:
 
 | | |
 |---|---|
