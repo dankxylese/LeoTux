@@ -191,3 +191,21 @@ cannot run, believed until the orchestrator executes it.
 page as one of this tree's flags (a quoted `git` option fails the loop), and four lanes gating in parallel
 must write per-arm logs — one lane read another's output back from a shared `/tmp` name.
 
+## Wave 4 (19:33 → 20:3x): the hold, the barrier merge, the preload seam, the small three
+
+| lane | commits | what the round changed | gate |
+|---|---|---|---|
+| `s16-hold-guard` | 7 | the bound and the once-per-hold line stand; the line's claim was narrowed after the verifier showed a **lasting** (compute/bake) pipeline still waits in `wait_for`, so the stall moves rather than vanishing; the re-arm guards a state only the harness can produce | five arms 0 warnings |
+| `s17-barrier-merge` | 8 | **FAIL, then fixed**: `access_covers` let a specific mask cover "any access", dropping any-access barriers in favour of weaker ones — 13 uncovered entries in a 1,946-drop walk; the fix leaves 0 in 1,272, and both the lane's walk and the verifier's independent model reproduce it | merged with a visual check owed |
+| `s18-preload-kind` | 4 | the classification seam, and an honest negative: the arm cannot fire here because `keep_resident` keeps every compute pipeline; the env row now says so | four arms 0 warnings |
+| `s21-small-three` | 5 | the pool split keyed on the queue's type, `mark_waiting` with its no-RED note, and `behind_copies` audited and skipped with six re-checked claims | four arms 0 warnings |
+
+The wave also produced the batch's first real **merge conflict** (s16 and s18 on the same render-phases
+line) — resolved by hand into a two-variant match carrying both counters, with s16's "byte-identical line"
+claim corrected rather than left standing.
+
+**Wave 4 close**: `larp-gpu` **771 passed / 0 failed / 35 ignored**, `larp-hle` **408 / 0 / 8**, master
+`457fd8eb`. Over the four waves: sixteen lanes merged, ~34 verifier rounds, and the verifier loop caught
+four classes of defect a green suite would have shipped — a stale-key tally, an unpinned `cbv_slot`, a
+wildcard that covered specifics, and value-level assertions that only proved an absence.
+
