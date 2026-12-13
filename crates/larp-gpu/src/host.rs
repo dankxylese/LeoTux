@@ -20220,6 +20220,8 @@ mod initialized_host_tests {
             || {
                 assert!(late());
                 assert!(HOST.get().is_none());
+                // This reads only that the cell was not touched: an early
+                // return added above `settle_now`'s guard would pass it too.
                 settle_for_fence();
                 assert!(HOST.get().is_none(), "a CPU fence wait initialized D3D12");
             },
