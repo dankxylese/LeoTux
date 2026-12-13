@@ -1703,9 +1703,13 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// worker that does not come back from a driver's compile, a queue with no worker left to take
 /// it — kept the title on its loading screen for good, the count short of its end, with nothing
 /// in the log. Three minutes is far past what a batch of compiles takes between two of them,
-/// and short of a run given up on. Nothing here expects a frame per second from a stuck run: the
-/// bound ends a hang and says what it left waiting, and a draw of one of those pipelines is left
-/// out ([`ready`]) until a worker makes it.
+/// and short of a run given up on.
+///
+/// What the giving up does not cover: a **lasting** ask ([`Pending::lasting`] — a compute or a
+/// bake dispatch) still takes [`wait_for`], which waits until the pipeline is made whatever the
+/// switches say, so the stall can reappear at the first of those; and a graphics draw of one not
+/// made is left out ([`ready`]'s budget path) until a worker makes it. Nothing here expects a
+/// frame per second from a stuck run: the bound ends the hold and says what it left waiting.
 const HOLD_STUCK: Duration = Duration::from_secs(180);
 
 /// What a hold that is making nothing says when it gives up ([`StuckWatch::look`]).
@@ -1713,7 +1717,8 @@ const HOLD_STUCK: Duration = Duration::from_secs(180);
 struct StuckHold {
     /// Pipelines still waiting, as they stood at the look that gave up.
     waiting: u64,
-    /// How long nothing was made: since the last making, not since the hold began.
+    /// How long nothing was made: since the last making, or since this wait began when nothing
+    /// has been made since it began.
     waited: Duration,
 }
 
@@ -1723,9 +1728,11 @@ struct StuckHold {
 struct StuckWatch {
     /// Pipelines made when one was last made ([`FINISHED`]).
     made: u64,
-    /// Something was waiting at the last look: a queue that fills again after being empty
-    /// begins its hold there, so a batch queued long after the last making is not given up on
-    /// at the first look.
+    /// Something was waiting at the last look. Today's caller never looks while nothing waits
+    /// ([`wait_until_all_made`] breaks first, so a queue that empties ends the wait there), so
+    /// this re-arm guards a caller that does look across an empty queue: it begins the hold
+    /// where the queue fills again, and a batch queued long after the last making is not given
+    /// up on at its first look.
     waiting: bool,
     /// When that was, or when the watch began.
     since: Instant,
@@ -1735,8 +1742,8 @@ struct StuckWatch {
 
 impl StuckWatch {
     /// A watch whose hold began at `now`, with `made` as [`FINISHED`] stood then. The hold is
-    /// under way: its caller looks only while something is waiting ([`wait_until_all_made`]),
-    /// and a look that finds nothing waiting begins a new hold.
+    /// under way: the caller breaks on a queue that runs empty before it looks
+    /// ([`wait_until_all_made`]), and a look that finds nothing waiting begins a new hold.
     fn new(made: u64, now: Instant) -> Self {
         Self {
             made,
@@ -1851,7 +1858,7 @@ fn say_stuck(report: StuckHold) {
         workers_making = BUSY.load(Ordering::Relaxed),
         title_threads_making = HERE_NOW.load(Ordering::Relaxed),
         lanes = ?lanes,
-        "pipelines: none was made for three minutes with some still waiting, so the title's render phases go on without them (a draw of one not made is left out until it is made)"
+        "pipelines: none was made for three minutes with some still waiting; the render phases go on without them (a graphics draw of one not made is left out, a compute or bake dispatch still waits for it)"
     );
 }
 
