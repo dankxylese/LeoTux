@@ -250,3 +250,22 @@ two halves, and the first is the one that can fail:
 - **That no other pool behaviour depends on the released initializers.** A grep of the vendored file for
   `nextListIndex` / `prevListIndex` finds them only in `CreateAllocationRequest`, and the two indices
   are local to it; the change cannot reach `BlockMetadata_Linear` (`:3594`), which has its own search.
+
+## Post-merge: the added case failed under Wine, and why
+
+The gate ran the four `texheap::search_tests` on the merged tree and
+`a_hole_one_list_above_the_best_fit_is_still_placed` **failed**: `left: 0, right: 65536` for a 65 KiB
+request. The allocator was right and the test's premise was wrong. `larp_d3d12ma_test_place` frees the
+piece it just placed before returning the offset, and the shim's two adjacent freed pieces
+(`[64 KiB, 66 KiB]`, mask `0b11`) **coalesce** into a single 130 KiB block at 0 — a 65 KiB request
+correctly lands there. The earlier test in the module avoids exactly this by keeping alternating pieces
+allocated.
+
+Fixed by keeping a hole's neighbour allocated: `[64 KiB, 8 KiB, 66 KiB]` with mask `0b101`, so the two
+holes are 0 and 72 KiB apart. The test now passes (exact fit 0; 65 KiB and 66 KiB reach 72 KiB under
+all three strategies; 66 KiB + 1 refused), and the coalescing lesson is in the test's doc comment.
+
+The verifier's own note stands and is the reason the case exists at all: the class-0 adjacency argument
+is still un-pinned by construction — every request the suite makes is 16–128 KiB — and what this case
+adds is the skip's one dangerous edge, not the arithmetic the constants govern.
+

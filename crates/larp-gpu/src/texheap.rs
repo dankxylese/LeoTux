@@ -332,18 +332,22 @@ mod search_tests {
     }
 
     /// A hole one list above the best fit is still reached when the best-fit list's blocks are too
-    /// small: 64 KiB at 0 cannot hold 65 KiB, the 66 KiB hole at 64 KiB can, and it sits in the list
-    /// just above the one the search walks and refuses.
+    /// small: 64 KiB at 0 cannot hold 65 KiB, the 66 KiB hole later in the heap can, and it sits in
+    /// the list just above the one the search walks and refuses. The two holes are kept apart by an
+    /// allocated piece between them: adjacent freed pieces coalesce into one block, so a mask that
+    /// freed both would leave a single 130 KiB hole at 0 and a 65 KiB request would correctly land
+    /// there (measured — this test failed that way on its first form).
     #[test]
     fn a_hole_one_list_above_the_best_fit_is_still_placed() {
         const K: u64 = 1 << 10;
-        let heap = Fragmented(testheap::of(&[64 * K, 66 * K], 0b11));
+        // 64 KiB at 0, 8 KiB at 64 KiB (left allocated), 66 KiB at 72 KiB.
+        let heap = Fragmented(testheap::of(&[64 * K, 8 * K, 66 * K], 0b101));
         let place = |bytes, flags| testheap::place(heap.0, bytes, 1, flags);
         assert_eq!(place(64 * K, MIN_MEMORY), 0, "the exact fit is the one taken");
         for (flags, name) in [(0, "default"), (MIN_TIME, "MIN_TIME"), (MIN_MEMORY, "MIN_MEMORY")] {
-            assert_eq!(place(65 * K, flags), 64 * K, "one list up, {name}");
+            assert_eq!(place(65 * K, flags), 72 * K, "one list up, {name}");
         }
-        assert_eq!(place(66 * K, MIN_MEMORY), 64 * K, "the whole of it");
+        assert_eq!(place(66 * K, MIN_MEMORY), 72 * K, "the whole of it");
         assert_eq!(place(66 * K + 1, MIN_MEMORY), u64::MAX, "and not a byte more");
     }
 
