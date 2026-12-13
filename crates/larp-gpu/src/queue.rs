@@ -126,6 +126,12 @@ enum Held {
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+// The list of waiting queues is the process's, and a second queue in it
+// answers a test's question about its own for it: the tests that put a queue
+// there take this one at a time.
+#[cfg(test)]
+pub(crate) static QUEUE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
 /// taking a submission off its front until the submission is sent, so a
@@ -418,14 +424,21 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        mark_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+}
+
+/// Puts `this` on the list of queues [`release_held`] looks at: every source
+/// of waits registers through here, so that a queue waiting on its first
+/// fence is a queue waiting like any other (`vodka-rdna 66a9a94`).
+fn mark_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+    }
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -596,6 +609,12 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
+///
+/// Its fast path is [`WAITING`] itself, read under the list's lock: every
+/// source of waits registers through [`mark_waiting`], so a queue waiting
+/// on its first fence is seen like one given a second, and the answer
+/// cannot go stale behind a count kept beside the list (vodka-rdna
+/// `66a9a94`, vodka `ad61e45`).
 pub(crate) fn release_held(all: bool, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
@@ -1105,12 +1124,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            // A queue waiting on its first fence is a queue waiting: the pass
+            // reads the list this puts it on.
+            mark_waiting(this);
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
         }
@@ -1836,6 +1852,10 @@ mod tests {
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
         use crate::pix::{DecodedMarker, EventKind, MarkerColor};
 
+        // The list of waiting queues is the process's: another test's queue
+        // in it would be drained by this one's passes.
+        let _queued = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
             assert_eq!(
@@ -1946,6 +1966,8 @@ mod tests {
 
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        // The list of waiting queues is the process's (above).
+        let _queued = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
             assert_eq!(
