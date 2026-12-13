@@ -84,6 +84,85 @@ larp_device_class() {
   return 0
 }
 
+# The run's cgroup, resolved on the host because the guest cannot see it: inside
+# a cgroup with `memory.max` set, the RAM a Windows API reports is the *host's*
+# available memory and says nothing about the container's budget. Measured on a
+# 4 GiB scope (2026-12-13): the process sat at `memory.current` 4.29 GB with 5.7
+# GB of its own pages in swap and 773,239 charges throttled at the cap, while
+# `GlobalMemoryStatusEx` answered 20 GB.
+#
+# `/proc/self/cgroup`'s unified line (`0::…`; this box also lists a v1
+# `net_cls`) is the path below the cgroup2 mount, and the mount point is read
+# from `/proc/self/mountinfo` rather than assumed. Prints the scope's directory,
+# or nothing — never fails and never guesses, like `larp_device_class`: no
+# unified line, no cgroup2 mount or an unreadable file is no answer, and the
+# layer's gates then read exactly what they read today.
+larp_memory_cgroup_dir() {
+  local line path="" mnt="" mp="" rest=""
+  [ -r /proc/self/cgroup ] || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      0::*) path="${line#0::}" ;;
+    esac
+  done < /proc/self/cgroup
+  [ -n "$path" ] || return 0
+  if [ -r /proc/self/mountinfo ]; then
+    while read -r _ _ _ _ mp rest; do
+      case " $rest " in
+        *" - cgroup2 "*)
+          mnt="$mp"
+          break
+          ;;
+      esac
+    done < /proc/self/mountinfo
+  fi
+  [ -n "$mnt" ] || mnt="/sys/fs/cgroup"
+  if [ "$path" = "/" ]; then
+    printf '%s\n' "${mnt%/}"
+  else
+    printf '%s\n' "${mnt%/}${path}"
+  fi
+  return 0
+}
+
+# The run's cgroup memory facts, one `NAME=value` a line, for `linux/run.sh` to
+# hand to the layer as `LARP_MEMORY_LIMIT_MB`, `LARP_MEMORY_USED_MB` and
+# `LARP_MEMORY_CGROUP_DIR`:
+#
+#   dir=<path>      the scope's directory (only when it could be read)
+#   limit=<MiB>     `memory.max`, when it is a finite number
+#   limit=max       `memory.max` is `max`: the scope caps nothing
+#   used=<MiB>      `memory.current` at the launch
+#
+# A field that could not be read is left out, so an absent `limit` is "the
+# launcher could not see a ceiling" and the layer keeps the host's figure. The
+# used figure is here as well as the path because the layer re-reads
+# `memory.current` through the path — a figure fixed at the launch would be the
+# used of a process that had not started yet — and this one stands in when that
+# read fails. Every step returns 0: a launch never fails over this.
+larp_memory_cgroup_facts() {
+  local dir="" max="" cur=""
+  dir="$(larp_memory_cgroup_dir)"
+  [ -n "$dir" ] || return 0
+  printf 'dir=%s\n' "$dir"
+  if [ -r "$dir/memory.max" ]; then
+    read -r max <"$dir/memory.max" || max=""
+  fi
+  case "$max" in
+    max) printf 'limit=max\n' ;;
+    ''|*[!0-9]*) ;;
+    *) printf 'limit=%s\n' "$((max >> 20))" ;;
+  esac
+  if [ -r "$dir/memory.current" ]; then
+    read -r cur <"$dir/memory.current" || cur=""
+  fi
+  case "$cur" in
+    ''|*[!0-9]*) ;;
+    *) printf 'used=%s\n' "$((cur >> 20))" ;;
+  esac
+  return 0
+}
+
 larp_load_config() {
   local repo_root="$1"
   local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
