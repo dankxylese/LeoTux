@@ -1005,7 +1005,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
-    /// The file's length, asked of the host once ([`File::len`]).
+    /// The file's length, asked by [`File::len`] at the first read and kept
+    /// (a simultaneous first read may ask again; the first answer is kept).
     len: OnceLock<u64>,
 }
 
@@ -1023,12 +1024,20 @@ impl File {
         }
     }
 
-    /// The file's length: asked of the host at the first read and kept. The
-    /// title's files are read-only archives, the same length while open, so
-    /// the answer cannot go stale — and under Wine each ask is a wineserver
-    /// round trip the workers' reads queue on (upstream measured `dstorage:
-    /// read the source` at 0.051 -> 1.756 ms a read with ten workers when it
-    /// was asked before every read).
+    /// The file's length: asked of the host at the first read and kept (a
+    /// simultaneous first read may ask again — two workers reaching an unread
+    /// file both miss — and the first answer is kept). The title's files are
+    /// read-only archives, the same length while open, so the answer cannot go
+    /// stale — and under Wine each ask is a wineserver round trip the workers'
+    /// reads queue on (upstream measured `dstorage: read the source` at 0.051
+    /// -> 1.756 ms a read with ten workers when it was asked before every
+    /// read).
+    ///
+    /// **The one place in this module allowed to call `metadata()` on a file.**
+    /// A call site that asks it directly is a per-read round trip again, and
+    /// the test counts asks of this function, not asks of the host: it would
+    /// notice a call site *replaced* by a bare ask, not a second one *added*
+    /// beside this.
     fn len(&self) -> std::io::Result<u64> {
         if let Some(&len) = self.len.get() {
             return Ok(len);

@@ -55,7 +55,9 @@ Three notes on the shape, since our structure differs from upstream's:
    ask that only ever happens once.
 
 The archives are the title's read-only files: their length cannot move while the handle is open, which
-is what makes the kept answer sound rather than stale.
+is what makes the kept answer sound rather than stale. A simultaneous first read may ask twice — two
+workers reaching an unread file both miss, and the first answer is kept (harmless, and inherited from
+upstream's shape).
 
 ## The test, and why it is a seam
 
@@ -143,10 +145,12 @@ scripts/check_no_game_data.py` rc=0, `python3 scripts/tests/test_larp_run.py` 66
 |---|---|---|
 | `4e0402fd` | `test(dstorage)`: the seam (`LENGTH_ASKS`, `count_length_ask`, `length_asks`) and the test that requires one ask across four reads, with `END_OF_FILE` still proved | 1 file changed, 50 insertions(+) |
 | `6522c401` | `cherry-pick(hle/dstorage)`: `File::len` with `len: OnceLock<u64>`, the call site asks it, the doc comment names the kept length; the seam moves into `len()`; the test gains the kept-value assertion | 1 file changed, 32 insertions(+), 5 deletions(-) |
-| this commit | `docs(knowledge-base)`: this record | 1 file changed |
+| `c2142520` | `docs(knowledge-base)`: this record | 1 file changed, 199 insertions(+) |
+| this commit | the verifier's three notes: the doc on `File::len` (a simultaneous first read may ask twice, and it names the one place allowed to ask a file's length), the guarantee above reworded to what the seam counts, and these totals | 2 files changed |
 
-The whole lane is `1 file changed, 80 insertions(+), 3 deletions(-)` against `264c7a77`, all of it in
-`crates/larp-hle/src/modules/dstorage.rs` plus this record.
+The code alone is `1 file changed, 89 insertions(+), 3 deletions(-)` against `264c7a77`, all of it
+`crates/larp-hle/src/modules/dstorage.rs`; with this record the lane is `2 files changed, 295
+insertions(+), 3 deletions(-)`.
 
 ## What a run would read to accept it
 
@@ -191,8 +195,11 @@ stays parked.
   not measure the removal. That is a run's job, above.
 * **That no path takes the length some other way.** `state.file.metadata()` was the module's only
   `metadata()` call in the read path (the other is `store::FileId::of`, once at open), so there is no
-  second per-read ask to find; a future caller could add one, and only the seam's `== 1` assertion in the
-  test would notice.
+  second per-read ask to find. A future caller could add one, and only a grep for `metadata()` in this
+  module — or review of the doc on `File::len`, which is the one place allowed to ask — would catch it;
+  the seam counts asks of `File::len`, not asks of the host. What the test catches is a call site
+  **replaced** by a bare ask (0 through the seam, asserted `== 1`) or a cache removed (4); a second ask
+  **added** beside `File::len` leaves it green.
 * **The per-worker handle path against the kept length.** Reads go through whichever handle the arm
   gives them (`File::reader`), while the length was asked on `state.file`. All handles are `ReOpenFile`s
   of the same file object and the files cannot change length while open, so the answer is the same
