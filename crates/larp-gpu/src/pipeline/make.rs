@@ -3188,6 +3188,47 @@ mod tests {
     }
 
     #[test]
+    fn a_creation_is_classified_compute_drawn_or_other() {
+        // A compute pipeline is never in the drawn list: only draws are noted.
+        assert_eq!(kind_of(true, || true), Kind::Compute);
+        assert_eq!(kind_of(false, || true), Kind::GraphicsDrawn);
+        assert_eq!(kind_of(false, || false), Kind::GraphicsOther);
+    }
+
+    #[test]
+    fn only_a_compute_creation_is_queued_where_the_lazy_path_would_leave_it() {
+        assert!(preload_on_creation(true, || Kind::Compute));
+        // Graphics keeps `queue_skips_warmed`'s answer: drawn or not, it is
+        // left to its first draw.
+        assert!(!preload_on_creation(true, || Kind::GraphicsDrawn));
+        assert!(!preload_on_creation(true, || Kind::GraphicsOther));
+        for kind in [Kind::Compute, Kind::GraphicsDrawn, Kind::GraphicsOther] {
+            assert!(!preload_on_creation(false, || kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn preload_on_creation_is_off_unless_asked() {
+        assert!(!parse_preload_on_creation(None));
+        for off in ["", " ", "0", "0 ", "off", "OFF", "false", "no", "junk"] {
+            assert!(!parse_preload_on_creation(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "True", "yes"] {
+            assert!(parse_preload_on_creation(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn the_kind_is_not_read_when_the_switch_is_off() {
+        let mut read = false;
+        assert!(!preload_on_creation(false, || {
+            read = true;
+            Kind::Compute
+        }));
+        assert!(!read);
+    }
+
+    #[test]
     fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
         assert!(!queue_skips_warmed(false, false));
         assert!(!queue_skips_warmed(false, true));
