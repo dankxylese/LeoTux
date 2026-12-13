@@ -973,6 +973,25 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+// How many times this thread has asked the host a file's length: what proves
+// the length is asked once, at the first read, and not before every one
+// (upstream 3771517c). A thread's own count, so a test reads its own reads
+// only, whatever else runs beside it.
+#[cfg(test)]
+std::thread_local! {
+    static LENGTH_ASKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_length_ask() {
+    LENGTH_ASKS.with(|asks| asks.set(asks.get() + 1));
+}
+
+#[cfg(test)]
+fn length_asks() -> u32 {
+    LENGTH_ASKS.with(std::cell::Cell::get)
+}
+
 struct File {
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given back
@@ -986,6 +1005,9 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The file's length, asked by [`File::len`] at the first read and kept
+    /// (a simultaneous first read may ask again; the first answer is kept).
+    len: OnceLock<u64>,
 }
 
 impl File {
@@ -993,7 +1015,37 @@ impl File {
     /// the arm resolved to that ([`ResolvedSeek`]); otherwise the one handle
     /// is kept, and the read path is the one it always was.
     fn new(file: std::fs::File, handles: Handles, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(handles == Handles::One), id }
+        File {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(handles == Handles::One),
+            id,
+            len: OnceLock::new(),
+        }
+    }
+
+    /// The file's length: asked of the host at the first read and kept (a
+    /// simultaneous first read may ask again — two workers reaching an unread
+    /// file both miss — and the first answer is kept). The title's files are
+    /// read-only archives, the same length while open, so the answer cannot go
+    /// stale — and under Wine each ask is a wineserver round trip the workers'
+    /// reads queue on (upstream measured `dstorage: read the source` at 0.051
+    /// -> 1.756 ms a read with ten workers when it was asked before every
+    /// read).
+    ///
+    /// **The one place in this module allowed to call `metadata()` on a file.**
+    /// A call site that asks it directly is a per-read round trip again, and
+    /// the test counts asks of this function, not asks of the host: it would
+    /// notice a call site *replaced* by a bare ask, not a second one *added*
+    /// beside this.
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
+            return Ok(len);
+        }
+        #[cfg(test)]
+        count_length_ask();
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -2738,7 +2790,8 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 ///
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
-/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
+/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing. The length
+/// itself is asked of the host once and kept ([`File::len`]).
 fn read_file_bytes<'a>(
     request: &Request,
     source: Option<Prefetched<'a>>,
@@ -2755,7 +2808,7 @@ fn read_file_bytes<'a>(
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(u64::from(request.source_size))
@@ -4355,6 +4408,39 @@ mod queue_tests {
         // read, and a range past its end still fails.
         let short = Prefetched { base: 0, bytes: &span[..3] };
         assert_eq!(read_file_bytes(&in_range, Some(short)).unwrap().as_ref(), b"ello");
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The file's length is asked of the host at the first read and kept: the
+    /// reads after it pay nothing for it (upstream 3771517c). The range check
+    /// — and the `END_OF_FILE` a read past it gets — is unchanged; what
+    /// changes is that the length it compares against is asked once.
+    #[test]
+    fn a_files_length_is_asked_at_the_first_read_and_kept() {
+        let (path, bytes) = reading_file_of("length-once", 5);
+        let file = file_for_test(&path);
+        let asked = length_asks();
+        let request = read_request(file.cast_const(), 0, 2);
+        for offset in [0, 1, 2] {
+            let request = Request { offset, ..request };
+            let want = &bytes[offset as usize..][..2];
+            assert_eq!(read_file_bytes(&request, None).unwrap().as_ref(), want);
+        }
+        // A read past the end still fails, and that check still uses the
+        // length: it is asked, once, and the same answer says so.
+        let past = Request { offset: 3, source_size: 4, ..request };
+        assert_eq!(read_file_bytes(&past, None), Err(END_OF_FILE));
+        assert_eq!(
+            length_asks() - asked,
+            1,
+            "four reads of one file asked its length {} times; it is asked once, at the first read, and kept",
+            length_asks() - asked
+        );
+        // And what it asked is what the reads used: the length the range check
+        // compared against, kept for every read after the first.
+        // SAFETY: the file object made above, still alive.
+        assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
