@@ -46,7 +46,7 @@ record:
    `guard AND buffer_slot`; the value falls back to 0 where the slot is not a buffer view. Its loads
    are emitted into the block the guard **opened** — at `270ac629` they went into the block before the
    split, which the writer refuses (`forward reference outside a phi`, §5).
-3. **the plain raw read** (`lower.rs:14562`): a block ahead of the generic path, guarded on
+3. **the plain raw read** (`lower.rs:14575`): a block ahead of the generic path, guarded on
    `guard AND buffer_slot`, returning 0 where the slot is not a buffer view.
 4. **the plain raw store** (`lower.rs:14524`): the `rawBufferStore` runs only where the slot is a
    buffer view.
