@@ -1005,6 +1005,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The file's length, asked of the host once ([`File::len`]).
+    len: OnceLock<u64>,
 }
 
 impl File {
@@ -1012,7 +1014,29 @@ impl File {
     /// the arm resolved to that ([`ResolvedSeek`]); otherwise the one handle
     /// is kept, and the read path is the one it always was.
     fn new(file: std::fs::File, handles: Handles, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(handles == Handles::One), id }
+        File {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(handles == Handles::One),
+            id,
+            len: OnceLock::new(),
+        }
+    }
+
+    /// The file's length: asked of the host at the first read and kept. The
+    /// title's files are read-only archives, the same length while open, so
+    /// the answer cannot go stale — and under Wine each ask is a wineserver
+    /// round trip the workers' reads queue on (upstream measured `dstorage:
+    /// read the source` at 0.051 -> 1.756 ms a read with ten workers when it
+    /// was asked before every read).
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
+            return Ok(len);
+        }
+        #[cfg(test)]
+        count_length_ask();
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -2757,7 +2781,8 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 ///
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
-/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
+/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing. The length
+/// itself is asked of the host once and kept ([`File::len`]).
 fn read_file_bytes<'a>(
     request: &Request,
     source: Option<Prefetched<'a>>,
@@ -2774,9 +2799,7 @@ fn read_file_bytes<'a>(
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    #[cfg(test)]
-    count_length_ask();
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(u64::from(request.source_size))
@@ -4405,6 +4428,10 @@ mod queue_tests {
             "four reads of one file asked its length {} times; it is asked once, at the first read, and kept",
             length_asks() - asked
         );
+        // And what it asked is what the reads used: the length the range check
+        // compared against, kept for every read after the first.
+        // SAFETY: the file object made above, still alive.
+        assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
