@@ -89,7 +89,24 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
+    allocator_kind(kind == 2)
+}
+
+/// The type of host list a submission to `compute_queue` is given, and so
+/// the pool `crate::list` keeps its lists in once they have run: graphics
+/// then compute ([`GRAPHICS`], [`COMPUTE`]). A list is only ever given to a
+/// title list of its own type, which is its queue's, so the type is the
+/// queue's — with [`one`] the title's compute lists are recorded on the
+/// graphics host lists and take its pool.
+///
+/// Upstream answers the `crate::allocators` kind here
+/// (`crate::allocators::COMPUTE`, vodka `ad61e45`). Ours has one kind for a
+/// list: both host queues take direct allocators and direct lists
+/// ([`COMPUTE_TYPE`], a second direct queue), so the only type a host list
+/// can be of is its queue's. The day the compute queue takes
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists, this is the line that says so.
+pub(crate) fn allocator_kind(compute_queue: bool) -> usize {
+    if compute_queue && !one() { COMPUTE } else { GRAPHICS }
 }
 
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
