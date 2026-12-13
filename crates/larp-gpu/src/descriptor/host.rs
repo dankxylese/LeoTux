@@ -188,6 +188,26 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Slots noted as holding a genuine constant buffer view (`View::Constant`), and
+/// so written into the table of strides with the CBV sentinel
+/// (`larp_shader::emit::SLOT_STRIDE_CBV`), since the start. A shader that reads
+/// a descriptor's **data** through such a slot takes `cbufferLoadLegacy`, and
+/// the heap pass over buffer views does not make the slot: it holds a null CBV
+/// and the read gives 0 unless a draw mirrored the slot, whose making is the
+/// draw's. This number, beside the buffer views the pass looks at, tells "no
+/// heap-indexed constant buffers" from "heap-indexed constant buffers read as
+/// 0".
+pub(crate) static CBV_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Buffer views whose structure stride is at or above the CBV sentinel, since
+/// the start: [`HostHeap::note_buffer`] publishes a stride of `0` for them
+/// instead (with the view's kind marks, if any, as any other slot's dword has
+/// them). Such a stride would name the slot a constant buffer view to a shader
+/// that reads its data, and the shader would take the constant buffer path on a
+/// buffer — the mirror of the fault the sentinel closes. Published as "no
+/// buffer view", the slot is read by neither path.
+pub(crate) static WIDE_STRIDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Slots of a view heap the title gave back to its pool
 /// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
 /// view, since the last frame-rate line.
@@ -1379,7 +1399,33 @@ impl HostHeap {
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
-        let stride_val = stride.unwrap_or(0) | kind;
+        // The stride, or — for a genuine constant buffer view — the sentinel
+        // `SLOT_STRIDE_CBV`: a shader that reads a descriptor's data through a
+        // slot it picks from the view heap takes the raw path only where the
+        // dword is a buffer view's stride and the constant buffer path only
+        // where it is the sentinel. A texture's or null descriptor's slot (`0`)
+        // is taken by neither: reading it as a constant buffer is an
+        // `SQ_IMG_RSRC` descriptor read through `SQ_BUF_RSRC`, which faults on
+        // RDNA hardware. A stride at or above the sentinel is no stride a view
+        // has (a structure stride is at most 2048): it would name the slot a
+        // constant buffer view, so it is counted and published with a stride of
+        // `0` (the view's kind marks kept) — read by neither path, rather than
+        // by the wrong one.
+        let stride_val = match (stride, view) {
+            (Some(s), _) => {
+                if s >= larp_shader::emit::SLOT_STRIDE_CBV {
+                    WIDE_STRIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    kind
+                } else {
+                    s | kind
+                }
+            }
+            (None, Some(View::Constant(..))) => {
+                CBV_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                larp_shader::emit::SLOT_STRIDE_CBV
+            }
+            _ => 0,
+        };
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {

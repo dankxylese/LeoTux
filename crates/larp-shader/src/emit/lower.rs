@@ -8465,16 +8465,19 @@ impl<'a> Lower<'a> {
         // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
-        // The host's table of strides by heap slot tells a buffer view
-        // (not 0) from anything else, which is still read as a constant
-        // buffer; only the load that fits the slot runs.
+        // The host's table of strides by heap slot tells a buffer view (a
+        // stride, not 0) from a constant buffer view (`SLOT_STRIDE_CBV`) and
+        // from anything else — a texture or a null descriptor (0); only the
+        // load that fits the slot runs. A texture's or null descriptor's slot
+        // read as a constant buffer is an `SQ_IMG_RSRC` descriptor read
+        // through `SQ_BUF_RSRC`, which faults on RDNA hardware.
         let picked = match kind {
             None => self.slot_stride(src)?,
             Some(_) => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
-            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let is_buffer = self.buffer_slot(stride);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
@@ -8503,8 +8506,8 @@ impl<'a> Lower<'a> {
                 raw.push((x, zero));
             }
             let raw = self.end_guarded(at, &raw);
-            let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-            let at = self.begin_guarded(Some(other));
+            let is_cbv = self.cbv_slot(stride);
+            let at = self.begin_guarded(Some(is_cbv));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
             for (k, &r) in raw.iter().enumerate() {
@@ -9944,6 +9947,53 @@ impl<'a> Lower<'a> {
         let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
         Ok(Some((handles, phi)))
+    }
+
+    /// Whether a heap slot holds a buffer view, as the host's table of strides
+    /// says it (`stride`, the slot's dword cut to [`super::shader::VIEW_STRIDE_BITS`]):
+    /// its stride is neither 0 — no view, a texture's or a null descriptor's
+    /// slot — nor the sentinel the host writes for a constant buffer view
+    /// ([`super::shader::SLOT_STRIDE_CBV`]). A raw load through the slot runs
+    /// only where this holds.
+    fn buffer_slot(&mut self, stride: V) -> V {
+        let zero = self.s.m.i32(0);
+        let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+        let nonzero = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+        let not_cbv = self.s.m.cmp(self.cur, pred::NE, stride, cbv);
+        self.s.m.bin(self.cur, Bin::And, nonzero, not_cbv)
+    }
+
+    /// Whether a heap slot holds a constant buffer view, as the host's table of
+    /// strides says it: the slot's dword is the sentinel
+    /// ([`super::shader::SLOT_STRIDE_CBV`]). Reading a slot's data as a
+    /// constant buffer — `cbufferLoadLegacy` — runs only where this holds: on a
+    /// texture's or a null descriptor's slot it is an `SQ_IMG_RSRC` descriptor
+    /// read through `SQ_BUF_RSRC`, which faults on RDNA hardware.
+    fn cbv_slot(&mut self, stride: V) -> V {
+        let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
+        self.s.m.cmp(self.cur, pred::EQ, stride, cbv)
+    }
+
+    /// The guard of a raw access — bytes through a raw handle, read or written —
+    /// that goes through a descriptor the program picks from the view heap at
+    /// an index it computes: `through_heap` says this access does, and the
+    /// host's table must then call the slot a **buffer view** as well
+    /// ([`Self::buffer_slot`]): a texture's, a null descriptor's or a constant
+    /// buffer view's slot has no raw view made for it, and on RDNA an access
+    /// through it is a descriptor type the hardware does not take (an
+    /// `SQ_IMG_RSRC` or `SQ_BUF_RSRC` mismatch, which faults). `None` where the
+    /// access goes through no such slot: a table entry the used-resource list
+    /// names, one whose stride the code already applied, or a typed access.
+    fn heap_raw_guard(&mut self, through_heap: bool, stride: Option<V>, guard: Option<V>) -> Option<V> {
+        if !through_heap {
+            return None;
+        }
+        let stride = stride?;
+        let is_buffer = self.buffer_slot(stride);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+            None => is_buffer,
+        })
     }
 
     /// The bytes per element of the buffer view `src` names, if the program
@@ -14217,34 +14267,44 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                // A read-only raw load through a descriptor the program picks
+                // from the view heap runs only where the host's table calls
+                // the slot a buffer view (`t255`: neither 0 — a texture or
+                // null descriptor — nor `SLOT_STRIDE_CBV`).
+                let load_guard = self.heap_raw_guard(!uav && !typed && used.is_none(), heap_stride, guard);
+                let at = self.begin_guarded(load_guard);
+                // The block the guard opened: code emitted into `c` would land
+                // before the split and read what runs after it.
+                let b = self.cur;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
                     let r = l.s.op(
-                        c,
+                        b,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(c, r, 0);
+                    let f = l.s.m.extract(b, r, 0);
                     l.as_int(f)
                 };
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
                 if bits == 16 {
                     let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
+                    let high = self.s.m.select(b, straddles, high, zero);
+                    x = self.s.m.bin(b, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(c, Bin::And, x, ones);
+                x = self.s.m.bin(b, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(c, Bin::Shl, x, up);
-                    x = self.s.m.bin(c, Bin::AShr, x, up);
+                    x = self.s.m.bin(b, Bin::Shl, x, up);
+                    x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(at, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
@@ -14262,7 +14322,12 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
-            let at = self.begin_guarded(guard);
+            // The read-modify-write through the slot's raw view runs only where
+            // the host's table calls the slot a buffer view, as the reads do
+            // ([`Self::heap_raw_guard`]): a write through a texture's or a
+            // constant buffer's slot is a descriptor mismatch that faults.
+            let store_guard = self.heap_raw_guard(!typed && used.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(store_guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
                 self.s
@@ -14315,7 +14380,14 @@ impl<'a> Lower<'a> {
                 }
                 _ => None,
             };
-            let at = self.begin_guarded(guard);
+            // An atomic through a slot the program picks from the view heap runs
+            // only where the host's table calls the slot a buffer view, as the
+            // reads do ([`Self::heap_raw_guard`]): a read-modify-write through a
+            // texture's, a null descriptor's or a constant buffer's slot is a
+            // descriptor mismatch that faults, and its bytes are not the
+            // program's.
+            let atomic_guard = self.heap_raw_guard(used.is_none() && index.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(atomic_guard);
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -14442,7 +14514,15 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
-            let at = self.begin_guarded(guard);
+            // A store through a slot the program picks from the view heap is
+            // written only where the host's table calls the slot a buffer view,
+            // as the reads are gated (`Self::heap_raw_guard`): a write through a
+            // texture's, a null descriptor's or a constant buffer's slot is a
+            // descriptor mismatch the hardware does not take, and the slot's
+            // bytes are not the program's to write. A store dropped here is a
+            // write the console would not have made either.
+            let store_guard = self.heap_raw_guard(!typed && used.is_none() && index.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(store_guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
             self.end_guarded(at, &[]);
@@ -14452,11 +14532,70 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            // A `tbuffer_load_format_*` through a slot the program picks from the
+            // view heap is a raw read too — the handle is a raw SRV's, the format
+            // only says how the bytes are cut — so it runs only where the host's
+            // table calls the slot a buffer view, as the other raw paths do
+            // (`Self::heap_raw_guard`): a typed-format load through a slot holding
+            // a `Texture2D` or a constant buffer is the same `SQ_IMG_RSRC` read
+            // through `SQ_BUF_RSRC` that faults on RDNA, and the values outside
+            // are 0, which is what a null descriptor reads as.
+            let heap_guard = self.heap_raw_guard(used.is_none(), heap_stride, guard);
+            let at = self.begin_guarded(heap_guard);
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let zero = self.s.m.i32(0);
+            let vals = self.format_load(h, off, f, count)?;
+            let pairs: Vec<(V, V)> = vals.into_iter().map(|x| (x, zero)).collect();
+            for (k, x) in self.end_guarded(at, &pairs).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // A read-only raw load through a descriptor the program picks from the
+        // view heap (`t255`) runs only where the host's table calls the slot a
+        // buffer view: not 0 (a texture or a null descriptor, which has no raw
+        // view made for it) and not `SLOT_STRIDE_CBV` (a constant buffer view,
+        // whose slot is a null CBV on the host — it is read by the constant
+        // buffer path, not here).
+        if !typed
+            && !uav
+            && used.is_none()
+            && index.is_none()
+            && !d16
+            && !halves
+            && heap_stride.is_some()
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let zero = self.s.m.i32(0);
+            let Some(load_guard) = self.heap_raw_guard(true, heap_stride, guard) else {
+                return Err("a raw load through a heap slot");
+            };
+            let at = self.begin_guarded(Some(load_guard));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mask = self.s.m.i8((1u8 << count) - 1);
+            let align = self.s.m.i32(4);
+            let b = self.cur;
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let mut vals = Vec::new();
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                let x = self.as_int(x);
+                vals.push((x, zero));
+            }
+            let vals = self.end_guarded(at, &vals);
+            for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -15905,10 +16044,23 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
+    /// The module's blocks, by id, and the records that matter here
+    /// (`emit::bitcode`'s, which keeps them private).
+    const MODULE_BLOCK: u64 = 8;
+    const CONSTANTS_BLOCK: u64 = 11;
+    const FUNCTION_BLOCK: u64 = 12;
+    const TYPE_BLOCK: u64 = 17;
+
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
-    /// (unabbreviated LLVM 3.7 records).
-    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    /// (unabbreviated LLVM 3.7 records), and with the number of the value the
+    /// record makes (0 outside a function, and for a record that makes none:
+    /// a store, a call whose return type is void, a terminator).
+    ///
+    /// The number is what resolves an operand: the writer writes each as the
+    /// distance back to it (`inst - abs`), so `inst - operand` is the id of the
+    /// value read — a constant of the module's pool, or a function's value.
+    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64], u64)) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -15952,6 +16104,13 @@ mod int_image_load_tests {
         }
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
+        // The module's value numbering, as the writer assigns it: the globals,
+        // then the functions, then the constants ([`MODULE_BLOCK`] records 7 and
+        // 8, [`CONSTANTS_BLOCK`] 3/4/6/7, [`TYPE_BLOCK`] the types), then a
+        // number for every value an instruction makes.
+        let (mut globals, mut funcs, mut consts) = (0u64, 0u64, 0u64);
+        let mut void: Vec<bool> = Vec::new();
+        let mut inst_id = 0u64;
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -15967,6 +16126,9 @@ mod int_image_load_tests {
                     let new_width = b.vbr(4) as usize;
                     b.align32();
                     let _len_words = b.read(32);
+                    if id == FUNCTION_BLOCK {
+                        inst_id = globals + funcs + consts;
+                    }
                     stack.push((id, new_width));
                 }
                 3 => {
@@ -15976,7 +16138,32 @@ mod int_image_load_tests {
                     for _ in 0..n {
                         ops.push(b.vbr(6));
                     }
-                    record(stack.last().map(|s| s.0), code, &ops);
+                    let blk = stack.last().map(|s| s.0);
+                    match (blk, code) {
+                        (Some(MODULE_BLOCK), 7) => globals += 1,
+                        (Some(MODULE_BLOCK), 8) => funcs += 1,
+                        // A type: `void` or not (`STRUCT_NAME`, 19, makes none).
+                        (Some(TYPE_BLOCK), 2) => void.push(true),
+                        (Some(TYPE_BLOCK), 3 | 4 | 7 | 8 | 11 | 18 | 20 | 21) => void.push(false),
+                        // A constant of the pool: undef, integer, float, aggregate.
+                        (Some(CONSTANTS_BLOCK), 3 | 4 | 6 | 7) => consts += 1,
+                        _ => {}
+                    }
+                    let id = if blk == Some(FUNCTION_BLOCK) && code != 1 {
+                        let id = inst_id;
+                        let makes_one = match code {
+                            10 | 11 | 44 => false,
+                            34 => !void.get(ops.get(2).copied().unwrap_or(u64::MAX) as usize).copied().unwrap_or(false),
+                            _ => true,
+                        };
+                        if makes_one {
+                            inst_id += 1;
+                        }
+                        id
+                    } else {
+                        0
+                    };
+                    record(blk, code, &ops, id);
                 }
                 _ => break,
             }
@@ -15988,7 +16175,7 @@ mod int_image_load_tests {
     /// casts and selects are other records).
     fn binops(dxil: &[u8]) -> usize {
         let mut n = 0;
-        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
+        dxil_records(dxil, |blk, code, _, _| n += usize::from(blk == Some(12) && code == 2));
         n
     }
 
@@ -16026,7 +16213,7 @@ mod int_image_load_tests {
     /// ([`dxil_records`]).
     fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
-        dxil_records(dxil, |blk, code, ops| {
+        dxil_records(dxil, |blk, code, ops, _| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {
                 // VALUE_SYMTAB_BLOCK: [val_id, chars...]
                 let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
@@ -16043,7 +16230,7 @@ mod int_image_load_tests {
     /// The `and` instructions of the emitted function.
     fn dxil_ands(dxil: &[u8]) -> usize {
         let mut ands = 0;
-        dxil_records(dxil, |blk, code, ops| {
+        dxil_records(dxil, |blk, code, ops, _| {
             // FUNCTION_BLOCK INST_BINOP: [lhs, rhs, opcode(, flags)], opcode 10 = and
             if blk == Some(12) && code == 2 && ops.get(2) == Some(&10) {
                 ands += 1;
@@ -16334,5 +16521,451 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+/// A heap slot's kind, as the host's table of strides by slot tells it
+/// (`shader.rs` `SLOT_STRIDES`): a buffer view (its stride), a genuine
+/// constant buffer view (the sentinel `SLOT_STRIDE_CBV`), or neither (a
+/// texture or a null descriptor, `0`).
+///
+/// A program that reads a descriptor's **data** out of the view heap
+/// (`s_buffer_load`, which is how the meshlet culling reads its batch records,
+/// mesh headers and instance transforms) must take the raw-buffer path only
+/// for a buffer view and `cbufferLoadLegacy` only for a constant buffer view:
+/// a `Texture2D` or null descriptor read as a constant buffer is an
+/// `SQ_IMG_RSRC` descriptor read through `SQ_BUF_RSRC`, and that faults on
+/// RDNA hardware.
+#[cfg(test)]
+mod slot_kind_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    use super::int_image_load_tests::dxil_records;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    /// The inline-constant operand that names no SGPR.
+    const NULL: u8 = 125;
+    /// The module's blocks, by id (`emit::bitcode`'s, which keeps them private).
+    const MODULE_BLOCK: u64 = 8;
+    const CONSTANTS_BLOCK: u64 = 11;
+    const FUNCTION_BLOCK: u64 = 12;
+
+    /// SMEM `op sdata, sbase, offset` with `soffset` = s`soffset` ([`NULL`]:
+    /// none), as `gfx10::fields` decodes one.
+    const fn smem(op: u16, sdata: u8, sbase: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (sdata as u32) << 6 | (sbase as u32 >> 1),
+            (offset & 0x1F_FFFF) | (soffset as u32) << 25,
+        ]
+    }
+
+    /// VOP1 `op vdst, src0` (`src0`: 0..=127 = SGPR, 128..=254 = constant, 256.. = VGPR).
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | src0 as u32 & 0x1FF
+    }
+
+    /// SOP1 `s_mov_b32 sdst, src0`.
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], off`: no `offen` (the address
+    /// is the offset alone), no `idxen`, `soffset` 0.
+    const fn mubuf(op: u16, vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | (op as u32) << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// A compute program over the descriptor it picks from the view heap at the
+    /// byte offset `s2` holds (an index the program takes from its root
+    /// constants): `s0..s3` root constants, `s4:s5` the view heap, `s6:s7` a UAV
+    /// table, `s[8:11]` the descriptor read from the heap. `access` runs through
+    /// that descriptor and must leave what it read in `v1`; the program stores
+    /// `v1` to its UAV, so that nothing the access emitted is dropped.
+    fn heap_cs(access: &[u32]) -> NativeProgram {
+        let mut words: Vec<u32> = Vec::new();
+        // The high halves of the heap's and the table's addresses: no SGPRs of
+        // their own (`s_mov_b32 s5, 0` and `s7, 0`, the inline constant 0).
+        words.push(s_mov_b32(5, 0x80));
+        words.push(s_mov_b32(7, 0x80));
+        // s[8:11] = the descriptor at heap byte s2 (slot s2 / 32).
+        words.extend_from_slice(&smem(0x002, 8, 4, 2, 0));
+        // s[12:15] = table[0]: the UAV the result goes to.
+        words.extend_from_slice(&smem(0x002, 12, 6, NULL, 0));
+        words.extend_from_slice(access);
+        words.extend_from_slice(&mubuf(0x01c, 1, 12, 0));
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1, // 7 user SGPRs: s0..s6
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// [`heap_cs`] reading one dword of the descriptor's **data** with a scalar
+    /// buffer load (`s_buffer_load_dword`): `s16` = the dword at byte 8, `v1` =
+    /// it.
+    fn heap_data_cs() -> NativeProgram {
+        let mut access = smem(0x008, 16, 8, NULL, 8).to_vec();
+        access.push(vop1(0x001, 1, 16));
+        heap_cs(&access)
+    }
+
+    /// [`heap_cs`] reading one value of the descriptor's data with a MUBUF load
+    /// (`op`: `buffer_load_dword`, `buffer_load_ubyte`).
+    fn heap_mubuf_load_cs(op: u16) -> NativeProgram {
+        heap_cs(&mubuf(op, 1, 8, 0))
+    }
+
+    /// MTBUF `op vdata, vaddr, s[srsrc:srsrc+3], off` of `format` (a GFX10 buffer
+    /// format number): `soffset` 0, no `offen`.
+    const fn mtbuf(op: u16, vdata: u8, srsrc: u8, format: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x3A << 26
+                | (format as u32) << 19
+                | (op as u32 & 0x7) << 16
+                | (byte_off as u32 & 0xFFF),
+            0x80 << 24
+                | (op as u32 >> 3 & 1) << 21
+                | ((srsrc as u32 >> 2) & 0x1F) << 16
+                | (vdata as u32) << 8,
+        ]
+    }
+
+    /// [`heap_cs`] reading one value of the descriptor's data with a MUBUF load
+    /// (`op`: `buffer_load_dword`, `buffer_load_ubyte`).
+    fn heap_mubuf_store_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the value stored
+        access.extend_from_slice(&mubuf(0x01c, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    /// [`heap_cs`] reading one channel of the descriptor's data as a typed format
+    /// (`tbuffer_load_format_x`, 32-bit float): format 22 is `32_FLOAT`
+    /// (`buffer_format`: the third family's third numeric).
+    fn heap_mtbuf_load_cs() -> NativeProgram {
+        heap_cs(&mtbuf(0x000, 1, 8, 22, 0))
+    }
+
+    /// [`heap_cs`] writing one **byte** through the descriptor (`buffer_store_byte`):
+    /// the narrow read-modify-write store, a masked `atomicBinOp` pair.
+    fn heap_narrow_store_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the byte stored
+        access.extend_from_slice(&mubuf(0x018, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    /// [`heap_cs`] adding to a dword through the descriptor with a MUBUF atomic.
+    fn heap_mubuf_atomic_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)]; // v1 = 0: the value added
+        access.extend_from_slice(&mubuf(0x032, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    /// The program translated, and the `dx.op` calls it made, in order.
+    fn translate(native: NativeProgram) -> (Vec<u8>, Vec<String>) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let (l, ops) = super::super::shader::recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        (l.dxil, ops)
+    }
+
+    /// The predicates of the emitted function's comparisons (`INST_CMP2`
+    /// records), and how many `and` binary operations it holds.
+    fn comparisons(dxil: &[u8]) -> (Vec<u64>, usize) {
+        let mut preds = Vec::new();
+        let mut ands = 0;
+        dxil_records(dxil, |blk, code, ops, _| {
+            if blk != Some(12) {
+                return;
+            }
+            // INST_CMP2 [lhs, rhs, predicate]; INST_BINOP [lhs, rhs, opcode]
+            if code == 28 {
+                preds.push(ops[2]);
+            } else if code == 2 && ops.get(2) == Some(&10) {
+                ands += 1;
+            }
+        });
+        (preds, ands)
+    }
+    /// The module's constant pool: where its ids begin (`globals + functions`,
+    /// the first constant's id) and each constant's value — integers only, `None`
+    /// for an undef, a float and an aggregate.
+    fn dxil_pool(dxil: &[u8]) -> (u64, Vec<Option<i64>>) {
+        let (mut globals, mut funcs) = (0u64, 0u64);
+        let mut values: Vec<Option<i64>> = Vec::new();
+        dxil_records(dxil, |blk, code, ops, _| match (blk, code) {
+            (Some(MODULE_BLOCK), 7) => globals += 1,
+            (Some(MODULE_BLOCK), 8) => funcs += 1,
+            (Some(CONSTANTS_BLOCK), 4) => {
+                // sign-rotated: the low bit says negative, the rest the size
+                let raw = ops.first().copied().unwrap_or(0);
+                let v = if raw & 1 == 1 { -((raw >> 1) as i64) } else { (raw >> 1) as i64 };
+                values.push(Some(v));
+            }
+            (Some(CONSTANTS_BLOCK), 3 | 6 | 7) => values.push(None),
+            _ => {}
+        });
+        (globals + funcs, values)
+    }
+
+    /// The comparisons of the emitted function one side of which is a constant,
+    /// as `(predicate, constant)`: 32 is `eq`, 33 `ne`.
+    ///
+    /// An operand is the distance back to the value read (`inst - abs`,
+    /// `dxil_records`), so the value's id is `inst - operand`; an id below the
+    /// pool's start is no constant and is passed over.
+    fn comparisons_with_constants(dxil: &[u8]) -> Vec<(u64, i64)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 28 || ops.len() < 3 {
+                return;
+            }
+            for &operand in &ops[..2] {
+                let Some(abs) = inst.checked_sub(operand) else { continue };
+                let Some(idx) = abs.checked_sub(pool_start) else { continue };
+                if let Some(Some(v)) = values.get(idx as usize) {
+                    out.push((ops[2], *v));
+                }
+            }
+        });
+        out
+    }
+
+    /// The three things a dword of the host's table by heap slot can name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Path {
+        /// A buffer view: its stride.
+        Buffer,
+        /// A constant buffer view: [`super::super::shader::SLOT_STRIDE_CBV`].
+        Constant,
+        /// Neither: no view, a texture's descriptor, or a null one (`0`).
+        Neither,
+    }
+
+    /// [`Path`] of one dword of the host's table, on the CPU: what
+    /// [`super::Lower::buffer_slot`] and [`super::Lower::cbv_slot`] compute in
+    /// the emitted guards, for the dword
+    /// [`super::Lower::slot_stride`] hands them (the bits below
+    /// [`super::super::shader::VIEW_STRIDE_BITS`]).
+    fn path_of(dword: u32) -> Path {
+        let stride = dword & super::super::shader::VIEW_STRIDE_BITS;
+        if stride == 0 {
+            Path::Neither
+        } else if stride == super::super::shader::SLOT_STRIDE_CBV {
+            Path::Constant
+        } else {
+            Path::Buffer
+        }
+    }
+
+    /// Every dword the host can write for a slot: a stride (0 to 2048) with the
+    /// marks a typed integer view adds (`VIEW_INTEGER`, `VIEW_SIGNED`), and the
+    /// sentinel.
+    fn dwords() -> impl Iterator<Item = u32> {
+        let marks = [0, 1 << 31, 1 << 30, (1 << 31) | (1 << 30)];
+        (0..=2048u32)
+            .flat_map(move |stride| marks.map(move |mark| stride | mark))
+            .chain([super::super::shader::SLOT_STRIDE_CBV])
+    }
+
+    #[test]
+    fn a_buffer_view_is_read_as_raw_bytes() {
+        for stride in [1u32, 4, 12, 16, 2048] {
+            for mark in [0, 1 << 31, 1 << 30] {
+                assert_eq!(path_of(stride | mark), Path::Buffer, "{:#x}", stride | mark);
+            }
+        }
+        // A buffer view's stride is never the sentinel: `path_of` says so of
+        // every dword the host writes for one.
+        let cbv = super::super::shader::SLOT_STRIDE_CBV;
+        for dword in dwords() {
+            if path_of(dword) == Path::Buffer {
+                assert_ne!(dword & super::super::shader::VIEW_STRIDE_BITS, cbv);
+            }
+        }
+    }
+
+    #[test]
+    fn a_constant_buffer_view_is_read_with_cbuffer_loads() {
+        assert_eq!(path_of(super::super::shader::SLOT_STRIDE_CBV), Path::Constant);
+        // The sentinel is the only dword that says constant buffer: no stride a
+        // buffer view has falls on it, so a buffer view is never read through
+        // `cbufferLoadLegacy`.
+        let sentinel = super::super::shader::SLOT_STRIDE_CBV;
+        let constants: Vec<u32> = dwords().filter(|&d| path_of(d) == Path::Constant).collect();
+        assert_eq!(constants, vec![sentinel], "{constants:x?}");
+    }
+
+    #[test]
+    fn a_null_or_texture_descriptor_is_read_by_neither_path() {
+        // The host writes 0 for a slot holding no buffer view and no constant
+        // buffer view: a texture's descriptor, a null descriptor, nothing.
+        assert_eq!(path_of(0), Path::Neither);
+        for mark in [1 << 31, 1 << 30] {
+            assert_eq!(path_of(mark), Path::Neither, "{mark:#x}");
+        }
+        // And the three are a partition of what the host writes.
+        let cbv = super::super::shader::SLOT_STRIDE_CBV;
+        for dword in dwords() {
+            let path = path_of(dword);
+            let stride = dword & super::super::shader::VIEW_STRIDE_BITS;
+            assert_eq!(path == Path::Buffer, stride != 0 && stride != cbv, "{dword:#x}");
+            assert_eq!(path == Path::Constant, stride == cbv, "{dword:#x}");
+            assert_eq!(path == Path::Neither, stride == 0, "{dword:#x}");
+        }
+    }
+
+    /// The program translated reads one dword of its heap slot's data. Both
+    /// paths are emitted, each under its own guard: the raw one on
+    /// [`super::Lower::buffer_slot`] (the dword is a buffer view's stride), the
+    /// constant buffer one on [`super::Lower::cbv_slot`] (the dword is the
+    /// sentinel). Before the sentinel existed the raw path was guarded on the
+    /// dword alone being non-zero and the constant buffer path on its being
+    /// zero, so a constant buffer slot took the raw path and a texture's or
+    /// null descriptor's slot the constant buffer one.
+    #[test]
+    fn a_heap_slots_data_read_is_guarded_on_a_buffer_view_and_not_a_constant_buffer() {
+        let (dxil, ops) = translate(heap_data_cs());
+        let (preds, ands) = comparisons(&dxil);
+        // Two "not equal" (to 0 and to the sentinel) and one "equal" (the
+        // sentinel), the first two combined by `and`; the address code around
+        // them adds one more of each kind.
+        assert_eq!(preds.iter().filter(|&&p| p == 33).count(), 3, "not-equal: {preds:?}");
+        assert_eq!(preds.iter().filter(|&&p| p == 32).count(), 1, "equal: {preds:?}");
+        assert_eq!(ands, 2, "the buffer predicate and one of the address code's");
+        // A read that is not through the heap's slot is guarded by neither: the
+        // constant buffer path would not be emitted at all were the slot's kind
+        // not read, and it is what `cbufferLoadLegacy` here is.
+        assert!(ops.iter().any(|o| o.starts_with("rawBufferLoad")), "{ops:?}");
+        assert!(ops.iter().any(|o| o.starts_with("cbufferLoadLegacy")), "{ops:?}");
+        // And the guards compare the slot's dword against the sentinel and
+        // against 0 — the two halves of a buffer view's test — never against 0
+        // alone, which is what the constant buffer path was gated on before the
+        // sentinel existed.
+        let cmps = comparisons_with_constants(&dxil);
+        let sentinel = i64::from(super::super::shader::SLOT_STRIDE_CBV);
+        assert!(cmps.contains(&(32, sentinel)), "eq sentinel: {cmps:?}");
+        assert!(!cmps.contains(&(32, 0)), "eq 0: {cmps:?}");
+        assert!(cmps.contains(&(33, sentinel)), "ne sentinel: {cmps:?}");
+        assert!(cmps.contains(&(33, 0)), "ne 0: {cmps:?}");
+    }
+
+    /// The raw paths of the translator — a MUBUF load, a MUBUF store, a MUBUF
+    /// atomic, a narrow byte store, a typed-format load, and the narrow byte load
+    /// that reads a dword and shifts it — each go through the slot's descriptor
+    /// too, and each is guarded on the host's table calling the slot a buffer
+    /// view: the emitted module compares the slot's dword against the sentinel
+    /// (`ne`, the [`super::Lower::buffer_slot`] test) and against 0, and the
+    /// access's own `dx.op` is there. Delete any one of those guards and its test
+    /// below fails on the missing `ne sentinel`.
+    #[test]
+    fn a_heap_slots_dword_load_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x00c));
+        guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_byte_load_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x008));
+        guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_typed_format_load_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mtbuf_load_cs());
+        guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_store_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_store_cs());
+        guarded_raw_access(&dxil, &ops, "rawBufferStore");
+    }
+
+    #[test]
+    fn a_heap_slots_narrow_store_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_narrow_store_cs());
+        guarded_raw_access(&dxil, &ops, "atomicBinOp");
+    }
+
+    #[test]
+    fn a_heap_slots_atomic_is_guarded_on_a_buffer_view() {
+        let (dxil, ops) = translate(heap_mubuf_atomic_cs());
+        guarded_raw_access(&dxil, &ops, "atomicBinOp");
+    }
+
+    /// The assertions every raw access through a heap slot shares: the access
+    /// ran (`op`), and the guard it ran under is the host's table calling the
+    /// slot a buffer view.
+    fn guarded_raw_access(dxil: &[u8], ops: &[String], op: &str) {
+        assert!(ops.iter().any(|o| o.starts_with(op)), "{op} in {ops:?}");
+        let cmps = comparisons_with_constants(dxil);
+        let sentinel = i64::from(super::super::shader::SLOT_STRIDE_CBV);
+        assert!(cmps.contains(&(33, sentinel)), "ne sentinel: {cmps:?}");
+        assert!(cmps.contains(&(33, 0)), "ne 0: {cmps:?}");
     }
 }
