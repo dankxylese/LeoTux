@@ -4,16 +4,25 @@
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
 //! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
-//! unchanged (those that order nothing on the host, SyncBefore or
-//! SyncAfter NONE, are dropped), and its texture entries as texture
-//! barriers on the host textures ([`Read::texture`]). A buffer barrier's
+//! entries as global barriers (those that order nothing on the host,
+//! SyncBefore or SyncAfter NONE, are dropped), and its texture entries as
+//! texture barriers on the host textures ([`Read::texture`]). A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
 //! whichever host buffer holds their address (its host copy,
 //! `crate::shadow`; the graphics heap's one buffer, `crate::heapfeed`; a
 //! piece's buffer, `crate::pieces`), so no one host
 //! resource stands for it. The layer's own waits become global barriers
 //! that name what follows them ([`Wait`]).
+//!
+//! The global barriers of one call are deduplicated, merged and pruned
+//! before they are recorded ([`dedup_globals`]): an entry identical to one
+//! already kept goes, two entries with the same sync masks that name
+//! compatible accesses become one barrier naming both, and an entry another
+//! entry in the same call already orders on both its sides goes. Nothing
+//! that names `NO_ACCESS`, and no half of a split barrier, is merged or
+//! dropped: a wrong merge would drop a real flush. `LARP_BARRIER_MERGE=0`
+//! turns the pass off, recording every entry as stated, so a run differs
+//! from another by that one variable.
 //!
 //! # Textures
 //!
@@ -91,13 +100,19 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -475,6 +490,177 @@ impl Global {
             access_name(self.access[0]),
             access_name(self.access[1])
         )
+    }
+}
+
+/// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
+/// sync slot). Split halves must keep identical access pairs and stay
+/// paired (Microsoft's D3D12 Enhanced Barriers spec, "Split Barriers"), so
+/// they are never merged, never used to cover another entry, and never
+/// dropped by subsumption.
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
+/// Expands the aggregate sync scopes to the scopes they supersede
+/// (Microsoft's D3D12 Enhanced Barriers spec, "Aggregate Synchronization
+/// Scopes"): `DRAW` supersedes `INDEX_INPUT`, `VERTEX_SHADING`,
+/// `PIXEL_SHADING`, `DEPTH_STENCIL` and `RENDER_TARGET`; `ALL_SHADING`
+/// supersedes `VERTEX_SHADING`, `PIXEL_SHADING` and `COMPUTE_SHADING`.
+/// Every other bit (including `SPLIT`) is kept as-is, so an aggregate made
+/// only of its constituents does not claim the aggregate bit itself:
+/// coverage stays conservative.
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+/// Whether sync scope `a` covers every stage of sync scope `b`, with
+/// aggregate scopes expanded on both sides ([`expand_sync`]). `ALL`
+/// covers everything.
+fn sync_covers(a: u32, b: u32) -> bool {
+    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
+}
+
+/// Whether access mask `a` covers access mask `b` on one side of a
+/// barrier. `ACCESS_COMMON` is a wildcard: as AccessBefore it implies the
+/// set of all write accesses, and as AccessAfter the data must be
+/// available for any layout-compatible access (Microsoft's spec), so it
+/// covers any specific access -- but never `NO_ACCESS`, which means no
+/// access at all and is covered only by itself. Otherwise coverage is
+/// bitwise: every bit of `b` set in `a`.
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS) || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
+}
+
+/// The union of two access masks for a merged barrier, or `None` when
+/// either is `NO_ACCESS`: a `NO_ACCESS` side flushes and invalidates
+/// nothing, so unioning it with a real access would invent work the entry
+/// never asked for. `COMMON` absorbs any specific access.
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+/// Whether barrier `a` orders everything barrier `b` does: both sync slots
+/// and both access slots covered. A split half is never a coverer.
+fn covers(a: Global, b: Global) -> bool {
+    !has_split(a)
+        && sync_covers(a.sync[0], b.sync[0])
+        && sync_covers(a.sync[1], b.sync[1])
+        && access_covers(a.access[0], b.access[0])
+        && access_covers(a.access[1], b.access[1])
+}
+
+/// The `LARP_BARRIER_MERGE=0` kill-switch setting for a raw env value:
+/// only `0` (after trimming) disables the merge, anything else --
+/// including an unset variable -- leaves it on, so an A/B run differs only
+/// by that one variable.
+fn barrier_merge_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Whether the dedup, same-sync merge and subsumption in
+/// [`dedup_globals`] run (default on; `LARP_BARRIER_MERGE=0` turns the
+/// whole pass off for A/B runs, leaving the entries as they were read).
+fn barrier_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
+}
+
+/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
+/// in place within a single call (see [`dedup_globals_with`]), collapses
+/// the slice to `[FULL]` when `FULL` is already present.
+fn dedup_globals(kept: &mut Vec<Global>) {
+    dedup_globals_with(kept, barrier_merge_enabled());
+}
+
+/// [`dedup_globals`] with the pass switched by `merge_enabled` (the
+/// `LARP_BARRIER_MERGE` kill-switch). When it is off it does nothing at
+/// all: the entries are recorded exactly as the call stated them, which is
+/// this tree's behaviour before the pass existed, so an A/B run differs by
+/// this one variable only.
+///
+/// When it is on, `FULL` collapses the slice to itself (split halves keep
+/// their pairing beside it); entries with identical sync masks then merge
+/// by unioning both access slots -- only where neither side is `NO_ACCESS`
+/// and the combined pair is still one D3D12 takes in a global barrier
+/// ([`Global::global_takes`]); and an entry then drops when another entry
+/// in the same call covers it on both sync and both access slots
+/// ([`covers`]). Split entries take no part in either step.
+///
+/// A dropped entry must be covered by an entry that is *kept*: two
+/// distinct entries can cover each other (`DRAW` against
+/// `DRAW|RENDER_TARGET`: the same expanded scopes), and a pass that tested
+/// every entry against every other would drop both and lose the flush
+/// altogether -- missing pixels, or a race where the host's stages are
+/// strict. So the second step walks the entries once and keeps the first
+/// of a mutually covering pair.
+fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+    if !merge_enabled || kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        // `FULL` covers every non-split entry; split halves keep their
+        // pairing beside it.
+        let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
+        kept.clear();
+        kept.push(FULL);
+        kept.extend(splits);
+        return;
+    }
+    // 1. Merge entries with identical sync masks when neither uses
+    //    `NO_ACCESS` and the combined access pair still satisfies
+    //    `Global::global_takes()`.
+    let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
+    for &g in kept.iter() {
+        if has_split(g) {
+            merged.push(g);
+            continue;
+        }
+        let mut combined = false;
+        for prev in &mut merged {
+            if has_split(*prev) {
+                continue;
+            }
+            if prev.sync == g.sync
+                && let (Some(a0), Some(a1)) =
+                    (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+            {
+                let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                if candidate.global_takes() {
+                    *prev = candidate;
+                    combined = true;
+                    break;
+                }
+            }
+        }
+        if !combined {
+            merged.push(g);
+        }
+    }
+    // 2. Drop an entry another entry that is kept covers. A held entry that
+    //    the new one covers is dropped in its place, so the flush each
+    //    dropped entry named is still recorded.
+    kept.clear();
+    for &g in &merged {
+        if has_split(g) {
+            kept.push(g);
+            continue;
+        }
+        if kept.iter().copied().any(|other| covers(other, g)) {
+            continue;
+        }
+        kept.retain(|&other| has_split(other) || !covers(g, other));
+        kept.push(g);
     }
 }
 
@@ -1064,6 +1250,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // Last, on the values as they will be recorded: two entries that
+        // each pass `global_takes()` can union to a pair no texture layout
+        // supports, and the merge only offers a combined entry that still
+        // passes it (`dedup_globals_with`).
+        dedup_globals(&mut read.kept);
+        #[cfg(feature = "diagnostics")]
+        stats::add(stats::GLOBAL_ENTRIES, read.kept.len() as u64);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1466,7 +1659,11 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
-    const COUNTERS: usize = 36;
+    /// Global barriers a title call records after the merge pass
+    /// (`super::dedup_globals`): with `LARP_BARRIER_MERGE=0` this equals
+    /// [`PASSED`], and the two together are what an A/B arm is read from.
+    pub(crate) const GLOBAL_ENTRIES: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1526,7 +1723,8 @@ pub(crate) mod stats {
         tracing::debug!(
             "  title barriers per frame: {:.1} calls ({:.1} with nothing passed to the host, {:.1} with an entry \
              ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
-             kept as global barriers ({:.1} of them given any access, their pair being none a global barrier takes), \
+             kept as global barriers, {:.1} of them recorded after the merge pass ({:.1} of them given any access, \
+             their pair being none a global barrier takes), \
              dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
              texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
              groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \
@@ -1537,6 +1735,7 @@ pub(crate) mod stats {
             c[BUFFER_ENTRIES],
             c[TEXTURE_ENTRIES],
             c[PASSED],
+            c[GLOBAL_ENTRIES],
             c[ANY_ACCESS],
             c[DROPPED_BEFORE],
             c[DROPPED_AFTER],

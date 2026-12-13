@@ -125,6 +125,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RESOLUTION",
     "LARP_PERF_OVERLAY",
     "LARP_REFLEX",
+    // What is recorded for the title's barriers: an entry merged is a barrier
+    // recorded differently, not a pipeline described differently
+    // (`crates/larp-gpu/src/barriers.rs`, `LARP_BARRIER_MERGE`).
+    "LARP_BARRIER_MERGE",
     // Audio: the APU heap's lock and the titles' own audio counters and haptics
     // routing. Nothing here is described.
     "LARP_AUDIO_LOCK",
