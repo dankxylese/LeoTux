@@ -196,6 +196,7 @@ xwin environment, every run `--locked -p larp-gpu --target x86_64-pc-windows-msv
 | `0e7b4ca2` | `rustfmt --edition 2024 --check` on the file | the tree's pre-existing diffs remain (93 hunks); none of them this lane's |
 | `0e7b4ca2` | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | `0e7b4ca2` | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 exit 0 |
+| `304e033f` (HEAD) | the same five arms | **GREEN** ×5, exit 0, 0 warnings — docs only, so cargo rebuilt nothing and each arm finished in 0 s; the code they cover is `0e7b4ca2`'s, above |
 | the Wine test gate (`larp-gpu` unit tests) | **not run** — the orchestrator's |
 | a run | **not run** — no launch, no game |
 
