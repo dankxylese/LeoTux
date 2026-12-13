@@ -585,6 +585,11 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// What it writes into and how, as the pass-name line gives it
+    /// (`crate::cardzones::pipeline_pass`, `LARP_PASS_NAME`): its targets
+    /// with their blend, its depth format, its sample count and its key.
+    /// Made once, and `None` when the switch is off or it is no draw's.
+    pub(crate) pass: Option<&'static str>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -904,6 +909,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                pass: None,
             });
         }
         let Some(g) = g else {
@@ -961,6 +967,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                pass: pass_name(g, &name),
             });
         }
 
@@ -1032,13 +1039,18 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        // The name the host files it under: the pass-name line's key for it
+        // (`LARP_PASS_NAME`).
+        let mut key = String::new();
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                let filed = name(rect_gs.as_ref().filter(|_| with_gs));
+                key = filed.clone();
+                make(&desc, &filed)
             },
             super::blobs::passed_over,
             || {
@@ -1087,6 +1099,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            pass: pass_name(g, &key),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1117,6 +1130,40 @@ impl HostPipeline {
             },
         })
     }
+}
+
+/// The pipeline's formats for the pass-name line (`LARP_PASS_NAME`), or
+/// `None` when the switch is off: what it writes into and how, over the
+/// state the host is made with — every target with its blend and write
+/// mask, the depth format, the sample count, and the key the host filed the
+/// pipeline under ([`crate::cardzones::pipeline_pass`]).
+fn pass_name(g: &GraphicsState, key: &str) -> Option<&'static str> {
+    if !crate::cardzones::pass_names() {
+        return None;
+    }
+    let per_target = g.blend.IndependentBlendEnable.as_bool();
+    let targets: Vec<larp_core::passname::Target> = (0..(g.targets.NumRenderTargets as usize).min(8))
+        .map(|i| {
+            let blend = &g.blend.RenderTarget[if per_target { i } else { 0 }];
+            larp_core::passname::Target {
+                format: g.targets.RTFormats[i].0 as u32,
+                write_mask: blend.RenderTargetWriteMask,
+                blend: blend.BlendEnable.as_bool().then(|| larp_core::passname::Blend {
+                    src: blend.SrcBlend.0 as u32,
+                    dst: blend.DestBlend.0 as u32,
+                    op: blend.BlendOp.0 as u32,
+                    op_alpha: blend.BlendOpAlpha.0 as u32,
+                }),
+            }
+        })
+        .collect();
+    Some(crate::cardzones::pipeline_pass(
+        g.topology.0 as u32,
+        &targets,
+        g.depth_format.0 as u32,
+        g.samples.Count.max(1),
+        key,
+    ))
 }
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a

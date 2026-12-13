@@ -91,6 +91,28 @@ impl Pass {
             }
         }
     }
+
+    /// Adds another pass of the same pair to this one: its draws, its kinds
+    /// and its topology (kept as the first of them, and noted if they differ).
+    pub fn merge(&mut self, other: &Pass) {
+        if other.draws == 0 {
+            return;
+        }
+        if self.draws == 0 {
+            self.topology = other.topology;
+        } else if other.topology != self.topology {
+            self.other_topologies = true;
+        }
+        self.draws = self.draws.saturating_add(other.draws);
+        self.indexed_draws = self.indexed_draws.saturating_add(other.indexed_draws);
+        self.indices = self.indices.saturating_add(other.indices);
+        self.vertex_draws = self.vertex_draws.saturating_add(other.vertex_draws);
+        self.vertices = self.vertices.saturating_add(other.vertices);
+        self.instances = self.instances.saturating_add(other.instances);
+        self.indirect_draws = self.indirect_draws.saturating_add(other.indirect_draws);
+        self.records = self.records.max(other.records);
+        self.other_topologies |= other.other_topologies;
+    }
 }
 
 /// One render target of a pipeline, as [`Formats`] takes it.
@@ -632,5 +654,25 @@ mod tests {
         assert_eq!((pass.indirect_draws, pass.records), (2, 7));
         assert_eq!(pass.topology, 4, "the first topology is the one named");
         assert!(pass.other_topologies);
+    }
+
+    /// Two lists' draws of one pair are one pair: their counts add, the
+    /// first topology seen is named, and merging nothing is nothing.
+    #[test]
+    fn merging_two_passes_of_one_pair_adds_their_counts() {
+        let mut first = indexed(36, 1, 2);
+        let mut second = Pass::default();
+        second.add(Drawn {
+            topology: 5,
+            shape: Shape::Vertices { count: 4, instances: 2 },
+        });
+        let empty = Pass::default();
+        first.merge(&empty);
+        assert_eq!((first.draws, first.indices, first.topology), (2, 72, 4), "nothing added nothing");
+        first.merge(&second);
+        assert_eq!((first.draws, first.indexed_draws, first.vertex_draws), (3, 2, 1));
+        assert_eq!((first.indices, first.vertices, first.instances), (72, 4, 4));
+        assert_eq!(first.topology, 4);
+        assert!(first.other_topologies, "5 came after 4");
     }
 }

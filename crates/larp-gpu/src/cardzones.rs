@@ -121,10 +121,21 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// set and not 0), or a draw's pass is described once an interval
+/// ([`pass_names`]), whose line is read from those same sums.
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0") || pass_names()
+    })
+}
+
+/// Whether a draw's pass is described once an interval (`LARP_PASS_NAME`:
+/// `1`, `on`, `true` or `yes`; read once). It turns the sums on too, and a
+/// draw is marked by its pipeline rather than by its targets.
+pub(crate) fn pass_names() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PASS_NAME"))
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -193,11 +204,25 @@ struct Mark {
     name: Cow<'static, str>,
 }
 
+/// The draws one mark holds (`LARP_PASS_NAME`): the pipeline's formats, and
+/// the counts of every draw its stretch holds — the draws recorded while it
+/// was the mark, which is one pipeline drawn once or many times running.
+struct Tally {
+    /// The mark's place in [`Marks::marks`].
+    mark: usize,
+    /// The pipeline's formats ([`pipeline_pass`]).
+    formats: &'static str,
+    pass: larp_core::passname::Pass,
+}
+
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
+    /// The draws of the marks that are a draw's, in the order of their
+    /// marks: a mark of other work has none.
+    tallies: Vec<Tally>,
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
@@ -233,6 +258,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.tallies.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -279,18 +305,88 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+/// What `LARP_PASS_NAME` adds to a mark: the pipeline's formats and the
+/// counts of the draw being recorded.
+#[derive(Default, Clone, Copy)]
+struct Extra {
+    formats: Option<&'static str>,
+    drawn: Option<larp_core::passname::Drawn>,
+}
+
+thread_local! {
+    /// The draw being recorded on this thread and what it asks for, for the
+    /// mark it is recorded under (`LARP_PASS_NAME`).
+    static DRAWN: Cell<Option<larp_core::passname::Drawn>> = const { Cell::new(None) };
+}
+
+/// Before a draw's pipeline is bound: what the draw asks for, taken by the
+/// mark it is recorded under ([`mark_draw`]). False when the switch is off (a
+/// relaxed load), so the caller need not clear it with [`drawn_end`].
+#[inline(always)]
+pub(crate) fn drawn(topology: u32, shape: larp_core::passname::Shape) -> bool {
+    if !pass_names() {
+        return false;
+    }
+    DRAWN.with(|d| d.set(Some(larp_core::passname::Drawn { topology, shape })));
+    true
+}
+
+/// After the draw: what no mark took is dropped, so a draw that was dropped
+/// is not counted with the next one.
+#[inline(always)]
+pub(crate) fn drawn_end() {
+    DRAWN.with(|d| d.set(None));
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    mark_of(list, what, Extra::default(), name);
+}
+
+/// [`mark`] for a draw of `p` (with the sums on, a draw is marked by its
+/// pipeline and not by its targets): with `LARP_PASS_NAME` the pipeline's
+/// formats and the counts of the draw being recorded ([`drawn`]) go with the
+/// mark — or with the mark already open, when it is the same pipeline again.
+#[inline(always)]
+pub(crate) fn mark_draw(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
+    let extra = if pass_names() {
+        Extra { formats: p.pass, drawn: DRAWN.with(|d| d.replace(None)) }
+    } else {
+        Extra::default()
+    };
+    mark_of(list, p.pso.as_raw() as u64, extra, || pipeline(p));
+}
+
+/// [`mark`], with what `LARP_PASS_NAME` adds to it when the mark is taken,
+/// and to the mark already open when it is not.
+#[inline(always)]
+fn mark_of(list: &HostList, what: u64, extra: Extra, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(&list.list, &list.zones, key, scope, name(), extra);
+    } else if extra.formats.is_some() && extra.drawn.is_some() {
+        still(&list.zones, extra.drawn);
+    }
+}
+
+/// A draw of the mark already open on `zones`: its counts go to that mark's
+/// tally, whose stretch holds it (`LARP_PASS_NAME`). A draw of the same
+/// pipeline running on is one mark and many draws.
+fn still(zones: &OnList, drawn: Option<larp_core::passname::Drawn>) {
+    let Some(drawn) = drawn else {
+        return;
+    };
+    let mut m = zones.marks();
+    let last = m.marks.len().wrapping_sub(1);
+    if let Some(tally) = m.tallies.last_mut().filter(|tally| tally.mark == last) {
+        tally.pass.add(drawn);
     }
 }
 
@@ -307,6 +403,7 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    extra: Extra,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
@@ -330,6 +427,12 @@ fn marked(
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
     m.marks.push(Mark { scope, name });
+    if let (Some(formats), Some(drawn)) = (extra.formats, extra.drawn) {
+        let mark = m.marks.len() - 1;
+        let mut pass = larp_core::passname::Pass::default();
+        pass.add(drawn);
+        m.tallies.push(Tally { mark, formats, pass });
+    }
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -435,7 +538,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), Extra::default());
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -500,7 +603,7 @@ impl OwnerLanded {
                 return;
             }
         }
-        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
+        marked(list, &self.zones, key(name), None, Cow::Borrowed(name), Extra::default());
     }
 
     /// Before work of another kind is recorded into `list`: a mark under
@@ -523,7 +626,7 @@ impl OwnerLanded {
             FULL.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        marked(list, &self.zones, key, None, Cow::Borrowed(name));
+        marked(list, &self.zones, key, None, Cow::Borrowed(name), Extra::default());
     }
 
     /// Before `list` is closed and sent to the graphics queue, behind
@@ -751,7 +854,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        sum(queue, &m.marks, &m.tallies, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -804,8 +907,50 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// The card's time and the draws of each program pair since the last report
+/// (`LARP_PASS_NAME`), per host queue: a pair is a name and a pipeline's
+/// formats, and a pipeline's name is made once and kept for the run
+/// ([`pipeline`]), so its address is the pair.
+static PAIRS: [Mutex<Vec<Found>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// What one program pair came to since the last report.
+struct Found {
+    name: &'static str,
+    formats: &'static str,
+    /// The card's time in its draws.
+    ticks: u64,
+    pass: larp_core::passname::Pass,
+}
+
+/// Adds a landed list's draws to the sums of `queue`: each draw mark's
+/// stretch under its name and its pipeline's formats, and its counts.
+fn passes(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
+    let mut pairs = PAIRS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    for tally in tallies {
+        // (A draw's name is the pipeline's, kept for the run: a pair is two
+        // addresses.)
+        let Some(&Mark { name: Cow::Borrowed(name), .. }) = marks.get(tally.mark) else {
+            continue;
+        };
+        let ticks = t[tally.mark + 1].saturating_sub(t[tally.mark]);
+        let found = pairs
+            .iter_mut()
+            .find(|found| found.name.as_ptr() == name.as_ptr() && found.formats.as_ptr() == tally.formats.as_ptr());
+        match found {
+            Some(found) => {
+                found.ticks = found.ticks.saturating_add(ticks);
+                found.pass.merge(&tally.pass);
+            }
+            None => pairs.push(Found { name, formats: tally.formats, ticks, pass: tally.pass }),
+        }
+    }
+}
+
 /// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+fn sum(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
+    if pass_names() {
+        passes(queue, marks, tallies, t);
+    }
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
@@ -948,6 +1093,11 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
+///
+/// With `LARP_PASS_NAME` too ([`pass_names`]), one line more: the heaviest
+/// draw program pairs, each with its milliseconds a frame, its draws and
+/// what they draw, its topology and its pipeline's targets, depth, samples
+/// and key — what a reader needs to say what the pass is.
 pub(crate) fn report() {
     if !times() {
         return;
@@ -1046,6 +1196,35 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    // `LARP_PASS_NAME`: what the heaviest draws are, from the counts each
+    // was recorded with and its pipeline's formats.
+    if pass_names() {
+        let mut pairs = Vec::new();
+        for queue in 0..2 {
+            let found = std::mem::take(&mut *PAIRS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+            let Some(hz) = crate::host::host_if_initialized()
+                .and_then(|host| host.queue_clock(queue))
+                .map(|(_, hz)| hz)
+                .filter(|&hz| hz != 0)
+            else {
+                continue;
+            };
+            pairs.extend(found.into_iter().map(|found| larp_core::passname::Pair {
+                name: found.name,
+                formats: found.formats,
+                pass: found.pass,
+                ms: found.ticks as f64 * 1e3 / hz as f64 / frames,
+            }));
+        }
+        if !pairs.is_empty() {
+            let pairs = larp_core::passname::heaviest(pairs, frames, PASSES_SHOWN);
+            tracing::info!(
+                "the pass of the heaviest draws (LARP_PASS_NAME), per frame over {frames:.0} frames, as ms a frame \
+                 with what each draws and into what: {}",
+                pairs.join("; ")
+            );
+        }
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1062,6 +1241,11 @@ pub(crate) fn report() {
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
 
+/// How many of the heaviest draw program pairs the pass-name line prints
+/// (`LARP_PASS_NAME`): one of them is the pass a reader is looking for, and
+/// the line is read by a person.
+const PASSES_SHOWN: usize = 8;
+
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
@@ -1075,6 +1259,21 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
         };
         Box::leak(text.into_boxed_str())
     }))
+}
+
+/// A pipeline's formats as the pass-name line gives them (`LARP_PASS_NAME`),
+/// made once per pipeline and kept for the run: the text of
+/// [`larp_core::passname::pipeline_text`] over the names it gives the
+/// formats' numbers.
+pub(crate) fn pipeline_pass(
+    topology_type: u32,
+    targets: &[larp_core::passname::Target],
+    depth: u32,
+    samples: u32,
+    key: &str,
+) -> &'static str {
+    let formats = larp_core::passname::Formats { topology_type, targets, depth, samples, key };
+    Box::leak(larp_core::passname::pipeline_text(&formats).into_boxed_str())
 }
 
 /// A program's name in a mark: the name the names file gives its hash
@@ -1130,6 +1329,81 @@ mod name_tests {
             "layer: frame generation's copy of the colour without the interface",
         ];
         assert_eq!(names, wanted);
+    }
+}
+
+#[cfg(test)]
+mod passname_tests {
+    use larp_core::passname;
+
+    /// The numbers `larp-core` names formats by are the SDK's: bound here to
+    /// the constants the pipelines are made with, so a table that drifted
+    /// from them fails where the line would have been wrong.
+    #[test]
+    fn the_format_names_are_the_windows_ones() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_UNKNOWN,
+        };
+        for (format, name) in [
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, "R32G32B32A32_FLOAT"),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT"),
+            (DXGI_FORMAT_R16G16B16A16_UNORM, "R16G16B16A16_UNORM"),
+            (DXGI_FORMAT_D32_FLOAT_S8X24_UINT, "D32_FLOAT_S8X24_UINT"),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2_UNORM"),
+            (DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10_FLOAT"),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM"),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, "R8G8B8A8_UNORM_SRGB"),
+            (DXGI_FORMAT_R8G8B8A8_UINT, "R8G8B8A8_UINT"),
+            (DXGI_FORMAT_R16G16_FLOAT, "R16G16_FLOAT"),
+            (DXGI_FORMAT_R16G16_UNORM, "R16G16_UNORM"),
+            (DXGI_FORMAT_D32_FLOAT, "D32_FLOAT"),
+            (DXGI_FORMAT_R32_FLOAT, "R32_FLOAT"),
+            (DXGI_FORMAT_R32_UINT, "R32_UINT"),
+            (DXGI_FORMAT_D24_UNORM_S8_UINT, "D24_UNORM_S8_UINT"),
+            (DXGI_FORMAT_R8_UNORM, "R8_UNORM"),
+            (DXGI_FORMAT_R8_UINT, "R8_UINT"),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8_UNORM"),
+        ] {
+            assert_eq!(passname::format_name(format.0 as u32), Some(name), "format {}", format.0);
+        }
+        assert_eq!(passname::format_name(DXGI_FORMAT_UNKNOWN.0 as u32), None, "none is no format");
+    }
+
+    /// The console's own topologies are the layer's numbers (`crate::draw`'s
+    /// constants), so a draw set to one is named here as the layer reads it.
+    #[test]
+    fn the_console_topologies_are_named_as_the_layer_reads_them() {
+        assert_eq!(passname::topology_name(crate::draw::TRIANGLE_FAN), Some("triangle fan"));
+        assert_eq!(passname::topology_name(crate::draw::RECTANGLES), Some("rectangles"));
+        assert_eq!(passname::topology_name(crate::draw::LINE_LOOP), Some("line loop"));
+        assert_eq!(passname::topology_name(crate::draw::QUADS), Some("quads"));
+        assert_eq!(passname::topology_name(crate::draw::QUAD_STRIP), Some("quad strip"));
+        assert_eq!(passname::topology_name(4), Some("triangle list"));
+        assert_eq!(passname::topology_name(5), Some("triangle strip"));
+    }
+
+    /// Blend operations are D3D12's own numbers.
+    #[test]
+    fn the_blend_operations_are_the_windows_ones() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_MAX, D3D12_BLEND_OP_MIN, D3D12_BLEND_OP_REV_SUBTRACT,
+            D3D12_BLEND_OP_SUBTRACT,
+        };
+        for (op, name) in [
+            (D3D12_BLEND_OP_ADD, "add"),
+            (D3D12_BLEND_OP_SUBTRACT, "subtract"),
+            (D3D12_BLEND_OP_REV_SUBTRACT, "reverse subtract"),
+            (D3D12_BLEND_OP_MIN, "min"),
+            (D3D12_BLEND_OP_MAX, "max"),
+        ] {
+            assert_eq!(passname::blend_op_name(op.0 as u32), Some(name), "op {}", op.0);
+        }
     }
 }
 
