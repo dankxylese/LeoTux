@@ -119,8 +119,9 @@ A run is a measurement with a protocol; none of it happens by accident:
 | `LARP_CARD_TIMES=1` | per-second stage rows, `cardcalls` (host calls, the slow ones, the longest), the mip store, the heap feed |
 | `LARP_STORE_STATS=1` | streaming (queue depth, busy workers, MB/s a worker), the read path's phase split, and CPU per window |
 | `LARP_INFLATE=libdeflate` | opt in to libdeflate; the default is zlib-rs (measured better, 2026-12-12) |
-| `LARP_DSTORAGE_PRIORITY=below` | the old pool priority; the default is `normal` |
-| `LARP_KEPT_MIPS_MB=<MiB>` | the mip cache ceiling; `1024` is the local default in `~/.config/larp/linux.env` |
+| `LARP_DSTORAGE_PRIORITY=below` | the pool priority; `play.sh` defaults to `below` (the best run's arm, `tenlanes-1`), the layer's own default is `normal` |
+| `LARP_KEPT_MIPS_MB=<MiB>` | the mip cache ceiling; `2048` is the launcher's default (`play.sh`) and the local default in `~/.config/larp/linux.env` |
+| `LARP_DSTORAGE_WORKERS=<n>` | the pool's read/decompress workers; `play.sh` defaults to `4` (`tenlanes-1`), `workers=auto` is run.sh's two thirds of the cores |
 
 ## Work protocol
 
@@ -175,10 +176,12 @@ A run is a measurement with a protocol; none of it happens by accident:
 - Caches live outside the prefix: `~/.cache/larp`, or `$LARP_HOME/cache` (`linux/common.sh`), exported by
   `linux/run.sh` as `LARP_CACHE_DIR`; `play.log` and the Wine prefix sit under the data dir
   (`~/.local/share/larp`, or `$LARP_HOME`). `LARP_HOME`/`LARP_CACHE_DIR` move them.
-- The layer's own launcher sets `LARP_DSTORAGE_WORKERS` (two thirds of the cores, clamped 4–16) and
-  `LARP_DSTORAGE_STAGING_MB=128` — the layer's default for staging is the title's 32, and an arm that
+- The launcher (`play.sh`) sets `LARP_DSTORAGE_WORKERS=4`, `LARP_DSTORAGE_PRIORITY=below` and
+  `LARP_KEPT_MIPS_MB=2048` — the arms of the best run (`tenlanes-1`) — as well as
+  `LARP_DSTORAGE_STAGING_MB=128`; `run.sh` alone gets two thirds of the cores clamped 4–16 and the
+  layer's `normal` priority. The layer's default for staging is the title's 32, so an arm that
   believes it is comparing 32 against 128 through `linux/run.sh` is comparing 128 against 128. The pool
-  start line prints both, with their source; read it before believing any arm.
+  start line prints all of them, with their source; read it before believing any arm.
 - Everything the title needs — its files, the run artefacts, the Wine prefixes, the warm caches — lives
   outside this repository, by design. Records written before 2026-12-12 spell those paths out; this tree's
   pages now write the project directory as `$PROJECT` and the title's copy as `the-title-dump`.

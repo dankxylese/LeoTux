@@ -25,7 +25,18 @@
 #   fg off|2x|3x|4x             generator fsr|dlss|mvfg|ditto
 #   overlay 0|1                 cap 30|40|60
 #   preload auto|1..32          budget off|ms (pipeline wait budget, every ask, 8)
+#   workers auto|1..64          priority auto|normal|below  (dstorage pool)
+#   mips auto|0..65536          the mip cache ceiling, MiB (LARP_KEPT_MIPS_MB)
+#   coalesce 0|1                dedupe 0|1  (dstorage merge, texture dedupe)
 #   extra: space-separated argv words
+#
+# The defaults are the reference configuration — run `tenlanes-1`, the best
+# measured run (docs/knowledge-base/run-performance-tracker.md): four dstorage
+# workers at below priority, the mip cache at 2,048 MiB, coalescing and texture
+# dedupe on. `auto` on any of them hands the choice back to run.sh or the layer
+# (the pool's own count, the layer's priority, the card-derived 128-512 MiB).
+# Coalesce and dedupe were measured inert on this title; they are on because the
+# best run had them on, and either is one --set away from off.
 #
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
 # D3D12.X device, which answers D3D12_OPTIONS5 with E_NOTIMPL, and ray tracing
@@ -50,7 +61,7 @@ FGS=( off 2x 3x 4x )
 GENERATORS=( fsr dlss mvfg ditto )
 CAPS=( 30 40 60 )
 BUDGETS=( off 4 8 12 16 )
-KEYS=( game console resolution gpu upscaler scale fg generator rt overlay cap preload budget extra )
+KEYS=( game console resolution gpu upscaler scale fg generator rt overlay cap preload budget workers priority mips coalesce dedupe extra )
 
 declare -A CFG=(
   [game]=""
@@ -66,6 +77,12 @@ declare -A CFG=(
   [cap]=60
   [preload]=""
   [budget]=8
+  # The reference run's arms (tenlanes-1, the best measured): see the header.
+  [workers]=4
+  [priority]=below
+  [mips]=2048
+  [coalesce]=1
+  [dedupe]=1
   [extra]=""
 )
 
@@ -148,6 +165,14 @@ validate() {
                   || bad "$k" "$v" "auto or 1..32" "$from" ;;
     budget)     [ "$v" = off ] || { [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 0 && v <= 200 )); } \
                   || bad "$k" "$v" "off or 0..200" "$from" ;;
+    workers)    [ "$v" = auto ] || { [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 1 && v <= 64 )); } \
+                  || bad "$k" "$v" "auto or 1..64" "$from" ;;
+    priority)   [ "$v" = auto ] || in_list "$v" normal below \
+                  || bad "$k" "$v" "auto, normal or below (the layer reads any other word as normal, so the launcher refuses instead)" "$from" ;;
+    mips)       [ "$v" = auto ] || { [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 0 && v <= 65536 )); } \
+                  || bad "$k" "$v" "auto or 0..65536 (MiB)" "$from" ;;
+    coalesce|dedupe)
+                in_list "$v" 0 1 || bad "$k" "$v" "0 or 1" "$from" ;;
     *)          die "unknown setting '$k' (${KEYS[*]})" ;;
   esac
 }
@@ -293,6 +318,13 @@ compose() {
     off|0) ;;
     *) ENVV+=( "LARP_PIPELINE_WAIT_MS=${CFG[budget]}" ) ;;
   esac
+  # The dstorage pool and the mip cache (the reference run's arms, tenlanes-1).
+  # `auto` exports nothing: run.sh's own count (two thirds of the cores, clamped
+  # 4..16), the layer's priority (normal) and the card-derived cache stand.
+  case "${CFG[workers]}"  in auto) ;; *) ENVV+=( "LARP_DSTORAGE_WORKERS=${CFG[workers]}" ) ;; esac
+  case "${CFG[priority]}" in auto) ;; *) ENVV+=( "LARP_DSTORAGE_PRIORITY=${CFG[priority]}" ) ;; esac
+  case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
+  ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
   case "${CFG[upscaler]}" in
     # auto: export neither, so run.sh's own detection (and the title) decide.
     auto) ;;
@@ -355,6 +387,20 @@ show() {
   else
     printf 'budget      %s ms a frame for any pipeline not made, then that draw is dropped (LARP_PIPELINE_WAIT_MS)\n' "${CFG[budget]}"
   fi
+  case "${CFG[workers]}" in
+    auto) printf 'workers     auto (run.sh counts: two thirds of the cores, clamped 4..16)\n' ;;
+    *)    printf 'workers     %s (LARP_DSTORAGE_WORKERS)\n' "${CFG[workers]}" ;;
+  esac
+  case "${CFG[priority]}" in
+    auto) printf 'priority    auto (the layer default: normal)\n' ;;
+    *)    printf 'priority    %s (LARP_DSTORAGE_PRIORITY, the pool'"'"'s workers)\n' "${CFG[priority]}" ;;
+  esac
+  case "${CFG[mips]}" in
+    auto) printf 'kept mips   auto (the layer'"'"'s card-derived ceiling: 128-512 MiB)\n' ;;
+    *)    printf 'kept mips   %s MiB (LARP_KEPT_MIPS_MB)\n' "${CFG[mips]}" ;;
+  esac
+  printf 'coalesce    %s (LARP_DSTORAGE_COALESCE; measured inert on this title)\n' "${CFG[coalesce]}"
+  printf 'tex dedupe  %s (LARP_TEX_DEDUPE; measured inert on this title)\n' "${CFG[dedupe]}"
   if [ "${WARM:-0}" = 1 ]; then
     printf 'warm run    on for this run only (LARP_PRELOAD=1: compile the listed pipelines, then exit before input)\n'
   else
@@ -396,6 +442,8 @@ menu() {
  10 frame cap         11 preload threads  12 extra larp args
  13 warm cache for this run (LARP_PRELOAD=1, exits before input; never saved)
  15 pipeline wait budget (off|4|8|12|16 ms)
+ 16 dstorage workers  17 pool priority    18 mip cache MiB
+ 19 coalesce          20 texture dedupe
   s save   r run   q quit   (ray tracing is automatic)
 EOF
     read -r -p "> " c || exit 0
@@ -415,6 +463,11 @@ EOF
       13) if [ "${WARM:-0}" = 1 ]; then WARM=0; else WARM=1; fi
           [ "$WARM" = 1 ] && echo "warm cache for this run (LARP_PRELOAD=1)" || echo "warm cache off" ;;
       15) ask "pipeline wait budget, every ask (${BUDGETS[*]})" budget ;;
+      16) ask "dstorage workers (auto|1..64)" workers ;;
+      17) ask "pool priority (auto|normal|below)" priority ;;
+      18) ask "mip cache ceiling in MiB (auto|0..65536)" mips ;;
+      19) ask "coalesce dstorage merges (0|1)" coalesce ;;
+      20) ask "texture dedupe (0|1)" dedupe ;;
       s) save_conf; SAVED="$(snapshot)"; echo "saved to $CONF" ;;
       r) if is_dirty; then save_conf; SAVED="$(snapshot)"; echo "saved to $CONF"; fi
          [ -n "${CFG[game]}" ] || { echo "set the game folder first"; continue; }
