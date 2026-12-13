@@ -721,6 +721,37 @@ self_test() {
   expect_word   budget_4 "LARP_PIPELINE_WAIT_MS=4" --set budget=4 --print
   refuse bad_budget budget --set budget=-1 --print
 
+  # The reference configuration is the launcher's default: run `tenlanes-1` (the
+  # best measured run) exported these five arms, and a run started from the
+  # launcher must be the run the tracker's best row measured. Each is a setting
+  # so an arm is one --set away, and `auto` hands the choice back to run.sh/the
+  # layer.
+  expect_word   workers_default  "LARP_DSTORAGE_WORKERS=4" --print
+  expect_word   priority_default "LARP_DSTORAGE_PRIORITY=below" --print
+  expect_word   mips_default     "LARP_KEPT_MIPS_MB=2048" --print
+  expect_word   coalesce_default "LARP_DSTORAGE_COALESCE=1" --print
+  expect_word   dedupe_default   "LARP_TEX_DEDUPE=1" --print
+  expect_absent workers_auto     "LARP_DSTORAGE_WORKERS" --set workers=auto --print
+  expect_absent priority_auto    "LARP_DSTORAGE_PRIORITY" --set priority=auto --print
+  expect_absent mips_auto        "LARP_KEPT_MIPS_MB" --set mips=auto --print
+  expect_word   workers_8        "LARP_DSTORAGE_WORKERS=8" --set workers=8 --print
+  expect_word   priority_normal  "LARP_DSTORAGE_PRIORITY=normal" --set priority=normal --print
+  expect_word   mips_off         "LARP_KEPT_MIPS_MB=0" --set mips=0 --print
+  expect_word   coalesce_off     "LARP_DSTORAGE_COALESCE=0" --set coalesce=0 --print
+  expect_word   dedupe_off       "LARP_TEX_DEDUPE=0" --set dedupe=0 --print
+  expect        show_workers     "workers     4 (LARP_DSTORAGE_WORKERS" --show
+  expect        show_mips        "kept mips   2048 MiB (LARP_KEPT_MIPS_MB" --show
+  refuse bad_workers workers --set workers=0 --print
+  refuse bad_priority priority --set priority=high --print
+  refuse bad_mips mips --set mips=lots --print
+  refuse bad_coalesce coalesce --set coalesce=2 --print
+  refuse bad_dedupe dedupe --set dedupe=yes --print
+  printf 'workers=99\n' > "$tmp/leotux/play.conf"
+  refuse_conf conf_workers workers --print
+  printf 'priority=highest\n' > "$tmp/leotux/play.conf"
+  refuse_conf conf_priority priority --print
+  rm -f "$tmp/leotux/play.conf"
+
   # N4: a named run hands the name on, so the log run.sh writes is `<name>.play.log`
   # and `--print`, captured in the run directory, says so. Unnamed composes nothing.
   out="$(XDG_CONFIG_HOME="$tmp" LARP_RUN_NAME=demo-1 "$SELF" --print 2>/dev/null)"
