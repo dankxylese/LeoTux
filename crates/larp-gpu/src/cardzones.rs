@@ -204,25 +204,13 @@ struct Mark {
     name: Cow<'static, str>,
 }
 
-/// The draws one mark holds (`LARP_PASS_NAME`): the pipeline's formats, and
-/// the counts of every draw its stretch holds — the draws recorded while it
-/// was the mark, which is one pipeline drawn once or many times running.
-struct Tally {
-    /// The mark's place in [`Marks::marks`].
-    mark: usize,
-    /// The pipeline's formats ([`pipeline_pass`]).
-    formats: &'static str,
-    pass: larp_core::passname::Pass,
-}
-
-#[derive(Default)]
+/// A list's marks: where they are on the card, and the bookkeeping of them
+/// and of the draws they hold (`LARP_PASS_NAME`, whose rule lives in
+/// [`larp_core::passname::Ledger`]).
 struct Marks {
     stamps: Option<Stamps>,
-    /// Mark `i` is at timestamp `i`.
-    marks: Vec<Mark>,
-    /// The draws of the marks that are a draw's, in the order of their
-    /// marks: a mark of other work has none.
-    tallies: Vec<Tally>,
+    /// Mark `i` is at timestamp `i`, and its key is the ledger's.
+    ledger: larp_core::passname::Ledger<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
@@ -234,14 +222,24 @@ struct Marks {
     probed: bool,
 }
 
+impl Default for Marks {
+    fn default() -> Self {
+        Marks {
+            stamps: None,
+            ledger: larp_core::passname::Ledger::new(limit() as u32),
+            on: false,
+            closed: 0,
+            probed: false,
+        }
+    }
+}
+
 // SAFETY: the pointer is into a mapped buffer the struct owns.
 unsafe impl Send for Marks {}
 
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
-    /// What the last mark was for (0: none since the reset).
-    key: AtomicU64,
     marks: Mutex<Marks>,
 }
 
@@ -255,10 +253,8 @@ impl OnList {
         if !on() {
             return;
         }
-        self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
-        m.marks.clear();
-        m.tallies.clear();
+        m.ledger.reset();
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -320,8 +316,9 @@ thread_local! {
 }
 
 /// Before a draw's pipeline is bound: what the draw asks for, taken by the
-/// mark it is recorded under ([`mark_draw`]). False when the switch is off (a
-/// relaxed load), so the caller need not clear it with [`drawn_end`].
+/// mark it is recorded under ([`mark_draw`]). False when the switch is off (the
+/// one atomic load a draw pays), so the caller need not clear it with
+/// [`drawn_end`].
 #[inline(always)]
 pub(crate) fn drawn(topology: u32, shape: larp_core::passname::Shape) -> bool {
     if !pass_names() {
@@ -348,25 +345,30 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 
 /// [`mark`] for a draw of `p` (with the sums on, a draw is marked by its
 /// pipeline and not by its targets): with `LARP_PASS_NAME` the pipeline's
-/// formats and the counts of the draw being recorded ([`drawn`]) go with the
-/// mark — or with the mark already open, when it is the same pipeline again.
+/// formats and the counts the draw recorded ([`drawn`]) go with the mark — or
+/// with the mark already open, when it is the same pipeline again.
+///
+/// The counts are there only when the switch was on ([`drawn`] puts them
+/// there), so the switch is not read a second time here: a draw pays one
+/// atomic load, not two.
 #[inline(always)]
 pub(crate) fn mark_draw(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
-    let extra = if pass_names() {
-        // A pipeline whose formats were not recorded still makes a pair: one
-        // that is printed as such can never be read as a pass that is light.
-        Extra {
+    let extra = match DRAWN.with(|d| d.replace(None)) {
+        Some(drawn) => Extra {
+            // (A guard, not a state a run can show: every graphics pipeline
+            // records its formats when the switch is on, and a pipeline
+            // without them — compute's — never records counts.)
             formats: Some(p.pass.unwrap_or(larp_core::passname::NOT_RECORDED)),
-            drawn: DRAWN.with(|d| d.replace(None)),
-        }
-    } else {
-        Extra::default()
+            drawn: Some(drawn),
+        },
+        None => Extra::default(),
     };
     mark_of(list, p.pso.as_raw() as u64, extra, || pipeline(p));
 }
 
-/// [`mark`], with what `LARP_PASS_NAME` adds to it when the mark is taken,
-/// and to the mark already open when it is not.
+/// [`mark`], with what `LARP_PASS_NAME` adds to it: the ledger decides whether
+/// this work takes a mark of its own, joins the mark already open, or is
+/// counted as not taken.
 #[inline(always)]
 fn mark_of(list: &HostList, what: u64, extra: Extra, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
@@ -374,36 +376,7 @@ fn mark_of(list: &HostList, what: u64, extra: Extra, name: impl FnOnce() -> Cow<
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name(), extra);
-    } else if let (Some(formats), Some(drawn)) = (extra.formats, extra.drawn) {
-        still(&list.zones, key, formats, drawn);
-    }
-}
-
-/// A draw of the mark already open on `zones`: its counts go to that mark's
-/// tally, whose stretch holds it (`LARP_PASS_NAME`). A draw of the same
-/// pipeline running on is one mark and many draws.
-///
-/// The tally must be the last mark's *and* this pipeline's formats: a key
-/// that outlived its mark — a list that was full when the mark was asked for
-/// — must never put one pipeline's counts in another's line.
-fn still(zones: &OnList, key: u64, formats: &'static str, drawn: larp_core::passname::Drawn) {
-    let mut m = zones.marks();
-    let last = m.marks.len().wrapping_sub(1);
-    let mine = m
-        .tallies
-        .last()
-        .is_some_and(|tally| tally.mark == last && tally.formats.as_ptr() == formats.as_ptr());
-    // (The same key twice: the only question is whether the tally is still
-    // this pipeline's.)
-    let (place, _) = larp_core::passname::place(key, key, true, mine);
-    if place != larp_core::passname::Place::Again {
-        return;
-    }
-    if let Some(tally) = m.tallies.last_mut().filter(|tally| tally.mark == last) {
-        tally.pass.add(drawn);
-    }
+    open_mark(&list.list, &list.zones, key, scope, name, extra);
 }
 
 /// [`mark`] for work of the layer's own, by its name.
@@ -412,47 +385,45 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
-/// A mark of `zones`, the marks of `list`, open.
-fn marked(
+/// A mark of `zones`, the marks of `list`, open: the ledger's answer for work
+/// of `key`, and the timestamp under it when a mark is taken.
+///
+/// The ledger writes the key a list's marks end on — when a mark is opened,
+/// and to 0 for work it takes none for — so a key can never outlive its mark
+/// and put one pipeline's counts in another's line (`passname::Ledger`).
+fn open_mark(
     list: &ID3D12GraphicsCommandList,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
-    name: Cow<'static, str>,
+    name: impl FnOnce() -> Cow<'static, str>,
     extra: Extra,
 ) {
     let mut m = zones.marks();
-    if m.marks.is_empty() {
+    if m.ledger.taken() == 0 && !m.on {
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
-    // What the marks do with this work, and the key they are left holding: 0
-    // when no mark is taken for it, so that the next draw of this pipeline
-    // comes back here rather than joining the last mark's tally (`still`),
-    // which is another pipeline's.
-    let (place, holding) = larp_core::passname::place(key, zones.key.load(Ordering::Relaxed), m.marks.len() < limit(), false);
-    if !m.on || place == larp_core::passname::Place::Full {
-        zones.key.store(0, Ordering::Relaxed);
-        if m.on {
-            FULL.fetch_add(1, Ordering::Relaxed);
-        }
+    // (No timestamps: no mark, and the ledger holds no key for this work.)
+    if !m.on {
         return;
     }
-    let at = m.marks.len() as u32;
-    if let Some(stamps) = &m.stamps {
-        // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-    }
-    m.marks.push(Mark { scope, name });
-    zones.key.store(holding, Ordering::Relaxed);
-    if let (Some(formats), Some(drawn)) = (extra.formats, extra.drawn) {
-        let mark = m.marks.len() - 1;
-        let mut pass = larp_core::passname::Pass::default();
-        pass.add(drawn);
-        m.tallies.push(Tally { mark, formats, pass });
+    match m.ledger.arrive(key, extra.formats, extra.drawn) {
+        larp_core::passname::Place::Take => {
+            let at = m.ledger.taken();
+            if let Some(stamps) = &m.stamps {
+                // SAFETY: an open list and its own heap.
+                unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+            }
+            m.ledger.open(key, Mark { scope, name: name() }, extra.formats, extra.drawn);
+        }
+        larp_core::passname::Place::Full => {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
+        larp_core::passname::Place::Again | larp_core::passname::Place::Nothing => {}
     }
 }
 
@@ -468,7 +439,7 @@ pub(crate) fn close(list: &HostList) {
 /// [`close`] of `list`, whose marks are `zones`.
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
-    let count = m.marks.len() as u32;
+    let count = m.ledger.taken();
     if !m.on || count == 0 {
         return;
     }
@@ -559,7 +530,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name), Extra::default());
+    open_mark(list, &layer.zones, key(name), None, || Cow::Borrowed(name), Extra::default());
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -585,7 +556,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
 }
 
 /// What a mark of the layer's own work under `name` is told from the one
-/// before it by ([`OnList::key`]).
+/// before it by (the ledger's key).
 fn key(name: &'static str) -> u64 {
     name.as_ptr() as u64 | 1
 }
@@ -624,7 +595,7 @@ impl OwnerLanded {
                 return;
             }
         }
-        marked(list, &self.zones, key(name), None, Cow::Borrowed(name), Extra::default());
+        open_mark(list, &self.zones, key(name), None, || Cow::Borrowed(name), Extra::default());
     }
 
     /// Before work of another kind is recorded into `list`: a mark under
@@ -636,18 +607,22 @@ impl OwnerLanded {
             return;
         }
         let key = key(name);
-        if self.zones.key.load(Ordering::Relaxed) == key {
+        // (Its own cap, two marks: the ledger's limit is the sums' own.)
+        let (last, taken) = {
+            let m = self.zones.marks();
+            (m.ledger.key(), m.ledger.taken())
+        };
+        if last == key {
             return;
         }
-        let taken = self.zones.marks().marks.len();
         if taken == 0 {
             return;
         }
-        if taken == OWNER_LANDED_MARKS {
+        if taken as usize == OWNER_LANDED_MARKS {
             FULL.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        marked(list, &self.zones, key, None, Cow::Borrowed(name), Extra::default());
+        open_mark(list, &self.zones, key, None, || Cow::Borrowed(name), Extra::default());
     }
 
     /// Before `list` is closed and sent to the graphics queue, behind
@@ -868,14 +843,14 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
-    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
+    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.ledger.marks().len() + 1) else {
         return;
     };
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, &m.tallies, t);
+        sum(queue, m.ledger.marks(), m.ledger.tallies(), t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -888,7 +863,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             start: t[0],
             end,
             sent,
-            last: m.marks[m.marks.len() - 1].name.clone(),
+            last: m.ledger.marks()[m.ledger.marks().len() - 1].name.clone(),
         });
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
@@ -899,14 +874,15 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     };
     let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
     let mut i = 0;
-    while i < m.marks.len() {
-        let scope = m.marks[i].scope;
-        let end = (i + 1..m.marks.len()).find(|&j| !same(m.marks[j].scope, scope)).unwrap_or(m.marks.len());
+    let marks = m.ledger.marks();
+    while i < marks.len() {
+        let scope = marks[i].scope;
+        let end = (i + 1..marks.len()).find(|&j| !same(marks[j].scope, scope)).unwrap_or(marks.len());
         if let Some(scope) = scope {
             row.begin(scope, t[i] as i64);
         }
         for k in i..end {
-            row.begin(&m.marks[k].name, t[k] as i64);
+            row.begin(&marks[k].name, t[k] as i64);
             row.end(t[k + 1] as i64);
         }
         if scope.is_some() {
@@ -946,7 +922,7 @@ struct Found {
 /// Adds a landed list's draws to the sums of `queue`: each draw mark's
 /// stretch under its name and its pipeline's formats, and its counts. One
 /// hash lookup a draw mark, under the queue's lock.
-fn passes(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
+fn passes(queue: usize, marks: &[Mark], tallies: &[larp_core::passname::Tally], t: &[u64]) {
     let mut pairs = PAIRS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let pairs = pairs.get_or_insert_with(Default::default);
     for tally in tallies {
@@ -965,7 +941,7 @@ fn passes(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
 }
 
 /// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], tallies: &[Tally], t: &[u64]) {
+fn sum(queue: usize, marks: &[Mark], tallies: &[larp_core::passname::Tally], t: &[u64]) {
     if pass_names() {
         passes(queue, marks, tallies, t);
     }
