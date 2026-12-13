@@ -141,11 +141,13 @@ fn pressure(kept: u64, reserved: u64) -> u64 {
 
 /// Takes one heap of growth budget for a placement of `size` bytes that will
 /// make a heap; `None` when the budget refuses one, and the copy is committed
-/// on its own. Call it with the slab mutex held: the check and the take are
-/// then one step against every other miss, and the reservation is in flight
-/// before the mutex is released. The bytes go back when the [`Reservation`]
-/// is let go, however the factory ends.
-fn reserve(counts: &'static Counts, size: u64) -> Option<Reservation> {
+/// on its own. It takes the allocator, not just the counts, so it is reachable
+/// only through the guard: the mutex is the barrier that makes the check and
+/// the take one step against every other miss, and the reservation is in flight
+/// before that guard is released. The bytes go back when the [`Reservation`] is
+/// let go, however the factory ends.
+fn reserve<H>(slabs: &mut Slabs<H>, size: u64) -> Option<Reservation> {
+    let counts = slabs.counts;
     let kept = pressure(counts.kept.load(Relaxed), counts.reserved.load(Relaxed));
     if !may_grow(counts.live.load(Relaxed), kept, size) {
         return None;
@@ -196,7 +198,7 @@ impl<H: Clone> Slabs<H> {
 /// copies still hold it, so its tail can serve smaller concurrent copies.
 ///
 /// This is the one function that sees both sides of the guard — s2's
-/// `place_locked` (`4b391c3e`, after upstream `134918fa`), which did not let
+/// `place_locked` (`f77f29d3`, after upstream `134918fa`), which did not let
 /// the guard go — and it is where the drop-after-the-unlock shape is kept.
 fn place_in<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
@@ -233,8 +235,12 @@ fn place_in<H: Clone>(
             retired.push(heap);
         }
         // Reserve the candidate under the mutex, so concurrent misses cannot
-        // all pass the budget check with nothing counted as in flight.
-        (s.counts, reserve(s.counts, bytes)?)
+        // all pass the budget check with nothing counted as in flight. The
+        // guard is the barrier: `reserve` takes `&mut Slabs`, so no caller can
+        // take budget without it.
+        let counts = s.counts;
+        let reservation = reserve(&mut s, bytes)?;
+        (counts, reservation)
     };
     // `make` runs unlocked; the reservation goes back even if it panics.
     let heap = make();
@@ -262,13 +268,18 @@ fn place_in<H: Clone>(
     let Some(heap) = heap else {
         return None;
     };
-    counts.kept.fetch_add(HEAP, Relaxed);
-    // The replaced heap (if any) is dropped below, after the lock is let go.
+    // The charge comes *after* the install: from the re-binding above until the
+    // move below, the heap is a local of this function, held while the guard
+    // is — so the statement after the re-binding is the move itself, and no
+    // `return`, `?` or panic can sit in between and release the heap under the
+    // lock. Both statements run under the guard, and the replaced heap is
+    // dropped below, after it is let go.
     let replaced = s.now.replace(Now {
         heap,
         next: 0,
         book: Arc::new(Book { counts }),
     });
+    counts.kept.fetch_add(HEAP, Relaxed);
     let result = s.try_fit(bytes);
     drop(s);
     if let Some(now) = replaced {
@@ -386,13 +397,20 @@ mod tests {
         let c = counts();
         // The bound leaves one heap: 48 MiB kept, 64 MiB slack, nothing alive.
         c.kept.store(3 * HEAP, Relaxed);
-        let taken: Vec<Option<Reservation>> = (0..5).map(|_| reserve(c, ALIGN)).collect();
+        // Taken through the guard, as a placement takes it: `reserve` needs the
+        // allocator, so nothing can take budget without the mutex.
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let mut s = slabs.lock().unwrap();
+        let taken: Vec<Option<Reservation>> = (0..5).map(|_| reserve(&mut s, ALIGN)).collect();
         assert_eq!(
             taken.iter().filter(|r| r.is_some()).count(),
             1,
             "one heap of headroom, taken once"
         );
-        let left = reserve(c, ALIGN);
+        let left = reserve(&mut s, ALIGN);
         assert!(left.is_none(), "the headroom is still taken");
     }
 
@@ -403,10 +421,15 @@ mod tests {
     fn a_reservation_given_back_leaves_the_budget_as_it_was() {
         let c = counts();
         c.kept.store(3 * HEAP, Relaxed);
-        let first = reserve(c, ALIGN).expect("one heap of headroom");
-        assert!(reserve(c, ALIGN).is_none(), "the headroom is taken");
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let mut s = slabs.lock().unwrap();
+        let first = reserve(&mut s, ALIGN).expect("one heap of headroom");
+        assert!(reserve(&mut s, ALIGN).is_none(), "the headroom is taken");
         drop(first);
-        assert!(reserve(c, ALIGN).is_some(), "given back when let go");
+        assert!(reserve(&mut s, ALIGN).is_some(), "given back when let go");
     }
 
     /// A factory that unwinds leaves no reservation behind: the budget is not
@@ -416,13 +439,18 @@ mod tests {
     fn a_reservation_released_by_a_panic_frees_the_budget() {
         let c = counts();
         c.kept.store(3 * HEAP, Relaxed);
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let mut s = slabs.lock().unwrap();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _held = reserve(c, ALIGN).expect("one heap of headroom");
+            let _held = reserve(&mut s, ALIGN).expect("one heap of headroom");
             panic!("the heap's factory unwinds");
         }));
         assert!(unwound.is_err(), "the factory's panic is the test's");
         assert!(
-            reserve(c, ALIGN).is_some(),
+            reserve(&mut s, ALIGN).is_some(),
             "the budget is as it was before the panic"
         );
     }
@@ -633,23 +661,30 @@ mod tests {
     }
 
     /// A heap stand-in whose every clone counts its drops under its own heap
-    /// id, so a test can say which heap dropped. Its `try_lock` probe asserts
-    /// a drop never runs with the SLABS mutex held.
+    /// id, so a test can say which heap dropped, and which of those drops ran
+    /// with the SLABS mutex held (`under`) apart from those after it
+    /// (`outside`). The `Drop` itself never panics: a probe that panicked while
+    /// the mutex was held would unwind with other heaps still to drop in the
+    /// same unwinding, abort the binary, and take the other tests' results with
+    /// it. Each test reads the two counts at its end instead, so a regression is
+    /// one named failure with the suite intact.
     #[derive(Clone)]
     struct DropProbe {
         id: usize,
         drops: Arc<Mutex<Vec<usize>>>,
+        under: Arc<AtomicUsize>,
+        outside: Arc<AtomicUsize>,
         slabs: Weak<Mutex<Slabs<DropProbe>>>,
     }
 
     impl Drop for DropProbe {
         fn drop(&mut self) {
-            if let Some(slabs) = self.slabs.upgrade() {
-                assert!(
-                    slabs.try_lock().is_ok(),
-                    "a retired heap must be dropped after releasing the SLABS mutex"
-                );
-            }
+            let held = self
+                .slabs
+                .upgrade()
+                .is_some_and(|slabs| slabs.try_lock().is_err());
+            let count = if held { &self.under } else { &self.outside };
+            count.fetch_add(1, Relaxed);
             let mut drops = self.drops.lock().unwrap_or_else(|e| e.into_inner());
             if drops.len() <= self.id {
                 drops.resize(self.id + 1, 0);
@@ -664,37 +699,32 @@ mod tests {
     fn retired_heap_is_dropped_after_slabs_mutex_is_released() {
         let c = counts();
         let drops = Arc::new(Mutex::new(Vec::new()));
+        let under = Arc::new(AtomicUsize::new(0));
+        let outside = Arc::new(AtomicUsize::new(0));
         let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
             counts: c,
             now: None,
         }));
+        let probe = |id: usize| DropProbe {
+            id,
+            drops: Arc::clone(&drops),
+            under: Arc::clone(&under),
+            outside: Arc::clone(&outside),
+            slabs: Arc::downgrade(&slabs),
+        };
 
         // Install heap #0, then let its copy go: the heap is then claimed only
         // by the slab itself, so a miss retires it.
-        let first = place_in(&slabs, LARGEST, || {
-            Some(DropProbe {
-                id: 0,
-                drops: Arc::clone(&drops),
-                slabs: Arc::downgrade(&slabs),
-            })
-        })
-        .unwrap();
+        let first = place_in(&slabs, LARGEST, || Some(probe(0))).unwrap();
         drop(first);
         // Fill the heap so the next copy misses.
         slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
         let before = drops.lock().unwrap()[0];
 
-        let next = place_in(&slabs, LARGEST, || {
-            Some(DropProbe {
-                id: 1,
-                drops: Arc::clone(&drops),
-                slabs: Arc::downgrade(&slabs),
-            })
-        })
-        .unwrap();
+        let next = place_in(&slabs, LARGEST, || Some(probe(1))).unwrap();
         // Heap #0 is retired (no copies left): it is dropped, and the drop ran
-        // after the SLABS mutex was let go (the probe's `try_lock` asserted
-        // that). Heap #1 is the one installed, so it has not dropped.
+        // after the SLABS mutex was let go (the probe read `try_lock` at its
+        // drop). Heap #1 is the one installed, so it has not dropped.
         assert_eq!(
             drops.lock().unwrap()[0],
             before + 1,
@@ -707,17 +737,26 @@ mod tests {
         drop(old);
         assert_eq!(c.live.load(Relaxed), 0);
         assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(
+            under.load(Relaxed),
+            0,
+            "a heap was dropped with the SLABS mutex held"
+        );
+        assert!(outside.load(Relaxed) >= 2, "both heaps' drops were seen");
     }
 
     /// The heap a new installation replaces, and a candidate left unused when a
     /// concurrent placement wins the tail, are both dropped after the SLABS
-    /// mutex is released (each probe's `try_lock` asserts that at its drop). The
-    /// unused candidate goes on the early return after `make`, so both drop
-    /// paths are covered here, not only the retired-heap one.
+    /// mutex is released (each probe reads `try_lock` at its drop, and the test
+    /// reads the counts at its end). The unused candidate goes on the early
+    /// return after `make`, so both drop paths are covered here, not only the
+    /// retired-heap one.
     #[test]
     fn replaced_and_unused_heaps_are_dropped_after_slabs_mutex_is_released() {
         let c = counts();
         let drops = Arc::new(Mutex::new(Vec::new()));
+        let under = Arc::new(AtomicUsize::new(0));
+        let outside = Arc::new(AtomicUsize::new(0));
         let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
             counts: c,
             now: None,
@@ -726,6 +765,8 @@ mod tests {
         let probe = || DropProbe {
             id: next.fetch_add(1, Relaxed),
             drops: Arc::clone(&drops),
+            under: Arc::clone(&under),
+            outside: Arc::clone(&outside),
             slabs: Arc::downgrade(&slabs),
         };
 
@@ -766,6 +807,12 @@ mod tests {
         drop(old);
         assert_eq!(c.live.load(Relaxed), 0);
         assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(
+            under.load(Relaxed),
+            0,
+            "a heap was dropped with the SLABS mutex held"
+        );
+        assert!(outside.load(Relaxed) >= 4, "every heap's drops were seen");
     }
 
     /// One `place_in` call can retire twice: its pre-make check retires a
@@ -773,9 +820,9 @@ mod tests {
     /// another placement installs a heap that the post-make check retires too.
     /// Both retired heaps must drop after the mutex is released — the post-make
     /// site must not overwrite (and so drop under the lock) the pre-make
-    /// retirement. Every DropProbe drop asserts via `try_lock` that it ran with
-    /// the mutex free, so a drop under the lock (the overwrite) panics here
-    /// whatever the counts say.
+    /// retirement. Every DropProbe drop reads `try_lock` at the drop and the
+    /// test reads `under` at its end, so a drop under the lock (the overwrite)
+    /// fails this test by name whatever the counts say.
     ///
     /// A heap's value is cloned into the returned tuple, and each copy counts
     /// its own drop, so a heap fully released counts twice: its tuple copy when
@@ -784,6 +831,8 @@ mod tests {
     fn both_retirement_sites_drop_their_heaps_after_the_mutex_is_released() {
         let c = counts();
         let drops = Arc::new(Mutex::new(Vec::new()));
+        let under = Arc::new(AtomicUsize::new(0));
+        let outside = Arc::new(AtomicUsize::new(0));
         let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
             counts: c,
             now: None,
@@ -791,6 +840,8 @@ mod tests {
         let probe = |id: usize| DropProbe {
             id,
             drops: Arc::clone(&drops),
+            under: Arc::clone(&under),
+            outside: Arc::clone(&outside),
             slabs: Arc::downgrade(&slabs),
         };
 
@@ -850,6 +901,12 @@ mod tests {
             2,
             "heap #2's slab copy is dropped"
         );
+        assert_eq!(
+            under.load(Relaxed),
+            0,
+            "a heap was dropped with the SLABS mutex held"
+        );
+        assert!(outside.load(Relaxed) >= 6, "every heap's drops were seen");
     }
 
     /// Five threads miss together from a fresh slab. No wall-clock deadline: a
