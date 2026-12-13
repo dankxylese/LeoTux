@@ -189,3 +189,92 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     }
     Some([count, pooled, all])
 }
+
+#[cfg(test)]
+mod search_tests {
+    //! The allocator's own search of one heap (`BlockMetadata_TLSF::CreateAllocationRequest`), on
+    //! heaps of virtual blocks: no device is used, and no texture is placed. Upstream's three tests
+    //! for the change (VulkanMemoryAllocator `59734bb`, its issue #343), kept in their shape.
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    use super::testheap;
+
+    /// `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` and `_MIN_TIME`.
+    const MIN_MEMORY: u32 = 0x0001_0000;
+    const MIN_TIME: u32 = 0x0002_0000;
+
+    /// The piece a [`Fragmented`]'s heap is cut into.
+    const PIECE: u64 = 64 << 10;
+
+    /// A heap of `pieces` pieces of [`PIECE`] with every other one free: half of it free, and no
+    /// free range larger than one piece — a heap a long session leaves a pool's.
+    struct Fragmented(*mut c_void);
+
+    impl Fragmented {
+        fn new(pieces: u32) -> Self {
+            Self(testheap::fragmented(pieces, PIECE))
+        }
+
+        /// How many of `rounds` requests for `bytes` the heap refuses (each piece taken is given
+        /// back, so the heap is as it was between them).
+        fn refused(&self, bytes: u64, rounds: u32) -> u32 {
+            testheap::refused(self.0, bytes, PIECE, rounds)
+        }
+
+        /// What one refusal of two pieces' bytes takes: the least of several timed runs.
+        fn refusal(&self, rounds: u32) -> Duration {
+            let run = || {
+                let from = Instant::now();
+                assert_eq!(self.refused(2 * PIECE, rounds), rounds);
+                from.elapsed() / rounds
+            };
+            (0..7).map(|_| run()).min().unwrap()
+        }
+    }
+
+    impl Drop for Fragmented {
+        fn drop(&mut self) {
+            testheap::freed(self.0);
+        }
+    }
+
+    #[test]
+    fn a_fragmented_heap_places_what_fits_and_refuses_what_does_not() {
+        let heap = Fragmented::new(1024);
+        assert_eq!(heap.refused(PIECE / 4, 64), 0);
+        assert_eq!(heap.refused(PIECE, 64), 0);
+        assert_eq!(heap.refused(PIECE + 1, 64), 64);
+        assert_eq!(heap.refused(2 * PIECE, 64), 64);
+        assert_eq!(heap.refused(PIECE, 64), 0, "a refusal leaves the heap as it was");
+    }
+
+    /// The search still goes on to the lists of larger pieces when the first one it finds does not
+    /// fit: a 96 KiB hole at 64 KiB cannot hold 64 KiB on 256 KiB, the 128 KiB hole at 256 KiB can,
+    /// and it is in a later list.
+    #[test]
+    fn a_piece_in_a_later_list_is_found_when_the_first_fails_alignment() {
+        const K: u64 = 1 << 10;
+        let sizes = [64 * K, 96 * K, 96 * K, 128 * K, 128 * K];
+        let heap = Fragmented(testheap::of(&sizes, 0b01010));
+        let place = |bytes, align, flags| testheap::place(heap.0, bytes, align, flags);
+        assert_eq!(place(96 * K, 1, MIN_MEMORY), 64 * K, "the first hole is where the test means it to be");
+        assert_eq!(place(128 * K, 1, MIN_MEMORY), 256 * K, "and the second");
+        for (flags, name) in [(0, "default"), (MIN_TIME, "MIN_TIME"), (MIN_MEMORY, "MIN_MEMORY")] {
+            assert_eq!(place(64 * K, 256 * K, flags), 256 * K, "{name}");
+        }
+        assert_eq!(place(64 * K, 512 * K, 0), u64::MAX, "no hole starts on 512 KiB");
+    }
+
+    /// The search gives the same answers as the released file's, so only its cost can be told apart:
+    /// it must not walk every free piece of a heap to refuse. The assertion is on the ratio of two
+    /// times measured here, each the least of seven runs: about 1 once a heap says so from its
+    /// lists, about 300 with the released initializers (upstream measured 113 us against 0.36 us).
+    #[test]
+    fn a_refusal_does_not_walk_the_free_pieces() {
+        let few = Fragmented::new(16).refusal(20_000);
+        let many = Fragmented::new(64 << 10).refusal(200);
+        println!("a refusal by a heap of 8 free pieces {few:?}, of 32,768 free pieces {many:?}");
+        assert!(many < few * 32, "8 free pieces {few:?}, 32,768 free pieces {many:?}");
+    }
+}
