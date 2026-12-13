@@ -3366,7 +3366,9 @@ impl State {
             self.set_again(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            // (With `LARP_PASS_NAME` too: the pipeline's formats and the
+            // counts this draw asks for go with its mark.)
+            crate::cardzones::mark_draw(list, p);
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -5158,6 +5160,10 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // What this mesh dispatch asks for, taken by its mark if the
+        // pass-name line is on: groups, not vertices — its geometry is made
+        // on the card.
+        let counted = crate::cardzones::drawn(self.topology, larp_core::passname::Shape::Mesh { groups: x });
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5184,6 +5190,9 @@ impl State {
                 }
                 Err(_) => false,
             };
+        if counted {
+            crate::cardzones::drawn_end();
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6516,11 +6525,24 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
+        // What this draw asks for, taken by its mark if the pass-name line is
+        // on: a rectangle the CPU expands is six vertices for every three the
+        // title gave.
+        let counted = crate::cardzones::drawn(
+            self.topology,
+            larp_core::passname::Shape::Vertices {
+                count: u64::from(if rects { vertices / 3 * 6 } else { vertices }),
+                instances,
+            },
+        );
+        let ready = self.prepare(list, false);
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        if counted {
+            crate::cardzones::drawn_end();
+        }
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
@@ -6830,7 +6852,16 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
+        // What this draw asks for, taken by its mark if the pass-name line is
+        // on.
+        let counted = crate::cardzones::drawn(
+            self.topology,
+            larp_core::passname::Shape::Indices { count: u64::from(indices), instances },
+        );
         let ran = !lost && self.prepare(list, true);
+        if counted {
+            crate::cardzones::drawn_end();
+        }
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7035,12 +7066,23 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
+        // A draw's counts are in the arguments on the card, which this does
+        // not read: the pass-name line says so, and how many records the
+        // execution was given.
+        let counted = matches!(kind, DRAW | INDEXED | MESH)
+            && crate::cardzones::drawn(
+                self.topology,
+                larp_core::passname::Shape::Indirect { records: (max != 0).then_some(max) },
+            );
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        if counted {
+            crate::cardzones::drawn_end();
+        }
         if !ran {
             why("prepare failed");
             return false;
@@ -7685,12 +7727,13 @@ fn describe(view: Option<&View>) -> String {
     }
 }
 
-/// The console's own primitive topologies.
-const TRIANGLE_FAN: u32 = 6;
-const RECTANGLES: u32 = 17;
-const LINE_LOOP: u32 = 18;
-const QUADS: u32 = 19;
-const QUAD_STRIP: u32 = 20;
+/// The console's own primitive topologies (named for the pass-name line by
+/// `larp_core::passname::topology_name`).
+pub(crate) const TRIANGLE_FAN: u32 = 6;
+pub(crate) const RECTANGLES: u32 = 17;
+pub(crate) const LINE_LOOP: u32 = 18;
+pub(crate) const QUADS: u32 = 19;
+pub(crate) const QUAD_STRIP: u32 = 20;
 
 /// What one draw or dispatch does with textures it may also read through
 /// a view in another format ([`CAST_USE`]).
