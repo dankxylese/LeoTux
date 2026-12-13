@@ -2016,6 +2016,64 @@ mod tests {
         assert_eq!(release_com(gate), 0);
     }
 
+    /// A queue waiting on its first fence is a queue waiting: the pass in
+    /// [`release_held`] reads the list of them, and a wait nothing registered
+    /// there is a queue whose held work nothing looks at until the next call
+    /// of the title's ([`mark_waiting`], vodka-rdna `66a9a94` via vodka
+    /// `ad61e45`): a stall of seconds, not a slow frame.
+    #[test]
+    fn a_queues_first_fence_wait_is_registered_for_release_held() {
+        // The list of waiting queues is the process's: another test's queue
+        // in it would answer this one's questions for it.
+        let _queued = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let gate = make_fence(0);
+        let release_com = |obj: This| -> u32 {
+            // SAFETY: a live object of ours; slot 2 of its table is Release.
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        // A queue holding nothing is not waiting, and the fast path says so.
+        assert!(lock(&WAITING).is_empty(), "a fresh queue waits for nothing");
+
+        // The first thing the queue is given is a wait for a fence not
+        // reached: nothing held before it, so this is the only thing that can
+        // put the queue on the list.
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert!(
+            lock(&WAITING).contains(&(q as usize)),
+            "a queue waiting on its first fence was left off the list release_held reads"
+        );
+
+        // Every source of waits registers through the one function, and a
+        // second registration is the same entry.
+        mark_waiting(q);
+        assert_eq!(
+            lock(&WAITING).iter().filter(|&&w| w == q as usize).count(),
+            1,
+            "a queue is on the list of waiting queues once"
+        );
+
+        // The fence reached: a pass takes what it held and it stops waiting.
+        crate::fence::set(gate, 1);
+        release_held(false, Releaser::Queue);
+        assert!(!lock(&WAITING).contains(&(q as usize)), "a queue whose fence was reached waits for nothing");
+
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(gate), 0);
+    }
+
     /// Suspend returns only once what was sent to the card has landed: with
     /// a flight being landed, it waits for the landing to end.
     #[test]
