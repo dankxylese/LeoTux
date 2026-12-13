@@ -119,8 +119,7 @@ which does not answer `D3D12_OPTIONS5`, and ray tracing is part of the series-x 
   `linux/run.sh`) and print `memory gates:` at the first frame, so a capped run says so in its log.
 - **Frame generation** works, FSR included, but shows artifacts on quick camera moves, so it stays
   off by default.
-- **Cold caches** translate and compile pipelines at their first use: expect minutes of stalls on
-  the first launch after a build or a cache wipe.
+- **Cold caches** translate and compile pipelines at their first use: expect up to 3-4 minutes of waiting on the first launch after a build or a cache wipe. Our layer offers real time progress so you see all of the pipelines compile.
 
 ## Where things are
 

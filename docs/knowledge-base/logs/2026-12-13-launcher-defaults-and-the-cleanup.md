@@ -1,0 +1,80 @@
+# The launcher became the reference run, and the project directory was cut to what is used (2026-12-13)
+
+Resumed from `2026-12-13-seventeen-lanes-and-the-cap.md` with two open questions from that handoff: the
+launcher did not reproduce the best run, and the project directory held 142 GB of retired trees. Both are
+closed. Master `fccb6756`, pushed.
+
+## The launcher is the reference configuration (`e4270bc5` RED, `fccb6756` GREEN)
+
+`tenlanes-1` — the best measured run (31.1 ms / 32.2 fps, p90 37.8, zero samples over 60 ms) — was
+launched with five arms exported by hand in the shell: `LARP_DSTORAGE_WORKERS=4`,
+`LARP_DSTORAGE_PRIORITY=below`, `LARP_KEPT_MIPS_MB=2048`, `LARP_DSTORAGE_COALESCE=1`,
+`LARP_TEX_DEDUPE=1`. The launcher's own defaults were the layer's (10 workers via `run.sh`, `normal`
+priority, the card-derived 128–512 MiB mip cache, both switches off), so a start from `play.sh` was a
+different configuration from the run the README calls best, in three levers that moved the numbers.
+
+- `play.sh` gains `workers`, `priority`, `mips`, `coalesce`, `dedupe` — validated, in the menu (16–20),
+  in `--show`, and composed into the environment. `auto` on the first three exports nothing, so
+  `run.sh`'s worker count, the layer's `normal` and the card-derived ceiling stand; coalesce and dedupe
+  take `0`/`1`. A priority word other than `below`/`normal` is **refused** rather than let into an arm
+  the layer would silently read as `normal`.
+- Test-first, as the work protocol asks: the self-test assertions were committed alone with the
+  measured RED — **18 of its checks failed** (five defaults absent from `--print`, each `--set` of the
+  five keys exiting 2 as an unknown setting, no `--show` lines, and a `play.conf` carrying `workers=99`
+  or `priority=highest` loading with exit 0). Green after the implementation: **104 ok / 0 failed**.
+- `~/.config/larp/linux.env`'s `LARP_KEPT_MIPS_MB` moved 1024 → 2048 so a direct `linux/run.sh` launch
+  matches too. `common.sh`'s `larp_load_config` keeps caller-provided `LARP_*` over the env file
+  (checked in the shell: an exported 2048 survives sourcing a file that says 1024), so the launcher's
+  export is what a run gets either way.
+- Docs corrected in the same commit, because they had the old story: `docs/environment-variables.md`
+  (five rows), `README.md`'s status, the tracker's `store-mips1024` (superseded) and `tenlanes-1` (now
+  the default) rows, and — with the owner in the loop — `AGENTS.md`'s switch table and launcher trap,
+  which said the launcher sets only workers and staging.
+
+`./play.sh --print` now composes exactly `tenlanes-1`'s switch set, apart from the run harness's
+instruments (which stay the harness's: `LARP_STALL_S`, `LARP_CARD_TIMES`, `LARP_STORE_STATS`,
+`LARP_AUDIO_DEADLINE`).
+
+## The project directory: 142 GB → 52 GB, and only what is read
+
+`NOTES.md` at the project root is the new map: the repo, the evidence, the caches, the gate's prefix,
+and the three upstream clones. What went, and why:
+
+| removed | size | why |
+|---|---|---|
+| 122 git worktrees under `LeoTux/worktrees/` | 51 GB | every one merged into master long ago; the **branches stay** in the repository, only build output went |
+| `run-dirs/cnf-comparison/home/cache` | 12 GB | the 2026-12-08 comparison's pipeline/shader cache; the live `LARP_HOME` cache is `run-dirs/leotux-645cc19/home/cache`. Its **Wine prefix is kept** — `launch-run.sh` defaults `WINEPREFIX` to it |
+| `run-dirs/leotux-645cc19/cold-u7` | 5.7 GB | a cold-cache run's store, finished |
+| `.../home/cache/pipelines/blobs-6ce595769368cdbe` | 5.9 GB | a stale cache identity; the current one (`blobs-2ab804739faadbd8`) and both `created-*.bin` are kept |
+| `leotux-check-target/` | 5.3 GB | a second, duplicate `CARGO_TARGET_DIR`; `LeoTux/target` is the one in use |
+| `fork-reviews/` | 1.2 GB | the fork-divergence study; its conclusions are in `2026-12-06-rebase-to-larp.md` |
+| `leonida-wine/`, `victory-proton-umu/`, `wine-patches/`, `wine-proton-dlls/`, `tuxbox-xwin/` | 9.4 GB | the retired sideline's Wine prefixes and build patches; nothing in this tree reads them |
+| `leonida-work/`, `leonida-triage/`, `leonida-pg-backup/`, `GTA6-btw-logs/`, `victory-cache/` | ~75 MB | the retired sideline's working dirs, logs and the pre-larp runtime's cache |
+| `docs/`, `archive/`, the 12-11 cleanup files, three loose `.exe` | ~1 MB + 52 MB | the sideline's pages (three markdown files kept in `retired/`), retired patches, superseded notes; the `.exe` files moved to `run-dirs/leotux-645cc19/bin/` where the A/B binaries live |
+| `larpcity-main/` | 835 MB | replaced by clean clones of all three upstreams: `larp/` (`462460c0`), `larp-amd/` (`3b762b7`), `vodka/` (`ad61e45`) — all heads moved since the tracker's last scout, recorded in `NOTES.md` |
+
+Kept on purpose: `LeoTux/target` (31 GB — the build and the Wine gate's test binaries), the live
+`LARP_HOME` (20 GB: the title's saves, the pipeline/dstorage/shader caches), `victory-proton/pfx`
+(643 MB — the gate), `mesa-cache` (4 MB, `MESA_SHADER_CACHE_DIR`), `upstream-checks` (86 MB, cited by
+`TODO.md`), `LeoTux-logs` (418 MB — one pre-larp trace, kept because the owner asked for the directory;
+nothing reads it).
+
+The stale queue `run-dirs/fleet/queue-2026-12-12-end-switches.md` gained a dated status block: rows 3
+(512 mips — falsified), 4 (seek penalty — in the code), 7 and 8 (dedupe, coalesce — inert), 5
+(swappiness — moot at 10 with swap 0) are answered, and only the staging and worker-count rows remain
+unread.
+
+## What could not be verified
+
+- The launcher change is shell and docs only: the Wine gates (`larp-gpu` 720/0/35, `larp-hle` 402/0/8)
+  were last run on the same code at `a03ab279` and no Rust file changed since; no gate was re-run and
+  none is owed.
+- No game run was attempted today. The composed command is `tenlanes-1`'s switch set, but nothing has
+  been launched with it: the first run after this change is the proof that the launcher's defaults read
+  back as the same configuration in the pool's start line and the mip store's line.
+
+## Pending game-run tests (none queued; each needs its own green light)
+
+Nothing is prepared and no run is waiting: the next two levers are code that does not exist yet (the
+warm-on-create interior case, the world-entry split), plus one switch-only arm (`LARP_KEEP_WORLD_LOAD=1`)
+that needs no build. Details in the resume's "what is left".
