@@ -70,7 +70,8 @@ Or use the launcher, which keeps its settings in `~/.config/leotux/play.conf`:
 ```bash
 ./play.sh                                   # menu: game path, console, resolution, gpu, upscaler
                                             # and scale, frame generation, overlay, cap, preload,
-                                            # budget, extra argv
+                                            # budget, workers, pool priority, mip cache, coalesce,
+                                            # texture dedupe, extra argv
 ./play.sh --set game=/path/to/game --run    # save the path, then start
 ./play.sh --set cap=30 --run                # one setting, saved, then start
 ./play.sh --warm --run                      # compile the recorded pipeline list and exit
@@ -120,6 +121,28 @@ which does not answer `D3D12_OPTIONS5`, and ray tracing is part of the series-x 
 - **Frame generation** works, FSR included, but shows artifacts on quick camera moves, so it stays
   off by default.
 - **Cold caches** translate and compile pipelines at their first use: expect up to 3-4 minutes of waiting on the first launch after a build or a cache wipe. Our layer offers real time progress so you see all of the pipelines compile.
+
+## How the work is measured
+
+Every change that claims a frame is a measurement with a protocol, not a feeling. A run starts from a
+written conditions file — the candidate commit and binary hash, the exact switches, what will be read
+and what would falsify it — and `launch-run.sh` captures the log, the composed command, the settings
+and the environment beside it while `scripts/larp_mem_sample.py` records swap, major faults, PSI and
+the cgroup limit once a second; `scripts/larp_run.py parse` then reads the layer's own frame line into
+the two populations the tracker reports (the printed samples, and the intervals between presents) and
+`record` appends a schema-checked row to `docs/knowledge-base/performance.jsonl`, which the
+hand-written tracker page mirrors. The instruments that make a run readable ship in the release build
+behind switches, so the log itself is the evidence: `LARP_CARD_TIMES` (per-second stage rows, the host
+calls and the longest, the mip store, the heap feed), `LARP_STALL_S` (the stage a stall sits in and
+which thread held which lock), `LARP_STORE_STATS` (the read path's queue, its six phases and the CPU
+per window) and `LARP_AUDIO_DEADLINE` (per voice and ring, with the taker named). A burst second, a
+second the title is asleep on its own timers, and the sustained window are read apart, because one
+median over all three says nothing; an arm whose line never appeared is recorded as *void*, never as
+negative. Code is held to the same standard: `cargo check --tests` on both feature arms and the two
+Wine test suites (`larp-gpu`, `larp-hle`) gate every merge, a fix lands with its failing test committed
+on its own first, `./play.sh --self-test`, `scripts/tests/test_larp_run.py` and the documentation, link
+and no-game-data checks run on every commit, and every production change gets a fresh-context verifier
+that reads the diff and the evidence before it reaches master.
 
 ## Where things are
 
