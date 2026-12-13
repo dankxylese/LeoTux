@@ -18,11 +18,12 @@
 //! before they are recorded ([`dedup_globals`]): an entry identical to one
 //! already kept goes, two entries with the same sync masks that name
 //! compatible accesses become one barrier naming both, and an entry another
-//! entry in the same call already orders on both its sides goes. Nothing
-//! that names `NO_ACCESS`, and no half of a split barrier, is merged or
-//! dropped: a wrong merge would drop a real flush. `LARP_BARRIER_MERGE=0`
-//! turns the pass off, recording every entry as stated, so a run differs
-//! from another by that one variable.
+//! entry in the same call already orders on both its sides goes. An entry is
+//! dropped only where an entry that is kept covers it, so no call loses a
+//! flush; `NO_ACCESS` covers nothing and a split barrier's halves cover
+//! nothing, so neither is ever merged away or used as a coverer.
+//! `LARP_BARRIER_MERGE=0` turns the pass off, recording every entry as
+//! stated, so a run differs from another by that one variable.
 //!
 //! # Textures
 //!
@@ -533,10 +534,14 @@ fn sync_covers(a: u32, b: u32) -> bool {
 /// set of all write accesses, and as AccessAfter the data must be
 /// available for any layout-compatible access (Microsoft's spec), so it
 /// covers any specific access -- but never `NO_ACCESS`, which means no
-/// access at all and is covered only by itself. Otherwise coverage is
-/// bitwise: every bit of `b` set in `a`.
+/// access at all and is covered only by itself. The converse does not
+/// hold: a specific mask never covers `COMMON`, which is the widest side
+/// and not implied by any narrower one. Otherwise coverage is bitwise:
+/// every bit of `b` set in `a`.
 fn access_covers(a: u32, b: u32) -> bool {
-    a == b || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS) || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)
 }
 
 /// The union of two access masks for a merged barrier, or `None` when
@@ -589,10 +594,11 @@ fn dedup_globals(kept: &mut Vec<Global>) {
 /// this tree's behaviour before the pass existed, so an A/B run differs by
 /// this one variable only.
 ///
-/// When it is on, `FULL` collapses the slice to itself (split halves keep
-/// their pairing beside it); entries with identical sync masks then merge
-/// by unioning both access slots -- only where neither side is `NO_ACCESS`
-/// and the combined pair is still one D3D12 takes in a global barrier
+/// When it is on, `FULL` collapses the slice to itself (a split half keeps
+/// its pairing beside it, and so does an entry naming `NO_ACCESS`, which no
+/// access covers); entries with identical sync masks then merge by unioning
+/// both access slots -- only where neither side is `NO_ACCESS` and the
+/// combined pair is still one D3D12 takes in a global barrier
 /// ([`Global::global_takes`]); and an entry then drops when another entry
 /// in the same call covers it on both sync and both access slots
 /// ([`covers`]). Split entries take no part in either step.
@@ -609,12 +615,14 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         return;
     }
     if kept.contains(&FULL) {
-        // `FULL` covers every non-split entry; split halves keep their
-        // pairing beside it.
-        let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
+        // `FULL` drops the entries it covers ([`covers`]), which is every
+        // entry with a real access pair: an entry naming `NO_ACCESS` is
+        // covered by no access and is kept beside it, and a split half keeps
+        // its pairing.
+        let survivors: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g) || !covers(FULL, g)).collect();
         kept.clear();
         kept.push(FULL);
-        kept.extend(splits);
+        kept.extend(survivors);
         return;
     }
     // 1. Merge entries with identical sync masks when neither uses
