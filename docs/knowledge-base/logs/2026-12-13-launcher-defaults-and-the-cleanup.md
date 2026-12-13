@@ -96,8 +96,15 @@ findings, all applied:
 5. **The mip timeline named the wrong file** — 1024 was `~/.config/larp/linux.env`'s value, not the
    launcher's (it had no mip setting before this change). The tracker row says so now.
 
-## Pending game-run tests (none queued; each needs its own green light)
+## Pending game-run tests (approved by the owner 2026-12-13, run back to back)
 
-Nothing is prepared and no run is waiting: the next two levers are code that does not exist yet (the
-warm-on-create interior case, the world-entry split), plus one switch-only arm (`LARP_KEEP_WORLD_LOAD=1`)
-that needs no build. Details in the resume's "what is left".
+- **`launcher-defaults-1`** — no build (binary `a03ab279`, launcher `ec2e655e` + the dedupe default).
+  Green light: the owner, 2026-12-13 ("do the pending runs back to back"). Reads the pool start line
+  (`4 workers … priority below`), the seek-handle arm, the mip line (`mb=2048`), the coalesce line and
+  the dedupe line, against the launcher's own `--show`. Falsifier: any line disagrees.
+- **`keep-world-load-1`** — switch only, same binary: `LARP_KEEP_WORLD_LOAD=1`. Reads the entry frame,
+  the first in-world seconds and RSS/VRAM (≤256 kept pipelines), against `launcher-defaults-1`.
+- **`audio-lock-1`** — switch only: `LARP_AUDIO_LOCK=1`. Reads `late`, the ring's blocks at a late
+  take, and the crackle by ear, against `launcher-defaults-1`.
+
+Outcomes are recorded below as each lands.

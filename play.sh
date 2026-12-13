@@ -32,13 +32,14 @@
 #
 # The defaults are the reference configuration — run `tenlanes-1`, the best
 # measured run (docs/knowledge-base/run-performance-tracker.md): four dstorage
-# workers at below priority, the mip cache at 2,048 MiB, coalescing and texture
-# dedupe on. `auto` on workers, priority and mips exports nothing, so
+# workers at below priority, the mip cache at 2,048 MiB, coalescing on. Texture
+# dedupe is off (it measured inert, and a mistake in it is a stale level rather
+# than a slow frame); the best run had it on, so `--set dedupe=1` is that arm.
+# `auto` on workers, priority and mips exports nothing, so
 # `linux/run.sh` and its environment file (~/.config/larp/linux.env) decide —
 # this box's env file sets the mip ceiling, and the card-derived 128-512 MiB
 # applies only when neither does. Coalesce and dedupe take 0/1 only; both were
-# measured inert on this title, are on because the best run had them on, and
-# either is one --set away from off.
+# measured inert on this title.
 #
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
 # D3D12.X device, which answers D3D12_OPTIONS5 with E_NOTIMPL, and ray tracing
@@ -84,7 +85,10 @@ declare -A CFG=(
   [priority]=below
   [mips]=2048
   [coalesce]=1
-  [dedupe]=1
+  # Off by default: measured inert on this title, and its failure mode is a stale
+  # level on the card rather than a slow frame. The best run had it on; the
+  # setting is one --set away (`dedupe=1`).
+  [dedupe]=0
   [extra]=""
 )
 
@@ -402,7 +406,7 @@ show() {
     *)    printf 'kept mips   %s MiB (LARP_KEPT_MIPS_MB)\n' "${CFG[mips]}" ;;
   esac
   printf 'coalesce    %s (LARP_DSTORAGE_COALESCE; measured inert on this title)\n' "${CFG[coalesce]}"
-  printf 'tex dedupe  %s (LARP_TEX_DEDUPE; measured inert on this title)\n' "${CFG[dedupe]}"
+  printf 'tex dedupe  %s (LARP_TEX_DEDUPE; off by default: measured inert, and its failure mode is a stale level)\n' "${CFG[dedupe]}"
   if [ "${WARM:-0}" = 1 ]; then
     printf 'warm run    on for this run only (LARP_PRELOAD=1: compile the listed pipelines, then exit before input)\n'
   else

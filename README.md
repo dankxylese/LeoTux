@@ -27,9 +27,12 @@ gates.
 The best run on this fork so far — `tenlanes-1`, master `a03ab279`, the build `best-run` points at,
 364 in-world samples, dstorage at four workers at `below` priority. **That run's arms are the
 launcher's defaults** (`play.sh`: `workers=4`, `priority=below`, `mips=2048`, `coalesce=1`,
-`dedupe=1`; each is a `--set` away from another arm, and `auto` on the first three exports nothing so
-`run.sh` and its environment file choose), so a run started from the launcher carries this row's five
-switches — the uncapped scope and the instruments stay the run harness's:
+`dedupe=0` — texture dedupe was on in the run but measured inert, and a mistake in it is a stale level
+on the card rather than a slow frame, so it is off unless asked for (`--set dedupe=1` is the run's arm);
+each is a `--set` away, and `auto` on the first three exports nothing so
+`run.sh` and its environment file choose), so a run started from the launcher
+carries this row's configuration apart from texture dedupe — the uncapped scope and the instruments
+stay the run harness's:
 
 | | |
 |---|---|
