@@ -24,11 +24,12 @@ takes the one heap of headroom it has, a reservation given back restores the bud
 unwinds leaves nothing behind. No implementation: this is the RED (§2a).
 
 **`4b391c3e` — the decision, alone.** `Counts` grows `reserved` (the bytes of heaps being made now);
-`pressure(kept, reserved)` is the sum a check reads, saturating; `reserve(counts, size)` is the take — the
-`may_grow` check and the `fetch_add` are one step *when called with the slab mutex held*, which is the only
-way it is called — and returns a `Reservation` whose `Drop` gives `HEAP` bytes back, so a `?`, an early
-return or a panic all release it. Committed before any call site: the decision the placement makes is the
-thing under test here, and `place_in` still holds the mutex across `make` at this commit.
+`pressure(kept, reserved)` is the sum a check reads, saturating; `reserve(slabs, size)` is the take — the
+`may_grow` check and the `fetch_add` are one step because it takes `&mut Slabs`, which is reachable only
+through the guard (`1edd617c`, the verifier's round) — and returns a `Reservation` whose `Drop` gives `HEAP`
+bytes back, so a `?`, an early return or a panic all release it. Committed before any call site: the decision
+the placement makes is the thing under test here, and `place_in` still holds the mutex across `make` at this
+commit.
 
 The lib arm carries four dead-code warnings at this commit alone (`reserved`, `Reservation`, `pressure`,
 `reserve` have no caller yet). They are the price of committing the decision before its use; the next commit
@@ -42,7 +43,8 @@ is where they go, and HEAD has none.
   budget, **let the guard go**, `make`, take the mutex again, drop the reservation, `try_fit` again (a
   concurrent thread may have installed a heap whose tail fits), else retire the current heap if drained,
   check the budget, install the heap and place in it. A candidate nobody used is dropped on the early
-  return.
+  return. The charge (`kept`) follows the install, so the statement after the made heap is re-bound is the
+  move into `Now` itself and no `return`, `?` or panic can sit between them and release it under the guard.
 - `place(size)` is `place_in(&SLABS, size, make)`; its signature is unchanged, so `crate::shadow` — the only
   caller — is untouched.
 
@@ -88,14 +90,17 @@ verbatim, compiled on the host with no stand-in anywhere in the allocation code.
 
 | text | result |
 |---|---|
-| `4b391c3e` onward, as committed | **13 passed** (decision alone), **22 passed** (whole module), 0 failed |
-| mutation: `reserve` reads `kept` only — nothing counted in flight | **2 failed**: `a_burst_of_misses_takes_the_budget_for_one_heap` (`left: 5` heaps taken, expected 1 — the stampede the reservation exists to refuse) and `a_reservation_given_back_leaves_the_budget_as_it_was` |
-| mutation: `Reservation::drop` never gives the bytes back | **2 failed**: `a_reservation_given_back_leaves_the_budget_as_it_was` and `a_reservation_released_by_a_panic_frees_the_budget` |
-| mutation: the slab mutex held across `CreateHeap` | **1 failed**: `slabs_mutex_is_released_across_heap_creation` — *SLABS mutex must not be held during CreateHeap* |
-| mutation: the post-make retirement overwrites the pre-make one (`retired = vec![…]`) | **1 failed**: `both_retirement_sites_drop_their_heaps_after_the_mutex_is_released` — the `DropProbe`'s `try_lock` panics at the drop that ran under the lock |
-| mutation: no pre-make retirement of a drained heap | **1 failed**: `a_drained_full_current_heap_is_retired_before_the_budget_check` — the placement is refused |
+| `4b391c3e` onward, as it stood | **13 passed** (decision alone), **22 passed** (whole module), 0 failed |
+| mutation: `reserve` reads `kept` only — nothing counted in flight | **3 failed by name**: `a_burst_of_misses_takes_the_budget_for_one_heap` (*one heap of headroom, taken once*: 5 taken), `a_reservation_given_back_leaves_the_budget_as_it_was`, `concurrent_misses_near_the_budget_create_at_most_one_heap` |
+| mutation: `Reservation::drop` never gives the bytes back | **8 failed by name**, among them `a_reservation_given_back_leaves_the_budget_as_it_was`, `a_reservation_released_by_a_panic_frees_the_budget`, `a_panicking_heap_factory_releases_its_reservation` |
+| mutation: the slab mutex held across `CreateHeap` | **`slabs_mutex_is_released_across_heap_creation` failed by name** — *SLABS mutex must not be held during CreateHeap* (21 filtered out: the nested placement inside a factory would deadlock by design) |
+| mutation: the post-make retirement overwrites the pre-make one (`retired = vec![…]`) | **`both_retirement_sites_drop_their_heaps_after_the_mutex_is_released` failed by name** — *a heap was dropped with the SLABS mutex held*; 21 passed |
+| mutation: the replaced heap dropped before the guard is let go | **2 failed by name** — `replaced_and_unused_heaps_are_dropped_after_slabs_mutex_is_released` and s2's `the_heap_let_go_is_released_after_the_lock`, the first on *a heap was dropped with the SLABS mutex held*; 20 passed |
+| mutation: a fallible step inserted between the made heap's re-binding and its move into `Now` (finding 2's window) | **11 failed by name**, 11 passed — a step there is not silent |
+| mutation: no pre-make retirement of a drained heap | **2 failed by name** — `a_drained_full_current_heap_is_retired_before_the_budget_check` and `the_heap_let_go_is_released_after_the_lock` |
 
-Restored after each: 22 passed.
+Restored after each: 22 passed. Every row is a named failure in one process with the rest of the suite
+reported; nothing aborts (§2c, the third finding).
 
 **The tests** (all in `ownedslab.rs`'s `tests` module; `place_in` or `Slabs::try_fit` is the code under
 test, not a copy of it):
@@ -107,13 +112,40 @@ test, not a copy of it):
 - which heap dropped, by name: `retired_heap_is_dropped_after_slabs_mutex_is_released`,
   `replaced_and_unused_heaps_are_dropped_after_slabs_mutex_is_released`,
   `both_retirement_sites_drop_their_heaps_after_the_mutex_is_released` — a `DropProbe` per heap id whose
-  `Drop` `try_lock`s the slab mutex and **panics** if it is held. `the_heap_let_go_is_released_after_the_lock`
+  `Drop` reads `try_lock` and counts the drop `under` the slab mutex or `outside` it, each test asserting
+  `under == 0` (and that it saw every heap's drops) at its end. `the_heap_let_go_is_released_after_the_lock`
   is s2's, re-pointed at `place_in`, its second half now driving the retire-and-refuse path.
 - the burst: `concurrent_misses_coalesce_on_one_heap_without_a_deadline` (barrier, no wall clock),
   `concurrent_misses_near_the_budget_create_at_most_one_heap` (48 MiB kept: at most one `CreateHeap`, and
   `kept + reserved` never above four heaps inside a factory).
 - the ordering and the unwind: `a_drained_full_current_heap_is_retired_before_the_budget_check`,
   `a_panicking_heap_factory_releases_its_reservation`.
+
+### 2c. The verifier's round: four findings
+
+Verdict pass with notes; two real. Closed in `1edd617c` (code and tests) and this page.
+
+1. **A wrong hash in a doc comment** — `place_in` credited s2's `place_locked` to `4b391c3e`, which is this
+   lane's decision commit; it is `f77f29d3`.
+2. **The made heap's release was positional.** `let Some(heap) = heap else { return None };` re-binds the
+   heap into a local declared after the guard, so any `return`, `?` or panic between that line and the move
+   into `Now` would drop it with `SLABS` held. Only the infallible `fetch_add` sat between, so nothing was
+   reachable — the one accidental link in an otherwise positional invariant. The charge now follows the
+   install: the statement after the re-binding is the move itself, so there is no window to close. Both
+   statements still run under the guard, the replaced `Book` still dies after it, and `kept` is unchanged at
+   every point a check can read it (the only readers are under the same guard, and a debug line).
+3. **A `Drop` that panicked became an abort.** `DropProbe` counted a drop under the lock by panicking inside
+   `Drop`; with two heaps in flight the second drop panicked during the same unwind, and the binary aborted
+   — no named test, the other results lost. The verifier's own mutations hit this three times. It counts
+   `under`/`outside` now, like s2's `Probe`, and the three tests assert `under == 0` at their ends: every
+   mutation in §2b is a named failure with the suite intact.
+4. **"One step" held only by the caller's discipline.** `reserve(counts, size)` now takes `&mut Slabs<H>`, so
+   it is reachable only through the guard; the two tests that drive it directly take the lock they already
+   construct.
+
+Finding 2's window after the change: the mutation that inserts a fallible step between the re-binding and the
+move is the §2b row that reds eleven tests by name; the window itself holds nothing but the move, so no path
+reaches a drop there.
 
 ## 3. The gates
 
@@ -128,13 +160,20 @@ the brief; every cargo run `--locked`.
 | `7ab79587` | (no `--tests`) | **GREEN**: exit 0, 13 s, 0 warnings |
 | `7ab79587` | `--tests --features diagnostics` | **GREEN**: exit 0, 30 s, 0 warnings |
 | `7ab79587` | `--features diagnostics` | **GREEN**: exit 0, 14 s, 0 warnings |
-| HEAD (this page) | `--tests`, and `--tests --features diagnostics` | **GREEN**: exit 0, 0 warnings — docs only, no code differs from `7ab79587` |
-| `7ab79587` | `rustfmt --edition 2024 --check crates/larp-gpu/src/ownedslab.rs` | clean |
+| `1edd617c` (§2c) | `--tests` | **GREEN**: exit 0, 0 s, 0 warnings |
+| `1edd617c` | (no `--tests`) | **GREEN**: exit 0, 3 s, 0 warnings |
+| `1edd617c` | `--tests --features diagnostics` | **GREEN**: exit 0, 8 s, 0 warnings |
+| `1edd617c` | `--features diagnostics` | **GREEN**: exit 0, 3 s, 0 warnings |
+| `1edd617c` | `--release --tests` | **GREEN**: exit 0, 22 s, 0 warnings |
+| `1edd617c` | `--release` | **GREEN**: exit 0, 8 s, 0 warnings |
+| HEAD (this page) | `--tests`, `--release --tests` | **GREEN**: exit 0, 0 warnings — docs only, no code differs from `1edd617c` |
+| `1edd617c`, HEAD | `rustfmt --edition 2024 --check crates/larp-gpu/src/ownedslab.rs` | clean |
 | HEAD | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | HEAD | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 exit 0 |
 
-No check of this lane ran cold except the first: the 5 s–30 s above are incremental, and they say nothing
-about a cold tree.
+No check of this lane ran cold except the first: everything after it is incremental, and the seconds above
+say nothing about a cold tree. The release arms were the only ones that compiled the graph a second time
+(the 22 s), and they were warm from the first.
 
 ## 4. How the reservation sits with s2's drop-after-unlock
 
@@ -196,6 +235,10 @@ not, and the reason `a_panicking_heap_factory_releases_its_reservation` exists.
   where the host did not.
 - **The stall the lane is for.** Whether the 4,302 `CopyBufferRegion` calls a frame ever *hit* a miss
   holding the lock is a run question; this lane only makes the making unlocked.
+- **The charge-after-install ordering.** No test can observe the gap: `kept` is read under the same guard or
+  by `make`'s debug line, which takes no lock and only prints a rounded MB figure. That the gap is empty of
+  observers is read from the code, not measured — which is why the window it exists for is pinned by a
+  mutation (§2b), not by a test.
 - **A cold check.** The first check built the graph in 1 m 51 s on this box, well under the 20–40 min the
   brief allows for; every later arm was incremental and says nothing about a cold tree.
 
@@ -206,7 +249,8 @@ not, and the reason `a_panicking_heap_factory_releases_its_reservation` exists.
 | `5c7bd6af` | `test(gpu/ownedslab)`: the growth budget counts a heap being made, taken once per burst — four tests, the measured RED (§2a) |
 | `4b391c3e` | `cherry-pick(gpu)`: `Counts::reserved`, `Reservation`, `pressure`, `reserve` — the decision alone, GREEN |
 | `7ab79587` | `cherry-pick(gpu)`: `Slabs::try_fit`, `place_in` releasing the mutex across `make` and across every heap drop, `place(size)` on it, and the ten ported tests |
-| this page | `docs(knowledge-base)`: the lane record |
+| `1edd617c` | `fix(gpu/ownedslab)`: the charge after the install, `reserve` on the guard, `DropProbe`'s counters, the wrong hash — the verifier's round (§2c) |
+| this page | `docs(knowledge-base)`: the lane record, with §2c |
 
 Nothing was merged, pushed or rewritten; the work register and the tracker are untouched. The host harness
 (`mk_harness.py`, `mutations.py`) lives outside the tree, in the session's scratch directory, and is not
