@@ -176,3 +176,18 @@ so the holes sit at 0 and 72 KiB; the coalescing rule is now in the test's doc c
 **Wave 2 close**: `larp-gpu` **734 passed / 0 failed / 35 ignored**, `larp-hle` **408 / 0 / 8**, master
 `112d42f7`. Three gate catches in one afternoon, all of the same class — a test a lane can compile but
 cannot run, believed until the orchestrator executes it.
+
+## Wave 3 (18:56 → 19:4x): the RDNA 2, allocator and alias lanes
+
+| lane | commits | what the round changed | gate |
+|---|---|---|---|
+| `s7-alias-share` (S7, `bd6d34c2` #6148) | 7 | the info line promised a threshold the override arm cannot print; the decision and its line were split so the tested helper is the one that answers | larp-gpu in the merged suite |
+| `s5-rtas-barriers` (S5, `7ef5a17b` #5996) | 4 | 62 barrier lines byte-identical upstream; the record overclaimed what its test pins (the predicate, not the caller), and the barrier line is diagnostics-only | 750/0/35 merged |
+| `s6-rdna2-isa` (S6, `d09d7bbb` #2095) | 8 | **both value-level pins were missing**: dropping the bit masks or lowering `calculateLOD` from undef coordinates left the suite green. Added `INST_BINOP` mask assertions and a callee-id lookup for the level query | host 66/0/4, eight arms 0 warnings |
+| `s8-slab-lock` (S8, `8a16dd97` #6433) | 6 | every drop outside the mutex, one **positional** window closed (a fallible step there reds 11 tests), `reserve` takes the guard, `DropProbe` counts instead of aborting | six arms incl. `--release` |
+
+**Wave 3 close**: `larp-gpu` **750 passed / 0 failed / 35 ignored**, `larp-hle` **408 / 0 / 8**, master
+`6aef4683`. Two process lessons from the wave: `tests/test_docs_cli_flags.py` reads any double-dash word in a
+page as one of this tree's flags (a quoted `git` option fails the loop), and four lanes gating in parallel
+must write per-arm logs — one lane read another's output back from a shared `/tmp` name.
+
