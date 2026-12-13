@@ -324,33 +324,21 @@ mod tests {
         }
     }
 
-    /// The allocator's own place (`place`): the lock, the placement, the
-    /// unlock, and the heap the placement let go only then.
-    fn place_under_the_lock(
-        slabs: &Arc<Mutex<Slabs<Stand>>>,
-        size: u64,
-        make: impl FnOnce() -> Option<Stand>,
-    ) -> Option<(Stand, u64, Placed)> {
-        let p = slabs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .place(size, make);
-        // After the lock: the heap let go may be released here.
-        drop(p.gone);
-        p.placed
-    }
-
     /// A heap let go for a new one is released after the lock, not under it:
     /// it may be the heap's last reference, and its release then waits in the
     /// driver while every other placement waits on the lock (upstream
-    /// `134918fa`, #6276).
+    /// `134918fa`, #6276). Both ways a placement lets one go are driven —
+    /// a new heap made, and the bound refusing one — through the allocator's
+    /// own `place_locked`, not a copy of it, so an edit that held the guard
+    /// across either release reds here.
     #[test]
     fn the_heap_let_go_is_released_after_the_lock() {
+        // Sixteen copies of the largest size fill a heap exactly; the two
+        // counts below rest on it.
+        const { assert!(HEAP == 16 * LARGEST) };
         // The allocator outlives the heaps, as `SLABS` does.
-        let slabs = Arc::new(Mutex::new(Slabs {
-            counts: counts(),
-            now: None,
-        }));
+        let counts = counts();
+        let slabs = Arc::new(Mutex::new(Slabs { counts, now: None }));
         let probe = Arc::new(Probe {
             lock: Arc::downgrade(&slabs),
             under: AtomicU32::new(0),
@@ -359,31 +347,43 @@ mod tests {
         let stand = || Stand {
             probe: probe.clone(),
         };
-        // Sixteen copies of the largest size fill a heap; the seventeenth is
-        // placed in a second, and the first is let go.
+        // Sixteen fill a heap; the seventeenth is placed in a second, and the
+        // first is let go.
         let mut kept = Vec::new();
         for n in 0..16 {
-            let placed = place_under_the_lock(&slabs, LARGEST, || Some(stand()));
+            let placed = place_locked(&slabs, LARGEST, || Some(stand()));
             assert!(
                 placed.is_some(),
                 "copy {n} of the largest size into a fresh heap"
             );
             kept.push(placed.unwrap());
         }
-        let placed = place_under_the_lock(&slabs, LARGEST, || Some(stand()));
+        let placed = place_locked(&slabs, LARGEST, || Some(stand()));
         assert!(placed.is_some(), "the first copy of a second heap");
         assert_eq!(
             (probe.under.load(Relaxed), probe.outside.load(Relaxed)),
             (0, 1),
-            "the heap let go is released once, outside the lock"
+            "the heap let go for a new one is released once, outside the lock"
         );
         // The copies still in it keep it, and the last of them goes outside
         // the lock too.
         kept.push(placed.unwrap());
+        // The other way a heap is let go: the bound reached, so no third heap
+        // may be made and the placement is refused. The second heap, full,
+        // is handed back all the same, and outside the lock.
+        counts.kept.store(4 * HEAP + SLACK, Relaxed);
+        for n in 0..15 {
+            let placed = place_locked(&slabs, LARGEST, || Some(stand()));
+            assert!(placed.is_some(), "copy {n} into the second heap");
+            kept.push(placed.unwrap());
+        }
+        let outside = probe.outside.load(Relaxed);
+        let refused = place_locked(&slabs, LARGEST, || Some(stand()));
+        assert!(refused.is_none(), "the bound refuses a third heap");
         assert_eq!(
-            probe.under.load(Relaxed),
-            0,
-            "a heap was released under the lock"
+            (probe.under.load(Relaxed), probe.outside.load(Relaxed)),
+            (0, outside + 1),
+            "the heap a refused placement lets go is released once, outside the lock"
         );
         drop(kept);
         assert_eq!(
