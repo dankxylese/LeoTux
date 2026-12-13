@@ -462,19 +462,32 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
+/// The graphics pipeline keys earlier runs' draws asked for
+/// (`drawn-pipelines.txt`), read once. Reading it is quiet: the commit sample
+/// and the line that says what is kept belong to the retention that wants the
+/// list ([`keep_drawn_pipeline`]), not to a lookup.
+fn drawn_keys() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    DRAWN.get_or_init(super::created::drawn)
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_keys().contains(key)
+}
+
+/// Said once, where retention is decided: the one sample of the commit
+/// headroom ([`refresh_drawn_commit_guard`]) and how many of earlier runs'
+/// drawn pipelines are kept resident. Not read, sampled or said at all when
+/// retention is off (`LARP_KEEP_DRAWN_PIPELINES=0`, a `--warm` run).
+fn note_drawn_retention() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        refresh_drawn_commit_guard();
+        tracing::info!(
+            count = drawn_keys().len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+    });
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -538,7 +551,11 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    if !keep_drawn_pipelines_enabled() {
+        return false;
+    }
+    note_drawn_retention();
+    !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1498,7 +1515,7 @@ fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    let preloaded = if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         // A compute one is made now instead with `LARP_PRELOAD_ON_CREATION`
         // ([`preload_on_creation`]): a dispatch is synchronous, and its create
         // on the dispatch thread is a frame's stop, not a missing effect.
@@ -1506,10 +1523,17 @@ fn queue(p: &Arc<Pending>) {
             SKIPPED_WARMED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        PRELOADED_ON_CREATION.fetch_add(1, Ordering::Relaxed);
-    }
+        true
+    } else {
+        false
+    };
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
+        // Counted where it is queued, not where the decision is taken: a
+        // creation `LARP_SKIP_PIPELINES` then passes over was not queued.
+        if preloaded {
+            PRELOADED_ON_CREATION.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -3277,8 +3301,18 @@ mod tests {
 
     #[test]
     fn a_creation_is_classified_compute_drawn_or_other() {
-        // A compute pipeline is never in the drawn list: only draws are noted.
-        assert_eq!(kind_of(true, || true), Kind::Compute);
+        // A compute pipeline is never in the drawn list: only draws are noted,
+        // and reading it there would be a file read and a commit sample on a
+        // creation that has nothing to ask it.
+        let mut read = false;
+        assert_eq!(
+            kind_of(true, || {
+                read = true;
+                true
+            }),
+            Kind::Compute
+        );
+        assert!(!read, "a compute creation read the drawn list");
         assert_eq!(kind_of(false, || true), Kind::GraphicsDrawn);
         assert_eq!(kind_of(false, || false), Kind::GraphicsOther);
     }
