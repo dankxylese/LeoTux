@@ -186,6 +186,10 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // A compute pipeline is kept, and so made, whatever the switches: a
+        // dispatch is synchronous and what it writes lasts ([`Pending::lasting`]),
+        // and the path that would leave a graphics one to its first draw
+        // ([`queue_skips_warmed`]) has no compute arm at all.
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -1420,6 +1424,74 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+/// What a creation is, as the preload-on-creation policy sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Its one stage is a compute shader: a dispatch is synchronous, so the
+    /// create it waits for is paid inside the title's own frame.
+    Compute,
+    /// A graphics pipeline a draw asked for in an earlier run
+    /// (`drawn-pipelines.txt`, [`drawn_before`]).
+    GraphicsDrawn,
+    /// Any other graphics pipeline.
+    GraphicsOther,
+}
+
+/// `kind`'s creation kind: `computes` from its stages, and `drawn` asked only
+/// once it is a graphics pipeline (a compute pipeline is never in the drawn
+/// list — only draws are noted).
+fn kind_of(computes: bool, drawn: impl FnOnce() -> bool) -> Kind {
+    if computes {
+        Kind::Compute
+    } else if drawn() {
+        Kind::GraphicsDrawn
+    } else {
+        Kind::GraphicsOther
+    }
+}
+
+/// [`kind_of`] for the title's creation of `p`.
+fn creation_kind(p: &Pending) -> Kind {
+    kind_of(p.computes(), || drawn_before(&p.key))
+}
+
+/// Whether a creation [`queue_skips_warmed`] would leave to its first use is
+/// queued at its creation instead: a compute one, and only with
+/// `LARP_PRELOAD_ON_CREATION` on (off by default).
+///
+/// Compute dispatches are synchronous: a compute pipeline deferred to its
+/// first dispatch can cost seconds of the opening sequence while the title's
+/// clock runs. Graphics keeps [`queue_skips_warmed`]'s answer here — the drawn
+/// ones and the rest are left to their first draw, which is what a load window
+/// queues instead (row 3 of the register, whose input this is), not this.
+///
+/// `kind` is not asked when the switch is off, so a normal run pays nothing
+/// for it.
+fn preload_on_creation(on: bool, kind: impl FnOnce() -> Kind) -> bool {
+    on && kind() == Kind::Compute
+}
+
+/// `LARP_PRELOAD_ON_CREATION`: on for `1`, `on`, `true` or `yes`, case and
+/// surrounding whitespace ignored. Anything else, unset and `0 ` (cmd keeps
+/// the space in `set LARP_PRELOAD_ON_CREATION=0 && ...`) among them, is off.
+fn parse_preload_on_creation(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn preload_on_creation_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_preload_on_creation(std::env::var("LARP_PRELOAD_ON_CREATION").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines (LARP_PRELOAD_ON_CREATION): a compute pipeline the lazy path would leave to its \
+                 first dispatch is made at its creation"
+            );
+        }
+        on
+    })
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
@@ -1427,12 +1499,26 @@ fn queue(p: &Arc<Pending>) {
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
-        return;
+        // A compute one is made now instead with `LARP_PRELOAD_ON_CREATION`
+        // ([`preload_on_creation`]): a dispatch is synchronous, and its create
+        // on the dispatch thread is a frame's stop, not a missing effect.
+        if !preload_on_creation(preload_on_creation_enabled(), || creation_kind(p)) {
+            SKIPPED_WARMED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        PRELOADED_ON_CREATION.fetch_add(1, Ordering::Relaxed);
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
 }
+
+/// Creations [`queue`] left to their first draw ([`queue_skips_warmed`]), the
+/// hole `LARP_PRELOAD_ON_CREATION` narrows.
+static SKIPPED_WARMED: AtomicU64 = AtomicU64::new(0);
+
+/// Creations `LARP_PRELOAD_ON_CREATION` queued at their creation instead.
+static PRELOADED_ON_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
 /// its blob and released, unless it is kept for the world's load.
@@ -1728,6 +1814,8 @@ pub fn wait_until_all_made() {
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
+        skipped_warmed = SKIPPED_WARMED.load(Ordering::Relaxed),
+        preloaded_on_creation = PRELOADED_ON_CREATION.load(Ordering::Relaxed),
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
