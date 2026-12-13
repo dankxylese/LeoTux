@@ -2341,6 +2341,81 @@ mod tests {
         assert!(env_switch_on_value(Some("TRUE")));
     }
 
+    /// The ask is the heap's own bytes plus a headroom above what the
+    /// process already reports, and its max is never below either.
+    #[test]
+    fn the_working_set_ask_grows_by_the_heap_and_its_headroom() {
+        let (min, max, heap) = (20 << 20, 60 << 20, 403 << 20);
+        let ask = working_set_ask(min, max, heap_want(heap)).expect("an ask");
+        assert_eq!(ask.min, min + heap + WORKING_SET_HEADROOM);
+        assert_eq!(ask.min - min, heap + WORKING_SET_HEADROOM);
+        assert!(ask.max >= ask.min, "max {} min {}", ask.max, ask.min);
+        assert!(ask.max >= max, "a max the process has is not lowered");
+    }
+
+    /// No heap, however large, asks past the ceiling: the ceiling is the
+    /// fixed bound, and it is above the lock cap plus the headroom so a full
+    /// heap's pages fit inside it.
+    #[test]
+    fn the_working_set_ask_stops_at_its_ceiling() {
+        assert!(WORKING_SET_CEILING >= AUDIO_LOCK_CAP + WORKING_SET_HEADROOM);
+        assert!(WORKING_SET_HEADROOM <= 256 << 20, "a small headroom");
+        assert!(WORKING_SET_CEILING <= 4 << 30, "a fixed ceiling");
+        let ask = working_set_ask(20 << 20, 60 << 20, heap_want(3 << 30)).expect("an ask");
+        assert_eq!(ask.min, WORKING_SET_CEILING);
+        assert_eq!(
+            working_set_ask(0, 0, usize::MAX).expect("an ask").min,
+            WORKING_SET_CEILING
+        );
+        // The per-block fallback is clamped by the same ceiling.
+        let near = WORKING_SET_CEILING - (1 << 20);
+        assert_eq!(
+            working_set_ask(near, near, 64 << 20).expect("an ask").min,
+            WORKING_SET_CEILING
+        );
+    }
+
+    /// Nothing is asked that lowers what the process already holds, and a
+    /// process at or past the ceiling is asked for nothing at all.
+    #[test]
+    fn the_working_set_ask_never_lowers_the_bounds() {
+        let (min, max) = (700 << 20, 900 << 20);
+        let ask = working_set_ask(min, max, 200 << 20).expect("an ask");
+        assert_eq!(ask.min, min + (200 << 20));
+        assert_eq!(ask.max, max);
+        assert_eq!(working_set_ask(min, max, 0), None);
+        assert_eq!(working_set_ask(WORKING_SET_CEILING, WORKING_SET_CEILING, 1 << 20), None);
+        assert_eq!(
+            working_set_ask(WORKING_SET_CEILING + (1 << 30), 4 << 30, 1 << 20),
+            None
+        );
+    }
+
+    /// The fail-open rule, as a decision: an unreadable quota is never
+    /// written, a refused one is not retried as if it had taken, and either
+    /// way each block keeps growing the quota exactly as before.
+    #[test]
+    fn a_refused_or_unreadable_raise_leaves_the_per_block_growth_in_place() {
+        let heap = 403 << 20;
+        let read = Some((20 << 20, 60 << 20));
+        let (quota, ask) = quota_plan(read, heap, true);
+        assert_eq!(quota, Quota::HeapSized);
+        assert_eq!(ask.expect("an ask").min, (20 << 20) + heap + WORKING_SET_HEADROOM);
+
+        // The bounds could not be read: no ask, and no set of a min we cannot see.
+        assert_eq!(quota_plan(None, heap, false), (Quota::PerBlock, None));
+        assert_eq!(quota_plan(None, heap, true), (Quota::PerBlock, None));
+
+        // The call was refused: the ask is still reported, the path is unchanged.
+        let (quota, ask) = quota_plan(read, heap, false);
+        assert_eq!(quota, Quota::PerBlock);
+        assert!(ask.is_some(), "the refused ask is still reported");
+
+        // At the ceiling there is nothing left to ask for.
+        let at = Some((WORKING_SET_CEILING, WORKING_SET_CEILING));
+        assert_eq!(quota_plan(at, heap, false), (Quota::PerBlock, None));
+    }
+
     #[test]
     fn the_coprocessor_table_has_room_after_its_last_method() {
         let bytes = size_of::<AcpMethods>();
