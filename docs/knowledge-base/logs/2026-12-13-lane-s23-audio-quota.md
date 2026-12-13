@@ -196,8 +196,11 @@ All four arms, after the fix, from the worktree root with the brief's environmen
 | the Wine test gate (`larp-hle` unit tests) | **not run** (orchestrator's) |
 | a run | **not run** — no launch, no game, nothing under run-dirs/ |
 
-The lib arm is the one that caught the untested `quota_plan` (two `dead_code` warnings before the
-fix); it is reported here so a later reader does not have to trust the `--tests` arm alone.
+The lib arm is what caught the untested `quota_plan`: measured here by putting `ecaebdc2`'s file
+back, the lib arm compiles (`exit 0`) with **two** warnings — `enum Quota is never used` and
+`function quota_plan is never used`, `larp-hle (lib) generated 2 warnings` — and at this lane's HEAD
+the same arm has none. That is why both arms are reported: the `--tests` arm alone would have said
+"0 warnings" of a function nothing ran.
 
 `rustfmt --check` reports the tree's pre-existing formatting diffs in this file (it was never
 rustfmt-clean); the hunks this lane added were wrapped to the tree's 100 columns.
