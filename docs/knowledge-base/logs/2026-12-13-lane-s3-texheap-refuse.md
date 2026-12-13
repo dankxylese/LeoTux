@@ -1,7 +1,7 @@
 # Lane s3-texheap-refuse — a heap with no room refuses a texture without walking its free pieces
 
 Branch `lane/s3-texheap-refuse`, worktree `worktrees/s3-texheap-refuse`, cut from master `3138e4eb`.
-Three commits and this record. Port of upstream `8a462bc6` (#3700), which vendors
+Five commits, this record and the notes on it among them. Port of upstream `8a462bc6` (#3700), which vendors
 VulkanMemoryAllocator's `59734bb` (its issue #343) into the D3D12 Memory Allocator v3.3.0 this tree
 keeps under `crates/larp-gpu/d3d12ma/`, hand-fitted: here the allocation is a texture of one of three
 pools of the layer's, and upstream's hunk for `texheap.rs` does not apply.
@@ -48,7 +48,7 @@ in every heap that refuses it: `shim.cpp`'s `place()` asks the pool, and the poo
 | `crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp` | the two initializers become `m_ListsCount`, marked `larp:` with the provenance and the reason (this is the third-party change; nothing else in the file moves) |
 | `crates/larp-gpu/d3d12ma/shim.cpp` | the header's note: the vendored file is "as released but for one change, marked `larp:`" (upstream's own wording of the same note) |
 | `crates/larp-gpu/d3d12ma/test_shim.cpp` | new: five `larp_d3d12ma_test_*` helpers, heaps on the allocator's virtual blocks (no device, no memory), compiled for the tests alone |
-| `crates/larp-gpu/src/texheap.rs` | the tests' Rust side: `testheap` (the five declarations and a safe function over each) and `search_tests` (three tests) |
+| `crates/larp-gpu/src/texheap.rs` | the tests' Rust side: `testheap` (the five declarations and a safe function over each) and `search_tests` (the four tests) |
 | `crates/larp-gpu/build.rs` | `d3d12ma/test_shim.cpp` is a source only with the crate's `test-shim` feature |
 | `crates/larp-gpu/Cargo.toml` | the `test-shim` feature, and the crate's own dev-dependency on itself that turns it on for its tests and for nothing else; `Cargo.lock` gains one line for it |
 
@@ -93,19 +93,34 @@ could only fail; where `n` is `NULL`, everything non-empty is below it and `p` w
 in order; `MIN_OFFSET` returns before the full search and never reads the two indices.
 
 One consequence worth naming: the guarantee rests on those three constants. A future bump of the
-vendored allocator that changes any of them re-opens the argument, and the three tests are what would
-notice.
+vendored allocator that changes any of them re-opens the argument — and the tests would not carry it on
+their own: every request they make is 64 KiB or more, so the first class's arithmetic is never entered
+(§“The tests”, first limit).
 
 ## The tests, and the measured RED
 
-Three tests in `crates/larp-gpu/src/texheap.rs`, `mod search_tests`, on heaps of virtual blocks — the
+Four tests in `crates/larp-gpu/src/texheap.rs`, `mod search_tests`, on heaps of virtual blocks — the
 same metadata a heap of a device's has, so the search runs as code with no device and no memory:
 
 | test | what it pins |
 |---|---|
 | `a_fragmented_heap_places_what_fits_and_refuses_what_does_not` | 512 free 64 KiB pieces, no two adjacent: a quarter piece and a whole one are placed, `PIECE + 1` and two pieces are refused, and a refusal leaves the heap as it was |
 | `a_piece_in_a_later_list_is_found_when_the_first_fails_alignment` | a 96 KiB hole at 64 KiB cannot hold 64 KiB on 256 KiB and the 128 KiB hole at 256 KiB can: what the full search still has to reach is reached, for the default strategy, `MIN_TIME` and `MIN_MEMORY`; and no hole starts on 512 KiB |
+| `a_hole_one_list_above_the_best_fit_is_still_placed` | the verifier's case: 64 KiB at 0 cannot hold 65 KiB and the 66 KiB hole at 64 KiB can, in the list just above the best fit's — so a list above the one that was walked and refused is not lost by the skip, for the default strategy, `MIN_TIME` and `MIN_MEMORY`; 66 KiB too, 66 KiB + 1 not |
 | `a_refusal_does_not_walk_the_free_pieces` | one refusal by a heap of 8 free pieces against one by a heap of 32,768: `many < few * 32`, each the least of seven timed runs. Upstream measured 113 µs against 0.36 µs (~300×) with the released file |
+
+Two limits on what those four can see, said here because they are easy to read past:
+
+- **The adjacency argument is not pinned by any of them.** Every request they make is 64 to 130 KiB —
+  size classes 9 and 10 — so the first class's arithmetic (a 256-byte boundary, an 8-byte step with 32
+  lists on a virtual block, 64 with 4 on a real one) is never entered, and no test frees a block in a
+  list *between* the best-fit list and where the skip starts (there is none, which is the argument, but
+  a test cannot say so). The fourth case above is the closest reach: one list above a refused best fit.
+  The rest is prose, and a change to the three constants is a re-argument, not a failing test.
+- **`a_refusal_does_not_walk_the_free_pieces` has never been observed red in this tree.** The RED commit
+  `52932007` failed to *compile*, not on an assertion: no run of these tests has happened on this box at
+  all (below), so the 300× side of the ratio is upstream's measurement and the orchestrator's first Wine
+  run of it is this test's first measurement.
 
 The RED is commit `52932007`, the tests alone. Their seam is the shim's, so on that tree the names they
 ask do not exist and this crate's test target does not build — which is the failure the repo's lanes
@@ -141,14 +156,14 @@ no `CARGO_TARGET_DIR`, and no `leotux*` unit active:
 | the same, `--features diagnostics` | `cc6390b7` | **rc=0**, 0 warnings, 0 errors |
 | the same, `--tests --features diagnostics` | `cc6390b7` | **rc=0**, 0 warnings, 0 errors |
 | `llvm-nm` over the `larp_d3d12ma.lib` of each build script's `out/` | `cc6390b7` | the tests' build defines the five `larp_d3d12ma_test_*` functions (5), the plain build defines none (0) |
-| the Windows test binary, and any run of these three tests | — | **not run** (a lane may not; see below) |
+| the Windows test binary, and any run of these four tests | — | **not run** (a lane may not; see below) |
 
-The tests' count when the orchestrator runs them is three, all in `texheap::search_tests`:
+The tests' count when the orchestrator runs them is four, all in `texheap::search_tests`:
 `cargo test -p larp-gpu --lib --target x86_64-pc-windows-msvc -- --exact
 texheap::search_tests::a_refusal_does_not_walk_the_free_pieces` is the one that carries the claim, and
-`a_fragmented_heap_places_what_fits_and_refuses_what_does_not` +
-`a_piece_in_a_later_list_is_found_when_the_first_fails_alignment` are the ones that would notice a
-placement moving.
+`a_fragmented_heap_places_what_fits_and_refuses_what_does_not`,
+`a_piece_in_a_later_list_is_found_when_the_first_fails_alignment` and
+`a_hole_one_list_above_the_best_fit_is_still_placed` are the ones that would notice a placement moving.
 
 `rustfmt --check` is not this file's gate: the worktree has no formatting workflow, and rustfmt already
 wants to rewrap master's own lines (`texheap.rs:40`, `:48`). The lane's longest added line is 107
@@ -157,6 +172,12 @@ characters — the alignment assert in the second test — beside lines of 125 a
 The docs gates on the committed tree: `tests/test_docs_*.py` (cli flags, design rows, links, list items,
 pr template, repeated lines, repo paths, table ids, table rows) all `OK`,
 `tests/test_check_no_game_data.py` `OK`, `python3 -I scripts/check_no_game_data.py` rc=0.
+
+The verifier's four notes (the added test, the two comment sentences, and the vendored comment's first
+clause corrected) changed no production behaviour, and the four arms were run again on the tree that
+carries them: rc=0, 0 warnings each, and the archives still read five `larp_d3d12ma_test_*` symbols in
+the tests' build and none in the plain one. The docs loop and `check_no_game_data.py` were re-run after
+the record's own edits as well, and read `OK` and rc=0.
 
 ## Commits
 
@@ -167,7 +188,8 @@ Branch `lane/s3-texheap-refuse` on base `3138e4eb`:
 | `52932007` | `test(gpu/texheap)`: the three tests alone — the measured RED above | 1 file changed, 89 insertions(+) |
 | `aa779bf4` | `test(gpu/texheap)`: `d3d12ma/test_shim.cpp`, its Rust side `testheap`, the `test-shim` feature and build.rs's gate, the dev-dependency that turns it on, `Cargo.lock` | 5 files changed, 158 insertions(+), 4 deletions(-) |
 | `cc6390b7` | `fix(gpu/texheap)`: the two initializers, marked `larp:`; `shim.cpp`'s header note | 2 files changed, 12 insertions(+), 3 deletions(-) |
-| this commit | `docs(knowledge-base)`: this record | 1 file changed |
+| `9ddbd3ef` | `docs(knowledge-base)`: this record | 1 file changed |
+| this commit | the verifier's four notes: the fourth test (`a_hole_one_list_above_the_best_fit_is_still_placed`), `testheap`'s doc sentence on virtual against non-virtual heaps, the vendored comment's first clause corrected (the old search re-covered the best-fit list too), and this record's two "what the tests cannot see" limits | 3 files changed |
 
 ## Provenance
 
@@ -209,19 +231,22 @@ two halves, and the first is the one that can fail:
 
 ## What this lane could not verify
 
-- **That the three tests pass.** No Windows test binary may be run here, so what is measured is that the
+- **That the four tests pass.** No Windows test binary may be run here, so what is measured is that the
   test target does not build on the RED commit and does build on the change, and that the helpers are
   in the archive the tests link (5 symbols against 0). The numbers in the timing test are upstream's
   measurements on their box plus this test's own shape; the ratio they assert (32×) is a margin, not a
   measurement of this tree.
 - **That the search is reached by a real placement.** `larp_d3d12ma_test_*` drives the allocator's own
   `VirtualBlock`, i.e. the same `BlockMetadata_TLSF` over a different heap object; nothing here proves
-  that a pool's heaps of 64 MiB take the same path in a run, only that they are the same metadata class
-  (`BlockMetadata_TLSF::Create` with `IsVirtual()` false — the same function, the constants above
-  deciding the index arithmetic either way).
+  that a pool's heaps of 64 MiB take the same path in a run. The difference is the one branch the tests
+  never take: a virtual block is `IsVirtual()` **true** — an 8-byte step in the first size class, 32
+  lists in it — while every heap a texture is placed in is non-virtual — a 64-byte step, 4 lists — so
+  the non-virtual arithmetic is argued in §“Why no placement moves”, not tested (`testheap`'s doc
+  comment says so where a reader meets it).
 - **The exact cost of a refusal in this tree.** Upstream's 113 µs / 0.36 µs is their machine and their
   release file; this tree compiles the vendored C++ with the profile's own optimisation, so the ratio is
-  the only portable part of it, which is why the test asserts a ratio.
+  the only portable part of it, which is why the test asserts a ratio — and that test has never been red
+  here (the RED commit failed to compile), so its first real measurement is the orchestrator's run.
 - **That no other pool behaviour depends on the released initializers.** A grep of the vendored file for
   `nextListIndex` / `prevListIndex` finds them only in `CreateAllocationRequest`, and the two indices
   are local to it; the change cannot reach `BlockMetadata_Linear` (`:3594`), which has its own search.
