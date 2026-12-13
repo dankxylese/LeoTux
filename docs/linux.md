@@ -170,10 +170,41 @@ the other wall in the same second: a stop with nothing in flight and reading und
 the device. `sample_ms` is the sampler's own cost per row (about 0.6 ms on a 131-thread process), so
 "invisible" is measured rather than claimed.
 
-`smaps_rollup` is off by default — it walks the target's page tables under the mapping's lock, and a
-sampler that takes that lock while the title faults into the same mappings is a candidate cause of
-the stall it is measuring. `--smaps-interval-sec N` turns it on when the *composition* of the
-resident set (Pss by anon, file and shared) is what a run needs.
+**The cgroup columns are not optional, and they come first.** `cgroup_memory_max_bytes`,
+`cgroup_memory_current_bytes`, `cgroup_memory_swap_current_bytes` and `cgroup_memory_events_max` are
+read from the scope `/proc/<pid>/cgroup` names, every row, four small file reads (`0.12 ms` a row
+measured). They are there because on 2026-12-13 three runs were read as the layer's memory cost when
+the process was inside a **4 GiB `memory.max`**: `ninelanes-1` sat at the cap with 5.7 GB of its own
+anon pages in swap, 8,600 major faults a second and root PSI at 21 %, while the box showed 20 GB
+available — which is what a per-cgroup cap looks like from inside, and nothing else in the CSV could
+say so. `memory.max` empty means *no cap* (the kernel prints `max`); the level beside it is what tells
+unlimited from unread, and the summary carries `cgroup_path`, `cgroup_memory_max_bytes`,
+`cgroup_limited` and `cgroup_memory_events_max_climbed`.
+
+**Launch outside any capped scope.** A run started from a Hermes background terminal inherits
+`hermes-worker-proc_<session>.scope` (`memory.max = 4294967296`), and every memory arm trialled inside
+it measures the cap. Launch from a full session or an uncapped scope:
+
+```sh
+systemd-run --user --scope -p MemoryMax=infinity -- ./play.sh --run
+```
+
+Check the first row's `cgroup_memory_max_bytes` is empty (and `cgroup_limited` false) before reading
+any memory number off a run.
+
+**`--smaps`** reads `smaps_rollup` for the resident set's split — `smaps_rss_bytes`,
+`smaps_pss_anon_bytes`, `smaps_pss_file_bytes`, `smaps_pss_shmem_bytes` (heap, mapped file, shared
+memory) and `smaps_anon_huge_bytes`. It is off by default because it walks the target's page tables
+under the mapping's lock, and a sampler that takes that lock while the title faults into the same
+mappings is a candidate cause of the stall it is measuring. `--smaps` alone reads it every 10 s;
+`--smaps-interval-sec N` sets the period (and still turns it on on its own, the switch's first shape).
+
+**`--top-mappings M`** names the M largest mappings by `Rss` once a minute, into a sibling
+`<run>.memory.mappings.log`, one JSON object a line (`start`, `end`, `size_bytes`, `rss_bytes`,
+`name`) with the row's `mappings_age_sec` saying how stale the last read is. It reads the whole
+`smaps` (a 3,900-mapping process costs about a millisecond), which is why it is off and why once a
+minute. Use it to answer "which mapping is the 6 GB" when `--smaps`'s split says anon and you need the
+one that grew.
 
 ---
 
