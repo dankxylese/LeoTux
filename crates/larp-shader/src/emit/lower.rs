@@ -17622,8 +17622,12 @@ mod slot_kind_tests {
     /// [`heap_cs`] whose load sits in one arm of a diamond — `if (s2 == 0) v1 =
     /// the load, else v1 = 0` — so that the access runs under a path condition.
     fn heap_guarded_cs() -> NativeProgram {
-        let mut access = vec![scmp_eq_u32(2, 128), scbranch_scc0(3)];
+        // Each side of the diamond stores, so the arms stay apart (a diamond
+        // whose sides only produce a value is if-converted instead) and the
+        // load carries the branch's condition as its guard.
+        let mut access = vec![scmp_eq_u32(2, 128), scbranch_scc0(5)];
         access.extend_from_slice(&mubuf(0x00c, 1, 8, 0));
+        access.extend_from_slice(&mubuf(0x01c, 1, 12, 0));
         access.push(sbranch(1));
         access.push(vop1(0x001, 1, 0x80));
         heap_cs(&access)
