@@ -321,6 +321,40 @@ impl crate::host::Reuse for Views {
 
 #[cfg(test)]
 #[test]
+fn a_constant_buffer_views_slot_follows_its_bytes_to_another_host_copy() {
+    // The pass refreshes the host copy it finds for a slot's bytes, and a
+    // constant buffer view's descriptor is made on the copy they were in: a slot
+    // whose bytes are in another copy than the one the last pass kept must be
+    // made again, or the bytes refreshed are not the ones the descriptor reads.
+    // (`Picked`'s copy is what the pass keeps; the shadow's own type is the
+    // device's, so the rule is asked of plain refcounted values.)
+    let copy = |n: u32| std::sync::Arc::new(n);
+    let (one, other) = (copy(1), copy(2));
+    let held = |shadow: &std::sync::Arc<u32>| {
+        Some(Picked { copy: Some((shadow.clone(), 0x1000, 0x1100)), watch: (0x1000, 0x1100), entry: None })
+    };
+    let mut picks = Picks::<u32>::default();
+    assert!(
+        picks.copy_is_another(7, held(&one).as_ref()),
+        "the slot's first look with a copy: the making is the pass's own"
+    );
+    picks.put(7, held(&one).unwrap());
+    assert!(
+        !picks.copy_is_another(7, held(&one).as_ref()),
+        "the same copy: the descriptor reads it"
+    );
+    assert!(
+        picks.copy_is_another(7, held(&other).as_ref()),
+        "another copy: made again"
+    );
+    assert!(!picks.copy_is_another(7, None), "no copy now: nothing to follow");
+    assert!(
+        !picks.copy_is_another(8, None),
+        "a slot the pass has never kept, with no copy: nothing to follow either"
+    );
+}
+
+#[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
 fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
@@ -1895,6 +1929,22 @@ impl<T> Picks<T> {
         if let Some(now) = now {
             self.put(slot, now);
         }
+    }
+
+    /// Whether the host copy behind `slot` this pass (`now`) is another than the
+    /// one the last pass kept — or none was kept — with a copy there now: a
+    /// constant buffer view's descriptor is made on the copy its bytes were in
+    /// then, and it is this pass that refreshes the bytes of the copy it finds,
+    /// so a descriptor made on another copy reads bytes nothing brings up to
+    /// date (`crate::draw`'s `heap_buffers` makes such a slot again).
+    fn copy_is_another(&self, slot: u32, now: Option<&Picked<T>>) -> bool {
+        let Some(after) = now.and_then(|p| p.copy.as_ref()) else {
+            return false;
+        };
+        self.slots
+            .get(&slot)
+            .and_then(|p| p.copy.as_ref())
+            .is_none_or(|before| !std::sync::Arc::ptr_eq(&before.0, &after.0))
     }
 
     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
@@ -3869,6 +3919,17 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
+    ///
+    /// The heap's **constant buffer views** are made ready here too
+    /// (`HostHeap::constant_slots`): a shader that picks one by a computed index
+    /// reads its data with `cbufferLoadLegacy` through the slot
+    /// (`larp_shader`'s `heap_cbv_guard`), which reads the null constant buffer
+    /// view as `0` — and a constant buffer view's slot is left null at the
+    /// title's write, deferred to a draw's table (which never names a slot a
+    /// shader picks from the heap) or to this pass. The pass makes it (`make`'s
+    /// constant arm, once per record) and refreshes the bytes it covers
+    /// (`heap_copy_watched`), so the read has the title's bytes at the console's
+    /// own offsets.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
@@ -3966,6 +4027,10 @@ impl State {
             }
             _ => {
                 slots.extend(host.buffer_slots());
+                // The constant buffer views' slots: the pass is what makes them
+                // (`HostHeap::constant_slots`, and `makes_again` for one that
+                // could not be made).
+                slots.extend(host.constant_slots());
                 slots.extend(picks.slots.keys().copied());
                 true
             }
@@ -3997,6 +4062,15 @@ impl State {
                 _ => 0,
             };
             for slot in swept {
+                if slots[..named].binary_search(&slot).is_err() {
+                    slots.push(slot);
+                }
+            }
+            // The constant buffer views' slots are few beside the buffer views
+            // (51 of one run) and their making is this pass's alone, so the
+            // sweep takes all of them every pass and checks that the events name
+            // them where they changed.
+            for slot in host.constant_slots() {
                 if slots[..named].binary_search(&slot).is_err() {
                     slots.push(slot);
                 }
@@ -4038,7 +4112,7 @@ impl State {
                     }
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    crate::descriptor::host::heap_copy_watched(view).map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
@@ -4051,6 +4125,17 @@ impl State {
                 }
                 _ => None,
             };
+            // A constant buffer view's descriptor is made on the host copy its
+            // bytes are in then, and the pass refreshes the copy it finds now: a
+            // slot whose bytes are in another copy than the one the last pass
+            // kept is made again, so the refreshed bytes are the ones the
+            // descriptor reads (`Picks::copy_is_another`).
+            if matches!(view, Some(View::Constant(..)))
+                && picks.copy_is_another(index, now.as_ref())
+                && let Some(handle) = handle
+            {
+                host.remake(index, handle, crate::descriptor::host::By::Draw);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = picks.slots.get(&index)

@@ -16001,14 +16001,16 @@ impl Meter {
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}; \
                  slots noted as holding a constant buffer view, so far: {cbv} (read with cbufferLoadLegacy through \
-                 their slot at every site that reads a heap-picked descriptor's data, and not made by the pass; slots \
-                 whose constant buffer view could not be made, counted once per slot where it turns null of that kind \
-                 (so a read there gives 0 unless a draw mirrored it): {cbv_unmade}); buffer views whose stride was at \
-                 or above the CBV sentinel, published with stride 0, so far: {wide}",
+                 their slot at every site that reads a heap-picked descriptor's data, and made by this pass where the \
+                 bytes are in a host copy: {cbv_made} made; slots whose constant buffer view could not be made, \
+                 counted once per slot where it turns null of that kind — a making deferred to a draw or to this pass \
+                 is not one, and a view of no bytes is not: {cbv_unmade}; a slot unmade reads 0); buffer views whose \
+                 stride was at or above the CBV sentinel, published with stride 0, so far: {wide}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                 cbv = crate::descriptor::host::CBV_SLOTS.load(Ordering::Relaxed),
+                cbv_made = crate::descriptor::host::CBV_MADE.load(Ordering::Relaxed),
                 cbv_unmade = crate::descriptor::host::CBV_UNMADE.load(Ordering::Relaxed),
                 wide = crate::descriptor::host::WIDE_STRIDES.load(Ordering::Relaxed),
             );
