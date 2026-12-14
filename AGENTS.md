@@ -81,7 +81,7 @@ wine target/x86_64-pc-windows-msvc/debug/deps/<crate>-<hash>.exe --test-threads=
 ```
 
   `larp-hle` needs `DISPLAY` (one window test fails without it). Current totals at the gate: `larp-gpu`
-  639 passed / 0 failed / 34 ignored, `larp-hle` 367 / 0 / 8.
+  771 passed / 0 failed / 35 ignored, `larp-hle` 408 / 0 / 8 (master `ed8fa207`).
 
 Checks that need no game, from the repository root:
 

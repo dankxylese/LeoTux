@@ -14,6 +14,15 @@ arms, one five-line policy, and three measurements that need no new Rust. Everyt
 register closed — the read path, the allocator, the cgroup — is closed here as one block, not
 re-litigated.
 
+**Then the batch landed.** Sixteen upstream/fork picks are merged into master `ed8fa207` (rows S1-S24
+above, four waves, gate `larp-gpu` 771 / 0 / 35 and `larp-hle` 408 / 0 / 8), and **no run has measured
+any of them yet**. The queued work after this register is the handoff's checkpoint —
+[`logs/2026-12-13-sixteen-lanes-handoff.md`](logs/2026-12-13-sixteen-lanes-handoff.md): A (read path and
+instruments, `LARP_PASS_NAME`), B (the entry pair, `LARP_KEEP_WORLD_LOAD` on then off, the confirmation
+rows 2 needs), C (the audio arm, `LARP_AUDIO_LOCK` after S23's quota fix), D (the two visual checks,
+s17's barrier merge and s6's RDNA 2 fixes) — each arm with its own accept line and its own green light.
+No binary on disk carries the batch yet: the last release build is `a03ab279`.
+
 ## Closed since the 2026-12-11 register (kept as rows so the register is complete)
 
 | # | item | kind | evidence | artefact | status |

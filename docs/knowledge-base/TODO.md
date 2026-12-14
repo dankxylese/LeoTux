@@ -1,4 +1,4 @@
-# TODO — the queue, true on 2026-12-13
+# TODO — the queue, true on 2026-12-14
 
 The checklist is [`work-register-2026-12-13.md`](work-register-2026-12-13.md): one row an item, each
 with its evidence, its artefact and a status, and the order to run them. This page is the narrative —
@@ -9,10 +9,13 @@ the stutter hunt; its open rows are re-cut here, and the rows it closed are not 
 ## Where the tree stands
 
 The runtime is larpcity/larp `645cc19` plus our delta, and the policy is cherry-picks, never a base
-move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `4c6bfe5b` (`6a1d0cd1` in
-code, this page's own commits on top); the build
-any number is judged by is `a03ab279`, which `best-run` points at — `larp-gpu` 720 passed / 0 failed /
-35 ignored and `larp-hle` 402 / 0 / 8 under the Wine gate, 1,122 tests.
+move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `ed8fa207`: sixteen
+upstream/fork picks from the 2026-12-13 scouts, merged in four waves, plus the cross-lane review's three
+fixes on top ([`logs/2026-12-13-sixteen-lanes-handoff.md`](logs/2026-12-13-sixteen-lanes-handoff.md)).
+The Wine gate on it reads `larp-gpu` 771 passed / 0 failed / 35 ignored and `larp-hle` 408 / 0 / 8,
+1,179 tests. **No run has measured any of those sixteen lanes yet** — the handoff's checkpoint (A, B, C,
+D) is the next run, each arm with its own green light. The build every number below was judged on is
+`a03ab279`, which `best-run` points at.
 
 The best run on this base is `tenlanes-1` (2026-12-13 02:52, `a03ab279`): 364 in-world samples at
 **31.1 ms / 32.2 fps** median, 4,777 draws a frame, p90 37.8 ms, p99 42.2, **zero samples over 60 ms**,
@@ -80,22 +83,29 @@ the layer's RAM gates read the cgroup limit (`LARP_MEMORY_LIMIT_MB`).
 
 ## Open, in the order the owner will take them
 
-1. **A proof run of the launcher's defaults** — `launcher-defaults-1`, no build (binary `a03ab279`,
-   launcher `ec2e655e` plus the dedupe default), green-lit by the owner on 2026-12-13. It is the
-   launcher's own claims read back from a log: the pool's start line (four workers, priority `below`,
-   and the per-worker handle SSD detection now gives it), the mip store's line at `mb=2048`, the
-   coalescing line and the dedupe line, against `./play.sh --show`. **Falsifier: any line disagrees**
-   with `--show` — that is a launcher defect, not a run result, and it is fixed before anything else
-   here is measured. Nothing has been launched with the composed command yet.
+**The next runs are the checkpoint in the handoff** —
+[`logs/2026-12-13-sixteen-lanes-handoff.md`](logs/2026-12-13-sixteen-lanes-handoff.md): A (read path and
+instruments, `LARP_PASS_NAME`), B (the entry pair, `LARP_KEEP_WORLD_LOAD` on then off), C (the audio arm,
+`LARP_AUDIO_LOCK` after S23), D (the two visual checks, s17's merge and s6). Each arm has its own accept
+line and its own falsifier there; every one carries the launcher defaults, an uncapped unit and the
+sampler. What follows is the list they were cut from.
 
-2. **`LARP_KEEP_WORLD_LOAD=1`** — `keep-world-load-1`, switch only, same binary. The world's own load
-   creates pipelines that nothing asks for yet, which are made and released or skipped, and the world's
-   first frames make them again at their draws. The switch keeps up to 256 of them. It has been run
-   twice before, on 2026-12-08 at `cd6c9620`: 217 of 256 kept, 28.5 and 28.4 ms median, the entry
-   interval not the worst in one and the worst in the other, no interval over 600 ms. On today's base,
-   against a 547.3 ms entry frame, it has not been read. **What the run reads:** the entry frame, the
-   first in-world seconds, and RSS/VRAM against `launcher-defaults-1`; the risk is the eight pipeline
-   workers competing with the four dstorage workers for the same cores at entry.
+1. **A proof run of the launcher's defaults** — `launcher-defaults-1`, no build (binary `a03ab279`,
+   launcher `ec2e655e` plus the dedupe default), green-lit by the owner on 2026-12-13. **Done**: the
+   launcher's own claims read back from the log — four workers from `LARP_DSTORAGE_WORKERS`, priority
+   `below`, a seek handle per worker (host says SSD), `mb=2048`, coalesce on, no dedupe line, and
+   `memory.max = max` — 121 in-world samples, median 31.8 ms, zero over 60 ms, cut at 12 min 36 s by a
+   stale timer left by attempt 1 (the unit-name collision, fixed in `timed-run.sh`: pid in the name, an
+   invocation-id check before the stop). Not a crash. Any disagreement with `--show` was a launcher
+   defect, not a run result; there was none.
+
+2. **`LARP_KEEP_WORLD_LOAD=1`** — `keep-world-load-1`, switch only, same binary. **Done 2026-12-13,
+   positive**: 136 of 256 kept, the entry interval **187.3 ms** against 506.3 ms
+   (`launcher-defaults-2`) and 790.6 ms (`launcher-defaults-1`), RSS peak 7,250 MiB against 7,679 — so
+   the kept pipelines cost nothing measurable. Caveat: `launcher-defaults-1`'s entry followed a warm
+   manifest re-describe, so the clean control is `-2`; and the batch's entry readings disagree about
+   manifest warmth, so the back-to-back on/off pair (checkpoint B, with S20's `identity=` and
+   `entries=` read from both logs) is what makes it evidence. Not a default until then.
 
 3. **Warm on create for area loads** — the cheapest fix for the remaining first-use waits, priced but
    not built. Today a pipeline the title creates during a load is queued unless it was warmed from a
@@ -120,26 +130,23 @@ the layer's RAM gates read the cgroup limit (`LARP_MEMORY_LIMIT_MB`).
    decides the 4,302, and whether the feed can be merged before it reaches the copy loop. It is also
    the only CPU of ours large enough to matter for the audio crackle.
 
-6. **`LARP_AUDIO_LOCK=1`** — `audio-lock-1`, switch only. The switch locks the APU heap pages (XMA
-   input and rings, up to 1 GiB) in the working set so a burst of new voices does not wait on pages a
-   long session paged out. The crackle's measured shape says the mixer is absent rather than the
-   decoder starved, and Wine maps anything at or above normal to nice 0, so no priority switch of ours
-   can reach thread 484 — the lock is the remaining layer-side lever and it is cheap to read.
-   **What the run reads:** `late`, the ring's blocks at a late take (today 23 of 23 — full), and the
-   crackle by ear, against `launcher-defaults-1`.
+6. **`LARP_AUDIO_LOCK=1`** — `audio-lock-1`, switch only. **Done 2026-12-13, ARM VOID, not negative**:
+   the switch took and Wine refused the lock on the heap's real block (`VirtualLock … refused
+   size=420720544`), so 2 MB of a ~403 MB heap was resident and nothing was made resident. What it still
+   read: `late` median 4 a window, the ring **23 of 23** blocks at a late take, worst gap 100.2 ms
+   against a 92 ms ring on the title's own mixer thread. The layer needs the working-set quota raised
+   before `VirtualLock` — S23, merged as `a5235f1e` — and the arm is re-run as checkpoint C. If Wine
+   refuses again (os error 87) or `late` is unchanged, the crackle is the title's mixer under CPU
+   pressure and closes as accepted behaviour.
 
-7. **The three upstream scouts' findings.** No scout has read anything since 2026-12-11 for `larp`
-   (`94d17b1`), 2026-12-08 for `larp-amd` (`6b5c936`) and 2026-12-11 for `vodka` (`8c65543`); the
-   clones are now at `462460c0`, `3b762b7` and `ad61e45`, and a clone moves a head without reading it.
-   Known-unread: larp's `2e1e205` (staging clamp), `58a733c` (only if we ever set `lod_scale`),
-   `fdfe2bd`'s blobs/build half, and `e33e369` (descriptor stage-table sweep — after a
-   descriptor-heavy baseline, not before); larp-amd's three correctness items (view-heap size, 64-lane
-   compute programs, BVH atomic UAV fences) with 223 commits of its own, parked behind the read path
-   until now; vodka's warm pipeline manifest and preload scaling. The two takes that came from vodka —
-   libdeflate and mimalloc — both measured worse than the default and both were reverted, so a scout
-   now reads for correctness and for the entry frame, not for the read path. Refresh commands and the
-   last-scouted table are in `../NOTES.md`; the tracker's *Upstream watch* row is updated in the same
-   pass, as `../NOTES.md` asks.
+7. **The three upstream scouts' findings.** **Done 2026-12-13**: three read-only scouts walked
+   `65c6dc55` (larp, 594 commits), `3b762b7` (larp-amd, 4.7.x) and `ad61e45` (vodka, 43 commits), and
+   their picks are the register's rows S1-S28 — sixteen merged in the four waves, the rest queued,
+   parked or audited-and-skipped with reasons. Reports in `../run-dirs/fleet/2026-12-13-scout-*.md`; the
+   last-scouted table in `../NOTES.md` and the tracker's *Upstream watch* row moved in the same pass.
+   The two takes that came from vodka — libdeflate and mimalloc — both measured worse than the default
+   and both were reverted, so a scout now reads for correctness and for the entry frame, not for the
+   read path.
 
 ## Parked, with the reason
 
