@@ -23,10 +23,10 @@ use stripes::Stripes;
 struct MadeStripe(Mutex<()>);
 
 /// Compact tag for the null descriptor kind currently resident in a title slot
-/// (`0` = non-null or texture-specific null, `1` = null CBV whose making failed,
-/// `2` = null buffer SRV, `3` = null typed buffer UAV of unsigned channels,
-/// `4` = default null 2D SRV, `5` = null raw buffer UAV, `6` = null typed buffer
-/// UAV of float channels, `7` = null CBV a **deferred** making left).
+/// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
+/// SRV, `3` = null typed buffer UAV of unsigned channels, `4` = default null
+/// 2D SRV, `5` = null raw buffer UAV, `6` = null typed buffer UAV of float
+/// channels).
 const NULL_KIND_OTHER: u8 = 0;
 const NULL_KIND_CBV: u8 = 1;
 const NULL_KIND_BUF_SRV: u8 = 2;
@@ -34,12 +34,6 @@ const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
 const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
-/// A null constant buffer view that no making tried to make yet: the write path
-/// leaves a buffer view's slot for a draw or the heap pass (`HostHeap::make_from`'s
-/// `later`). Its own kind, not [`NULL_KIND_CBV`], so that the making that then
-/// fails is the slot's *entry* into the failed state — counted once
-/// ([`counts_unmade_cbv`]) — and a retry of a counted failure is not.
-const NULL_KIND_CBV_DEFERRED: u8 = 7;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -51,88 +45,6 @@ fn null_kind_for(view: &View) -> u8 {
         View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
         _ => NULL_KIND_OTHER,
     }
-}
-
-/// Whether a slot's null kind is a null **constant buffer view**'s: the kind a
-/// making that failed left ([`NULL_KIND_CBV`]), or one no making tried yet
-/// ([`NULL_KIND_CBV_DEFERRED`]). Either way the slot reads 0 through
-/// `cbufferLoadLegacy` until a making makes it.
-fn null_cbv(kind: u8) -> bool {
-    matches!(kind, NULL_KIND_CBV | NULL_KIND_CBV_DEFERRED)
-}
-
-/// The null kind a **deferred** making leaves for `view`: a constant buffer
-/// view's is its own ([`NULL_KIND_CBV_DEFERRED`]), so that the making that then
-/// fails is counted as the slot's entry and the deferred one is not counted at
-/// all; any other view's is [`null_kind_for`]'s, deferred or not.
-fn deferred_kind(view: &View) -> u8 {
-    if matches!(view, View::Constant(..)) {
-        NULL_KIND_CBV_DEFERRED
-    } else {
-        null_kind_for(view)
-    }
-}
-
-/// Whether a making that left a slot null of kind `wanted`, where the slot was
-/// null of kind `was` before, is a **constant buffer view's slot the host could
-/// not make** ([`CBV_UNMADE`]): the kind is [`NULL_KIND_CBV`] — a making that
-/// was *attempted* and failed, which is the only making that leaves that kind (a
-/// deferral leaves [`NULL_KIND_CBV_DEFERRED`]) — the slot was not already null
-/// of that failed kind (a retry of a counted failure, which leaves it), and the
-/// view names bytes (`names_bytes`: a null constant view's null constant buffer
-/// view reads the zeros the console's reads).
-///
-/// Counted this way, the number is of *slots entering the state a making failed
-/// in*, not of makings: a slot a draw mirrors every frame fails once and is
-/// counted once, the `skip_keep_none` branch that leaves an already-null slot's
-/// view in place counts nothing, and a slot whose view a later making makes —
-/// the kind goes back to [`NULL_KIND_OTHER`] — and whose record then fails again
-/// is counted again, because that is a new entry. What it is not is a count of
-/// slots that read 0 *now*: a slot counted here whose record a draw later
-/// mirrors into a made view stays counted. Beside it, [`CBV_MADE`] counts the
-/// makings that made one.
-fn counts_unmade_cbv(wanted: u8, was: u8, names_bytes: bool) -> bool {
-    wanted == NULL_KIND_CBV && was != NULL_KIND_CBV && names_bytes
-}
-
-/// Whether a view names bytes: a constant buffer view of an address and a size.
-/// One that names neither is the console's null constant view, which reads
-/// zeros — what this tree's null constant buffer view reads.
-fn names_bytes(view: &View) -> bool {
-    matches!(view, View::Constant(address, size) if *address != 0 && *size != 0)
-}
-
-/// Whether [`HostHeap::note_buffer`] names title slot `index` to the heap pass
-/// for the slots holding a constant buffer view
-/// ([`HostHeap::constant_slots`]): the slot was written with one (`constant`),
-/// or held one until now (`resident`).
-///
-/// Named at every write of a constant buffer view into the slot — its record may
-/// name another address, and the view the slot shows is another then — and once
-/// when it leaves the set, so that the pass stops looking at what the slot no
-/// longer holds. What the pass then does with the slot is [`makes_again`]'s and
-/// [`make`]'s.
-fn names_constant_slot(constant: bool, resident: bool) -> bool {
-    constant || resident
-}
-
-/// Whether [`HostHeap::make_from`] makes the slot again although the record its
-/// descriptor was made from is the one the slot still names, at a draw
-/// (`for_draw`): a constant buffer view's slot whose making left a null constant
-/// buffer view (`null_kind` is [`NULL_KIND_CBV`]) — its bytes were in no host
-/// copy then, or not on the 256 bytes a constant buffer view is made on — and
-/// the copy may be there now.
-///
-/// This is how the heap pass gives such a slot its view: a constant buffer
-/// view's slot is left null at the title's write (`make_from`'s `later`), no
-/// draw's tables name a slot a shader picks from the heap by a computed index,
-/// and nothing else looks at it. Asked only where the slot's descriptor was made
-/// from the record it still names, so a slot made already costs the pass nothing
-/// and 51 slots are not 51 makings a frame. A view that names no bytes is the
-/// console's null constant view, whose null constant buffer view reads the zeros
-/// the console reads: nothing to make, and nothing to count.
-fn makes_again(view: Option<&View>, for_draw: bool, null_kind: u8) -> bool {
-    for_draw && null_cbv(null_kind) && view.is_some_and(names_bytes)
 }
 
 /// The null kind of a null unordered buffer view: a raw one, a typed one of
@@ -217,17 +129,6 @@ pub(crate) struct HostHeap {
     /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
     /// views skip locking `buffers` and `changed`.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
-    /// Title slots holding a constant buffer view (`View::Constant`): the ones
-    /// the heap pass makes a descriptor for ([`HostHeap::constant_slots`]), so
-    /// that the `cbufferLoadLegacy` a shader of this tree reads such a slot's
-    /// data with has the bytes the view names. Kept apart from `buffers`: a slot
-    /// of this set is made on its own bytes at the constant buffer's own
-    /// address, not on a raw view of a whole buffer.
-    constants: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `constants` membership, as
-    /// [`HostHeap::is_buffer`] is of `buffers`: a slot of neither set costs
-    /// [`HostHeap::note_buffer`] no lock.
-    is_constant: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -286,55 +187,6 @@ pub(crate) fn device_removed() -> Option<String> {
 /// view of a texture object, since the start (diagnostic counts).
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Slots noted as holding a genuine constant buffer view (`View::Constant`), and
-/// so written into the table of strides with the CBV sentinel
-/// (`larp_shader::emit::SLOT_STRIDE_CBV`), since the start. A shader that reads
-/// a descriptor's **data** through such a slot takes `cbufferLoadLegacy`, and
-/// the heap pass over the views shaders pick by index makes the slot
-/// ([`HostHeap::constant_slots`], folded into that pass) the way a draw's
-/// constant path does ([`make`]'s constant arm: the host copy of the bytes the
-/// view names, at the address it names, a shift of 0), so the read has data; a
-/// slot whose making failed is [`CBV_UNMADE`]'s, and one made is [`CBV_MADE`]'s.
-pub(crate) static CBV_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Constant buffer views **made** for a title slot's `View::Constant` ([`make`]'s
-/// constant arm, through [`HostHeap::make_from`]), by any making: a draw that
-/// reads the slot through a table, or the heap pass over the views shaders pick
-/// by index. Since the start.
-///
-/// Beside [`CBV_SLOTS`] and [`CBV_UNMADE`] it says what became of the slots noted
-/// as holding one: `cbv` written, `cbv_made` of them made, `cbv_unmade` failed.
-/// A slot made is made once per record (`makes_again`), not once per pass.
-pub(crate) static CBV_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Slots that entered the state *the constant buffer view written there could
-/// not be made* ([`make`]'s constant arm: the memory the view names is in no
-/// host copy, or not on 256 bytes where the host could place a constant buffer
-/// view), since the start — counted where the slot turns null of that kind, and
-/// not again while it stays so ([`counts_unmade_cbv`]), so a slot a draw mirrors
-/// every frame counts once. Not counted: a making the write path **defers** to a
-/// draw or to the heap pass (it leaves [`NULL_KIND_CBV_DEFERRED`], a kind of its
-/// own — nothing failed there, and the making that then fails is the entry), and
-/// a constant buffer view that names no bytes (address or size 0: the console
-/// reads zeros, and this tree's null constant buffer view reads the same). The
-/// slot reads as a null constant
-/// buffer view — `0` through `cbufferLoadLegacy`, which is the read a shader of
-/// this tree takes for a constant buffer slot at every site that reads a
-/// heap-picked descriptor's data (`larp-shader`'s `lower.rs`, `heap_cbv_guard`) —
-/// until a making makes it, which for a slot no draw's table names is the heap
-/// pass's ([`makes_again`]). Beside [`CBV_MADE`], this tells a constant buffer
-/// slot whose reads have data from one whose reads are 0.
-pub(crate) static CBV_UNMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Buffer views whose structure stride is at or above the CBV sentinel, since
-/// the start: [`HostHeap::note_buffer`] publishes a stride of `0` for them
-/// instead (with the view's kind marks, if any, as any other slot's dword has
-/// them). Such a stride would name the slot a constant buffer view to a shader
-/// that reads its data, and the shader would take the constant buffer path on a
-/// buffer — the mirror of the fault the sentinel closes. Published as "no
-/// buffer view", the slot is read by neither path.
-pub(crate) static WIDE_STRIDES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Slots of a view heap the title gave back to its pool
 /// ([`HostHeap::buffer_slot_freed`]), and those of them that held a buffer
@@ -710,10 +562,6 @@ impl HostHeap {
             shifts,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            constants: Mutex::default(),
-            is_constant: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
@@ -1465,23 +1313,6 @@ impl HostHeap {
         buffers.iter().copied().collect()
     }
 
-    /// The title slots that hold a **constant buffer view** (`View::Constant`):
-    /// the ones the heap pass makes a descriptor for
-    /// ([`HostHeap::make_from`], whose making is [`make`]'s constant arm), for
-    /// shaders that pick a constant buffer from the view heap by an index they
-    /// compute and read its data with `cbufferLoadLegacy`
-    /// (`larp_shader::emit::SLOT_STRIDE_CBV`, `heap_cbv_guard`).
-    ///
-    /// A slot is here from its first write of a constant buffer view until the
-    /// record there names another kind of view ([`HostHeap::note_buffer`]). It is
-    /// *not* in [`HostHeap::buffer_slots`]: the pass makes a raw view of a whole
-    /// buffer for those, and a constant buffer is read at the console's own bytes
-    /// of its own range.
-    pub(crate) fn constant_slots(&self) -> Vec<u32> {
-        let constants = self.constants.lock().unwrap_or_else(|e| e.into_inner());
-        constants.iter().copied().collect()
-    }
-
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
@@ -1518,21 +1349,8 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
-        } else if self
-            .is_constant
-            .get(word)
-            .is_some_and(|w| w.load(Relaxed) & bit != 0)
-        {
-            // A slot that held a constant buffer view is named too, though
-            // [`FREED_SLOTS`] counts buffer views: the pass looks at it, finds a
-            // record that names no view, makes the slot null and lets the bytes
-            // it held go — as a draw's making would, and as a buffer view's slot
-            // is named here.
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
@@ -1557,43 +1375,11 @@ impl HostHeap {
         }
         let opt = crate::perf_flags::opt_view_mirror();
         let stride = view.and_then(view_stride);
-        // A constant buffer view's slot is one the heap pass makes
-        // ([`HostHeap::constant_slots`]): a buffer view to `View::is_buffer` (a
-        // shader picks it and reads its data), but never to `buffers`, whose
-        // slots the pass keeps a raw view of — and the dword the table publishes
-        // for it is the sentinel, not an element size.
-        let constant = matches!(view, Some(View::Constant(..)));
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
         // bits); readers of the stride mask them off.
         let kind = view.map_or(0, view_kind);
-        // The stride, or — for a genuine constant buffer view — the sentinel
-        // `SLOT_STRIDE_CBV`: a shader that reads a descriptor's data through a
-        // slot it picks from the view heap takes the raw path only where the
-        // dword is a buffer view's stride and the constant buffer path only
-        // where it is the sentinel. A texture's or null descriptor's slot (`0`)
-        // is taken by neither: reading it as a constant buffer is an
-        // `SQ_IMG_RSRC` descriptor read through `SQ_BUF_RSRC`, which faults on
-        // RDNA hardware. A stride at or above the sentinel is no stride a view
-        // has (a structure stride is at most 2048): it would name the slot a
-        // constant buffer view, so it is counted and published with a stride of
-        // `0` (the view's kind marks kept) — read by neither path, rather than
-        // by the wrong one.
-        let stride_val = match (stride, view) {
-            (Some(s), _) => {
-                if s >= larp_shader::emit::SLOT_STRIDE_CBV {
-                    WIDE_STRIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    kind
-                } else {
-                    s | kind
-                }
-            }
-            (None, Some(View::Constant(..))) => {
-                CBV_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                larp_shader::emit::SLOT_STRIDE_CBV
-            }
-            _ => 0,
-        };
+        let stride_val = stride.unwrap_or(0) | kind;
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -1612,14 +1398,8 @@ impl HostHeap {
         }
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
-        let resident = self
-            .is_constant
-            .get(word)
-            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
         if opt
             && stride.is_none()
-            && !constant
-            && !resident
             && self
                 .is_buffer
                 .get(word)
@@ -1640,30 +1420,7 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        drop(buffers);
-        // The constant buffer views' slots, kept apart from the buffer views':
-        // the pass is told of a slot that enters the set (`constant_slots`), that
-        // leaves it, so that it stops looking at what the slot no longer holds,
-        // and at every write of a constant buffer view into a slot already in it,
-        // whose record then names another address and whose view is another. No
-        // lock for a slot of neither set.
-        let named = names_constant_slot(constant, resident);
-        if constant != resident {
-            if let Some(w) = self.is_constant.get(word) {
-                if constant {
-                    w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            let mut constants = self.constants.lock().unwrap_or_else(|e| e.into_inner());
-            if constant {
-                constants.insert(index);
-            } else {
-                constants.remove(&index);
-            }
-        }
-        if was || named {
+        if was {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2104,16 +1861,7 @@ impl HostHeap {
             }
             return None;
         };
-        // A constant buffer view's slot a draw is told of — the heap pass walks
-        // the slots holding one (`HostHeap::constant_slots`) — whose making left
-        // a null constant buffer view is made again: its bytes may be in a host
-        // copy now, and nothing else makes it (`makes_again`).
-        let retry = makes_again(
-            Some(&view),
-            for_draw,
-            self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed),
-        );
-        if !again && !retry && prev_made == key {
+        if !again && prev_made == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
             if !for_draw {
@@ -2246,41 +1994,19 @@ impl HostHeap {
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
-                // A making the write path deferred is not a failure and not the
-                // slot's entry into the failed state: its null constant buffer
-                // view is a kind of its own (`NULL_KIND_CBV_DEFERRED`), so the
-                // making that then fails is counted ([`counts_unmade_cbv`]) and
-                // this one is not counted at all.
-                let wanted = if later { deferred_kind(&view) } else { null_kind_for(&view) };
-                let was = self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+                let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
-                    && was == wanted
+                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
                 {
                     skip_keep_none = true;
                 } else {
                     null_for(&view, self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
-                    if counts_unmade_cbv(wanted, was, names_bytes(&view)) {
-                        // The slot a constant buffer view was written to reads as
-                        // a null constant buffer view because a making failed, so
-                        // every read of its data through the constant buffer path
-                        // gives 0: counted once per slot's entry into that state,
-                        // and on the heap pass's line
-                        // (`crates/larp-gpu/src/host.rs`), so that such a read is
-                        // never a silent one.
-                        CBV_UNMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
-                if matches!(view, View::Constant(..)) {
-                    // A constant buffer view made for a title slot: the read a
-                    // shader of this tree takes for one has data now
-                    // ([`CBV_MADE`]).
-                    CBV_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -2639,30 +2365,6 @@ pub(crate) fn buffer_copy_watched(
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
-}
-
-/// [`buffer_copy_watched`] for a slot of the heap pass over the views shaders
-/// pick by index (`crate::draw`'s `heap_buffers`): a **constant buffer view**'s
-/// bytes as [`make`]'s constant arm finds the copy the slot's descriptor is made
-/// on ([`find_in_list`], by the whole range the view names), so that the pass
-/// brings up to date exactly the bytes its `BufferLocation` points at; any other
-/// view's as [`buffer_copy_watched`] gives them.
-///
-/// The watch is the range the view names: another copy of it, or a write to it,
-/// names the slot to the next pass.
-pub(crate) fn heap_copy_watched(
-    view: &View,
-) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
-    if let View::Constant(address, size) = view
-        && names_bytes(view)
-    {
-        let len = u64::from(*size);
-        let watch = (*address, address + len);
-        let found = find_in_list(*address, len)
-            .map(|shadow| ((crate::shadow::Found::Shared(shadow), *address, len), watch));
-        return Some((found, watch));
-    }
-    buffer_copy_watched(view)
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -5619,110 +5321,6 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
-    }
-
-    /// A constant buffer view's slot the host could not make is counted where
-    /// it *enters* that state, not on every making: a slot a draw mirrors every
-    /// frame, whose making fails every time, is one slot and one count, and the
-    /// `skip_keep_none` branch that leaves an already-null slot's view in place
-    /// counts nothing at all. This is the branch [`CBV_UNMADE`] counts on; the
-    /// counter itself is read on the heap pass's line, and this test runs in the
-    /// Wine gate (the crate is the Windows target's).
-    #[test]
-    fn a_constant_buffer_view_that_could_not_be_made_is_counted_once_per_entry() {
-        // The first failure of a slot that held something else: counted.
-        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_OTHER, true));
-        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_DEFAULT_SRV, true));
-        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_BUF_SRV, true));
-        // The same slot again — every frame, or through the skip that leaves the
-        // null view in place: not counted.
-        assert!(!counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_CBV, true));
-        // Another kind's failure is another counter's business (none): only the
-        // constant buffer view's slot is counted here.
-        assert!(!counts_unmade_cbv(NULL_KIND_OTHER, NULL_KIND_CBV, true));
-        assert!(!counts_unmade_cbv(NULL_KIND_DEFAULT_SRV, NULL_KIND_OTHER, true));
-        assert!(!counts_unmade_cbv(NULL_KIND_BUF_UAV, NULL_KIND_BUF_UAV, true));
-        // And the kind the branch ordered a constant buffer view's slot to is
-        // what `null_kind_for` says of one: the test above is about that kind.
-        assert_eq!(null_kind_for(&View::Constant(0, 256)), NULL_KIND_CBV);
-    }
-
-    /// The 51-of-51 defect, pinned where it can be: a slot written with a **constant
-    /// buffer view** is named to the heap pass, which is the one thing that can tell the pass
-    /// to make it. Nothing else does — the write path leaves a buffer view's slot for a draw
-    /// or the pass, no draw's table names a slot a shader picks from the heap, and a slot
-    /// nothing names is never looked at. Named at every write of a constant buffer view into
-    /// it (its record may name another address, and the view then is not the one the slot
-    /// shows), and once when it leaves the set, so the pass stops looking at what the slot no
-    /// longer holds. A texture's, a buffer view's or a null descriptor's slot is not named.
-    #[test]
-    fn a_constant_buffer_views_slot_is_named_to_the_heap_pass() {
-        assert!(names_constant_slot(true, false), "a slot's first constant buffer view");
-        assert!(
-            names_constant_slot(true, true),
-            "the slot written with another constant buffer view: its view is made again"
-        );
-        assert!(names_constant_slot(false, true), "a slot that holds one no more");
-        assert!(!names_constant_slot(false, false), "a texture's or a buffer view's slot");
-    }
-
-    /// The making the heap pass makes for the slots it is told of, once per record — asked
-    /// only where the slot's descriptor was made from the record it still names. A constant
-    /// buffer view's slot the host could not make (a null constant buffer view, either kind)
-    /// is made again, the bytes being in a host copy by then perhaps; one made already is
-    /// not, so a pass does not make a `CreateConstantBufferView` and take a reference per
-    /// slot per frame. A view that names no bytes is the console's null constant view, whose
-    /// null constant buffer view reads the zeros the console reads: nothing to make.
-    #[test]
-    fn a_constant_buffer_views_slot_is_made_again_only_where_it_was_not_made() {
-        let held = |address, size| Some(View::Constant(address, size));
-        for null in [NULL_KIND_CBV, NULL_KIND_CBV_DEFERRED] {
-            assert!(
-                makes_again(held(0x1_0000_0000, 512).as_ref(), true, null),
-                "a slot with no constant buffer view: the pass makes it ({null})"
-            );
-        }
-        assert!(
-            !makes_again(held(0x1_0000_0000, 512).as_ref(), true, NULL_KIND_OTHER),
-            "a slot made from this record: not per pass"
-        );
-        assert!(
-            !makes_again(held(0x1_0000_0000, 512).as_ref(), false, NULL_KIND_CBV),
-            "a making at the title's write makes no view"
-        );
-        assert!(!makes_again(held(0, 512).as_ref(), true, NULL_KIND_CBV), "a null constant view of an address");
-        assert!(!makes_again(held(0x1_0000_0000, 0).as_ref(), true, NULL_KIND_CBV), "nor one of no bytes");
-        assert!(!makes_again(Some(&View::Shader(0, None)), true, NULL_KIND_CBV), "not a constant buffer view");
-        assert!(!makes_again(Some(&View::Sampler([0; 13])), true, NULL_KIND_CBV), "nor a sampler");
-        assert!(!makes_again(None, true, NULL_KIND_CBV), "nor a record of no view");
-    }
-
-    /// A making **deferred** to a later one is not a constant buffer view's slot the host
-    /// could not make, and it must not hide the making that then fails: the write path
-    /// leaves a buffer view's slot for a draw or the heap pass ([`HostHeap::make_from`]'s
-    /// `later`), and the null constant buffer view it leaves there is
-    /// [`NULL_KIND_CBV_DEFERRED`] — a kind of its own, so that the first making that fails
-    /// after it is the slot's entry and is counted, and a retry of that failure is not.
-    /// A number that counted the deferral instead (as it did) was every constant buffer
-    /// view written, whatever the pass then made of it — 51 of 51 — and said nothing about
-    /// whether any slot had its view.
-    #[test]
-    fn a_deferred_making_is_not_a_constant_buffer_view_that_could_not_be_made() {
-        // The deferred kind is a constant buffer view's null, and its own.
-        assert!(null_cbv(NULL_KIND_CBV_DEFERRED) && null_cbv(NULL_KIND_CBV));
-        assert_eq!(deferred_kind(&View::Constant(0x1_0000_0000, 512)), NULL_KIND_CBV_DEFERRED);
-        assert_eq!(deferred_kind(&View::Shader(0, None)), null_kind_for(&View::Shader(0, None)));
-        // The deferred making itself is not a making that failed: the predicate is
-        // asked with the deferred kind as `wanted`, and the answer is no.
-        assert!(!counts_unmade_cbv(NULL_KIND_CBV_DEFERRED, NULL_KIND_DEFAULT_SRV, true));
-        assert!(!counts_unmade_cbv(NULL_KIND_CBV_DEFERRED, NULL_KIND_CBV, true));
-        // The making that fails after a deferral: the slot's entry, counted.
-        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_CBV_DEFERRED, true));
-        // A retry of that counted failure: not counted again.
-        assert!(!counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_CBV, true));
-        // A view that names no bytes: the null constant buffer view reads what the
-        // console's null view reads, so the making did not fail.
-        assert!(!counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_CBV_DEFERRED, false));
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
