@@ -17453,6 +17453,14 @@ mod slot_kind_tests {
         constant_buffer_read(&dxil, &ops, "rawBufferLoad");
     }
 
+    /// The same read at 16 bits, whose narrow arm takes the dword holding the
+    /// half and, where the half straddles two dwords, the next one's low half.
+    #[test]
+    fn a_heap_slots_short_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x00a));
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
     #[test]
     fn a_heap_slots_typed_format_load_reads_a_constant_buffer_views_data() {
         let (dxil, ops) = translate(heap_mtbuf_load_cs());
