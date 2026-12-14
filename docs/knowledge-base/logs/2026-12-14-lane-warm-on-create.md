@@ -2,79 +2,85 @@
 
 Branch `lane/warm-on-create`, worktree `worktrees/warm-on-create`, from master `b526e2fe`. The item is
 **row 3 of the register**, *warm on create for area loads*: queue a warmed-and-released pipeline when the
-title creates it inside a load window. Its statement of the change, its price and its risk are
-[`work-register-2026-12-13.md`](../work-register-2026-12-13.md) row 3,
-[`TODO.md`](../TODO.md) item 3, and `$PROJECT/run-dirs/fleet/2026-12-12-hospital-spike-dig.md` §4a (outside
-this repository).
+title creates it inside a load window. Its statement, price and risk are
+[`work-register-2026-12-13.md`](../work-register-2026-12-13.md) row 3, [`TODO.md`](../TODO.md) item 3, and
+`$PROJECT/run-dirs/fleet/2026-12-12-hospital-spike-dig.md` §4a (outside this repository).
 
 Nothing was launched: no game run, no Wine, no Windows test binary. `AGENTS.md`, `TODO.md`, the work
-register and the tracker are untouched; nothing merged, pushed or rewritten; no game data in any file
-here or in the diff. No cargo ran while a `leotux*` unit was active —
+register and the tracker are untouched; nothing merged, pushed or rewritten; no game data in any file here
+or in the diff. No cargo ran while a `leotux*` unit was active —
 `systemctl --user list-units 'leotux*' --state=active` said `0 loaded units listed` before every check
-below. One file of production code changed
-(`crates/larp-gpu/src/pipeline/make.rs`); `crates/larp-shader` and `shader_cache.rs` are untouched.
+below. One file of production code changed (`crates/larp-gpu/src/pipeline/make.rs`); `crates/larp-shader`
+and `shader_cache.rs` are untouched.
 
-**Master moved while this lane ran, and it matters here.** The branch is from `b526e2fe`; master is now
-`11ab0335` (*row 4 answered — the entry is not the texture sends, and row 3 does not buy it*), which added
-two register rows this record reads and did not write: **CK-R4** (at the entry second, preparing 0.3 ms and
-copies 0.0 ms, while the maker's longest take is 1,116.3 ms against a 5,170.2 ms frame — the entry frame is
-mostly the title's own submission) and **CK-R3C** (`interior-load-1`: the *interior's* load second carried
-**50,360 takes, 959 made, 49,401 without a create**). Together they say where row 3's yield actually is: the
-49,401 first-use takes at an **interior's** load, not the entry frame. §3 and §10 are written against that,
-and it is the one thing this change does not reach — the window predicate the brief names closes before the
-interior's load happens.
+**What this branch is, without the claim it does not earn.** A warmed-and-released creation of the title's,
+inside the **world's** load window, is now made and kept there by default instead of being left to its
+first draw — a default-on, for the creations whose blobs are already on disk, of the mechanism
+`LARP_KEEP_WORLD_LOAD=1` already had, with a counter that says how many makes it produced. It does **not**
+move row 3's yield: master's **CK-R3C** (`11ab0335`) puts that at an **interior's** load second — **49,401
+takes without a create** — and the window predicate this branch uses is shut by then (§3).
+
+**Master moved while this lane ran.** The branch is from `b526e2fe`; master is now `11ab0335` (*row 4
+answered — the entry is not the texture sends, and row 3 does not buy it*), which added two register rows
+this record reads and did not write: **CK-R4** (at the entry second: preparing 0.3 ms, copies 0.0 ms, the
+maker's longest take 1,116.3 ms inside a 5,170.2 ms frame — the entry frame is mostly the title's own
+submission) and **CK-R3C** (`interior-load-1`: 50,360 takes at the load second, 959 made, 49,401 without a
+create). §3, §9 and §10 are written against them.
 
 ## 0. What was wrong, in one paragraph
 
-A graphics pipeline made with nothing asking for it is released as soon as it is made, so what it leaves
-is its compiled blob on disk; on a later start a *creation* of that pipeline is left to its first draw
-(`queue_skips_warmed`: `warmed && !world`), and that draw makes it again from the blob. In the interior
-that draw is the frame's stop: the dig measured **690 ms** for one driver create and **45.3 ms** in
-another case, with ~1 s more inside the maker that the log could not attribute (dig §2, §4a). During the
-*world's* load the same creation is instead queued and made — and, with `LARP_KEEP_WORLD_LOAD=1`, kept —
-which is the mechanism that shortened the entry interval from **532.0 ms** to **145.6 ms** in the
-tracker's confirmation pair (`entry-keep-off-1` / `entry-keep-on-1`). That treatment was behind a switch
-and confined to the world's load. Row 3 is to make the *warmed* half of it the default inside a load
-window.
+A graphics pipeline made with nothing asking for it is released as soon as it is made, so what it leaves is
+its compiled blob on disk; on a later start a *creation* of that pipeline is left to its first draw
+(`queue_skips_warmed`: `warmed && !marked`), and that draw makes it again from the blob. In the interior
+that draw is the frame's stop: the dig measured **690 ms** for one driver create and **45.3 ms** in another
+case, with ~1 s more inside the maker that the log could not attribute (dig §2, §4a). During the *world's*
+load the same creation is instead queued and made — and, with `LARP_KEEP_WORLD_LOAD=1`, kept — which is the
+mechanism the tracker's pair measured (`entry-keep-off-1` 532.0 ms against `entry-keep-on-1` 145.6 ms).
+That treatment was behind a switch. Row 3 is to make the warmed half of it the default inside a load window.
 
-**One finding the row's wording does not carry, and which shapes the change.** "Queue it" alone does
-nothing for these pipelines. `queue` → `start` → `Pending::make` computes
-`warming = needs_blob_only(keep_resident)`, and for a graphics pipeline with nothing asked for that is
-`true`; `super::blobs::unless_on_disk(warming, ..)` then *passes the creation over* because its blob **is**
-on disk, and `release_if_unasked` sets `warmed` again (`make.rs` `Pending::make`, `warm_or_make`,
-`unless_on_disk`). A warmed pipeline queued at its creation is therefore passed over and released, and its
-first draw still makes it. The make only becomes real when the creation is *kept* — `keep_resident` true —
-which is what `Pending::world` does for the switch today. So the change queues **and marks**: the mark is
-what makes `queue_skips_warmed` answer "queue", and what makes the queue's worker actually create the
-pipeline inside the load. Both are one line in `load_marks`.
+**One finding the row's wording does not carry.** "Queue it" alone does nothing for these pipelines.
+`queue` → `start` → `Pending::make` computes `warming = needs_blob_only(keep_resident)`, true for a
+graphics pipeline with nothing asked for; `super::blobs::unless_on_disk(warming, ..)` then *passes the
+creation over* because its blob **is** on disk, and `release_if_unasked` sets `warmed` again. A warmed
+pipeline queued at its creation is passed over and released, and its first draw still makes it. The make
+becomes real only where the creation is *kept* — `keep_resident` true — which is what `Pending::world` does
+for the switch today. So the change queues **and marks**, and the mark is one line in `load_marks`.
 
-## 1. Commits
+## 1. What the review of the first form found, and what this round changed
+
+A fresh-context review of the branch's first form gave **hold**: one defect and four concerns. All five are
+repaired here. This section is the index; the sections after it are the evidence.
+
+| the finding | the repair, and where |
+|---|---|
+| **the counter counted marks, not makes** — `WARMED_AT_LOAD` rose for a mark whose making was passed over, for one the commit guard dropped when it was re-read at the make, and for one `LARP_SKIP_PIPELINES` never queued; and the proposed cross-check could not fail, because `SKIPPED_WARMED` is only taken where the creation was **not** marked | counted in `Pending::make` now, through `made_at_load` (a host pipeline came out, the load keeps it, it was warmed and released before): `WARMED_AT_LOAD` and `made_at_load` (§5). `WORLD_LOAD_KEPT` and `loaded_with_blob` print beside it on the render-phases line, so a run tells a **mark** from a **make** (§5, §10). The `skipped_warmed` cross-check is withdrawn rather than repaired — it was wrong (§10) |
+| **the hot-path cost claim was false** — `crate::host::now_ms()` was an argument to `in_world_load`, so every graphics creation read the clock whenever `!hold && !phases_done && ended != 0`, `PHASES_HOOKED` false and past the 600 s limit included | `marks_at_creation` takes the window probe and the admission as **closures**, asked last; a creation that is neither warmed nor switched reads one atomic and stops (§4.2). A test proves the cold creation reaches neither probe, and the mutation that removes the cheap guard is killed by it (§6) |
+| **the inertness claim was about a shut window, and the window is not always shut** — a title left at its menu for up to ten minutes never sets `PHASES_DONE`, so the window is **open**, and every warmed creation in it is now made and kept where before it was made-for-blob and released; the mark is latched, so such a pipeline is never released again | stated plainly in §4.3 as the widening this branch actually is: bounded (256, the commit guard), unmeasured, and not "no change" |
+| **the tests pinned a proxy** — five mutations survived the suite, among them `note_hold_ended` re-gated on the switch, the one line that makes the feature fire at all | three tests added in `2f8a1d37` that ask the decision and the counter's rule where they are taken, plus the hold's end; 14 mutations, 14 killed (§6) — the table is in this record, not only in a scratch directory |
+| **the record's footprint and its claims** — "5 executable lines", the cost and inertness paragraphs, and no statement that CK-R3C's 49,401 are out of reach | §7 counts the branch's production lines (49 added non-comment lines, ~17 of them executable statements, plus the tests); §4.2, §4.3, §8 and §10 are rewritten against the code; §3 and §10 say the 49,401 are after `PHASES_DONE` and **not** moved |
+
+## 2. Commits
 
 | sha | what | state |
 |---|---|---|
-| `5cb1d905` | `test(larp-gpu)`: `created`'s mark condition extracted as `load_marks(warmed, keep_world_load, in_load_window)` (behaviour-identical: the window's answer only under the switch; `warmed` not read yet), `in_load_window()` doing the reads `created` did, and `a_load_window_marks_a_warmed_creation_without_its_switch` — the prediction that a warmed creation in a window is **not** marked today | **RED**: the test fails on its first assertion; both check arms exit 0, so the RED is an assertion and not a build error (§2) |
-| `6e7ad512` | `fix(larp-gpu)`: `load_marks` = `in_load_window && (keep_world_load || warmed)`; `note_hold_ended` keeps the clock in every run; `WARMED_AT_LOAD`, its counting rule in `created`; `warmed_at_load` on the render-phases INFO line; the docs on the field, the predicate, the queue, the cap and the module header; `queue_skips_warmed`'s second parameter named `marked` and its test renamed to match | **GREEN**: the probe's 3 tests pass, 7 of 7 mutations killed (§2, §6) |
-| `104fd04a` | `docs`: this record's first form, and the two rows of `docs/environment-variables.md` that said a warmed-and-released creation is always left to its first draw | — |
-| `c747a6a9` | `docs`: the record as it stands — §3, §10 and §11 rewritten against master's CK-R4 and CK-R3C (the entry frame is not this change's target; the 49,401 first-use takes at an interior's load second are outside its window) | — |
-| a final `docs(knowledge-base)` commit | the shas in this table, which a commit cannot name while it is being written | — |
+| `5cb1d905` | `test(larp-gpu)`: `created`'s mark condition extracted as `load_marks(warmed, keep_world_load, in_load_window)`, `in_load_window()` doing the reads `created` did, and `a_load_window_marks_a_warmed_creation_without_its_switch` | **RED** — the predicate's answer then; the crate's arms exit 0 (§2.1) |
+| `6e7ad512` | `fix(larp-gpu)`: `load_marks` = `in_load_window && (keep_world_load || warmed)`; `note_hold_ended` keeps the clock in every run; `WARMED_AT_LOAD` — **counted at the mark in this form, which is the defect of §1**; `warmed_at_load` on the render-phases line; the docs | **GREEN** for its own tests |
+| `104fd04a`, `c747a6a9`, `c9abc43b` | this record's earlier forms, the two `docs/environment-variables.md` rows this branch makes untrue, and the sha table | — |
+| `2f8a1d37` | `test(larp-gpu)`: the three tests of §6.1 that ask the **decision** (`marks_at_creation`), the **counter's rule** (`made_at_load`) and the **hold's end** | **RED** — the two seams do not exist: 11 build errors at them (§2.2) |
+| `0f08c167` | `fix(larp-gpu)`: `WARMED_AT_LOAD` moved to `Pending::make` through `made_at_load`; `marks_at_creation` with the two probes as closures, and `created` rewired onto it; `world_load_kept` and `loaded_with_blob` on the render-phases line; the docs on the counter, the seam and the window | **GREEN** — 14 of 14 mutations killed (§6) |
+| this file's commit | `docs(knowledge-base)`: this record as it stands | — |
 
-The executable part of `6e7ad512` is five lines — the predicate's body (1), `note_hold_ended`'s store
-(1, replacing a two-line gate), the counter's `if !keep_world_load() { … fetch_add }` (3) — plus the two
-`warmed_at_load` fields on the line that already reports the pipeline decisions. The other 68 added lines
-are doc comments, which this tree's standard asks for around a decision like this one.
+## 2.1 The first RED, measured
 
-## 2. The RED, measured
+`larp-gpu` has no host build (measured by lane cbv-make: `windows-future` fails on a Linux target), so the
+crate's test binary is a Windows one a lane may not run. The tests are exercised the way lanes s20 and
+cbv-make do it: a probe copies the predicates and the test functions out of the file **by line range**
+(never retyped) and runs them with `rustc --test` on the host.
 
-`larp-gpu` has no host build (measured by lane cbv-make: `windows-future` fails on a Linux target), so
-the crate's test binary is a Windows one a lane may not run. The tests are therefore exercised the way
-lanes s20 and cbv-make do it: `/home/manse/.hermes/cache/scratch/warm-on-create/probe.py` copies
-`WORLD_LOAD_WINDOW_MS`, `in_world_load`, `load_marks`, `queue_skips_warmed` and the three test functions
-out of `make.rs` **by line range** (never retyped) and runs them with `rustc --test` on the host.
-
-At the RED commit (`5cb1d905`), with the test as committed:
+At `5cb1d905`, with the test as committed:
 
 ```
-$ python3 probe.py worktrees/warm-on-create/crates/larp-gpu/src/pipeline/make.rs
+$ python3 <scratch>/probe.py worktrees/warm-on-create/crates/larp-gpu/src/pipeline/make.rs
 === as committed: FAILED ===
 running 3 tests
 test a_load_window_marks_a_warmed_creation_without_its_switch ... FAILED
@@ -86,207 +92,265 @@ assertion failed: load_marks(true, false, true)
 test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
-`load_marks(true, false, true)` — a warmed creation, inside a load window, `LARP_KEEP_WORLD_LOAD` off —
-is **false** at the RED commit: left to its first draw, which is the row's defect. The two pins beside it
-(`world_load_window_needs_the_detour_and_closes`, `a_warmed_pipeline_is_queued_again_only_…`) pass before
-and after, so the RED is the new decision and not a broken neighbour.
+and `cargo check … --tests` at that commit was **exit 0** (cold, 2 m 11 s), so the RED was an assertion and
+not a build error.
 
-At that commit the crate's own gate was run as well, so that the failure is known to be an assertion:
+## 2.2 The second RED, measured (this round)
 
-| gate, at `5cb1d905` | result |
-|---|---|
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | **exit 0**, 0 warnings, cold in 2 m 11 s |
-
-At `6e7ad512` the same probe reads:
+The three tests of §6.1 name seams that do not exist yet (`marks_at_creation`, `made_at_load`), so the RED
+is compile-level — every error at a seam the fix adds, which is the form lane cbv-make's record describes:
 
 ```
-=== as committed: ok ===
-running 3 tests
-test a_load_window_marks_a_warmed_creation_without_its_switch ... ok
-test a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it ... ok
-test world_load_window_needs_the_detour_and_closes ... ok
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+$ CARGO_BUILD_JOBS=2 nice -n 19 rustup run 1.98.1-x86_64-unknown-linux-gnu cargo check --locked \
+    -p larp-gpu --target x86_64-pc-windows-msvc --tests      # at 2f8a1d37
+error[E0425]: cannot find function `marks_at_creation` in this scope        (7)
+error[E0425]: cannot find function `made_at_load` in this scope             (4)
+error: could not compile `larp-gpu` (lib test) due to 11 previous errors
+EXIT:101
 ```
+
+`the_hold_ends_the_window_in_every_run_not_only_with_the_switch` compiles at that commit and passes on it:
+it pins a **regression** (a re-gated `note_hold_ended`), which was the review's fifth surviving mutation,
+not a defect of this branch's first form.
 
 ## 3. The window predicate: `in_world_load`, and how much less than "a load window" it is
 
-The tree has exactly one load-window predicate, and the change uses it: `in_world_load(hooked, hold,
-phases_done, hold_ended_ms, now)` — the render-phase detour is placed, the menu's hold is over, the
-phases are **not** built yet, and the hold ended less than `WORLD_LOAD_WINDOW_MS` (600 s) ago. That is the
-predicate `created` already used to mark the world's load, and `keep_world_load` is the switch that made
-it mark every creation; the new `in_load_window()` reads the four statics and passes them to it, reading
-the clock only while the window can be open (three atomic loads until the hold ends, and after the
-render phases are built, for the rest of the run).
+The tree has exactly one load-window predicate and the change uses it: `in_world_load(hooked, hold,
+phases_done, hold_ended_ms, now)` — the render-phase detour is placed, the menu's hold is over, the phases
+are **not** built yet, and the hold ended less than `WORLD_LOAD_WINDOW_MS` (600 s) ago. `in_load_window()`
+reads the four statics and passes them to it.
 
-**It is narrower than "a load window", in one way that matters.** `!phases_done` is required, and
-`PHASES_DONE` is set exactly once, by `wait_until_all_made` when the title's render phases are built —
-i.e. at the end of the world's load. After that the window is shut for the whole run. So:
+**It is narrower than "a load window", in one way that decides the branch's value.** `!phases_done` is
+required, and `PHASES_DONE` is set exactly once, by `wait_until_all_made` when the title's render phases are
+built — at the end of the world's load. After that the window is shut for the whole run:
 
-- **Covered:** the world's load — the window's first second makes ~139 creations in one measured run, and
-  this is the interval the tracker's keep-on/keep-off pair measured (145.6 ms against 532.0 ms).
-- **Not covered:** the *interior's* later loads, which is the event the dig's 1.0 s first-use waits came
-  from (frame 69,079) and the one row 3's own note names as "the case that pays for this today". Master's
-  CK-R3C puts a number on it: `interior-load-1`'s load second carried **49,401 takes without a create**.
-  The tree has no predicate for that load: nothing marks "a load is under way" after `PHASES_DONE` — an
-  interior's load is visible only as the title's own `Sleep(1000)`/`Sleep(16)` loop and the dstorage
-  queue's depth, which are readings, not signals. **So the 49,401 are outside this change's reach**, and a
-  run on this branch says nothing about them.
-
-That is deliberate here rather than papered over: a *new* window (say, "the dstorage queue has N waiting
-and the title is between submissions") is a different change with its own false-positive risk, and the
-brief for this lane says to take the predicate the tree already has. The consequence for a run is in §8:
-`warmed_at_load` counts the world's load only, so the reading that confirms this change is the **world
-entry**, not an interior entry — the interior still needs a window before row 3's own example can be
-judged on it.
+- **Covered:** the world's load — its first second makes ~139 creations in one measured run, and this is the
+  interval the tracker's keep-on/keep-off pair measured (145.6 ms against 532.0 ms).
+- **Not covered:** the *interior's* loads, which is where row 3's yield is. CK-R3C counts **49,401 takes
+  without a create** in `interior-load-1`'s load second, every one of them after `PHASES_DONE`. **This
+  branch does not move them, and a run on it says nothing about them.** The tree has no predicate for that
+  load: nothing marks "a load is under way" after the phases are built — an interior's load is visible only
+  as the title's own `Sleep(1000)`/`Sleep(16)` loop and the dstorage queue's depth, which are readings, not
+  signals. A second window (say, "the queue has N waiting and the title is between submissions") is a
+  different change with its own false-positive risk, and the brief for this lane said to take the predicate
+  the tree already has.
 
 **One thing the window needed that it did not have.** `HOLD_ENDED_MS` was written only when
 `LARP_KEEP_WORLD_LOAD=1` (`note_hold_ended`'s `if keep_world_load()`), so without the switch the window
-could never open. The fix stores the clock in every run: one `Instant` read at the hold's end, not one per
-creation.
+could never open. `note_hold_ended` stores the clock in every run: one `Instant::elapsed()` at the hold's
+end — and, §4.2, nothing per creation until a creation is warmed or the switch is on.
 
 ## 4. The change
 
-`crates/larp-gpu/src/pipeline/make.rs`:
+### 4.1 The decision, in one seam
 
 ```rust
-fn load_marks(warmed: bool, keep_world_load: bool, in_load_window: bool) -> bool {
-    in_load_window && (keep_world_load || warmed)
+fn marks_at_creation(
+    computes: bool,
+    warmed: &AtomicBool,
+    keep_world_load: bool,
+    in_load_window: impl FnOnce() -> bool,
+    admits: impl FnOnce() -> bool,
+) -> bool {
+    let warmed = warmed.load(Ordering::Relaxed);
+    !computes
+        && (warmed || keep_world_load)
+        && load_marks(warmed, keep_world_load, in_load_window())
+        && admits()
 }
 
-fn note_hold_ended() {
-    HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
-}
-
-// created(), the mark:
-    if !p.computes()
-        && load_marks(p.warmed.load(Ordering::Relaxed), keep_world_load(), in_load_window())
-        && world_load_admits(&p)
-    {
-        if !keep_world_load() {
-            WARMED_AT_LOAD.fetch_add(1, Ordering::Relaxed);
-        }
+// created():
+    let keep = keep_world_load();
+    if marks_at_creation(p.computes(), &p.warmed, keep, in_load_window, || world_load_admits(&p)) {
         p.world.store(true, Ordering::Relaxed);
     }
 ```
 
 `queue_skips_warmed(warmed, marked)` is unchanged in body (`warmed && !marked`); its second parameter is
-renamed `marked` because after this change it is the mark and not the switch. `Pending::world` is the mark
-it reads, and `Pending::make` keeps what it marks (`keep_resident`'s `world` term), which is what makes
-the queue's making real (§0). No new switch, no new environment variable, no change to
-`manifest.rs`'s identity (and `LARP_KEEP_WORLD_LOAD` was already a `RUNTIME_ONLY` name).
+renamed `marked` because it is the mark and not the switch. `Pending::world` is the mark it reads, and
+`Pending::make` keeps what it marks (`keep_resident`'s `world` term), which is what makes the queue's making
+real (§0). No new switch, no new environment variable, no change to `manifest.rs`'s identity (and
+`LARP_KEEP_WORLD_LOAD` was already a `RUNTIME_ONLY` name).
 
-### A run with no load in it is the run it was
+The seam takes the warmed flag **by reference to the atomic**, not as a decoded `bool`, so `created` cannot
+pass a constant there without the signature saying so; and the two probes that cost are closures, so the
+order they are asked in is code a test can see (§6).
 
-How that is known, in the order it can be checked:
+### 4.2 Cost, as the code is (the review's second finding, corrected)
 
-1. **The decision.** `load_marks(warmed, keep_world_load, false)` is `false` for all four inputs — the
-   test's last block asserts exactly that, and two of the seven mutations (§6) are the ways to break it.
-   With the window shut, `created`'s condition reduces to `keep_world_load() && world_load_admits(&p)`,
-   which is what it was before the change.
-2. **The reads.** `in_load_window()` returns on three atomic loads while the menu's hold is on, and again
-   after `PHASES_DONE`; the clock (`now_ms`, one `Instant::elapsed`) is read only inside the window. So a
-   run with no load pays three atomic loads per creation after the hold ends and nothing else.
+What a creation costs on `created`, the title's creation path:
+
+| the creation | what it reads |
+|---|---|
+| a compute one | `p.computes()` and out — one match on the shader list |
+| a graphics one that is neither warmed nor switched (the ordinary creation of a run with no load in it) | `p.computes()`, `p.warmed` (one atomic), `keep_world_load()` (a `OnceLock` read) and out — **no clock read, no commit sample** |
+| a warmed or switched graphics one | the above, then `in_load_window()` — three atomic loads, and the clock **only** if the hold is over, the phases are not built and the hold's end is set — then `world_load_admits`, whose Windows commit sample is taken once per 64 marks |
+
+The first form of this branch did not: `crate::host::now_ms()` was an argument to `in_world_load` and the
+condition was `!p.computes() && load_marks(p.warmed…, keep_world_load(), in_load_window()) && …`, so every
+graphics creation read the clock whenever the hold was over and the phases were not built — `PHASES_HOOKED`
+false, and past the 600 s limit, included. The tree moved away from exactly that elsewhere (`host.rs`: "the
+clock was 4% of the recording threads' samples").
+
+### 4.3 A run with no load in it — what is unchanged, and what is not
+
+**Unchanged, and why:**
+
+1. **The decision.** `load_marks(warmed, keep, false)` is `false` for all four inputs (a test asserts it and
+   two mutations die on it), so with the window shut `created` marks exactly what it marked before: the
+   switch's own creations.
+2. **The probes.** A creation that is neither warmed nor switched never reaches the clock or the commit
+   sample (§4.2); a test pins that with closures that panic if asked.
 3. **The clock store.** `note_hold_ended` runs once per run, where the hold ends.
-4. **The print.** `warmed_at_load` is one atomic load on a line that is already printed at INFO.
-5. **The identity.** No switch is added, so no environment variable enters or leaves the warm manifest's
+4. **The identity.** No switch is added, so no environment variable enters or leaves the warm manifest's
    identity and no A/B arm of an existing one is invalidated by this branch.
-6. **The one case that looks like "no load" and is not:** a load window on a cache with no blobs yet — a
-   first run. Nothing is `warmed`, so nothing is marked, and the counter reads 0: the same run it would
-   have been, which is what makes a first run's entry the wrong arm to judge this change on.
 
-## 5. The counter
+**Not unchanged — the widening this branch actually is.** The window is "the hold is over, the phases are
+not built, and the hold ended less than 600 s ago", not "the title is loading". A title left at its menu
+without ever building its render phases keeps the window **open** for up to ten minutes, and inside it:
+
+- **every warmed-and-released creation is now made and kept** (up to 256, the cap shared with the switch,
+  and none below the 4 GiB commit floor) where before it was made for its blob and released. The making is a
+  blob read plus a driver create (45.3 ms measured) instead of nothing; the keeping is memory;
+- **the mark is latched** (`Pending::world` is never cleared), so such a pipeline is not released again in
+  that run — its draws find it made.
+
+That is bounded (§8) and **unmeasured**: no run has read a menu-held idle case, and §5's counter is what
+would size it (`warmed_at_load` on a menu-only start, `world_load_kept` for the kept total). It is a
+narrowing of what the branch may claim, not of what it does: the same windows the switch already acted on,
+for the warmed subset, by default.
+
+## 5. The counters, what each counts and where
+
+| counter | counted | where | printed |
+|---|---|---|---|
+| `WARMED_AT_LOAD` | a creation **made and kept** by a load window that was warmed from a blob and released before — `made && kept && warmed` (`made_at_load`), with `kept` the mark **re-read at the make** under the commit guard | `Pending::make`, in the branch where the pipeline is kept — not in `created` | `warmed_at_load` on both arms of the render-phases INFO line |
+| `WORLD_LOAD_KEPT` | the kept total, **both arms** (the switch's cold creations and the warmed ones) | `Pending::make`, beside the line above | `world_load_kept`, on the same line (this round made it unconditional; it printed only under the switch) |
+| `loaded_with_blob` (`blobs.rs`'s `LOADED`) | host pipelines loaded from a blob, process-wide, cumulative | `super::blobs`, at every blob load | `loaded_with_blob`, on the same line — so a mark that never became a make is visible as `warmed_at_load` without a matching rise here (§10) |
+
+A mark whose making was passed over (its blob already on disk because `world` was false at the make, e.g.
+the commit guard fell between the mark and the make), one `LARP_SKIP_PIPELINES` never queued, and one
+`left_out` refuses are all **not** in `warmed_at_load`: the review's defect, closed.
 
 ```rust
-/// Creations a load window marked to be made and kept at once because they
-/// were warmed from a blob and released before ([`load_marks`]'s `warmed` arm,
-/// row 3 of the register). Counts the window's own marks and not
-/// `LARP_KEEP_WORLD_LOAD=1`'s ([`WORLD_LOAD_MARKED`]), only those
-/// [`world_load_admits`] admitted, and only graphics ones — a compute
-/// creation is never marked. Its size is the number of pipelines this path
-/// made during the load; it does not say how long any of them took or whether
-/// a draw found them made.
-static WARMED_AT_LOAD: AtomicU64 = AtomicU64::new(0);
+/// Whether a [`Pending::make`] counts as one a load window made: a host
+/// pipeline came out of it (`made`), the load keeps it (`kept`, which is
+/// `Pending::world` with the commit guard applied *at the make*), and it was
+/// warmed from a blob and released before (`warmed`).
+fn made_at_load(made: bool, kept: bool, warmed: bool) -> bool {
+    made && kept && warmed
+}
+
+// Pending::make, in the branch that keeps it:
+            if made_at_load(made.is_some(), world, self.warmed.load(Ordering::Relaxed)) {
+                WARMED_AT_LOAD.fetch_add(1, Ordering::Relaxed);
+            }
 ```
 
-It is printed at **INFO**, on the line that already reports the pipeline decisions — both arms of it, the
-clean one and the "still waiting" one:
+## 6. The tests, and the mutations they kill
 
-```
-pipelines: the title's render phases are built, it was held until every queued pipeline was made
-  queued_at_its_start=… skipped_warmed=… preloaded_on_creation=… warmed_at_load=… ms=…
-```
+### 6.1 The tests
 
-so a run reads it in a release build, with no `LARP_CARD_TIMES` and no debug build (this tree has been
-bitten twice by a counter that only a debug build showed). It counts **marks**, not creations: a creation
-the commit guard or the 256 cap refused is not in it, and neither is any of the switch's own marks.
-
-## 6. Mutations, measured
-
-Each applied alone to the extracted probe and run there (never to the repository), then extracted again
-from the committed file.
-
-| mutation | result |
+| test | what it pins |
 |---|---|
-| `load_marks`: `in_load_window && (keep_world_load \|\| warmed)` → `keep_world_load && in_load_window` (the answer before row 3) | **KILLED** — `a_load_window_marks_a_warmed_creation_without_its_switch` |
-| `load_marks`: → `in_load_window && warmed` (the switch's arm dropped) | **KILLED** — the same |
-| `load_marks`: → `keep_world_load \|\| warmed` (the window not required) | **KILLED** — the same |
-| `load_marks`: → `in_load_window && keep_world_load && warmed` (`\|\|` written `&&`) | **KILLED** — the same |
-| `load_marks`: → `in_load_window` (every creation in the window marked) | **KILLED** — the same |
-| `load_marks`: → `in_load_window && (keep_world_load \|\| !warmed)` | **KILLED** — the same |
-| `in_world_load`: `< WORLD_LOAD_WINDOW_MS` → `<= WORLD_LOAD_WINDOW_MS` | **KILLED** — `world_load_window_needs_the_detour_and_closes` |
+| `a_load_window_marks_a_warmed_creation_without_its_switch` | the predicate's truth table: a warmed creation marked in the window without the switch, the switch still marking cold ones, nothing marked outside the window |
+| `a_creation_is_marked_only_where_a_load_window_marks_it` | the **decision** `created` takes, with the warmed flag read from an `AtomicBool`: a compute creation never marked, a shut window marking nothing (all four combinations), a cold creation marked only with the switch, a refused admission not marked, and — with closures that panic if called — a creation that is neither warmed nor switched reaching **neither** the clock probe nor the commit sample |
+| `a_make_counts_at_load_only_when_it_made_one_the_load_keeps` | the counter's rule at the place the count moved to: nothing made, made and let go, and not warmed are each not counted |
+| `the_hold_ends_the_window_in_every_run_not_only_with_the_switch` | the one line that makes the feature fire at all: the hold's end is stored with `LARP_KEEP_WORLD_LOAD` unset (`keep_world_load()` is false in a test, so a re-gated store leaves 0) |
+| `a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it` | `queue_skips_warmed`'s truth table (renamed from `…only_for_the_world_load`) |
+| `world_load_window_needs_the_detour_and_closes` | the window's four conditions and its time limit (unchanged, re-run) |
+
+### 6.2 The mutations, measured
+
+Each applied alone to the **extraction** and run there — never to the repository — then extracted again
+from the committed file. All six tests of §6.1 run in the probe: `marks_at_creation` reads its warmed flag
+from a real `AtomicBool` and takes both probes as closures, and `note_hold_ended`'s one
+`crate::host::now_ms()` call is pointed at `now_ms` extracted from `host.rs` the same way, so nothing in the
+six needs a device or the crate's build.
+
+```
+$ python3 <scratch>/probe2.py worktrees/warm-on-create/crates/larp-gpu/src/pipeline/make.rs \
+                             worktrees/warm-on-create/crates/larp-gpu/src/host.rs
+--- as committed: ok ---
+running 6 tests
+test a_creation_is_marked_only_where_a_load_window_marks_it ... ok
+test a_load_window_marks_a_warmed_creation_without_its_switch ... ok
+test a_make_counts_at_load_only_when_it_made_one_the_load_keeps ... ok
+test a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it ... ok
+test the_hold_ends_the_window_in_every_run_not_only_with_the_switch ... ok
+test world_load_window_needs_the_detour_and_closes ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ python3 <scratch>/probe2.py <make.rs> <host.rs>          # its mutation mode: one mutation at a time
+FAILED  `load_marks`: the answer before row 3 (`keep_world_load && in_load_window`)
+FAILED  `load_marks`: the switch's arm dropped (`in_load_window && warmed`)
+FAILED  `load_marks`: the window not required (`keep_world_load || warmed`)
+FAILED  `load_marks`: `||` written `&&`
+FAILED  `load_marks`: every creation in the window marked (`in_load_window`)
+FAILED  `in_world_load`: past the limit never closes (`<` → `<=`)
+FAILED  `marks_at_creation`: the cheap guard gone, so a cold creation reaches the clock probe
+FAILED  `marks_at_creation`: the compute arm dropped (`!computes` gone)
+FAILED  `marks_at_creation`: the admission dropped (`&& admits()` gone)
+FAILED  `marks_at_creation`: the warmed flag not read (`warmed.load(..)` → `false`)
+FAILED  `made_at_load`: nothing-made counted (`made &&` gone)
+FAILED  `made_at_load`: the load's keep not asked (`kept &&` gone)
+FAILED  `made_at_load`: everything counted (`true`)
+FAILED  `note_hold_ended`: the store gated (as on the switch, false in a test)
+14 of 14 killed
+```
+
+Every one of the review's five surviving mutations is in that list — the warmed flag read as `false`, the
+compute arm, the admission, the counter's `made` term, the hold's store gated — together with the hot-path
+regression of §4.2 and the predicate's own truth tables.
+
+Its limits, said plainly: the probe tests the **text it extracts**. It does not compile `created` or
+`Pending::make` themselves, so the two call sites are pinned by the seam's signature — a constant warmed
+flag or a constant `computes` cannot be passed without the call site showing it — and by the crate's build,
+not by a host run. The wiring's **behaviour** (that a mark leads to a make, and the count) is a run's
+reading, not this probe's (§10).
 
 ## 7. Price, restated from §4a against this code
 
-§4a's price was "**~5 lines, one counter, no new switch, no behaviour change for pipelines whose draws
-arrive in the same second**". Against the code as landed:
+§4a's price: "**~5 lines, one counter, no new switch, no behaviour change for pipelines whose draws arrive
+in the same second**". Against the branch as it stands:
 
-- **~5 lines:** five executable lines (§1). The rest of the diff is doc comments, which is this tree's
-  price for a decision, not the change's.
-- **One counter:** `WARMED_AT_LOAD`, §5.
+- **Lines.** `git diff b526e2fe -- crates/` adds **49 non-comment production lines**, of which about **17
+  are executable statements** — the rest are multi-line signatures, argument lists on their own lines and
+  braces. Three of them took a mark count out again. The six tests add 52 more lines. The remaining ~120
+  added lines are doc comments, which is this tree's price for a decision, not this change's. (The first
+  form's record said "5", counting only `6e7ad512`'s statements and not the predicate and probes
+  `5cb1d905` brought; the review was right.)
+- **One counter:** `WARMED_AT_LOAD`, §5 — plus `WORLD_LOAD_KEPT` and `loaded_with_blob` printed beside it,
+  which already existed.
 - **No new switch:** none. `LARP_KEEP_WORLD_LOAD=1` keeps its meaning and extends (it marks the cold
-  creations of the window too); a run without it gets the warmed arm.
+  creations of the window too); without it, the warmed arm fires.
 - **No behaviour change for a pipeline whose draw arrives in the same second:** the same pipeline object,
-  made earlier and on a worker instead of on the draw thread. A draw that arrives while its make is in
-  flight takes the ordinary wait path it would have taken for any queued pipeline. Nothing about what is
-  *drawn* changes: the mark affects **when** a pipeline is made and **whether it is released**, never its
+  made earlier and on a worker instead of on the draw thread; a draw that arrives while its make is in
+  flight takes the wait path it would have taken for any queued pipeline. Nothing about what is *drawn*
+  changes — the mark affects **when** a pipeline is made and **whether it is released**, never its
   description, its key or its blob.
-- **What §4a did not price, and this change does:** a marked pipeline is never released during the run
-  (`Pending::make` keeps it, as the switch's own are kept). So up to 256 pipelines stay resident after the
-  world's load where before they were released and made again at their draws. The size of that price is
-  measured on the switch's identical arm: 136 of 256 kept, **RSS peak 7,250 MiB against 7,679** — no
-  measurable cost — and this path marks a *subset* of what the switch marks (only the warmed ones).
-- **The one cost it removes is a wait, not work:** the creates still happen, once each, inside the load
+- **What §4a did not price:** a marked pipeline is never released during the run, so up to 256 stay resident
+  after the load where before they were released and made again at their draws. §4.3's menu-held case is
+  that cost without a load to justify it. The switch's identical arm measured it as nothing measurable (136
+  of 256 kept, RSS peak 7,250 MiB against 7,679); this path marks a subset (the warmed ones) and has not
+  been run.
+- **The one cost it removes is a wait, not work:** the creates still happen, once each, inside the window
   instead of at the first draw. Total worker work is the same; its position moves.
 
 ## 8. The risk, and what bounds it
 
-§4a's risk, in its words: *"at entry the eight workers compete with the ten dstorage workers for CPU —
-the run reads whether that moves the entry's frame times the wrong way."* What bounds it in this code:
+§4a's risk: *"at entry the eight workers compete with the ten dstorage workers for CPU — the run reads
+whether that moves the entry's frame times the wrong way."*
 
 | bound | value, in this code |
 |---|---|
-| how many creations can be marked | `world_load_admits` → `world_load_may_mark`: at most **`WORLD_LOAD_MAX` = 256** per run, the cap **shared** with the switch's marks (`WORLD_LOAD_MARKED` counts both), and **none** while Windows commit headroom is below the drawn-pipeline floor (`DRAWN_COMMIT_LOW`, the same 4 GiB guard that pauses `LARP_KEEP_DRAWN_PIPELINES` and the quad variants); that guard's Windows commit sample is taken once per 64 marks, so at most four times for this path |
-| the window's length | `WORLD_LOAD_WINDOW_MS` = **600 s** after the hold, and `PHASES_DONE` closes it earlier — normally within seconds of the hold |
+| how many creations can be marked | `world_load_admits` → `world_load_may_mark`: at most **`WORLD_LOAD_MAX` = 256** per run, the cap **shared** with the switch's marks (`WORLD_LOAD_MARKED` counts both), and none while Windows commit headroom is below the drawn-pipeline floor (`DRAWN_COMMIT_LOW`, the same 4 GiB guard that pauses `LARP_KEEP_DRAWN_PIPELINES` and the quad variants); that guard's Windows commit sample is taken once per 64 marks |
+| the window's length | `WORLD_LOAD_WINDOW_MS` = **600 s** after the hold, and `PHASES_DONE` closes it earlier — normally seconds after the hold (§4.3 is the case where it does not) |
 | the workers | `worker_count()`: the steady count (logical processors, clamped 2–24, capped by RAM) after the hold, at **below normal priority** (`raise_in_hold` defaults to `below` after the hold), so they yield to the title's loading threads; each make is a **blob read + a driver create** (45.3 ms measured), never a translation |
 | the queue's own order | a draw's ask is queued `REQUESTED`, **ahead** of the batch, so a draw that does arrive does not wait behind the load's work |
-| the pipeline-wait budget | `LARP_PIPELINE_WAIT_MS` is **not involved**: nothing waits for a marked pipeline; it is made with nothing asking, and a draw that arrives meanwhile takes the path it would have taken anyway |
-| `LARP_WORKER_STACK_MB` | bounds nothing here: it is the workers' **reserved** stack (64 MiB under Wine by default), address space, not memory, and not a cap on this path's work |
-| the clock read the window needs | only while the window can be open: `in_load_window()` returns on three atomic loads while the hold is on or after `PHASES_DONE`; inside the window a creation costs one `Instant::elapsed()` |
-
-**What a run shows if it made things worse.** The counter's size and the load's last second:
-
-- `warmed_at_load` in the **hundreds** (≥100) with the entry's frame times *up* against the control arm.
-  The clean pair is this commit against its parent (`b526e2fe`), same launcher settings, same route,
-  `LARP_KEEP_WORLD_LOAD` unset in **both** — one binary pair, so manifest warmth is not the explanation
-  (the caveat item 2 carries). Read the entry as the tracker does: the interval line covering the first
-  in-world frame (`entry-keep-on-1`'s 145.6 ms / `entry-keep-off-1`'s 532.0 ms are the pair to compare
-  against), plus the longest frame in it.
-- `dstorage: … source read N MB at M MB/s per worker` **falling** at the entry (workers starved by the
-  makes) is the mechanism of the regression, and `pipelines: a draw or dispatch waited for its pipeline in
-  play` lines at the entry **rising** (the dig's count is 2 in the whole run) says the makes were not
-  early enough after all.
-- The counter at **0** with a warm cache and the world entry unchanged is a different answer, not a
-  regression: the path did not fire, and §10 names the two ways that happens.
+| the pipeline-wait budget | `LARP_PIPELINE_WAIT_MS` is **not involved**: nothing waits for a marked pipeline; a draw that arrives meanwhile takes the path it would have taken anyway |
+| `LARP_WORKER_STACK_MB` | bounds nothing here: the workers' **reserved** stack (64 MiB under Wine by default), address space, not memory, and not a cap on this path's work |
+| the creation path's own cost | §4.2: one atomic for an ordinary creation; the clock only for a warmed or switched one, inside a window that can still be open |
 
 ## 9. Gates, as measured
 
@@ -294,84 +358,79 @@ Cross-compilation with AGENTS.md's environment, `CARGO_BUILD_JOBS=2 nice -n 19`,
 
 | gate | result |
 |---|---|
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` (RED commit `5cb1d905`) | **exit 0**, 0 warnings (cold, 2 m 11 s) — the RED is an assertion, not a build error |
-| the same, at `6e7ad512` | **exit 0**, 0 warnings (5.96 s, `larp-gpu` re-checked) |
-| the same `--features diagnostics` | **exit 0**, 0 warnings (7.59 s) |
-| `cargo check …` without `--tests`, `--features diagnostics` (the library arm lane s20 found a warning on) | **exit 0**, 0 warnings (17.18 s, `larp-gpu` compiled) |
-| the predicates and three tests, extracted and run on the host (`rustc --test`) | RED commit: **2 passed, 1 failed**; fixed: **3 passed, 0 failed** (§2) |
-| the mutation run on that extraction (§6) | **7 of 7 killed** |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` (test commit `2f8a1d37`) | **exit 101**, 11 errors — all `cannot find function` at the two seams the fix adds (§2.2) |
+| the same, at `0f08c167` | **exit 0**, 0 warnings |
+| the same `--features diagnostics` | **exit 0**, 0 warnings |
+| `cargo check …` without `--tests`, `--features diagnostics` (the library arm lane s20 found a warning on) | **exit 0**, 0 warnings |
+| the probe on the committed text, six tests (§6.2) | **6 passed, 0 failed** |
+| the mutation run (§6.2) | **14 of 14 killed** |
 | `git diff --check` | exit 0 |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | `python3 scripts/tests/test_larp_run.py` | 66 tests, OK |
 | `./play.sh --self-test` | `self-test: ok` |
-| `tests/test_*.py`, one by one (11 files) | 11 of 11 OK, `test_docs_links.py` and `test_docs_repo_paths.py` among them (the record and the two doc rows were in the tree when they ran) |
-
-The last three arms were re-run after `touch`ing `make.rs`, so the bytes compiled are the committed
-bytes and not a fingerprint cargo had kept from an earlier edit.
+| `tests/test_*.py`, one by one (11 files) | 11 of 11 OK, `test_docs_links.py` and `test_docs_repo_paths.py` among them |
 
 `cargo test -p larp-gpu` is not runnable off Windows, and a lane may not run the Windows binary: the
-crate's own suite — the new test, the renamed one and the 771 the gate counted before this lane — is the
-orchestrator's gate, and the expected total there is **772 passed** in `larp-gpu` (one new test; one
-renamed).
+crate's own suite — the four tests of §6.1 and the 771 the gate counted before this lane — is the
+orchestrator's gate. The expected total there is **775 passed** in `larp-gpu` (four new, one renamed).
 
-## 10. What a run must read
+## 10. What a run must read, and what it proves
 
-One start on a warm pipeline cache, `LARP_KEEP_WORLD_LOAD` **unset** (the default this change alters), the
-launcher's usual settings:
+One start on a **warm** pipeline cache, `LARP_KEEP_WORLD_LOAD` **unset**, the launcher's usual settings,
+against base `b526e2fe` on the same cache and route. The line is the render-phases one, which prints when
+the window closes (INFO: no debug build, no switch):
 
-1. `pipelines: the title's render phases are built, it was held until every queued pipeline was made …`
-   with **`warmed_at_load=N`** on it. Expected size: the warmed-and-released creations the title made
-   inside the world's load — bounded by **256** by `world_load_admits`, and in scale by the world's load's
-   own count (139 creations in its first second in one measured run), of which a warm cache makes most of
-   them warmed. Tens to a couple of hundred is the expected reading; **0** means the path did not fire
-   (the 4th point below).
-2. `skipped_warmed` on the same line **falls** by about `warmed_at_load`: the same creations, counted on
-   the other side of the decision. If `warmed_at_load` rises and `skipped_warmed` does not fall, the
-   count is not counting what it says.
-3. **What this run is, and what it is not.** It is a **mechanism** check, not a yield check: CK-R4 (master
-   `11ab0335`) says the entry frame is not the sends and not mostly the creates — 0.3 ms preparing, 0.0 ms
-   copies, a 1,116.3 ms longest take inside a 5,170.2 ms frame, the rest the title's own submission — so the
-   world entry is not the interval this change can move. The yield row 3 buys is CK-R3C's **49,401 takes
-   without a create at an interior's load second**, and §3 says the window this branch uses is shut by then.
-   The mechanism check that *is* available: at the world entry, `warmed_at_load` > 0 and the creations it
-   counts come out `made` (not `skipped_warmed`), i.e. the mark made the making real, and the entry is no
-   worse than the parent's on the same route.
-4. **Falsifiers**: `warmed_at_load=0` on a warm cache (the window never opened, the detour was not placed,
-   or nothing was warmed) is a **void** reading, not a negative one; `warmed_at_load` ≥ 100 with the world
-   entry *worse* and the dstorage per-worker rate down at the entry is the regression §8 describes
-   (workers starved), and the change goes behind a switch or back.
-5. **What a run cannot say at all on this branch**: whether the interior's 49,401 first-use takes fall.
-   That needs the window extended past `PHASES_DONE` — a new predicate, its own lane, and `interior-load-1`
-   as its control (CK-R3C names it "the before").
+```
+pipelines: the title's render phases are built, it was held until every queued pipeline was made
+  queued_at_its_start=… skipped_warmed=… preloaded_on_creation=…
+  warmed_at_load=N world_load_kept=M loaded_with_blob=L ms=…
+```
+
+- **The makes proven:** `warmed_at_load = N > 0` with `world_load_kept ≥ N`, and **`loaded_with_blob` up by
+  ~N against the base run** — the makes read blobs, which is what this path's making is.
+- **The marks that never became makes:** `warmed_at_load = N > 0` with **`loaded_with_blob` unchanged**
+  against the base. That is the first form's defect as a reading, and it is why the count moved.
+- **Not fired:** `warmed_at_load = 0` on a warm cache is **void**, not negative — the window never opened,
+  the detour was not placed, or nothing was warmed (a first run has nothing warmed, by design).
+- **Worse, not better:** `warmed_at_load` ≥ 100 with the entry's frame times up against the base and the
+  entry's `dstorage: … source read N MB at M MB/s per worker` down (workers starved) is the regression §8
+  describes; then the change goes behind a switch or back.
+- **What no reading on this branch can show:** CK-R3C's 49,401 first-use takes falling. They are at an
+  interior's load second, after `PHASES_DONE` (§3). This branch is the mechanism and a default-on of the
+  world-load case; the interior's window is the next lane, with `interior-load-1` as its control.
+
+Two corrections to earlier readings in this record. The reviewer's pointer to the **hold-end** line
+(`pipelines: every queued one is made, the title gets its input`) cannot carry this reading: that line
+prints *before* the hold ends, and therefore before the window opens; the counters' home is the
+render-phases line, which prints at the window's close, and that is why `loaded_with_blob` was put on it.
+And `skipped_warmed` is **not** a cross-check for a mark: `SKIPPED_WARMED` is taken only where the creation
+was not marked, so a mark whose making is later passed over still shows up in it. The first form's record
+said otherwise; it was wrong.
 
 ## 11. What could not be verified
 
-- **The suite does not run here.** The crate has no host build, and a Windows test binary is the
-  orchestrator's. The probe runs the extracted predicates and the three test functions; the crate's own
-  binary still has to run them at the Wine gate (expected 772 in `larp-gpu`).
-- **No run.** Whether the marks shorten the world entry, and what `warmed_at_load` actually reads on a
-  warm cache, are the orchestrator's arm (§10). The size of the count is bounded here, not measured.
-- **The interior's loads are outside the window** (§3). Row 3's own example — the hospital entry's 1.0 s
-  first-use waits — is *not* addressed by this change as landed, and master's CK-R3C gives it a number:
-  **49,401 takes without a create** at `interior-load-1`'s load second, all of them after the window this
-  branch uses has closed. Reaching them needs a load-window signal the tree does not have. This is the
-  largest gap between the row's intent and this branch, and it is a property of the predicate the brief
-  named, not of the code.
-- **That the makes really are passed over today** is read from the code path
-  (`needs_blob_only`/`unless_on_disk`/`release_if_unasked`), not from a run with an instrument inside it:
-  the dig's §2 says the inside of a make has no instrument between "popped" and "the driver's create".
-  The conclusion that "queue alone is a no-op" rests on that reading.
-- **Which creations are warmed on a given start** depends on the blob cache (a first run has no blobs, so
-  nothing is warmed and the path is silent by design). The counter is what says it per run.
-- **The 256 cap's interaction with the switch** is compile-checked and reasoned, not run: with
-  `LARP_KEEP_WORLD_LOAD=1` both arms draw on the same `WORLD_LOAD_MARKED`, so a run with the switch that
-  reaches the cap early leaves fewer marks for the warmed arm — the same 256 in total either way.
+- **The suite does not run here.** The crate has no host build and a Windows test binary is the
+  orchestrator's. The probe runs all six of §6.1's tests' text; the crate's own binary runs them at the gate
+  (expected 775 in `larp-gpu`).
+- **The two call sites are compiled, not run.** `created`'s arguments and `make`'s count site are pinned by
+  the seams' signatures and by the build; their behaviour is the run's (§10).
+- **No run.** Whether the marks become makes, what `warmed_at_load` reads on a warm cache, and what §4.3's
+  cost is on a menu-held start are all unmeasured.
+- **The interior's loads are outside the window** (§3), with CK-R3C's 49,401 on the other side of
+  `PHASES_DONE`. This is the largest gap between the row's intent and this branch, and it is a property of
+  the predicate the brief named, not of the code.
+- **That a warmed pipeline's making never translates:** read from the code path (`unless_on_disk`,
+  `HostPipeline::new`'s blob arm), not from a run with an instrument inside the make — the dig's §2 says that
+  path has no instrument between "popped" and "the driver's create".
+- **Which creations are warmed on a given start** depends on the blob cache; the counters say it per run.
+- **The 256 cap's interaction with the switch** is compile-checked and reasoned, not run: both arms draw on
+  the same `WORLD_LOAD_MARKED`, so a run with the switch that reaches the cap early leaves fewer marks for
+  the warmed arm — the same 256 in total either way.
 
 ## 12. Shader cache keys: unchanged
 
-No file under `crates/larp-shader/src` and not `shader_cache.rs` is in this diff
-(`git diff --stat b526e2fe`: `crates/larp-gpu/src/pipeline/make.rs`, this record and the two rows of
-`docs/environment-variables.md`), and no description input is touched, so the translation cache's key is
-what it was and the first start after this branch retranslates nothing. The pipeline blob's name is
-`hash(kind, root signature, translated code, state text)`; a mark changes none of the four, so no blob is
-re-keyed and no warm manifest is invalidated by this change.
+No file under `crates/larp-shader/src` and not `shader_cache.rs` is in this diff (`git diff --stat
+b526e2fe`: `crates/larp-gpu/src/pipeline/make.rs`, `docs/environment-variables.md` and this record), and no
+description input is touched, so the translation cache's key is what it was and the first start after this
+branch retranslates nothing. The pipeline blob's name is `hash(kind, root signature, translated code, state
+text)`; a mark changes none of the four, so no blob is re-keyed and no warm manifest is invalidated.
