@@ -33,7 +33,7 @@ read. The heap pass is the only thing that looks at these slots, and it was not 
 | `5af5aa5d` | `test(larp-gpu)`: four pure decisions of the pass — `names_constant_slot` (a slot written with a `View::Constant` is named to the pass), `makes_again` (the making, once per record), and `counts_unmade_cbv` with the terms a deferral needs; and the s13-fix counter test on the new signature. No production code. | **RED**: `cargo check --tests` exit 101, 24 errors (§2) |
 | `3c6021fa` | `fix(larp-gpu)`: `HostHeap::constants` + `is_constant`, `constant_slots`, the bookkeeping in `note_buffer` and `buffer_slot_freed`, `makes_again` in `make_from`, `heap_copy_watched`, `Picks::copy_is_another` and the pass's walk, `CBV_MADE`, the counting rule, the pass's line. | **GREEN**: both check arms exit 0, 3/3 predicates evaluated (§5, §6) |
 | `e9969795` | `fix(larp-gpu)`: the counting rule's second form — the deferral leaves a null kind of its own (`NULL_KIND_CBV_DEFERRED`), because with the failed kind resident the making that then failed was **not** counted (found while reading what the number would say in a run, not by a test: §3.3). | **GREEN** |
-| the commit this table cannot name | `docs(knowledge-base)`: this record. | — |
+| `ae436bdc`, `834bbfe7` | `docs(knowledge-base)`: this record, and its opening sentence. | — |
 
 ## 2. The RED, measured, and why it is a compile-level RED
 
