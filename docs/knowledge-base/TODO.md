@@ -118,14 +118,16 @@ pre-s13 raw read is the one thing that works and is not understood — then the 
    would read: `../run-dirs/fleet/2026-12-12-hospital-spike-dig.md` §4a. It is the item that needs no
    game run to write, only one to judge.
 
-4. **The world-entry frame as a split** — 547.3 ms in `tenlanes-1`, 435.9 ms in `ninelanes-2`, textures
-   and pipeline creates together, and never measured as a split. The only per-second read of an entry
-   window in the tree is [`logs/2026-12-12-entry-burst.md`](logs/2026-12-12-entry-burst.md)
-   (`stutter-mips1024`'s window: one `ExecuteCommandLists` of 1,970.7 ms, the feed's inflate at
-   18,132 µs a read for one second, and recovered by the fourth sampled second). What is owed is the
-   frame line's own preparing/copies split beside the maker-gap six-interval split at that second, so
-   the entry can be attributed to sends, creates or the title's own submission. No build needed if the
-   run carries the switches the instruments already have.
+4. **The world-entry frame as a split** — **answered 2026-12-14, and not as assumed.** At the entry second
+   on the warm pair, the frame window reads preparing **0.3 ms** and copies **0.0 ms** — the texture sends
+   are not the entry frame — and the maker's window there carries a longest take of 1,116.3 ms
+   (`entry-keep-off-1`: translations 747.1, the entry's read 1,113.5, driver 44) against a longest frame of
+   5,170.2 ms; `entry-keep-on-1` is the same shape (747.1 / 719.6 against 3,498.3). So of the entry frame,
+   the pipelines are about a second and the rest is neither sends nor creates — the title's own submission,
+   which is the branch this page's "what would make this register wrong" named. **Row 3 therefore buys
+   first-use waits (49,401 skipped takes in the interior-load-1 control's load second), not the entry
+   frame**; the entry work is the title's submission, and the lever left there is `LARP_KEEP_WORLD_LOAD`,
+   which measured 145.6 ms against 532.0 ms.
 
 5. **The per-copy floor** — `copies` 1.15 ms a frame in the best run, of which `/emit` 0.85: **4,302
    `CopyBufferRegion` calls at 1.61 µs each**, the driver's own cost. Halving it means emitting fewer
