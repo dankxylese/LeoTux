@@ -9009,6 +9009,41 @@ impl<'a> Lower<'a> {
         x
     }
 
+    /// The value of a byte or 16-bit channel held at byte `byte` of a buffer,
+    /// from the dword `load` gives at any byte address: the dword shifted down,
+    /// or — a 16-bit value at a dword's last byte — the next dword's low half
+    /// too, then masked, then sign-extended. The arithmetic of a narrow buffer
+    /// read, shared by the raw arm and the constant buffer one so that both read
+    /// the same byte of the same buffer.
+    fn narrow_value(&mut self, byte: V, bits: u32, signed: bool, load: &dyn Fn(&mut Self, V) -> V) -> V {
+        let c = self.cur;
+        let k3 = self.s.m.i32(3);
+        let within = self.s.m.bin(c, Bin::And, byte, k3);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+        let shift = self.s.m.bin(c, Bin::Shl, within, k3);
+        let four = self.s.m.i32(4);
+        let next = self.s.m.bin(c, Bin::Add, aligned, four);
+        let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
+        let zero = self.s.m.i32(0);
+        let k8 = self.s.m.i32(8);
+        let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
+        let low = load(&mut *self, aligned);
+        let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+        if bits == 16 {
+            let high = load(&mut *self, next);
+            let high = self.s.m.bin(c, Bin::Shl, high, k8);
+            let high = self.s.m.select(c, straddles, high, zero);
+            x = self.s.m.bin(c, Bin::Or, x, high);
+        }
+        x = self.s.m.bin(c, Bin::And, x, ones);
+        if signed {
+            let up = self.s.m.i32(32 - bits);
+            x = self.s.m.bin(c, Bin::Shl, x, up);
+            x = self.s.m.bin(c, Bin::AShr, x, up);
+        }
+        x
+    }
+
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
     /// converted from the GFX10 buffer format `format` as the hardware's
     /// typed loads do (channels past the format's read 0, 0, 0, 1).
@@ -9017,11 +9052,42 @@ impl<'a> Lower<'a> {
     // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
     // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+        self.format_load_with(h, off, format, channels, false)
+    }
+
+    /// [`Self::format_load`] of the constant buffer view `h` a slot the host's
+    /// table calls a constant buffer view holds (`from_cbv`): its dwords come
+    /// from `cbufferLoadLegacy` at the same bytes, which is the only read that
+    /// descriptor serves — a raw load through it is a descriptor type the
+    /// hardware does not take, and the values were 0 before this arm existed.
+    fn format_load_cbv(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+        self.format_load_with(h, off, format, channels, true)
+    }
+
+    /// [`Self::format_load`], its dwords read raw (`from_cbv` false) or through
+    /// a constant buffer view.
+    fn format_load_with(
+        &mut self,
+        h: V,
+        off: V,
+        format: u8,
+        channels: u32,
+        from_cbv: bool,
+    ) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
+            if from_cbv {
+                return (0..n)
+                    .map(|k| {
+                        let four = l.s.m.i32(4 * k);
+                        let a = l.s.m.bin(c, Bin::Add, at, four);
+                        l.cbuffer_dword(h, a)
+                    })
+                    .collect();
+            }
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(
                 c,
@@ -9979,7 +10045,8 @@ impl<'a> Lower<'a> {
     /// its stride is neither 0 — no view, a texture's or a null descriptor's
     /// slot — nor the sentinel the host writes for a constant buffer view
     /// ([`super::shader::SLOT_STRIDE_CBV`]). A raw load through the slot runs
-    /// only where this holds.
+    /// only where this holds; a constant buffer view's own bytes are read by
+    /// the other arm ([`Self::heap_cbv_guard`]).
     fn buffer_slot(&mut self, stride: V) -> V {
         let zero = self.s.m.i32(0);
         let cbv = self.s.m.i32(super::shader::SLOT_STRIDE_CBV);
@@ -10006,9 +10073,12 @@ impl<'a> Lower<'a> {
     /// ([`Self::buffer_slot`]): a texture's, a null descriptor's or a constant
     /// buffer view's slot has no raw view made for it, and on RDNA an access
     /// through it is a descriptor type the hardware does not take (an
-    /// `SQ_IMG_RSRC` or `SQ_BUF_RSRC` mismatch, which faults). `None` where the
-    /// access goes through no such slot: a table entry the used-resource list
-    /// names, one whose stride the code already applied, or a typed access.
+    /// `SQ_IMG_RSRC` or `SQ_BUF_RSRC` mismatch, which faults). A constant buffer
+    /// view's slot is read by the arm this one's complement guards
+    /// ([`Self::heap_cbv_guard`]), which is why no read of a heap-picked slot is
+    /// left to neither. `None` where the access goes through no such slot: a
+    /// table entry the used-resource list names, one whose stride the code
+    /// already applied, or a typed access.
     fn heap_raw_guard(&mut self, through_heap: bool, stride: Option<V>, guard: Option<V>) -> Option<V> {
         if !through_heap {
             return None;
@@ -10018,6 +10088,29 @@ impl<'a> Lower<'a> {
         Some(match guard {
             Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
             None => is_buffer,
+        })
+    }
+
+    /// [`Self::heap_raw_guard`]'s complement: the guard of a **constant
+    /// buffer** read of the slot a raw access goes through — the slot's dword is
+    /// the sentinel ([`Self::cbv_slot`]), which is the one dword the host makes a
+    /// constant buffer view for. A slot the table calls a constant buffer view is
+    /// on RDNA a buffer descriptor, so the console's program reads it with
+    /// `buffer_load_*` as readily as with `s_buffer_load`; the host's descriptor
+    /// for it is a constant buffer view, which no raw load can read, so the raw
+    /// arm's bytes come from the constant buffer one at the same address
+    /// ([`Self::cbuffer_dword`]). `None` where the access goes through no heap
+    /// slot — as [`Self::heap_raw_guard`]: the arms are two, and a slot is one
+    /// of the three kinds.
+    fn heap_cbv_guard(&mut self, through_heap: bool, stride: Option<V>, guard: Option<V>) -> Option<V> {
+        if !through_heap {
+            return None;
+        }
+        let stride = stride?;
+        let is_cbv = self.cbv_slot(stride);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_cbv),
+            None => is_cbv,
         })
     }
 
@@ -14268,6 +14361,10 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, element, off);
             index = None;
         }
+        // The console's own byte of the element: a constant buffer view's
+        // address on the host is the title's, so a read through one uses this
+        // offset, not the raw one the host view's bias shifts (`view_shift`).
+        let console_off = off;
         // Every access through a raw handle (all but typed ones through a
         // format view) reads and writes at its byte plus the bytes the
         // host's raw view begins before the console's view
@@ -14340,7 +14437,23 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(b, Bin::Shl, x, up);
                     x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
-                let x = self.end_guarded(at, &[(x, zero)])[0];
+                let mut x = self.end_guarded(at, &[(x, zero)])[0];
+                // The slot's **constant buffer view**, at the console's own
+                // byte: the descriptor the host makes for a slot the table calls
+                // one is a constant buffer view, so `cbufferLoadLegacy` is the
+                // only read of its data there is — a raw load through it is a
+                // descriptor type the hardware does not take, and before this
+                // arm existed such a slot matched neither arm and the value was
+                // 0. The two arms are one read of one byte, so the arithmetic is
+                // the raw arm's ([`Self::narrow_value`]).
+                let cbv_guard = self.heap_cbv_guard(!uav && !typed && used.is_none(), heap_stride, guard);
+                if let Some(cbv_guard) = cbv_guard {
+                    let at = self.begin_guarded(Some(cbv_guard));
+                    let h_cbv = self.handle(site, src, false, (13, 0x1_0000))?;
+                    let cbuffer = |l: &mut Self, at: V| l.cbuffer_dword(h_cbv, at);
+                    let c = self.narrow_value(console_off, bits, signed, &cbuffer);
+                    x = self.end_guarded(at, &[(c, x)])[0];
+                }
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
@@ -14585,7 +14698,21 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.i32(0);
             let vals = self.format_load(h, off, f, count)?;
             let pairs: Vec<(V, V)> = vals.into_iter().map(|x| (x, zero)).collect();
-            for (k, x) in self.end_guarded(at, &pairs).into_iter().enumerate() {
+            let mut vals = self.end_guarded(at, &pairs);
+            // The slot's **constant buffer view**: the descriptor the host makes
+            // for a slot the table calls one is a constant buffer view, which no
+            // raw load reads, so the same bytes come from `cbufferLoadLegacy`
+            // ([`Self::format_load_cbv`]) and are cut by the same format. Before
+            // this arm existed such a slot matched neither and read 0.
+            let cbv_guard = self.heap_cbv_guard(used.is_none(), heap_stride, guard);
+            if let Some(cbv_guard) = cbv_guard {
+                let at = self.begin_guarded(Some(cbv_guard));
+                let h_cbv = self.handle(site, src, false, (13, 0x1_0000))?;
+                let c = self.format_load_cbv(h_cbv, console_off, f, count)?;
+                let pairs: Vec<(V, V)> = c.into_iter().zip(vals).collect();
+                vals = self.end_guarded(at, &pairs);
+            }
+            for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -14594,8 +14721,8 @@ impl<'a> Lower<'a> {
         // view heap (`t255`) runs only where the host's table calls the slot a
         // buffer view: not 0 (a texture or a null descriptor, which has no raw
         // view made for it) and not `SLOT_STRIDE_CBV` (a constant buffer view,
-        // whose slot is a null CBV on the host — it is read by the constant
-        // buffer path, not here).
+        // whose slot the host made a constant buffer view: its bytes are read by
+        // the arm below, at the console's own byte).
         if !typed
             && !uav
             && used.is_none()
@@ -14631,6 +14758,33 @@ impl<'a> Lower<'a> {
                 vals.push((x, zero));
             }
             let vals = self.end_guarded(at, &vals);
+            // The slot's **constant buffer view**: the host's table calls a slot
+            // one where the title wrote a constant buffer there, and the
+            // descriptor it makes for such a slot is a constant buffer view — a
+            // raw load through it is a descriptor type the hardware does not
+            // take, and before this arm existed the slot matched neither path,
+            // so every constant buffer a program picks from the heap and reads
+            // this way read 0. On RDNA a constant buffer is a buffer
+            // descriptor, so the console's program reads one with
+            // `buffer_load_*` as readily as with `s_buffer_load`: the bytes are
+            // the slot's own, at the console's byte, from the constant buffer
+            // view the host made ([`Self::cbuffer_dword`]).
+            let cbv_guard = self.heap_cbv_guard(true, heap_stride, guard);
+            let vals = match cbv_guard {
+                None => vals,
+                Some(cbv_guard) => {
+                    let at = self.begin_guarded(Some(cbv_guard));
+                    let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                    let mut both = Vec::new();
+                    for (k, &r) in vals.iter().enumerate() {
+                        let four = self.s.m.i32(4 * k as u32);
+                        let a = self.s.m.bin(self.cur, Bin::Add, console_off, four);
+                        let x = self.cbuffer_dword(h, a);
+                        both.push((x, r));
+                    }
+                    self.end_guarded(at, &both)
+                }
+            };
             for (k, x) in vals.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -17279,6 +17433,63 @@ mod slot_kind_tests {
     fn a_heap_slots_typed_format_load_is_guarded_on_a_buffer_view() {
         let (dxil, ops) = translate(heap_mtbuf_load_cs());
         guarded_raw_access(&dxil, &ops, "rawBufferLoad");
+    }
+
+    /// A read through a heap slot the host's table calls a **constant buffer
+    /// view** must read the constant data. The host makes that slot's descriptor
+    /// a constant buffer view — that is all the sentinel says — so the only
+    /// correct read of it is `cbufferLoadLegacy`, and a read by neither path is
+    /// a read of 0. The raw arm alone, which is what these programs emitted
+    /// before this test existed, leaves a constant buffer slot's data empty.
+    #[test]
+    fn a_heap_slots_dword_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x00c));
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_byte_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x008));
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    /// The same read at 16 bits, whose narrow arm takes the dword holding the
+    /// half and, where the half straddles two dwords, the next one's low half.
+    #[test]
+    fn a_heap_slots_short_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x00a));
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_typed_format_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mtbuf_load_cs());
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    /// The assertions a read through a heap slot shares with a constant buffer
+    /// view's arm: the raw arm ran (`op`), the guard of a constant buffer arm is
+    /// there (the host's table calling the slot a constant buffer view — `eq`
+    /// the sentinel), that arm reads the same bytes with `cbufferLoadLegacy`
+    /// through the slot's constant buffer view handle, and the raw arm's own
+    /// guard is still the buffer view test (`ne` the sentinel).
+    fn constant_buffer_read(dxil: &[u8], ops: &[String], op: &str) {
+        assert!(ops.iter().any(|o| o.starts_with(op)), "{op} in {ops:?}");
+        let cmps = comparisons_with_constants(dxil);
+        let sentinel = i64::from(super::super::shader::SLOT_STRIDE_CBV);
+        assert!(cmps.contains(&(32, sentinel)), "eq sentinel: {cmps:?} in {ops:?}");
+        let at = ops
+            .iter()
+            .position(|o| o == "handle 0xd 0x10000")
+            .unwrap_or_else(|| panic!("no constant buffer view handle: {ops:?}"));
+        assert!(
+            ops[at + 1..]
+                .iter()
+                .take(3)
+                .any(|o| o.starts_with("cbufferLoadLegacy")),
+            "no cbuffer load through the slot's constant buffer view: {ops:?}"
+        );
+        assert!(cmps.contains(&(33, sentinel)), "ne sentinel: {cmps:?}");
     }
 
     #[test]
