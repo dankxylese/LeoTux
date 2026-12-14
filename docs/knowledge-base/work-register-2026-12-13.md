@@ -147,3 +147,22 @@ programme), and `1a4d2dc5` — the RDNA 2 world-entry crash fix — which is **a
 - If a run is launched inside a capped scope, or its log is overwritten by the next launch, that run is
   void and not evidence — both have already cost this project a measurement, which is why C5 and C6
   exist.
+
+---
+
+# 2026-12-14 — the checkpoint's runs, and the s13 revert
+
+Appended to this register because the checkpoint it closes was cut from it. Narrative:
+`logs/2026-12-14-checkpoint-a-and-the-s13-divide.md`, `logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md`;
+evidence chain: `2026-12-14-clothes-shadow-and-car-reflection.md` in the session's run-dirs.
+
+| id | what | status | evidence |
+|---|---|---|---|
+| CK-A | `pass-name-1` — the read path and the instruments on the batch | **done** | 377 µs a read (median of 160 windows at 500+ reads, max 1,373) against 2,649; the dense pass named (`pixel 4a399c417a239bc8`, 5.762 ms a frame at 109 indirect draws); s16 silent; 87 samples at 35.4 ms |
+| CK-B | the entry pair, `LARP_KEEP_WORLD_LOAD` on then off | **done, positive** | entry 145.6 ms against 532.0 ms, worst frame 173.9 against 432.3, RSS peak +66 MB (0.9 %); the winning arm translated *more*, so warmth is not the explanation. Caveat: routes not identical (49 against 34 samples) |
+| CK-C | the audio arm with S23's quota raise | **done, void for the last time** | asked 553 MB min / 1,074 max, Wine reports 32 MB, `VirtualLock` refused 420,720,544 bytes (retried). `late` 5 of 513 takes, ring 23 of 23, longest gap 25.7–35.4 ms. The crackle closes as the title's mixer; only a Wine change re-opens it |
+| CK-D | the two visual arms | **done** | s17 answered by the bisect (`LARP_BARRIER_MERGE=0` still smeared); s6 clean by eye at a known spot |
+| S13 | the CBV-vs-buffer-view slot discrimination | **reverted, fault class open** | the regression and its two failed repairs: `lane/s13-fix` (unmade CBV: 51 of 51) and `lane/cbv-make` (made them; same pixel). Master is `9df63837`, s13 out, gate 771 / 0 / 35 and 408 / 0 / 8. **Known issue**: a texture or null slot read as a constant buffer faults on RDNA, and has never been seen to bite on this title |
+| I-S17 | s17's dedup counter | **open** | the `GLOBAL_ENTRIES`-per-call line prints on no line under any switch set, so s17's accept line cannot be read from a log at all |
+| I-ALIAS | `LARP_ALIAS_SHARE=1` in `~/.config/larp/linux.env` | **open** | masks s7's threshold decision in every run; no run has read s7's arm as the register describes it, and every batch reading carries the override |
+| I-HEAPLINE | the heap line's level | **open** | it is `debug` and `LARP_LOG` is capped at `info` in release builds, so the CBV counters were only readable through a throwaway build; and the counters are event counts, not a gauge of slots holding a descriptor |

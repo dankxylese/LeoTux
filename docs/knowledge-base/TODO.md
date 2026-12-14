@@ -9,13 +9,13 @@ the stutter hunt; its open rows are re-cut here, and the rows it closed are not 
 ## Where the tree stands
 
 The runtime is larpcity/larp `645cc19` plus our delta, and the policy is cherry-picks, never a base
-move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `ed8fa207`: sixteen
-upstream/fork picks from the 2026-12-13 scouts, merged in four waves, plus the cross-lane review's three
-fixes on top ([`logs/2026-12-13-sixteen-lanes-handoff.md`](logs/2026-12-13-sixteen-lanes-handoff.md)).
-The Wine gate on it reads `larp-gpu` 771 passed / 0 failed / 35 ignored and `larp-hle` 408 / 0 / 8,
-1,179 tests. **No run has measured any of those sixteen lanes yet** — the handoff's checkpoint (A, B, C,
-D) is the next run, each arm with its own green light. The build every number below was judged on is
-`a03ab279`, which `best-run` points at.
+move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `9df63837`: the sixteen
+upstream/fork picks from the 2026-12-13 scouts, merged in four waves, **with s13 reverted** after the
+afternoon it cost ([`logs/2026-12-14-checkpoint-a-and-the-s13-divide.md`](logs/2026-12-14-checkpoint-a-and-the-s13-divide.md),
+[`logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md`](logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md)).
+Wine gate on it: `larp-gpu` 771 passed / 0 failed / 35 ignored and `larp-hle` 408 / 0 / 8. The checkpoint has
+run — A, B (positive) and D (both visual arms) are answered, C is void for a final reason — and the build
+the numbers above it were judged on is `a03ab279`, which `best-run` points at.
 
 The best run on this base is `tenlanes-1` (2026-12-13 02:52, `a03ab279`): 364 in-world samples at
 **31.1 ms / 32.2 fps** median, 4,777 draws a frame, p90 37.8 ms, p99 42.2, **zero samples over 60 ms**,
@@ -83,12 +83,15 @@ the layer's RAM gates read the cgroup limit (`LARP_MEMORY_LIMIT_MB`).
 
 ## Open, in the order the owner will take them
 
-**The next runs are the checkpoint in the handoff** —
-[`logs/2026-12-13-sixteen-lanes-handoff.md`](logs/2026-12-13-sixteen-lanes-handoff.md): A (read path and
-instruments, `LARP_PASS_NAME`), B (the entry pair, `LARP_KEEP_WORLD_LOAD` on then off), C (the audio arm,
-`LARP_AUDIO_LOCK` after S23), D (the two visual checks, s17's merge and s6). Each arm has its own accept
-line and its own falsifier there; every one carries the launcher defaults, an uncapped unit and the
-sampler. What follows is the list they were cut from.
+**The checkpoint has run** —
+[`logs/2026-12-13-sixteen-lanes-handoff.md`](logs/2026-12-13-sixteen-lanes-handoff.md) armed it and
+[`logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md`](logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md)
+closes it: **A** read the read path (377 µs a read against 2,649) and named the dense pass; **B** is positive
+(entry 145.6 against 532.0 ms, worst frame 173.9 against 432.3, +66 MB peak RSS) with a route caveat;
+**C** is void for a final reason (Wine reports a 32 MB working set however much is asked, so `VirtualLock`
+cannot take the heap — the crackle closes as the title's mixer); **D** is answered twice over (s17 by the
+bisect's merge-off arm, s6 clean by eye). What that leaves open, in order, is the s13 question itself — the
+pre-s13 raw read is the one thing that works and is not understood — then the list below.
 
 1. **A proof run of the launcher's defaults** — `launcher-defaults-1`, no build (binary `a03ab279`,
    launcher `ec2e655e` plus the dedupe default), green-lit by the owner on 2026-12-13. **Done**: the
