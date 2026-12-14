@@ -256,6 +256,13 @@ impl Pending {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
+            // Where the making happened, not where the mark was taken: a mark
+            // whose making was passed over (its blob already on disk), left out
+            // (`LARP_SKIP_PIPELINES`, `left_out`) or dropped by the commit guard
+            // read again here made nothing ([`made_at_load`]).
+            if made_at_load(made.is_some(), world, self.warmed.load(Ordering::Relaxed)) {
+                WARMED_AT_LOAD.fetch_add(1, Ordering::Relaxed);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
@@ -1566,19 +1573,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // A load window (after the menu's hold, before the render phases): marked
-    // to be made and kept at once ([`load_marks`]) — every creation in the
-    // world's load with `LARP_KEEP_WORLD_LOAD=1` (opt-in), and the
+    // to be made and kept at once ([`marks_at_creation`]) — every creation in
+    // the world's load with `LARP_KEEP_WORLD_LOAD=1` (opt-in), and the
     // warmed-and-released ones without it, whose making is a read of the blob
     // they left on disk. Otherwise these are made and let go with nothing
     // asking, and the world's first frames make them again at their draws
     // (139 in the first second of one run, a 1.6 s frame).
-    if !p.computes()
-        && load_marks(p.warmed.load(Ordering::Relaxed), keep_world_load(), in_load_window())
-        && world_load_admits(&p)
-    {
-        if !keep_world_load() {
-            WARMED_AT_LOAD.fetch_add(1, Ordering::Relaxed);
-        }
+    let keep = keep_world_load();
+    if marks_at_creation(p.computes(), &p.warmed, keep, in_load_window, || world_load_admits(&p)) {
         p.world.store(true, Ordering::Relaxed);
     }
     queue(&p);
@@ -1610,15 +1612,27 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// window ([`Pending::world`], [`load_marks`]).
 static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 
-/// Creations a load window marked to be made and kept at once because they
-/// were warmed from a blob and released before ([`load_marks`]'s `warmed` arm,
-/// row 3 of the register). Counts the window's own marks and not
-/// `LARP_KEEP_WORLD_LOAD=1`'s ([`WORLD_LOAD_MARKED`]), only those
-/// [`world_load_admits`] admitted, and only graphics ones — a compute
-/// creation is never marked. Its size is the number of pipelines this path
-/// made during the load; it does not say how long any of them took or whether
-/// a draw found them made.
+/// Creations inside a load window that were warmed from a blob and released
+/// before, and that this path then **made and kept** ([`load_marks`]'s `warmed`
+/// arm, row 3 of the register). Counted in [`Pending::make`], where the making
+/// happens, and only where it produced a host pipeline the load keeps
+/// ([`made_at_load`]): a mark whose making was passed over, left out or dropped
+/// by the commit guard — read again at the make, after the mark admitted it —
+/// is **not** in it, and neither is a creation `LARP_SKIP_PIPELINES` never
+/// queued. The mark is latched, so a make that runs a moment after the window
+/// closes is still one of these. It counts a warmed creation the switch marked
+/// as well (a count of makes, not of arms), and it does not say how long any of
+/// them took or whether a draw found it made: [`WORLD_LOAD_KEPT`] is the kept
+/// total of both arms and is printed beside it.
 static WARMED_AT_LOAD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a [`Pending::make`] counts as one a load window made: a host
+/// pipeline came out of it (`made`), the load keeps it (`kept`, which is
+/// `Pending::world` with the commit guard applied *at the make*), and it was
+/// warmed from a blob and released before (`warmed`).
+fn made_at_load(made: bool, kept: bool, warmed: bool) -> bool {
+    made && kept && warmed
+}
 
 /// The most creations the world's load marks to keep: the world's first
 /// second made 139 at their draws in one run, so this covers the entry burst
@@ -1701,7 +1715,8 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// Whether a creation now falls in a load window ([`in_world_load`]), the
 /// clock read only while the window can be open: the menu's hold keeps it
 /// shut until the hold ends, and the render phases close it for the rest of
-/// the run.
+/// the run. Asked only for a creation that is warmed or with the switch on
+/// ([`marks_at_creation`]), so a cold creation never pays for the clock read.
 fn in_load_window() -> bool {
     let hold = HOLD.load(Ordering::Relaxed);
     let phases_done = PHASES_DONE.load(Ordering::Relaxed);
@@ -1734,6 +1749,32 @@ fn in_load_window() -> bool {
 /// the same 256 and the same commit guard.
 fn load_marks(warmed: bool, keep_world_load: bool, in_load_window: bool) -> bool {
     in_load_window && (keep_world_load || warmed)
+}
+
+/// Whether the title's creation of a pipeline is marked to be made and kept at
+/// once ([`Pending::world`]): a graphics one (`computes` false), inside a load
+/// window, warmed from a blob and released before (`warmed`, [`load_marks`]'s
+/// warmed arm, row 3 of the register) or with `LARP_KEEP_WORLD_LOAD=1`, and
+/// admitted by the cap and the commit guard ([`world_load_admits`]).
+///
+/// The two that cost are closures, asked last and only once the cheap answers
+/// say yes. `in_load_window` reads the clock, and `created` is the title's
+/// creation path: a creation that is neither warmed nor switched — the ordinary
+/// creation of a run with no load in it — reads one atomic (`warmed ||
+/// keep_world_load`) and stops, so the clock is not read for it. `admits`
+/// samples Windows commit as well, once every 64 marks.
+fn marks_at_creation(
+    computes: bool,
+    warmed: &AtomicBool,
+    keep_world_load: bool,
+    in_load_window: impl FnOnce() -> bool,
+    admits: impl FnOnce() -> bool,
+) -> bool {
+    let warmed = warmed.load(Ordering::Relaxed);
+    !computes
+        && (warmed || keep_world_load)
+        && load_marks(warmed, keep_world_load, in_load_window())
+        && admits()
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1997,6 +2038,8 @@ pub fn wait_until_all_made() {
             skipped_warmed = SKIPPED_WARMED.load(Ordering::Relaxed),
             preloaded_on_creation = PRELOADED_ON_CREATION.load(Ordering::Relaxed),
             warmed_at_load = WARMED_AT_LOAD.load(Ordering::Relaxed),
+            world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
             ms = began.elapsed().as_millis() as u64,
             "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
         ),
@@ -2006,6 +2049,8 @@ pub fn wait_until_all_made() {
             skipped_warmed = SKIPPED_WARMED.load(Ordering::Relaxed),
             preloaded_on_creation = PRELOADED_ON_CREATION.load(Ordering::Relaxed),
             warmed_at_load = WARMED_AT_LOAD.load(Ordering::Relaxed),
+            world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
             ms = began.elapsed().as_millis() as u64,
             "pipelines: the title's render phases are built with pipelines still waiting, it went on without them"
         ),
