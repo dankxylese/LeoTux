@@ -14,6 +14,16 @@ here or in the diff. No cargo ran while a `leotux*` unit was active —
 below. One file of production code changed
 (`crates/larp-gpu/src/pipeline/make.rs`); `crates/larp-shader` and `shader_cache.rs` are untouched.
 
+**Master moved while this lane ran, and it matters here.** The branch is from `b526e2fe`; master is now
+`11ab0335` (*row 4 answered — the entry is not the texture sends, and row 3 does not buy it*), which added
+two register rows this record reads and did not write: **CK-R4** (at the entry second, preparing 0.3 ms and
+copies 0.0 ms, while the maker's longest take is 1,116.3 ms against a 5,170.2 ms frame — the entry frame is
+mostly the title's own submission) and **CK-R3C** (`interior-load-1`: the *interior's* load second carried
+**50,360 takes, 959 made, 49,401 without a create**). Together they say where row 3's yield actually is: the
+49,401 first-use takes at an **interior's** load, not the entry frame. §3 and §10 are written against that,
+and it is the one thing this change does not reach — the window predicate the brief names closes before the
+interior's load happens.
+
 ## 0. What was wrong, in one paragraph
 
 A graphics pipeline made with nothing asking for it is released as soon as it is made, so what it leaves
@@ -114,10 +124,12 @@ i.e. at the end of the world's load. After that the window is shut for the whole
 - **Covered:** the world's load — the window's first second makes ~139 creations in one measured run, and
   this is the interval the tracker's keep-on/keep-off pair measured (145.6 ms against 532.0 ms).
 - **Not covered:** the *interior's* later loads, which is the event the dig's 1.0 s first-use waits came
-  from (frame 69,079) and the one row 3's own note names as "the case that pays for this today". The tree
-  has no predicate for them: nothing marks "a load is under way" after `PHASES_DONE` — an interior's load
-  is visible only as the title's own `Sleep(1000)`/`Sleep(16)` loop and the dstorage queue's depth, which
-  are readings, not signals.
+  from (frame 69,079) and the one row 3's own note names as "the case that pays for this today". Master's
+  CK-R3C puts a number on it: `interior-load-1`'s load second carried **49,401 takes without a create**.
+  The tree has no predicate for that load: nothing marks "a load is under way" after `PHASES_DONE` — an
+  interior's load is visible only as the title's own `Sleep(1000)`/`Sleep(16)` loop and the dstorage
+  queue's depth, which are readings, not signals. **So the 49,401 are outside this change's reach**, and a
+  run on this branch says nothing about them.
 
 That is deliberate here rather than papered over: a *new* window (say, "the dstorage queue has N waiting
 and the title is between submissions") is a different change with its own false-positive risk, and the
@@ -311,18 +323,25 @@ launcher's usual settings:
    inside the world's load — bounded by **256** by `world_load_admits`, and in scale by the world's load's
    own count (139 creations in its first second in one measured run), of which a warm cache makes most of
    them warmed. Tens to a couple of hundred is the expected reading; **0** means the path did not fire
-   (§10's falsifier below).
+   (the 4th point below).
 2. `skipped_warmed` on the same line **falls** by about `warmed_at_load`: the same creations, counted on
    the other side of the decision. If `warmed_at_load` rises and `skipped_warmed` does not fall, the
    count is not counting what it says.
-3. The **world entry's** interval and its longest frame, against the parent commit's run on the same
-   route: the reading that accepts the change is the entry interval moving toward the keep-on arm
-   (`145.6 ms`) from the keep-off arm (`532.0 ms`), with no regression in the run's median or its worst
-   frame.
-4. The falsifiers: `warmed_at_load=0` on a warm cache (the window never opened, or nothing was warmed) is
-   a **void** reading, not a negative one; `warmed_at_load` ≥ 100 with the entry *worse* and the
-   dstorage per-worker rate down is the regression §8 describes, and the change goes behind a switch or
-   back.
+3. **What this run is, and what it is not.** It is a **mechanism** check, not a yield check: CK-R4 (master
+   `11ab0335`) says the entry frame is not the sends and not mostly the creates — 0.3 ms preparing, 0.0 ms
+   copies, a 1,116.3 ms longest take inside a 5,170.2 ms frame, the rest the title's own submission — so the
+   world entry is not the interval this change can move. The yield row 3 buys is CK-R3C's **49,401 takes
+   without a create at an interior's load second**, and §3 says the window this branch uses is shut by then.
+   The mechanism check that *is* available: at the world entry, `warmed_at_load` > 0 and the creations it
+   counts come out `made` (not `skipped_warmed`), i.e. the mark made the making real, and the entry is no
+   worse than the parent's on the same route.
+4. **Falsifiers**: `warmed_at_load=0` on a warm cache (the window never opened, the detour was not placed,
+   or nothing was warmed) is a **void** reading, not a negative one; `warmed_at_load` ≥ 100 with the world
+   entry *worse* and the dstorage per-worker rate down at the entry is the regression §8 describes
+   (workers starved), and the change goes behind a switch or back.
+5. **What a run cannot say at all on this branch**: whether the interior's 49,401 first-use takes fall.
+   That needs the window extended past `PHASES_DONE` — a new predicate, its own lane, and `interior-load-1`
+   as its control (CK-R3C names it "the before").
 
 ## 11. What could not be verified
 
@@ -332,9 +351,11 @@ launcher's usual settings:
 - **No run.** Whether the marks shorten the world entry, and what `warmed_at_load` actually reads on a
   warm cache, are the orchestrator's arm (§10). The size of the count is bounded here, not measured.
 - **The interior's loads are outside the window** (§3). Row 3's own example — the hospital entry's 1.0 s
-  first-use waits — is *not* addressed by this change as landed; it needs a load-window signal the tree
-  does not have. This is the largest gap between the row's intent and this branch, and it is a property of
-  the predicate the brief named, not of the code.
+  first-use waits — is *not* addressed by this change as landed, and master's CK-R3C gives it a number:
+  **49,401 takes without a create** at `interior-load-1`'s load second, all of them after the window this
+  branch uses has closed. Reaching them needs a load-window signal the tree does not have. This is the
+  largest gap between the row's intent and this branch, and it is a property of the predicate the brief
+  named, not of the code.
 - **That the makes really are passed over today** is read from the code path
   (`needs_blob_only`/`unless_on_disk`/`release_if_unasked`), not from a run with an instrument inside it:
   the dig's §2 says the inside of a make has no instrument between "popped" and "the driver's create".
