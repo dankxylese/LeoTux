@@ -74,4 +74,5 @@ draw does mirror — stay right, which is why the buildings' sun shadows were cl
   arm as the register describes it.
 
 The full evidence, with the owner's description quoted verbatim and the log snapshot's timestamp, is
-[`../run-dirs/fleet/2026-12-14-clothes-shadow-and-car-reflection.md`](../run-dirs/fleet/2026-12-14-clothes-shadow-and-car-reflection.md).
+the fleet note `2026-12-14-clothes-shadow-and-car-reflection.md` in the session's run-dirs, outside this
+repository.
