@@ -54,8 +54,9 @@ pipeline inside the load. Both are one line in `load_marks`.
 |---|---|---|
 | `5cb1d905` | `test(larp-gpu)`: `created`'s mark condition extracted as `load_marks(warmed, keep_world_load, in_load_window)` (behaviour-identical: the window's answer only under the switch; `warmed` not read yet), `in_load_window()` doing the reads `created` did, and `a_load_window_marks_a_warmed_creation_without_its_switch` — the prediction that a warmed creation in a window is **not** marked today | **RED**: the test fails on its first assertion; both check arms exit 0, so the RED is an assertion and not a build error (§2) |
 | `6e7ad512` | `fix(larp-gpu)`: `load_marks` = `in_load_window && (keep_world_load || warmed)`; `note_hold_ended` keeps the clock in every run; `WARMED_AT_LOAD`, its counting rule in `created`; `warmed_at_load` on the render-phases INFO line; the docs on the field, the predicate, the queue, the cap and the module header; `queue_skips_warmed`'s second parameter named `marked` and its test renamed to match | **GREEN**: the probe's 3 tests pass, 7 of 7 mutations killed (§2, §6) |
-| `docs` commit after it | the two rows of `docs/environment-variables.md` that said a warmed creation is *always* left to its first draw | — |
-| this file's commit | `docs(knowledge-base)`: this record (it cannot name itself) | — |
+| `104fd04a` | `docs`: this record's first form, and the two rows of `docs/environment-variables.md` that said a warmed-and-released creation is always left to its first draw | — |
+| `c747a6a9` | `docs`: the record as it stands — §3, §10 and §11 rewritten against master's CK-R4 and CK-R3C (the entry frame is not this change's target; the 49,401 first-use takes at an interior's load second are outside its window) | — |
+| a final `docs(knowledge-base)` commit | the shas in this table, which a commit cannot name while it is being written | — |
 
 The executable part of `6e7ad512` is five lines — the predicate's body (1), `note_hold_ended`'s store
 (1, replacing a two-line gate), the counter's `if !keep_world_load() { … fetch_add }` (3) — plus the two
