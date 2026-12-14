@@ -17718,27 +17718,34 @@ mod slot_kind_tests {
     /// module holds.
     #[test]
     fn a_heap_slot_read_merges_both_arms() {
-        let (dxil, _) = translate(heap_cs(&mubuf(0x00b, 1, 8, 3)));
-        let phis = phi_values(&dxil);
-        assert_eq!(phis.len(), 2, "the raw arm's merge and the constant buffer one: {phis:?}");
-        let (first_id, first) = &phis[0];
-        let (_, second) = &phis[1];
-        assert_eq!(first.len(), 2, "{phis:?}");
-        assert_eq!(second.len(), 2, "{phis:?}");
-        assert_ne!(second[0], second[1], "the second merge's two sides differ: {phis:?}");
-        assert!(
-            second.contains(first_id),
-            "the constant buffer arm merges the raw arm's value ({first_id}): {phis:?}"
-        );
-        // One side is the raw arm's own merge (a phi), the other the constant
-        // buffer arm's value (not one): a merge of the phi with itself would
-        // put the phi on both sides.
-        let made = producers(&dxil);
-        let kinds: Vec<u64> = second.iter().map(|v| made[v].0).collect();
-        assert!(
-            kinds.contains(&16) && kinds.iter().any(|&c| c != 16),
-            "one side the first merge, one the constant buffer's: {kinds:?}"
-        );
+        // The narrow read at the 16-bit straddle, and the four-dword read: each
+        // merges the two arms rather than one arm with itself.
+        for (name, prog) in [
+            ("a meanword", heap_cs(&mubuf(0x00b, 1, 8, 3))),
+            ("four dwords", heap_mubuf_load_x4_cs()),
+        ] {
+            let (dxil, _) = translate(prog);
+            let phis = phi_values(&dxil);
+            assert_eq!(phis.len(), 2, "{name}: the raw arm's merge and the constant buffer one: {phis:?}");
+            let (first_id, first) = &phis[0];
+            let (_, second) = &phis[1];
+            assert_eq!(first.len(), 2, "{name}: {phis:?}");
+            assert_eq!(second.len(), 2, "{name}: {phis:?}");
+            assert_ne!(second[0], second[1], "{name}: the second merge's two sides differ: {phis:?}");
+            assert!(
+                second.contains(first_id),
+                "{name}: the constant buffer arm merges the raw arm's value ({first_id}): {phis:?}"
+            );
+            // One side is the raw arm's own merge (a phi), the other the
+            // constant buffer arm's value: a merge of one path with itself puts
+            // the phi on both sides or drops the phi altogether.
+            let made = producers(&dxil);
+            let kinds: Vec<u64> = second.iter().map(|v| made[v].0).collect();
+            assert!(
+                kinds.contains(&16) && kinds.iter().any(|&c| c != 16),
+                "{name}: one side the first merge, one the constant buffer's: {kinds:?}"
+            );
+        }
     }
 
     /// A read in one arm of an `if`: the diamond's two sides are if-converted
