@@ -52,6 +52,8 @@ const WAIT_COPY_BETWEEN: usize = 4;
 const WAIT_COPY_AFTER: usize = 5;
 const WAIT_DUMP: usize = 6;
 const BARRIER_OTHER: usize = 7;
+const WAIT_STRUCTURE_COPY_BEFORE: usize = 18;
+const WAIT_STRUCTURE_COPY_AFTER: usize = 19;
 const RESOURCE_BARRIER: usize = 8;
 const TARGETS: usize = 9;
 const DISPATCH: usize = 10;
@@ -62,7 +64,7 @@ const RESOLVE: usize = 14;
 const CLEAR_BOUND: usize = 15;
 const CLEAR_UAV: usize = 16;
 const CLOSE: usize = 17;
-const CAUSES: usize = 18;
+const CAUSES: usize = 20;
 const CAUSE: [&str; CAUSES] = [
     "the title's barrier groups",
     "the title's wait for earlier work (0x420)",
@@ -82,6 +84,8 @@ const CAUSE: [&str; CAUSES] = [
     "clears of a bound target",
     "clears of an unordered access view",
     "the list's end",
+    "our wait before a structure copy",
+    "our wait after a structure copy",
 ];
 
 /// The calls that suspend a pass.
@@ -226,6 +230,8 @@ pub(crate) fn by(site: usize) {
         sites::SITE_COPY_BETWEEN => WAIT_COPY_BETWEEN,
         sites::SITE_COPY_AFTER => WAIT_COPY_AFTER,
         sites::SITE_DUMP => WAIT_DUMP,
+        sites::SITE_STRUCTURE_COPY_BEFORE => WAIT_STRUCTURE_COPY_BEFORE,
+        sites::SITE_STRUCTURE_COPY_AFTER => WAIT_STRUCTURE_COPY_AFTER,
         _ => BARRIER_OTHER,
     };
     BY.set(cause + 1);

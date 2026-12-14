@@ -1422,6 +1422,11 @@ mod passname_tests {
         assert_eq!(topology_type(&g).0, 3);
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
         assert_eq!(topology_type(&g).0, 2, "a line pipeline is a line pipeline");
+        // The module-level pair's quad value (32), whichever reading of the field is
+        // right (register row S26): a console value must never reach the driver's
+        // topology type unmapped.
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(32);
+        assert_eq!(topology_type(&g).0, 3, "the legacy quad value is made as triangles");
     }
 }
 

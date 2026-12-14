@@ -1140,8 +1140,13 @@ pub(crate) fn topology_type(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE 
     // the layer's drawing paths use these two.
     const CONSOLE_RECTANGLES: i32 = crate::draw::RECTANGLES as i32;
     const CONSOLE_QUADS: i32 = crate::draw::QUADS as i32;
+    // The module-level constants above also name a quad value (32); whichever reading
+    // of this field is right, a console value must never reach the driver's
+    // `PrimitiveTopologyType` unmapped (register row S26 carries the question). Their
+    // rectangle value (19) is `draw::QUADS` here, so the set is 17 | 19 | 32.
+    const LEGACY_QUADS: i32 = 32;
     match g.topology.0 {
-        CONSOLE_RECTANGLES | CONSOLE_QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        CONSOLE_RECTANGLES | CONSOLE_QUADS | LEGACY_QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         _ => g.topology,
     }
 }

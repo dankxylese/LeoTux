@@ -135,3 +135,30 @@ The executions of every lane's Windows tests before the gate; the visual checks 
 fixes' values (no DXIL is executed in a test); the barrier merge's legality beyond `Global::global_takes()`
 (no debug layer); and the admission the tracker already carries — no run has measured any of the sixteen
 lanes' effects yet. The register rows say which run reads which.
+
+## The cross-lane review, and what it changed (the batch's last commit)
+
+A single fresh-context reviewer read the whole batch (`264c7a77..HEAD`) for what per-lane verification
+cannot see — shared invariants, lines and accounting changed twice — and found three real interactions,
+all fixed before the freeze:
+
+1. **`LARP_PASS_NAME` and `LARP_ALIAS_SHARE` were in neither `RUNTIME_ONLY` nor a prefix.** s20's guard
+   test only scans what the launchers export, and neither launcher exports these, so an A/B arm on either
+   would have re-described the whole manifest (62,335 pipelines; entry 506 ms -> 4,594 ms). Both added
+   with the reason; **the class is still open** — the test should also scan the names the crates read
+   (`register`, row below).
+2. **`host.rs:978` keys the rectangle geometry-stage on 19 while `topology_type` keys on 17/19**, and
+   `topology_type` had stopped mapping 32, so one console value could reach `PrimitiveTopologyType` as an
+   invalid enum. 32 is now mapped and pinned by s24's test, with the reading question left to S26 — note
+   the trap the fix exposed: the two constant pairs **overlap** (19 is `draw::QUADS` and `host::RECTANGLES`).
+3. **`passes::by` had no arms for sites 34/35**, so s5's structure-copy waits printed in the barrier line
+   and were counted as "other barrier" one line later. Two causes and two arms added.
+
+Five pairs were checked and found clean, so the next reader need not re-derive them: s2 x s8 (every heap
+drop still outside the guard), the hand-resolved s16 x s18 line (no field lost on either arm), s5 x s17
+(wait barriers never enter the dedup), s7 x s23 (different address spaces), s13 x s24 (the sentinel
+survives the reader's mask).
+
+The batch's last commit is that fix; the gate after it is `larp-gpu` 771 / 0 / 35 with all four cargo arms
+at zero warnings.
+

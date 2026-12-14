@@ -132,6 +132,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // Audio: the APU heap's lock and the titles' own audio counters and haptics
     // routing. Nothing here is described.
     "LARP_AUDIO_LOCK",
+    // The pass-name line and the alias pool: what is printed, and where host
+    // memory for it is shared. Neither is in a blob's kind, root signature, code
+    // or state text.
+    "LARP_PASS_NAME",
+    "LARP_ALIAS_SHARE",
     "LARP_AUDIO_DEADLINE",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
