@@ -1562,15 +1562,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
-    if keep_world_load()
-        && !p.computes()
-        && in_world_load(
-            PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
-            PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
-            crate::host::now_ms(),
-        )
+    if !p.computes()
+        && load_marks(p.warmed.load(Ordering::Relaxed), keep_world_load(), in_load_window())
         && world_load_admits(&p)
     {
         p.world.store(true, Ordering::Relaxed);
@@ -1676,6 +1669,42 @@ pub(crate) fn render_phases_hooked() {
 /// detour nothing would close the window, so it never opens.
 fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
+}
+
+/// Whether a creation now falls in a load window ([`in_world_load`]), the
+/// clock read only while the window can be open: the menu's hold keeps it
+/// shut until the hold ends, and the render phases close it for the rest of
+/// the run.
+fn in_load_window() -> bool {
+    let hold = HOLD.load(Ordering::Relaxed);
+    let phases_done = PHASES_DONE.load(Ordering::Relaxed);
+    let ended = HOLD_ENDED_MS.load(Ordering::Relaxed);
+    !hold
+        && !phases_done
+        && ended != 0
+        && in_world_load(
+            PHASES_HOOKED.load(Ordering::Relaxed),
+            hold,
+            phases_done,
+            ended,
+            crate::host::now_ms(),
+        )
+}
+
+/// Whether a creation is marked to be made and kept at once
+/// ([`Pending::world`]): inside a load window, with `LARP_KEEP_WORLD_LOAD=1`
+/// ([`keep_world_load`]) every one, and otherwise none.
+///
+/// `warmed` is the input row 3 of the register changes the answer on: a
+/// warmed-and-released creation is left to its first draw today, and this
+/// is the predicate its test pins. The window's answer is asked for
+/// separately from the switch's, so that a run with no load in it takes this
+/// function's `false` as it always did.
+fn load_marks(warmed: bool, keep_world_load: bool, in_load_window: bool) -> bool {
+    // Where row 3 of the register lands: `in_load_window && (keep_world_load
+    // || warmed)`.
+    let _ = warmed;
+    keep_world_load && in_load_window
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -3534,6 +3563,28 @@ mod tests {
             Kind::Compute
         }));
         assert!(!read);
+    }
+
+    #[test]
+    fn a_load_window_marks_a_warmed_creation_without_its_switch() {
+        // Inside a load window a warmed-and-released creation is marked to be
+        // made and kept now, with the switch or without it: its blob is on
+        // disk, so the making is a read of that blob inside the load, and the
+        // draw that would have made it is the frame's stop (row 3 of the
+        // register).
+        assert!(load_marks(true, false, true));
+        assert!(load_marks(true, true, true));
+        // The switch keeps marking every creation in the window, warmed or not.
+        assert!(load_marks(false, true, true));
+        // One neither warmed nor switched is left to its first draw.
+        assert!(!load_marks(false, false, true));
+        // Outside a window nothing is marked, the switch or not: a run with no
+        // load in it is the run it was.
+        for warmed in [false, true] {
+            for keep in [false, true] {
+                assert!(!load_marks(warmed, keep, false), "warmed={warmed} keep={keep}");
+            }
+        }
     }
 
     #[test]
