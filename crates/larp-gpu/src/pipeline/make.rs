@@ -3619,6 +3619,64 @@ mod tests {
     }
 
     #[test]
+    fn a_creation_is_marked_only_where_a_load_window_marks_it() {
+        // The decision `created` takes, over the two inputs it reads from the
+        // creation itself: a compute one is never marked, and one that is
+        // neither warmed nor switched is the ordinary creation of a run with no
+        // load in it.
+        let warm = AtomicBool::new(true);
+        let cold = AtomicBool::new(false);
+        assert!(marks_at_creation(false, &warm, false, || true, || true));
+        assert!(!marks_at_creation(true, &warm, true, || true, || true), "a compute creation was marked");
+        for (keep, warmed) in [(false, &warm), (false, &cold), (true, &warm), (true, &cold)] {
+            assert!(
+                !marks_at_creation(false, warmed, keep, || false, || true),
+                "outside the window, keep={keep}"
+            );
+        }
+        assert!(!marks_at_creation(false, &cold, false, || true, || true), "a cold creation was marked");
+        assert!(marks_at_creation(false, &cold, true, || true, || true), "the switch marks a cold one");
+        // The cap and the commit guard can refuse a mark they were asked about.
+        assert!(!marks_at_creation(false, &warm, false, || true, || false), "a refused mark was taken");
+        // A creation that is neither warmed nor switched reaches neither probe:
+        // `in_load_window` reads the clock and `world_load_admits` samples
+        // Windows commit, and both are on the creation path (`created`).
+        assert!(
+            !marks_at_creation(
+                false,
+                &cold,
+                false,
+                || -> bool { panic!("the window probe ran for a creation that is neither warmed nor switched") },
+                || -> bool { panic!("the admission probe ran for a creation that is neither warmed nor switched") }
+            )
+        );
+    }
+
+    #[test]
+    fn a_make_counts_at_load_only_when_it_made_one_the_load_keeps() {
+        // `WARMED_AT_LOAD` is counted in `Pending::make`, where the making
+        // happens, so that a mark whose making came to nothing is not in it: a
+        // mark passed over (its blob already on disk), one `LARP_SKIP_PIPELINES`
+        // never started, one the commit guard re-read at the make dropped.
+        assert!(made_at_load(true, true, true));
+        assert!(!made_at_load(false, true, true), "nothing was made");
+        assert!(!made_at_load(true, false, true), "made and let go: not the load's");
+        assert!(!made_at_load(true, true, false), "not warmed and released before: not this count");
+    }
+
+    #[test]
+    fn the_hold_ends_the_window_in_every_run_not_only_with_the_switch() {
+        // The one line that makes a load window open at all: the hold's end is
+        // kept with `LARP_KEEP_WORLD_LOAD` unset. `keep_world_load()` is false
+        // in a test, so a `note_hold_ended` re-gated on it leaves this at 0 and
+        // row 3 never fires.
+        HOLD_ENDED_MS.store(0, Ordering::Relaxed);
+        note_hold_ended();
+        let ended = HOLD_ENDED_MS.swap(0, Ordering::Relaxed);
+        assert!(ended != 0, "the hold's end was not kept, so no window opens without the switch");
+    }
+
+    #[test]
     fn a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it() {
         assert!(!queue_skips_warmed(false, false));
         assert!(!queue_skips_warmed(false, true));
