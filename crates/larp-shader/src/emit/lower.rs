@@ -9044,6 +9044,20 @@ impl<'a> Lower<'a> {
         x
     }
 
+    /// The `n` dwords of constant buffer view `h` at byte `off`, on 4 bytes:
+    /// the one place the stride of a constant buffer read lives, so that a slot
+    /// read through its constant buffer view reads the same dwords wherever the
+    /// access came from ([`Self::cbuffer_dword`]).
+    fn cbuffer_words(&mut self, h: V, off: V, n: u32) -> Vec<V> {
+        (0..n)
+            .map(|k| {
+                let four = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(self.cur, Bin::Add, off, four);
+                self.cbuffer_dword(h, a)
+            })
+            .collect()
+    }
+
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
     /// converted from the GFX10 buffer format `format` as the hardware's
     /// typed loads do (channels past the format's read 0, 0, 0, 1).
@@ -9080,13 +9094,7 @@ impl<'a> Lower<'a> {
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
             if from_cbv {
-                return (0..n)
-                    .map(|k| {
-                        let four = l.s.m.i32(4 * k);
-                        let a = l.s.m.bin(c, Bin::Add, at, four);
-                        l.cbuffer_dword(h, a)
-                    })
-                    .collect();
+                return l.cbuffer_words(h, at, n);
             }
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(
@@ -14775,13 +14783,8 @@ impl<'a> Lower<'a> {
                 Some(cbv_guard) => {
                     let at = self.begin_guarded(Some(cbv_guard));
                     let h = self.handle(site, src, false, (13, 0x1_0000))?;
-                    let mut both = Vec::new();
-                    for (k, &r) in vals.iter().enumerate() {
-                        let four = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(self.cur, Bin::Add, console_off, four);
-                        let x = self.cbuffer_dword(h, a);
-                        both.push((x, r));
-                    }
+                    let words = self.cbuffer_words(h, console_off, count);
+                    let both: Vec<(V, V)> = words.into_iter().zip(vals).collect();
                     self.end_guarded(at, &both)
                 }
             };
