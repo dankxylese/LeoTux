@@ -1,11 +1,11 @@
 # Lane cbv-make — the heap pass makes the constant buffer views its slots need
 
 Branch `lane/cbv-make`, worktree `worktrees/cbv-make`, from master `6b311092` (the s13-fix merge). The
-batch's regression and its fix are s13 (`356f2cec`) and its repair (`356f2cec`'s lane,
-`docs/knowledge-base/logs/2026-12-14-lane-s13-fix.md`): a shader that picks a constant buffer from the
-view heap by an index it computes reads its data with `cbufferLoadLegacy` through the slot, and the host
-made nothing for the slot the heap pass did not walk. That lane's fix is correct in shape and was dead in
-practice — its own §7 says so and names this lane's job: *give the pass those slots*.
+batch's visual regression was s13 (`356f2cec`)'s, bisected by the orchestrator before the s13-fix lane, and
+that lane's repair — the constant buffer arm at every site that reads a heap-picked descriptor's data — is
+`docs/knowledge-base/logs/2026-12-14-lane-s13-fix.md`. Its fix is correct in shape and was dead in practice:
+the arm reads a slot through `cbufferLoadLegacy`, and the host made nothing for a slot the heap pass did not
+walk. That lane's §7 says so and names this lane's job: *give the pass those slots*.
 
 Nothing was launched: no game run, no Wine, no Windows test binary. `AGENTS.md`,
 `docs/knowledge-base/TODO.md`, the work register and the tracker are untouched; nothing merged, pushed or
