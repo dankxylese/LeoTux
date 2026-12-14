@@ -17281,6 +17281,55 @@ mod slot_kind_tests {
         guarded_raw_access(&dxil, &ops, "rawBufferLoad");
     }
 
+    /// A read through a heap slot the host's table calls a **constant buffer
+    /// view** must read the constant data. The host makes that slot's descriptor
+    /// a constant buffer view — that is all the sentinel says — so the only
+    /// correct read of it is `cbufferLoadLegacy`, and a read by neither path is
+    /// a read of 0. The raw arm alone, which is what these programs emitted
+    /// before this test existed, leaves a constant buffer slot's data empty.
+    #[test]
+    fn a_heap_slots_dword_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x00c));
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_byte_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mubuf_load_cs(0x008));
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    #[test]
+    fn a_heap_slots_typed_format_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mtbuf_load_cs());
+        constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    /// The assertions a read through a heap slot shares with a constant buffer
+    /// view's arm: the raw arm ran (`op`), the guard of a constant buffer arm is
+    /// there (the host's table calling the slot a constant buffer view — `eq`
+    /// the sentinel), that arm reads the same bytes with `cbufferLoadLegacy`
+    /// through the slot's constant buffer view handle, and the raw arm's own
+    /// guard is still the buffer view test (`ne` the sentinel).
+    fn constant_buffer_read(dxil: &[u8], ops: &[String], op: &str) {
+        assert!(ops.iter().any(|o| o.starts_with(op)), "{op} in {ops:?}");
+        let cmps = comparisons_with_constants(dxil);
+        let sentinel = i64::from(super::super::shader::SLOT_STRIDE_CBV);
+        assert!(cmps.contains(&(32, sentinel)), "eq sentinel: {cmps:?} in {ops:?}");
+        let at = ops
+            .iter()
+            .position(|o| o == "handle 0xd 0x10000")
+            .unwrap_or_else(|| panic!("no constant buffer view handle: {ops:?}"));
+        assert!(
+            ops[at + 1..]
+                .iter()
+                .take(3)
+                .any(|o| o.starts_with("cbufferLoadLegacy")),
+            "no cbuffer load through the slot's constant buffer view: {ops:?}"
+        );
+        assert!(cmps.contains(&(33, sentinel)), "ne sentinel: {cmps:?}");
+    }
+
     #[test]
     fn a_heap_slots_store_is_guarded_on_a_buffer_view() {
         let (dxil, ops) = translate(heap_mubuf_store_cs());
