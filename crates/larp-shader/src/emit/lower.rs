@@ -9044,6 +9044,20 @@ impl<'a> Lower<'a> {
         x
     }
 
+    /// The `n` dwords of constant buffer view `h` at byte `off`, on 4 bytes:
+    /// the one place the stride of a constant buffer read lives, so that a slot
+    /// read through its constant buffer view reads the same dwords wherever the
+    /// access came from ([`Self::cbuffer_dword`]).
+    fn cbuffer_words(&mut self, h: V, off: V, n: u32) -> Vec<V> {
+        (0..n)
+            .map(|k| {
+                let four = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(self.cur, Bin::Add, off, four);
+                self.cbuffer_dword(h, a)
+            })
+            .collect()
+    }
+
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
     /// converted from the GFX10 buffer format `format` as the hardware's
     /// typed loads do (channels past the format's read 0, 0, 0, 1).
@@ -9080,13 +9094,7 @@ impl<'a> Lower<'a> {
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
             if from_cbv {
-                return (0..n)
-                    .map(|k| {
-                        let four = l.s.m.i32(4 * k);
-                        let a = l.s.m.bin(c, Bin::Add, at, four);
-                        l.cbuffer_dword(h, a)
-                    })
-                    .collect();
+                return l.cbuffer_words(h, at, n);
             }
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(
@@ -14775,13 +14783,8 @@ impl<'a> Lower<'a> {
                 Some(cbv_guard) => {
                     let at = self.begin_guarded(Some(cbv_guard));
                     let h = self.handle(site, src, false, (13, 0x1_0000))?;
-                    let mut both = Vec::new();
-                    for (k, &r) in vals.iter().enumerate() {
-                        let four = self.s.m.i32(4 * k as u32);
-                        let a = self.s.m.bin(self.cur, Bin::Add, console_off, four);
-                        let x = self.cbuffer_dword(h, a);
-                        both.push((x, r));
-                    }
+                    let words = self.cbuffer_words(h, console_off, count);
+                    let both: Vec<(V, V)> = words.into_iter().zip(vals).collect();
                     self.end_guarded(at, &both)
                 }
             };
@@ -17083,6 +17086,11 @@ mod slot_kind_tests {
     /// that descriptor and must leave what it read in `v1`; the program stores
     /// `v1` to its UAV, so that nothing the access emitted is dropped.
     fn heap_cs(access: &[u32]) -> NativeProgram {
+        heap_cs_with(access, 4)
+    }
+
+    /// [`heap_cs`] with `vgprs` VGPRs: a `buffer_load_dwordx4` writes v1..v4.
+    fn heap_cs_with(access: &[u32], vgprs: u16) -> NativeProgram {
         let mut words: Vec<u32> = Vec::new();
         // The high halves of the heap's and the table's addresses: no SGPRs of
         // their own (`s_mov_b32 s5, 0` and `s7, 0`, the inline constant 0).
@@ -17098,7 +17106,7 @@ mod slot_kind_tests {
         NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
-            vgprs: 4,
+            vgprs,
             layout: vec![
                 RootParam {
                     root: RootType::Constants,
@@ -17465,6 +17473,297 @@ mod slot_kind_tests {
     fn a_heap_slots_typed_format_load_reads_a_constant_buffer_views_data() {
         let (dxil, ops) = translate(heap_mtbuf_load_cs());
         constant_buffer_read(&dxil, &ops, "rawBufferLoad");
+    }
+
+    /// The `binary.i32` operations of the emitted function that have a constant
+    /// on either side, as `(operation, left constant, right constant)` — the
+    /// bitcode's `Bin`: 0 add, 1 sub, 7 shl, 8 lshr, 9 ashr, 10 and, 11 or.
+    /// Constants resolve as in [`comparisons_with_constants`], an operand being
+    /// the distance back to the value read.
+    fn binops_with_constants(dxil: &[u8]) -> Vec<(u64, Option<i64>, Option<i64>)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 2 || ops.len() < 3 {
+                return;
+            }
+            let mut consts = [None, None];
+            for (i, &operand) in ops[..2].iter().enumerate() {
+                let Some(abs) = inst.checked_sub(operand) else { continue };
+                let Some(idx) = abs.checked_sub(pool_start) else { continue };
+                if let Some(Some(v)) = values.get(idx as usize) {
+                    consts[i] = Some(*v);
+                }
+            }
+            out.push((ops[2], consts[0], consts[1]));
+        });
+        out
+    }
+
+    /// Every constant the emitted function's pool holds.
+    fn pool_constants(dxil: &[u8]) -> Vec<i64> {
+        let (_, values) = dxil_pool(dxil);
+        values.into_iter().flatten().collect()
+    }
+
+    /// Each phi of the emitted function, as its own value number and the values
+    /// it merges: the writer puts, for each incoming, the signed distance back
+    /// to the value followed by the block it comes from, the distance
+    /// zigzagged.
+    fn phi_values(dxil: &[u8]) -> Vec<(u64, Vec<u64>)> {
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 16 || ops.len() < 5 {
+                return;
+            }
+            let mut v = Vec::new();
+            for pair in ops[1..].chunks(2) {
+                let zz = pair[0];
+                let back = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+                v.push((inst as i64 - back) as u64);
+            }
+            out.push((inst, v));
+        });
+        out
+    }
+
+    /// What made each value of the emitted function, by value number: the
+    /// bitcode record's code and its operand count (a call's operands are its
+    /// callee's four and then its arguments, so a call of two arguments is
+    /// `cbufferLoadLegacy` and one of five a raw buffer read).
+    fn producers(dxil: &[u8]) -> std::collections::BTreeMap<u64, (u64, usize)> {
+        let mut out = std::collections::BTreeMap::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk == Some(FUNCTION_BLOCK) && inst != 0 {
+                out.insert(inst, (code, ops.len()));
+            }
+        });
+        out
+    }
+
+    /// The operations the recorder names, by the handle they go through:
+    /// `(how the handle was made, its props, the operations)`.
+    fn through_handles(ops: &[String]) -> Vec<(String, String, Vec<String>)> {
+        let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut current: Option<(String, String, Vec<String>)> = None;
+        for o in ops {
+            if o.starts_with("createHandle") {
+                if let Some(c) = current.take() {
+                    out.push(c);
+                }
+                current = Some((o.clone(), String::new(), Vec::new()));
+            } else if let Some((_, handle, list)) = current.as_mut() {
+                if o.starts_with("handle ") {
+                    *handle = o.clone();
+                } else if o != "annotateHandle" {
+                    list.push(o.clone());
+                }
+            }
+        }
+        if let Some(c) = current {
+            out.push(c);
+        }
+        out
+    }
+
+    /// How many of `op` the module emits through the slot's **constant buffer
+    /// view** — the handle of range 13 made from the heap.
+    fn slot_cbuffer_loads(ops: &[String]) -> usize {
+        through_handles(ops)
+            .iter()
+            .filter(|(_, handle, _)| handle == "handle 0xd 0x10000")
+            .flat_map(|(_, _, list)| list)
+            .filter(|o| o.starts_with("cbufferLoadLegacy"))
+            .count()
+    }
+
+    /// How many raw reads the module emits through the slot's raw view — the
+    /// handle of range 11 made from the heap.
+    fn slot_raw_reads(ops: &[String]) -> usize {
+        through_handles(ops)
+            .iter()
+            .filter(|(made, handle, _)| made == "createHandleFromHeap" && handle == "handle 0xb 0x0")
+            .flat_map(|(_, _, list)| list)
+            .filter(|o| o.starts_with("rawBufferLoad"))
+            .count()
+    }
+
+    /// Counts of a `(operation, constant)` pair in [`binops_with_constants`],
+    /// either side: how many times the module shifts by 8, masks with `0xffff`,
+    /// ands with a guard's value, and so on.
+    fn binops_by_constant(binops: &[(u64, Option<i64>, Option<i64>)], op: u64, k: i64) -> usize {
+        binops
+            .iter()
+            .filter(|(o, l, r)| *o == op && [l, r].iter().any(|c| **c == Some(k)))
+            .count()
+    }
+
+    /// `binops_with_constants`' operations: the bitcode's `Bin`.
+    const SHL: u64 = 7;
+    const ASHR: u64 = 9;
+    const AND: u64 = 10;
+    const OR: u64 = 11;
+
+    /// SOPC `s_cmp_eq_u32 ssrc0, ssrc1`.
+    const fn scmp_eq_u32(src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    /// SOPP `s_cbranch_scc0`, `rel_dwords` dwords forward from the next one.
+    const fn scbranch_scc0(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
+    }
+
+    /// SOPP `s_branch`, `rel_dwords` dwords forward from the next one.
+    const fn sbranch(rel_dwords: i16) -> u32 {
+        0xBF82_0000 | (rel_dwords as u16) as u32
+    }
+
+    /// [`heap_cs`] whose load sits in one arm of a diamond — `if (s2 == 0) v1 =
+    /// the load, else v1 = 0` — so that the access runs under a path condition.
+    fn heap_guarded_cs() -> NativeProgram {
+        // Each side of the diamond stores, so the arms stay apart (a diamond
+        // whose sides only produce a value is if-converted instead) and the
+        // load carries the branch's condition as its guard.
+        let mut access = vec![scmp_eq_u32(2, 128), scbranch_scc0(5)];
+        access.extend_from_slice(&mubuf(0x00c, 1, 8, 0));
+        access.extend_from_slice(&mubuf(0x01c, 1, 12, 0));
+        access.push(sbranch(1));
+        access.push(vop1(0x001, 1, 0x80));
+        heap_cs(&access)
+    }
+
+    /// [`heap_cs`] reading two dwords of a **format** view through the
+    /// descriptor: `tbuffer_load_format_xy` of `32_32_FLOAT` (buffer format 64,
+    /// two 32-bit channels, so two dwords).
+    fn heap_mtbuf_xy_cs() -> NativeProgram {
+        heap_cs(&mtbuf(0x001, 1, 8, 64, 0))
+    }
+
+    /// [`heap_cs`] reading four dwords through the descriptor: a
+    /// `buffer_load_dwordx4` writing v1..v4.
+    fn heap_mubuf_load_x4_cs() -> NativeProgram {
+        heap_cs_with(&mubuf(0x00e, 1, 8, 0), 6)
+    }
+
+    /// Four dwords through the slot (`buffer_load_dwordx4`): the raw arm reads
+    /// them in one operation, and the constant buffer arm reads a dword per
+    /// dword at `console_off + 4k` — the addresses 4, 8 and 12 bytes past the
+    /// first are its, so the four-dword stride is pinned and not just the
+    /// first dword's read. Half the fixture's dwords are dead (the program
+    /// stores `v1`), and the module keeps their reads: four loads through the
+    /// slot's constant buffer view, plus the one a read-only call is duplicated
+    /// into across the block split.
+    #[test]
+    fn a_heap_slots_four_dword_load_reads_each_dword_of_a_constant_buffer() {
+        let (dxil, ops) = translate(heap_mubuf_load_x4_cs());
+        assert_eq!(slot_raw_reads(&ops), 1, "{ops:?}");
+        assert_eq!(slot_cbuffer_loads(&ops), 5, "{ops:?}");
+        // `4 * k` for k = 2 and 3: the bytes 8 and 12 past the first dword. A
+        // stride of `k` would leave 1, 2 and 3 here instead.
+        let pool = pool_constants(&dxil);
+        assert!(pool.contains(&8) && pool.contains(&12), "the dword strides: {pool:?}");
+    }
+
+    /// A signed **byte** at byte 3 of the element: the byte-in-dword
+    /// arithmetic (a shift by the byte's place), the mask, and the sign
+    /// extension (a shift up by 24 and an arithmetic shift back) — in the raw
+    /// arm and in the constant buffer arm, which reads at the console's own
+    /// byte (`console_off`) rather than at the raw view's shifted one.
+    #[test]
+    fn a_heap_slots_meanbyte_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_cs(&mubuf(0x009, 1, 8, 3)));
+        assert_eq!(slot_raw_reads(&ops), 1, "{ops:?}");
+        assert_eq!(slot_cbuffer_loads(&ops), 2, "{ops:?}");
+        let binops = binops_with_constants(&dxil);
+        assert_eq!(binops_by_constant(&binops, SHL, 24), 2, "sign extension, both arms: {binops:?}");
+        assert_eq!(binops_by_constant(&binops, ASHR, 24), 2, "signed: {binops:?}");
+        assert_eq!(binops_by_constant(&binops, AND, 255), 2, "the mask, both arms: {binops:?}");
+        // The arms' guard code, which a console byte of `off` in place of
+        // `console_off` would lengthen (the shifted address is a value, so its
+        // byte arithmetic is not folded).
+        assert_eq!(comparisons(&dxil).1, 5, "{:?}", comparisons(&dxil));
+    }
+
+    /// A signed **16-bit** value at byte 3: the half straddles two dwords, so
+    /// the arm reads both and ORs the next dword's low half in, shifted by 8 —
+    /// and sign-extends from bit 15. The straddle and the width are pinned in
+    /// both arms.
+    #[test]
+    fn a_heap_slots_meanword_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_cs(&mubuf(0x00b, 1, 8, 3)));
+        assert_eq!(slot_raw_reads(&ops), 2, "the straddling half's two dwords: {ops:?}");
+        assert_eq!(slot_cbuffer_loads(&ops), 3, "{ops:?}");
+        let binops = binops_with_constants(&dxil);
+        assert_eq!(binops.iter().filter(|(o, _, _)| *o == OR).count(), 2, "one merge per arm: {binops:?}");
+        assert_eq!(binops_by_constant(&binops, SHL, 8), 2, "the high half's place: {binops:?}");
+        assert_eq!(binops_by_constant(&binops, AND, 65535), 2, "the 16-bit mask: {binops:?}");
+        assert_eq!(binops_by_constant(&binops, SHL, 16), 2, "sign extension: {binops:?}");
+        assert_eq!(binops_by_constant(&binops, ASHR, 16), 2, "signed: {binops:?}");
+        assert_eq!(comparisons(&dxil).1, 5, "{:?}", comparisons(&dxil));
+    }
+
+    /// Two dwords of a **format** view (`tbuffer_load_format_xy` of
+    /// `32_32_FLOAT`) through the slot: the constant buffer arm cuts the two
+    /// dwords the format needs, at the format's own stride.
+    #[test]
+    fn a_heap_slots_two_dword_format_load_reads_a_constant_buffer_views_data() {
+        let (dxil, ops) = translate(heap_mtbuf_xy_cs());
+        assert_eq!(slot_raw_reads(&ops), 1, "{ops:?}");
+        assert_eq!(slot_cbuffer_loads(&ops), 3, "{ops:?}");
+        // The format's own view of the guard: the raw arm and the constant
+        // buffer one, and the two `and`s the address code adds.
+        assert_eq!(comparisons(&dxil).1, 2, "{:?}", comparisons(&dxil));
+    }
+
+    /// The two arms are one value: the second merge takes the first arm's
+    /// value on one side and the second arm's on the other, so a merge of an
+    /// arm with itself — the reading of one path twice — is not what the
+    /// module holds.
+    #[test]
+    fn a_heap_slot_read_merges_both_arms() {
+        // The narrow read at the 16-bit straddle, and the four-dword read: each
+        // merges the two arms rather than one arm with itself.
+        for (name, prog) in [
+            ("a meanword", heap_cs(&mubuf(0x00b, 1, 8, 3))),
+            ("four dwords", heap_mubuf_load_x4_cs()),
+        ] {
+            let (dxil, _) = translate(prog);
+            let phis = phi_values(&dxil);
+            assert_eq!(phis.len(), 2, "{name}: the raw arm's merge and the constant buffer one: {phis:?}");
+            let (first_id, first) = &phis[0];
+            let (_, second) = &phis[1];
+            assert_eq!(first.len(), 2, "{name}: {phis:?}");
+            assert_eq!(second.len(), 2, "{name}: {phis:?}");
+            assert_ne!(second[0], second[1], "{name}: the second merge's two sides differ: {phis:?}");
+            assert!(
+                second.contains(first_id),
+                "{name}: the constant buffer arm merges the raw arm's value ({first_id}): {phis:?}"
+            );
+            // One side is the raw arm's own merge (a phi), the other the
+            // constant buffer arm's value: a merge of one path with itself puts
+            // the phi on both sides or drops the phi altogether.
+            let made = producers(&dxil);
+            let kinds: Vec<u64> = second.iter().map(|v| made[v].0).collect();
+            assert!(
+                kinds.contains(&16) && kinds.iter().any(|&c| c != 16),
+                "{name}: one side the first merge, one the constant buffer's: {kinds:?}"
+            );
+        }
+    }
+
+    /// A read in one arm of an `if`: the diamond's two sides are if-converted
+    /// by the translator (the load's result is a phi over the branch's
+    /// condition, not an exec mask), and both arms are still emitted for the
+    /// slot's two kinds. What this does **not** pin is the `And` with the
+    /// access's exec guard in `heap_cbv_guard`: no fixture here reaches it, so
+    /// a guard that dropped it would keep every test green.
+    #[test]
+    fn a_heap_slot_read_inside_a_branch_keeps_both_arms() {
+        let (dxil, ops) = translate(heap_guarded_cs());
+        assert_eq!(slot_raw_reads(&ops), 1, "{ops:?}");
+        assert_eq!(slot_cbuffer_loads(&ops), 2, "{ops:?}");
+        assert_eq!(comparisons(&dxil).1, 2, "{:?}", comparisons(&dxil));
     }
 
     /// The assertions a read through a heap slot shares with a constant buffer

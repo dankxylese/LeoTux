@@ -47,6 +47,23 @@ fn null_kind_for(view: &View) -> u8 {
     }
 }
 
+/// Whether a making that left a slot null of kind `wanted`, where the slot was
+/// null of kind `was` before, is counted as a **constant buffer view's slot the
+/// host could not make** ([`CBV_UNMADE`]): the kind is [`NULL_KIND_CBV`] and
+/// the slot was not already null of it.
+///
+/// Counted this way, the number is of *slots entering the state*, not of
+/// makings: a slot a draw mirrors every frame fails once and is counted once,
+/// the `skip_keep_none` branch that leaves an already-null slot's view in place
+/// counts nothing, and a slot whose view a later making makes — the kind goes
+/// back to [`NULL_KIND_OTHER`] — and whose record then fails again is counted
+/// again, because that is a new entry. What it is not is a count of slots that
+/// read 0 *now*: a slot counted here whose record a draw later mirrors into a
+/// made view stays counted.
+fn counts_unmade_cbv(wanted: u8, was: u8) -> bool {
+    wanted == NULL_KIND_CBV && was != NULL_KIND_CBV
+}
+
 /// The null kind of a null unordered buffer view: a raw one, a typed one of
 /// float channels and a typed one of unsigned channels are different nulls
 /// (`null_uav_buffer_desc`).
@@ -199,16 +216,18 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// 0".
 pub(crate) static CBV_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Makings of a slot noted as holding a constant buffer view that **could not
-/// be made** ([`make`]'s constant arm: the memory the view names is in no host
-/// copy, or not on 256 bytes where the host could place a constant buffer
-/// view), since the start. The slot then reads as a null constant buffer view —
-/// `0` through `cbufferLoadLegacy`, which is the read a shader of this tree
-/// takes for a constant buffer slot at every site that reads a heap-picked
-/// descriptor's data (`larp-shader`'s `lower.rs`, `heap_cbv_guard`) — and
-/// nothing makes it again unless a draw mirrors the slot, which a slot no table
-/// names never is. Beside [`CBV_SLOTS`], this tells a constant buffer slot whose
-/// reads have data from one whose reads are 0.
+/// Slots that entered the state *the constant buffer view written there could
+/// not be made* ([`make`]'s constant arm: the memory the view names is in no
+/// host copy, or not on 256 bytes where the host could place a constant buffer
+/// view), since the start — counted where the slot turns null of that kind, and
+/// not again while it stays so ([`counts_unmade_cbv`]), so a slot a draw mirrors
+/// every frame counts once. The slot reads as a null constant buffer view — `0`
+/// through `cbufferLoadLegacy`, which is the read a shader of this tree takes
+/// for a constant buffer slot at every site that reads a heap-picked
+/// descriptor's data (`larp-shader`'s `lower.rs`, `heap_cbv_guard`) — and nothing
+/// else makes it unless a draw mirrors the slot, which a slot no table names
+/// never is. Beside [`CBV_SLOTS`], this tells a constant buffer slot whose reads
+/// have data from one whose reads are 0.
 pub(crate) static CBV_UNMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Buffer views whose structure stride is at or above the CBV sentinel, since
@@ -2053,23 +2072,25 @@ impl HostHeap {
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
-                if wanted == NULL_KIND_CBV {
-                    // The slot a constant buffer view was written to reads as a
-                    // null constant buffer view, so every read of its data
-                    // through the constant buffer path gives 0: counted, and on
-                    // the heap pass's line (`crates/larp-gpu/src/host.rs`), so
-                    // that such a read is never a silent one.
-                    CBV_UNMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+                let was = self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted
+                    && was == wanted
                 {
                     skip_keep_none = true;
                 } else {
                     null_for(&view, self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                    if counts_unmade_cbv(wanted, was) {
+                        // The slot a constant buffer view was written to now
+                        // reads as a null constant buffer view, so every read of
+                        // its data through the constant buffer path gives 0:
+                        // counted once per slot's entry into that state, and on
+                        // the heap pass's line (`crates/larp-gpu/src/host.rs`),
+                        // so that such a read is never a silent one.
+                        CBV_UNMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
@@ -5387,6 +5408,32 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    /// A constant buffer view's slot the host could not make is counted where
+    /// it *enters* that state, not on every making: a slot a draw mirrors every
+    /// frame, whose making fails every time, is one slot and one count, and the
+    /// `skip_keep_none` branch that leaves an already-null slot's view in place
+    /// counts nothing at all. This is the branch [`CBV_UNMADE`] counts on; the
+    /// counter itself is read on the heap pass's line, and this test runs in the
+    /// Wine gate (the crate is the Windows target's).
+    #[test]
+    fn a_constant_buffer_view_that_could_not_be_made_is_counted_once_per_entry() {
+        // The first failure of a slot that held something else: counted.
+        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_OTHER));
+        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_DEFAULT_SRV));
+        assert!(counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_BUF_SRV));
+        // The same slot again — every frame, or through the skip that leaves the
+        // null view in place: not counted.
+        assert!(!counts_unmade_cbv(NULL_KIND_CBV, NULL_KIND_CBV));
+        // Another kind's failure is another counter's business (none): only the
+        // constant buffer view's slot is counted here.
+        assert!(!counts_unmade_cbv(NULL_KIND_OTHER, NULL_KIND_CBV));
+        assert!(!counts_unmade_cbv(NULL_KIND_DEFAULT_SRV, NULL_KIND_OTHER));
+        assert!(!counts_unmade_cbv(NULL_KIND_BUF_UAV, NULL_KIND_BUF_UAV));
+        // And the kind the branch ordered a constant buffer view's slot to is
+        // what `null_kind_for` says of one: the test above is about that kind.
+        assert_eq!(null_kind_for(&View::Constant(0, 256)), NULL_KIND_CBV);
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
