@@ -199,6 +199,18 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// 0".
 pub(crate) static CBV_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Makings of a slot noted as holding a constant buffer view that **could not
+/// be made** ([`make`]'s constant arm: the memory the view names is in no host
+/// copy, or not on 256 bytes where the host could place a constant buffer
+/// view), since the start. The slot then reads as a null constant buffer view —
+/// `0` through `cbufferLoadLegacy`, which is the read a shader of this tree
+/// takes for a constant buffer slot at every site that reads a heap-picked
+/// descriptor's data (`larp-shader`'s `lower.rs`, `heap_cbv_guard`) — and
+/// nothing makes it again unless a draw mirrors the slot, which a slot no table
+/// names never is. Beside [`CBV_SLOTS`], this tells a constant buffer slot whose
+/// reads have data from one whose reads are 0.
+pub(crate) static CBV_UNMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Buffer views whose structure stride is at or above the CBV sentinel, since
 /// the start: [`HostHeap::note_buffer`] publishes a stride of `0` for them
 /// instead (with the view's kind marks, if any, as any other slot's dword has
@@ -2041,6 +2053,14 @@ impl HostHeap {
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
+                if wanted == NULL_KIND_CBV {
+                    // The slot a constant buffer view was written to reads as a
+                    // null constant buffer view, so every read of its data
+                    // through the constant buffer path gives 0: counted, and on
+                    // the heap pass's line (`crates/larp-gpu/src/host.rs`), so
+                    // that such a read is never a silent one.
+                    CBV_UNMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
