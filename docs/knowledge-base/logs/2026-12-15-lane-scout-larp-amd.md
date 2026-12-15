@@ -91,8 +91,9 @@ prefix) read against the baseline, and then a run that reads the heap feed with 
    stride dword in `crates/larp-gpu/src/descriptor/host.rs` (a buffer view's stride; the CBV sentinel `SLOT_STRIDE_CBV` for a
    genuine constant buffer; `0` for neither path) and writes it from `note_buffer`. `#1291` widens `Shifts<B>::new` and adds
    `null_for_retired`/`write_null` in that same file, and rewrites `Ended::drop`/`Kept::drop` in `crates/larp-gpu/src/descriptor/stage.rs`
-   to null a returning slot's view and *zero that dword* — the one value the lane gave a meaning to; its ignored test asserts the
-   zero, so both must be re-derived once s13 lands. It leaves `write_shift` (`crates/larp-gpu/src/descriptor/host.rs`) and
+   to null a returning slot's view and *zero that dword* — the one value the lane gave a meaning to; of its two ignored device
+   tests, the second asserts the zero, so both must be re-derived once s13 lands. It leaves
+   `write_shift` (`crates/larp-gpu/src/descriptor/host.rs`) and
    `SLOT_STRIDES_COUNT` alone. `#1251` edits `crates/larp-shader/src/emit/lower.rs` and re-keys the cache. Both were read and
    deliberately not ported. Nothing in this lane touches the sentinel or slot-kind routing.
 2. **The watch table's refresh line for this fork no longer reaches the work.** It says `6b5c936..origin/main`; that range
@@ -108,9 +109,13 @@ history is honest. Four reporting defects, corrected here and in the report; the
 1. **`#1256`'s rationale was inverted.** The fork's change *is* the `b != ACCESS_COMMON` clause, which our `barriers.rs` already carries;
    the guard it keeps and we dropped is `b != ACCESS_NO_ACCESS`, inert against our non-zero `NO_ACCESS` sentinel. "Nothing to take"
    over-claimed by one test: the fork's dedup-level both-orders case has no twin here, and the report now names it as the one thing
-   worth taking.
+   worth taking. The PR also re-adds the access-level `assert!(access_covers(ACCESS_COMMON, ACCESS_COMMON))`, which our block lacks:
+   harmless, one line pinning the `a == b` arm, and not a test the verdict counts.
 2. **`#1291`'s subject was misnamed.** It does not rewrite `write_shift` or `SLOT_STRIDES_COUNT`; it widens `Shifts<B>::new`'s visibility
-   and adds `null_for_retired`/`write_null`, rewriting the two staging drops. The real collision is stronger than "same crate": the stride
+   and adds `null_for_retired`/`write_null`, rewriting the two staging drops. Two `#[ignore]`d device tests come with it, not one
+   (`retired_slots_clear_the_descriptor_after_the_last_list`, behind `#[cfg(feature = "diagnostics")]`, and
+   `retired_per_frame_slot_goes_back_with_no_shift`, which is the one asserting `shift() == 0`). The real collision is stronger
+   than "same crate": the stride
    dword `lane/s13-restore` redefines is the one `#1291` zeroes to clear a retired slot. The stale claim that the worktree was mid-merge-conflict
    is gone — it is clean.
 3. **The tag count is 18, not 14**, local and remote.
