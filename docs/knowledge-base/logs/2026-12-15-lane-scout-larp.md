@@ -35,8 +35,8 @@ did not, and §2 is that correction.
 | `7cae7adf` | `98b6413d`, #6697 | `crates/larp-gpu/src/host.rs`, `crates/larp-gpu/src/texture.rs` | an alias view refreshes on the source's write generation, so a source written then read by an SRV before the alias copy no longer leaves stale texels |
 | `b9fb4f5e` | `1a5c5002`, #6542 | `crates/larp-hle/src/modules/placement.rs` | `SetThreadAffinityMask` answers the thread's live mask, passes `mask == 0` through, and translates a console mask in `Mode::Title` |
 | `0b7b4421` | `300595df`, #6531 | `crates/larp-gpu/src/sampler.rs`, `crates/larp-gpu/src/descriptor/host.rs` | console sampler words are sanitised before `CreateSampler` (`NaN`/infinite LOD, bias, border colour, address and comparison enums), and the device's `D3D12_OPTIONS19` point-mip answer picks the anisotropic filter |
-| `56031038` | `485281ae`, #6482 | `crates/larp-gpu/src/pipeline/manifest.rs` | `LARP_SHADER_SAVE` leaves the warm manifest's identity: a shader dump request is not a reason to describe every pipeline again |
-| `0f2f4ec5` | `29028088`, #6640 | `crates/larp-gpu/src/pipeline/manifest.rs` | `LARP_DESCRIPTOR_STRIPES`, `LARP_COPY_MEMO` and `LARP_OPT_SKIP_UNTOUCHED_LISTS` leave the identity: an A/B flip of a host-runtime knob keeps the manifest |
+| `56031038` | `485281ae`, #6482 | `crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md` | `LARP_SHADER_SAVE` leaves the warm manifest's identity: a shader dump request is not a reason to describe every pipeline again. The doc row the switch never had is here too (see §2.1) |
+| `0f2f4ec5` | `29028088`, #6640 | `crates/larp-gpu/src/pipeline/manifest.rs` | `LARP_DESCRIPTOR_STRIPES`, `LARP_COPY_MEMO` and `LARP_OPT_SKIP_UNTOUCHED_LISTS` leave the identity: an A/B flip of a host-runtime knob keeps the manifest, and six value rows in this tree's analogue of upstream's test say so (see §2.1) |
 | `51dc591b` | `729379e1`, #6794 | `crates/larp-gpu/src/pipeline.rs`, `crates/larp-gpu/src/pipeline/manifest.rs`, `crates/larp-hle/src/settings/extra.rs` | the settings menu's start options leave the identity, so changing the panel, the display mode or a haptics row no longer describes every drawn pipeline again; a menu test makes every start variable classified |
 | `28ddca03` | `56a02957`, #6539 | `locales/zh-CN.json`, `locales/zh-TW.json` | the Chinese catalogues describe DittoSR, MVFG and the render scale instead of the pre-DittoSR text |
 
@@ -94,22 +94,80 @@ draft said; the in-flight lane holds **five** files, not two — `crates/larp-gp
 with pick 3 with no hunk overlap; `7ad8040b` also lands in `crates/larp-gpu/src/draw.rs` and
 `crates/larp-gpu/src/slotfree.rs`.
 
+### 2.1 The third pass: the arithmetic, the two "as written" messages, and two gaps
+
+A further fresh-context reviewer confirmed the **code** of all nine picks — the sampler file is
+byte-identical to upstream `300595df`, the one `descriptor/host.rs` line is the only `CreateSampler` this
+tree adds for a console sampler, the collision with `lane/s13-restore` is nil, the six hand-extended start
+names classify correctly, the manifests keep their identity, the zh-CN/TW port is value for value — and
+found the *numbers and the evidence* wrong. Six things are corrected here; two of them in the commits
+themselves.
+
+- **The test arithmetic was wrong.** `sampler.rs` carries **nine** tests, not eight —
+  `console_descriptions_decode`, `anisotropy_is_clamped_to_d3d12_limits`,
+  `anisotropic_samplers_keep_point_mips_where_the_host_can`, `the_host_takes_its_anisotropic_samplers`,
+  `mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps`,
+  `bias_address_and_comparison_stay_in_host_bounds`,
+  `comparison_func_rejects_out_of_range_values`, `border_color_components_sanitize_nan_inf_and_out_of_range`
+  and `max_anisotropy_clamps_boundary_values`: the first count folded the two anisotropy tests into one.
+  Measured as added `#[test]` lines under `crates/` in this branch's diff — `sampler.rs` +9, `list.rs` +5, `host.rs` +2,
+  `manifest.rs` +1, `placement.rs` +4, `settings/extra.rs` +1 — the totals are **`larp-gpu` +17,
+  `larp-hle` +5, 22 new tests**, not +16/+5/21.
+- **`79b713e0`'s figures were wrong.** That commit adds **thirteen** names to upstream's `RUNTIME_ONLY`,
+  not fourteen, and this tree has **nine** of them, not ten. Absent, by grep over `crates/` and `apps/`:
+  `LARP_OPT_FENCE_WAIT`, `LARP_OWNED_COPY_STATS`, `LARP_SESSION_WATCH` and `LARP_RESIDENCY_ALIAS_POOL`.
+  The verdict does not move — the world-load cap still has no tiers to extend here — but the split commit
+  it proposes is nine names, not ten.
+- **`56031038` (was `9701030a`) said "applied as written" and was not.** Upstream `485281ae` is two files:
+  the identity list and one row in `docs/environment-variables.md`. This tree carries that doc and had no
+  `LARP_SHADER_SAVE` row. The row is in the commit now — upstream's text verbatim, after `LARP_DXIL`
+  where upstream puts it — and the message says what the first cut dropped instead of claiming a fidelity
+  it did not have. (The tree changed, so the sha did.)
+- **`0f2f4ec5` (was `633211a6`) said the same and was not.** Upstream `29028088` also adds six value-flip
+  rows — `LARP_DESCRIPTOR_STRIPES` 0/1, `LARP_COPY_MEMO` 0/1, `LARP_OPT_SKIP_UNTOUCHED_LISTS` 0/1 — to
+  `changing_runtime_knobs_reuses_the_warm_manifest`, a test this tree does not have. Its analogue here is
+  `changing_tracy_settings_reuses_the_warm_manifest` (`manifest.rs:779`), which carried only the two tracy
+  rows, so identity survival for the three names was exercised only as exclusion from `blob_env`. The six
+  rows are in it now and the message says where the cut went. Nothing else of that commit is missing.
+- **`cf59e510`'s row in the report was a line short.** Its manifest half is not "a four-line `RUNTIME_ONLY`
+  addition": it is four lines **plus** two value rows in the test above. And the exemption would be inert
+  here anyway — `LARP_COPY_ENHANCED_BARRIER` is read nowhere in this tree (no hit under `crates/`, `apps/`,
+  `docs/` or `locales/`), so nothing would honour the switch the entry exempts. The verdict ("port later")
+  stands; the reason is now "the switch does not exist here", not "the row is cheap".
+- **The gate logs held no compile.** The two arms' logs were the cached re-runs (`0.06s`, `0.03s`) taken at
+  the record's head, not the compiling runs whose figures §3 quotes. Both arms were re-run with a `touch`
+  on three files the picks change (`sampler.rs`, `placement.rs`, `pipeline/manifest.rs`) so the logs carry
+  the compile; §3 quotes those, and `run-dirs/review-gates/scout-larp/arm-default.log` and
+  `arm-diagnostics.log` are them.
+
+No cargo ran while a `leotux*` unit was active — `systemctl --user list-units 'leotux*' --state=active`
+said `0 loaded units listed` and no `leotux` process was running before either arm.
+
+What moved: `56031038` and `0f2f4ec5` are the two rewritten ports (each re-cut and reworded, so the first
+cut's `9701030a` and `633211a6` no longer exist), `51dc591b` and `28ddca03` were replayed on them and took
+new shas without a tree change, `484bae39` is the review-round record reworded to cite those, and this
+file's own commit follows it. Nothing merged, nothing pushed.
+
 ## 3. The gates
 
 | gate | command | result |
 |---|---|---|
-| check, default features | `cargo check --locked -p larp-gpu -p larp-hle -p larp --target x86_64-pc-windows-msvc --tests` | `Finished dev profile in 7.49s`, `EXIT=0`, `0` warnings |
-| check, diagnostics | the same with `--features diagnostics` | `Finished dev profile in 10.16s`, `EXIT=0`, `0` warnings |
+| check, default features | `cargo check --locked -p larp-gpu -p larp-hle -p larp --target x86_64-pc-windows-msvc --tests` | `Finished dev profile in 7.43s`, `EXIT=0`, `0` warnings — a compiling run: `Compiling larp-core`, then `Checking` `larp-pipeline`, `larp-loader`, `larp-gpu`, `larp-game`, `larp-hle`, `larp` |
+| check, diagnostics | the same with `--features diagnostics` | `Finished dev profile in 9.46s`, `EXIT=0`, `0` warnings — `Checking larp-gpu`, `larp-game`, `larp-hle`, `larp` |
 | no game data | `python3 -I scripts/check_no_game_data.py` | exit `0` |
 | the docs and harness tests | `for t in tests/test_*.py; do python3 -I "$t"; done` | 11 files, all `OK` |
+| whitespace | `git diff --check` | exit `0` |
 
 The check ran with `CARGO_BUILD_JOBS=2 nice -n 19` under the pinned toolchain
 (`rustup run 1.98.1-x86_64-unknown-linux-gnu`) and the environment `AGENTS.md` gives (cargo-xwin's `LIB`,
 `scripts/clang-cl-xwin` for `CC`/`CXX`, `llvm-lib`, `lld-link`). Both crates and the `larp` binary were
 selected, so the app's own test targets compiled too. The logs are in
-`run-dirs/review-gates/scout-larp/arm-default.log` and `arm-diagnostics.log`. Both arms were re-run at this
-record's own head, where nothing recompiled: `EXIT=0`, `0` warnings, `0.06s` and `0.03s` — the figures in
-the table are the runs that compiled the source.
+`run-dirs/review-gates/scout-larp/arm-default.log` and `arm-diagnostics.log`, and **they hold these runs**:
+each arm was started after a `touch` on `crates/larp-gpu/src/sampler.rs`,
+`crates/larp-hle/src/modules/placement.rs` and `crates/larp-gpu/src/pipeline/manifest.rs`, so the log
+carries the `Compiling`/`Checking` lines above rather than the `0.06s`/`0.03s` a cached re-run prints — the
+earlier record quoted the compiling figures but filed the cached logs, which §2.1 corrects. The tree the
+arms ran on is `484bae39`'s, whose `.rs` content is this record's (the commit after it changes docs only).
 
 ### 3.1 What the two arms are worth
 
@@ -119,20 +177,35 @@ behave: no test of theirs has run (§4).
 
 ## 4. What could not be verified
 
-- **No test has executed.** The unit tests these picks carry (`spec_guard_tests` in `list.rs`,
-  `alias_copy_state_tests` in `host.rs`, the four `SetThreadAffinityMask` tests, the eight sampler tests —
-  one of which creates a D3D12 device and skips loudly without one — and pick 8's two) compile; they run at
-  the Wine gate, which is the orchestrator's. New tests by crate: `larp-gpu` +16, `larp-hle` +5. Picks 6
-  and 7 extend the manifest's existing identity test rather than adding one, and picks 2 and 9 carry none.
+- **No test has executed.** The unit tests these picks carry (`spec_guard_tests` in `list.rs` five,
+  `alias_copy_state_tests` in `host.rs` two, the **nine** sampler tests, the four `SetThreadAffinityMask`
+  tests, and pick 8's two) compile; they run at the Wine gate, which is the orchestrator's. New tests by
+  crate: **`larp-gpu` +17, `larp-hle` +5 — 22 in all** (§2.1). Picks 6 and 7 extend the manifest's existing
+  identity test rather than adding one (pick 7's extension is the six value rows §2.1 describes), and picks
+  2 and 9 carry none. **Two of the 22 need a live surface** — `sampler.rs:291`
+  (`the_host_takes_its_anisotropic_samplers`) a D3D12 device, `placement.rs:828`
+  (`current_thread_mask_reports_live_non_zero_affinity_and_rejects_null`) a thread handle, since it asks the
+  live host thread and the null handle through `GetThreadGroupAffinity`; the other 20 are pure functions or
+  read the environment through `blob_env`/`STARTS`.
 - **Pick 2 has no test at all here**, for the reason in §1: the change is one call and two doc lines,
   verified by reading the two call sites (`kernel_wrote`, and `writing`'s guard drop, both through
   `write_told`) and the callee (`heapfeed::layer_wrote`'s range test).
-- **Pick 5's device test is the only one that needs a D3D12 device.** It prints a skip line and returns
-  when the prefix has none, which is a pass; under the vkd3d-proton prefix it runs. The other seven are
-  pure conversions.
+- **Pick 5's device test skips green without a device, so a headless gate does not prove the query.**
+  `the_host_takes_its_anisotropic_samplers` (`sampler.rs:291`) prints `skipped: no D3D12 device available`
+  and returns when the prefix has none — a pass. So a headless Wine gate reports the whole suite green with
+  the `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported` query **unproven**, and with it the `0x54`/`0x55`
+  choice: only a prefix with a real adapter exercises either. The other eight sampler tests are pure
+  conversions and do run everywhere.
+- **The title's other sampler path is still unsanitised.** Pick 5 covers `View::ConsoleSampler` — the
+  console's 27 words, through `crate::sampler::console`. `View::Sampler` (`descriptor/host.rs:3693-3699`)
+  reads the title's own 13-word `D3D12_SAMPLER_DESC` and passes it to `CreateSampler` as given. Upstream
+  draws the same line, so it is **not this port's defect**: the fix covers one of the title's two sampler
+  entries, and a `NaN` LOD arriving through `View::Sampler` still reaches the driver. Closing it is a
+  separate change on both sides, not a missing hunk of this pick.
 - **No run was made.** Every "what a run would read" in the report is a prediction. None of the nine is a
   performance claim.
-- **No fresh-context review of picks 5-9.** The first four have one; the five this round adds do not.
+- **The code of all nine picks has had a fresh-context review** (§2.1's third pass), and the first four had
+  one before it. What no review has done is watch any of it execute: the Wine gate is the first reader.
 
 ## 5. What was deliberately not taken
 
@@ -157,8 +230,8 @@ has it).
 **One structural finding, not a commit.** This tree's `pager.rs` and `texheap.rs` are older vintages than
 upstream's, so four upstream pager/texheap fixes (`308ebaca`, `252bb4ff`, `5bbbfdb6`, `47207067`) read as
 "port later" only because the code they patch is not here yet. If either file is brought forward, they
-become one coherent pick. The same is now true of the manifest: `79b713e0`'s ten live exemptions would be
-one small commit if a manifest pass is ever scheduled.
+become one coherent pick. The same is now true of the manifest: `79b713e0`'s nine live exemptions (§2.1)
+would be one small commit if a manifest pass is ever scheduled.
 
 ## 6. Where the next scout starts
 
