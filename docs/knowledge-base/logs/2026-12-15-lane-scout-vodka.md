@@ -46,12 +46,18 @@ of the range's merges carry the items the report triages: `0439dc8` (#1634, `LAR
 | 2 | `b5afc975` | `feat(larp-core)`: `LARP_LOG_FILE` mirrors the run's events to a file of its own | `logging.rs`, `docs/environment-variables.md` |
 | 3 | `e81f8ccc` | `feat(larp-gpu)`: `LARP_COPY_SLAB`, the owned-copy slabs' arm | `ownedslab.rs`, `manifest.rs`, `docs/environment-variables.md` |
 | 4 | `54608da7` | `feat(larp-shader)`: the water resolve's and the fog bounds' code rewrites, data only | `by_hash/code.rs`, `by_hash/fog_tile_bounds.rs` |
-| 5 | `d41f038d` | `docs`: the scout record's corrections — the by_hash class, the cost model, the gate, the four figures | this log, `docs/environment-variables.md` |
-| 6 | `142a8e3f` | `test(larp-shader)`: the fog guard's masks, decoded and run on synthetic grids | `crates/larp-shader/tests/fog_tile_bounds.rs` |
-| 7 | this commit | `docs`: §5 names that test in what landed, so the record's account of the pick matches the branch | this log |
+| 5 | `e1b08d26` | `docs(knowledge-base)`: the scout-vodka record — the range, the triage, the two picks and their gates | this log |
+| 6 | `d41f038d` | `docs`: the record's corrections — the by_hash class, the cost model, the gate, the four figures | this log, `docs/environment-variables.md` |
+| 7 | `142a8e3f` | `test(larp-shader)`: the fog guard's masks, decoded and run on synthetic grids | `crates/larp-shader/tests/fog_tile_bounds.rs` |
+| 8 | `43a40cab` | `docs`: the record's four corrections — the test, the 77 %, the line, the nine | this log |
+| 9 | `dbd65ffe` | `docs`: §5 names the test in what landed, so the record's account of the pick matches the branch | this log |
+| 10 | `98650291` | `docs`: the job table names the commit that names the test | this log |
+| 11 | this commit | `docs`: the fork's `reflection_tests.rs:96` (not `:91`), the early exit said as *exercised*, the `include!` said to cover the words only, and this table completed | this log; the report, outside the tree |
 
-Each carries its provenance in the body: `Adapted from vodka <hash> (…, #<pr>)`, or `Ported from` where
-the commit is that file's rather than an adaptation of it (the test, row 6).
+Ten commits before this one: rows 1–4 and 7 are the three picks (the fog guard's test was ported onto the
+data pick after it), row 5 is the record, and rows 6, 8, 9 and 10 are docs; row 11 is this commit. Each
+carries its provenance in the body: `Adapted from vodka <hash> (…, #<pr>)`, or `Ported from` where the
+commit is that file's rather than an adaptation of it (the test, row 7).
 
 ## 3. Pick 1 — `LARP_LOG_FILE` (`60e4ffd`, v0.7.2, #1890 @YusufDemirtasGit)
 
@@ -160,22 +166,37 @@ synthetic program. It asserts the decode (two `v_cmpx_gt_u32` masks, `s12 > v0` 
 the rewrite depends on, read out of the encoding rather than trusted from the comment); then that mapping
 as an EXEC mask over every 2x2 group of grids {1, 2, 159, 160, 161} on a side with one padded group
 included, at every class split {0, 1, 2, n−1, n, n+1} — each visible tile in exactly one list exactly
-once, no padded tile taking a slot, a wholly padded group taking the early exit; that `u32::MAX` (−1) and
-`1<<31` (INT_MIN) never pass a bound and that the bound's sign bit is the lane's limit; and that the
-largest D3D12 grid (16384 texels = 2048 tiles a side) keeps both lists inside a signed 32-bit stride
-(last index 8,388,607). **The RED is a mutation RED, and that is the honest label**: the entries were
-committed before the test (`54608da7`), so nothing failed first. Changing the width register `s12`→`s13`
+once, and no padded tile taking a slot; that `u32::MAX` (−1) and `1<<31` (INT_MIN) never pass a bound
+and that the bound's sign bit is the lane's limit; and that the largest D3D12 grid (16384 texels = 2048
+tiles a side) keeps both lists inside a signed 32-bit stride (last index 8,388,607).
+**The RED is a mutation RED, and that is the honest label**: the entries were committed before the test
+(`54608da7`), so nothing failed first. Changing the width register `s12`→`s13`
 fails 2 of 3; deleting the exit branch fails all 3 (the decode yields 3 instructions, not 5); both
 mutations were reverted, the guard is `git diff`-clean.
+
+**The early exit is exercised, not asserted.** A wholly padded group is in the grids, so the model's
+early exit runs on it, but nothing asserts the outcome: `append_lanes` returns `None` when no lane survives,
+and returning `None` and returning an all-false grid are the same value to the grid's checks — every
+visible tile in exactly one list, no padded tile in one, nothing missing — so an all-false mask would
+pass them too, and production pads with `s_nop` rather than erroring, so an all-false group is a shape
+no caller sees. What proves the branch exists and sits before the atomic and the store is the **decode
+assertion** (one `s_cbranch_execz`, its offset the guard's own length), not the grid.
+
+**What the `include!` shares, and what the test pins by hand.** `include!`ing
+`../src/emit/by_hash/fog_tile_bounds.rs` makes the three words the table's own, so an edit to the guard
+cannot leave the test decoding a stale copy — **but only the words**: `from: 0x750` and `to: 0x75c` in
+the `CODE` entry, and the `0x7b4` branch target, are literals in the test (`bounds_compares`'s
+`end = 0x7b4 - 0x750`), so an entry moved to another offset, or a branch re-targeted, would not be caught.
 
 **What the test does not cover, in either tree.** `replace_code` and `code_key` themselves. This tree's
 only test in `emit/by_hash.rs` is `tables_name_each_program_once` — that no table names a program twice,
 `CODE` excluded because it legitimately holds several stretches of one program — so nothing exercises the
-splice or the FNV here; the fork's `reflection_tests.rs:91` calls `replace_code` on a zero buffer whose
-key names no rule and asserts it is left alone, a negative only. The call sites are
-`crates/larp-shader/src/native.rs:175` and `apps/larp/src/shader.rs:132`. The five water stretches have no
-test at all: their claim (half-resolution dispatch, no 0.5 scale after a skip, the join's stores) is
-reachable only in a run of the title.
+splice or the FNV here; the fork's `crates/larp-shader/src/emit/by_hash/reflection_tests.rs:96` calls
+`replace_code` on the zero buffer `vec![0; len]` built at `:94`, and `:97` asserts it is left alone — a
+negative only. The call sites are `crates/larp-shader/src/native.rs:175` and
+`apps/larp/src/shader.rs:132`. The five water stretches have no test at all: their claim
+(half-resolution dispatch, no 0.5 scale after a skip, the join's stores) is reachable only in a run of
+the title.
 
 ## 6. The rest of the triage
 
@@ -208,8 +229,9 @@ Two findings worth naming here because they save a future reader time:
 
 ## 7. Gates, and their results
 
-All from the worktree root, at the branch's head (this commit; the gate rows were also run at
-`d41f038d` and at `54608da7`, where the code changed):
+All from the worktree root, at the branch's head: nothing but docs has landed since `142a8e3f`, the
+test's commit (`sources()` does not hash a test file), and the two `cargo test` totals were re-run at
+`98650291`; the other rows were run at `54608da7`, where the code changed, and at `d41f038d`:
 
 | gate | result |
 |---|---|
