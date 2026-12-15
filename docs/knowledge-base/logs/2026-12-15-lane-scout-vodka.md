@@ -1,4 +1,4 @@
-# Lane scout-vodka — the fork since `ad61e45`: two picks, and the triage of 85 commits
+# Lane scout-vodka — the fork since `ad61e45`: three picks, and the triage of 85 commits
 
 Branch `scout/vodka`, worktree `worktrees/scout-vodka`, cut from master **`9c482dde`** (the sixteen-lane
 batch with s13 reverted). Brief: fetch `skuza-oss/vodka` (read-only clone at `../vodka`), read
@@ -9,10 +9,11 @@ Nothing launched, no Windows test binary built or run, no game data, shader dump
 written. `AGENTS.md`, `TODO.md`, the work register and the run tracker are untouched. Nothing merged,
 pushed or rewritten; the main checkout was not touched.
 
-**Outcome: two picks (3 commits, one measured RED), six items left `port later` with their reading, five
-read-only ideas, the rest closed as not-for-us in five classes. Report:
+**Outcome: three picks (4 commits, one measured RED), eleven items left `port later` with their reading,
+five read-only ideas, the rest closed as not-for-us in the areas the report's §6 names. Report:
 `../upstream-checks/2026-12-15-scout-vodka.md` (paths here are from the repository root, as the register's
 are).**
+
 
 ## 1. The range
 
@@ -22,11 +23,17 @@ release squashes (`0585b40`, `60e4ffd`, `8ae22b0`) carrying about 95 % of it. Fi
 162, `crates/` 186, `shaders/replace/` 24, `apps/` 11, `linux/` 11, `scripts/` 10. The two largest single
 files are `crates/larp-shader/src/emit/lower.rs` (+11,306 lines touched) and `emit/bitcode/opt.rs`
 (+7,307) — the first is this week's in-flight lane's file and the second is an optimizer upstream rewrote
-from ~10,600 lines where ours is 1,874, so neither could be ported even if it were wanted.
+to 19,308 lines at `bd9b7c2`, where ours is 1,874, so neither could be ported even if it were wanted. Four
+of the range's merges carry the items the report triages: `0439dc8` (#1634, `LARP_COPY_SLAB`), `0673050`
+(#1158, the branch fold), `1261f8f` (#1161, the glass gate), `1891845` (#1159, the classifier tile flags).
 
-**The shader cache is not re-keyed by this branch.** No file under `crates/larp-shader/src/`, no
-`shader_cache.rs`: `crates/larp-core/src/logging.rs`, `crates/larp-gpu/src/ownedslab.rs`,
-`crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md`.
+**The shader cache is not re-keyed wholesale by this branch.** No file of the translator's identity
+(`crates/larp-shader/src/lib.rs`'s `sources()`) and no `shader_cache.rs` changes: the branch touches
+`crates/larp-core/src/logging.rs`, `crates/larp-gpu/src/ownedslab.rs`,
+`crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md`, and adds data entries to
+`crates/larp-shader/src/emit/by_hash/code.rs` (with `fog_tile_bounds.rs`). `emit/by_hash/*.rs` and
+`emit/sites/table.rs` are deliberately outside `sources()` (`lib.rs:44-56`) and keyed per program instead
+(`emit::rules_for`): those entries change the key of the two programs they name and of no other.
 
 ## 2. The commits
 
@@ -35,6 +42,8 @@ from ~10,600 lines where ours is 1,874, so neither could be ported even if it we
 | 1 | `a9d0c2f6` | `test(larp-core)`: the log's file mirror, asserted against the file it writes (RED) | `logging.rs` |
 | 2 | `b5afc975` | `feat(larp-core)`: `LARP_LOG_FILE` mirrors the run's events to a file of its own | `logging.rs`, `docs/environment-variables.md` |
 | 3 | `e81f8ccc` | `feat(larp-gpu)`: `LARP_COPY_SLAB`, the owned-copy slabs' arm | `ownedslab.rs`, `manifest.rs`, `docs/environment-variables.md` |
+| 4 | `54608da7` | `feat(larp-shader)`: the water resolve's and the fog bounds' code rewrites, data only | `by_hash/code.rs`, `by_hash/fog_tile_bounds.rs` |
+| 5 | this commit | `docs`: the scout record's corrections — the by_hash class, the cost model, the gate, the four figures | this log, `docs/environment-variables.md` |
 
 Each carries its provenance in the body: `Adapted from vodka <hash> (…, #<pr>)`.
 
@@ -80,9 +89,10 @@ is asserted with the code it covers — said here rather than dressed up as a se
 
 **Why it earned it.** `ownedslab::place` puts each owned copy of the title's GPU-owned memory in a range
 of a 16 MiB heap that stays, instead of a committed buffer each — the module's own doc records what it
-replaced: a kernel call of 1–3 ms on the title's render thread, 210 in one frame reset, 2,320 at the
-world's entry. This tree carries the mechanism and no way to turn it off, so it is a mechanism we cannot
-A/B. Upstream's gate is nine lines.
+replaced: a kernel call of 1–3 ms on an RTX 5060, on the title's render thread, 210 in one frame reset,
+2,320 at the world's entry. This tree carries the mechanism and no way to turn it off, so it is a
+mechanism we cannot A/B. Upstream's gate is nine lines.
+
 
 **What landed, and the half that matters.** `place` returns `None` when the switch is off; unset is on, so
 **no run changes unless it sets the switch**. The second half is `LARP_COPY_SLAB` joining `RUNTIME_ONLY`:
@@ -102,45 +112,84 @@ rule — an arm whose switch cannot be read in the log is void.
 has one pool (`SLABS`) and one caller (`shadow.rs`), so the gate covers the whole mechanism here. Their
 commit message calls it an opt-out for "owned-copy slab placement"; the wording here follows the module.
 
-## 5. The rest of the triage
+## 5. Pick 3 — the `by_hash` code rewrites (`bd9b7c2`'s `emit/by_hash/code.rs`)
 
-The full table, item by item, with reasons, is §2 of the report. In counts: **2 ported**, **6 port
-later** (adaptive mip limits; the dstorage overflow burst workers; `LARP_DSTORAGE_PRIORITY=match`; the
-fence-wait CPU totals; the async mip placement worker; `LARP_TEXTURE_AT_CACHE`), **5 read-only ideas**
-(the branch-condition fold, which does not apply to our 1,874-line optimizer; R32_UINT classifier flags,
-which we already take unconditionally; the cache-publication test technique; two analysis scripts), and
-the rest not for us in five classes (launcher/i18n 162 files; NVIDIA-only graphics; `amdxc64`-specific
-gates; their shader-replacement packs and the promoted-bindings rewrite of `lower.rs`, the in-flight
-lane's file; one build's watchdog call site).
+**Why it earned it.** Two programs' stretches of title code, data only: five for
+`CS_TemporalResolve2_Water` (`9a33a94e28209a2f`) — the same code vodka calls `PoolBoyVI` — and four for
+`CS_GenerateRayCoords` (`022eb4531da1421b`), the atmospheric fog classifier's tile-list bounds guard. The
+water ones fix the half-resolution dispatch, the 0.5 scale a skipped reconstruction must not apply, and a
+one-store/four-store join whose extra stores race at full resolution; the fog one stops a padded lane past
+the visible grid from taking a list slot away from a valid fog tile. These are rendering-correctness
+rewrites of the kind this tree's `CODE` table exists for, and they cost a table entry each.
+
+**What landed.** Entries in `emit/by_hash/code.rs` (+141) and one new data file, `by_hash/fog_tile_bounds.rs`
+(7 lines). No code changed: `emit/by_hash.rs`'s `code_rules` already reads the table, keys each program on
+its code's length and FNV, and spells the stretch out word by word. Both are `every_host`, so they hold on
+this AMD host as well as the fork's.
+
+**Does this tree translate those shaders?** No table here names either program, and the branch does not
+claim it. What the record holds is the family — `VS_WaterResolveTiled_Variant` in `CODE`,
+`CS_TemporalResolve2_Opaque_FrameStatistics` in `idle_lds_reads` and `indirect.rs` — and the same title
+build in both trees (`b99f876b74d4a77f`, 1.0.2.1), which is the one our tables were made against.
+
+**Why it does not re-key the cache, and what that says about §5.1.** `emit/by_hash/*.rs` is deliberately
+outside `crate::sources()` (`crates/larp-shader/src/lib.rs:44-56`); `emit::rules_for` builds each program's
+key from the rules that apply to it, so these entries change the key of the two programs they name and no
+other translation's. A **source** file in that crate (the branch fold's `opt.rs`, §5.1 of the report) is in
+`sources()` and does re-key everything: the report said "every file under `crates/larp-shader/src/` is
+hashed into the key", which is false and misstates this very cost model — corrected there.
+
+**What deviates from upstream.** Upstream ships the same data inside a larger v0.7.2/v0.7.3 by_hash rework
+(`WATER_TAPS` and `SUN_TILE_PACK` A/B arms, the `OptProfile` mechanism, a water ray-ID lowering in
+`lower.rs`) — those are §4.7–§4.10 of the report, left `port later` with reasons; only the unconditional
+`Code` data is here. No test: the entries are values, and the table's transform is already covered.
+
+## 6. The rest of the triage
+
+The full table, item by item, with reasons, is §2 of the report. In counts: **3 ported** (two mechanisms,
+one data pick), **11 port later** (adaptive mip limits; the dstorage overflow burst workers;
+`LARP_DSTORAGE_PRIORITY=match`; the fence-wait CPU totals; the async mip placement worker;
+`LARP_TEXTURE_AT_CACHE`; and the five `by_hash` items not taken — `OptProfile`, `WATER_TAPS`,
+`SUN_TILE_PACK`, the water ray-ID lowering, the third shadow lane-pair route), **5 read-only ideas** (the
+branch-condition fold, which does not apply to our 1,874-line optimizer; R32_UINT classifier flags, which
+we already take unconditionally; the cache-publication test technique; two analysis scripts), and the rest
+not for us in the report's eleven areas (§6.1–§6.11: launcher/i18n 162 files; NVIDIA-only graphics;
+`amdxc64`-specific gates; their shader-replacement packs and the promoted-bindings rewrite of `lower.rs`,
+the in-flight lane's file; RT lifetime, barriers and the release paths; VRAM and heap policy; input;
+`xmem`/`xasync` placeholders; one build's watchdog call site; a decompressor swap).
+
 
 Two findings worth naming here because they save a future reader time:
 
 - **#1873 (warm-manifest reuse when the frame cap or memory logging changes) is already answered here.**
   Both lists have `LARP_FRAME_RATE`; ours has `LARP_MEMORY_USED_MB` (which `host.rs` reads) where theirs
   has `LARP_MEM_LOG`, a switch this tree does not read. The lists are curated against different launchers:
-  ours carries 59 names + 3 prefixes, 33 of them names theirs does not have (`LARP_DSTORAGE_SEEK_PENALTY`,
-  `LARP_PASS_NAME`, `LARP_TEX_DEDUPE`, …), and theirs carries 106 we do not (`LARP_THIN_*`,
+  ours carries 60 names + 3 prefixes, 33 of them names theirs does not have (`LARP_DSTORAGE_SEEK_PENALTY`,
+  `LARP_PASS_NAME`, `LARP_TEX_DEDUPE`, …), and theirs carries 105 we do not (`LARP_THIN_*`,
   `LARP_CAPTURE_*`, `LARP_REPLAY_*`, the DLSS/RT arms). Nothing to port.
+
 - **The R32_UINT classifier default is already taken here, in the stronger form.** Our `by_hash` sets
   `uint_buffer` unconditionally on the same three program hashes, with no switch at all, where upstream
   kept a switch because of an RTX 5060. There is nothing to port, and the switch only becomes interesting
   if this tree is ever run on a non-AMD host.
 
-## 6. Gates, and their results
+## 7. Gates, and their results
 
-All from the worktree root, at `e81f8ccc` (the head of the branch):
+All from the worktree root, at the branch's head (the corrections commit; the gate rows were also run at
+`54608da7`, where the code changed):
 
 | gate | result |
 |---|---|
 | `cargo test -p larp-core` (host, pure crate) | **96 passed, 0 failed, 0 ignored** — 94 at base; the two logging tests are this branch's |
+| `cargo test -p larp-shader` (host, the crate pick 3 changes) | **56 passed, 0 failed, 4 ignored** (the four `#[ignore]` benchmarks), 3 integration binaries 3/0; no test count moves, because the entries are values |
 | `for t in tests/test_*.py; do python3 -I "$t"; done` | clean (11 files, no failure) |
 | `python3 -I scripts/check_no_game_data.py` | **exit 0** |
 | `./play.sh --self-test` | `self-test: ok` |
 | `python3 scripts/tests/test_larp_run.py` | `Ran 66 tests … OK` |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | **exit 0**, `Finished … in 1m 44s`, no warnings — with the AGENTS environment, `CARGO_BUILD_JOBS=2 nice -n 19`, run 04:00→04:18 UTC while lane `s13-restore` compiled in its own worktree (its two arms finished 04:06, exit 0 both); no unit was live when it started and none was killed |
-| `… --tests --features diagnostics` (the second arm) | **exit 0**, `Finished … in 21.77s`, no warnings |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | **exit 0**, no warnings — with the AGENTS environment, `CARGO_BUILD_JOBS=2 nice -n 19`, no unit live when it started and none killed (1m 44s at `e81f8ccc`; 7.79s incremental at `54608da7`) |
+| `… --tests --features diagnostics` (the second arm) | **exit 0**, no warnings (21.77s at `e81f8ccc`; 7.47s incremental) |
 
-The check's own tail, for the record:
+The first check's own tail, for the record:
 
 ```
     Compiling larp v0.1.0 (…/worktrees/scout-vodka/apps/larp)
@@ -150,15 +199,22 @@ The check's own tail, for the record:
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 44s
 ```
 
-## 7. What could not be verified
+## 8. What could not be verified
 
 - **The Wine gate.** `larp-gpu`'s tests were compiled, never run — a lane may not run a Windows test
-  binary. The one that matters for pick 2 is
-  `pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs` (it is the test that proves
-  `LARP_COPY_SLAB` leaves the manifest alone), and it is the orchestrator's:
+  binary. The gate is the **`pipeline::manifest` module**, not one test in it: the entry
+  `LARP_COPY_SLAB` joined `RUNTIME_ONLY`, and three tests read that list —
+  `two_configs_differing_only_by_a_launcher_knob_share_the_identity` (`manifest.rs:951-1000`, the
+  identity-and-decode sweep that actually proves a launcher knob leaves the manifest's identity and its
+  entries alone), `the_environment_leaves_out_runtime_knobs` (`:720`, the weakest of the three, and the
+  one named here before), and `runtime_knobs_never_name_a_description_input` (`:756`, which holds the list
+  against `DESCRIPTION_INPUTS`). Run the module, or all three by name:
   `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=wine cargo test --locked -p larp-gpu --lib --target
-  x86_64-pc-windows-msvc -- --exact pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs
-  --test-threads=1`. Nothing else in either pick is behind `cfg(windows)`.
+  x86_64-pc-windows-msvc -- --exact pipeline::manifest::tests::two_configs_differing_only_by_a_launcher_knob_share_the_identity
+  pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs
+  pipeline::manifest::tests::runtime_knobs_never_name_a_description_input --test-threads=1` — or drop
+  `--exact` and the names to run the whole `pipeline::manifest` module. Nothing in any of the three picks
+  is behind `cfg(windows)` beyond that list, and no `larp-gpu` test exercises the slab arm itself.
 - **Pick 2's arm, in a run.** Whether the slabs' arm is faster or slower here has not been measured; the
   lane only made it measurable. The figures in the doc row are `ownedslab`'s own doc (upstream's
   measurement), not ours.
@@ -170,23 +226,29 @@ The check's own tail, for the record:
   (the layer truncates, `run.sh` appends: one file for both is a defect, not a default). Nothing in this
   branch exports it.
 
-## 8. What a run must read
+## 9. What a run must read
 
 **Pick 2 (`LARP_COPY_SLAB=0` against the default).** The perf start line names the arm
 (`perf: owned-copy slab heaps (LARP_COPY_SLAB)`); then the thing the mechanism was for: a frame reset and
 the world's entry. `LARP_STALL_S=1` for the reset's stall (the change's own claim is 190–370 ms of it and
-640 ms at the entry, upstream's figures), the allocators line under `LARP_CARD_TIMES=1` for where an open
-found its allocator, and the heap feed for the VRAM the heaps keep (never past twice the copies alive plus
-64 MiB). Off is the negative control; a steady-state frame difference is not expected and would be this
-item's, not noise.
+640 ms at the entry, upstream's figures, on an RTX 5060), the allocators line under `LARP_CARD_TIMES=1` for
+where an open found its allocator, and the heap feed for the VRAM the heaps keep (never past twice the
+copies alive plus 64 MiB). Off is the negative control; a steady-state frame difference is not expected and
+would be this item's, not noise.
 
 **Pick 1.** Nothing in the frame. The evidence is the file: the same lines, the same filter, in the file
 the switch named, on a start whose console is gone.
 
-## 9. Left for a human
+**Pick 3.** Nothing on a counter either: the reading is the artifact each rewrite fixes — the water's edge
+at half resolution and the sky's rectangles while panning past a bright sky — with `54608da7` reverted as
+the negative control. Neither is reachable without the scene that shows it.
 
-1. **The Wine gate** (one test, above) and, if it is wanted, the `linux/run.sh`/`play.sh` export of
-   `LARP_LOG_FILE` to a file of its own beside `play.log`.
+## 10. Left for a human
+
+1. **The Wine gate: the `pipeline::manifest` module** (three tests read `RUNTIME_ONLY`, and
+   `two_configs_differing_only_by_a_launcher_knob_share_the_identity` is the one that proves the claim),
+   and, if it is wanted, the `linux/run.sh`/`play.sh` export of `LARP_LOG_FILE` to a file of its own beside
+   `play.log`.
 2. **The port-later queue.** `adaptive mip limits` (vodka `cac12de`, #1296) is the most finished
    mechanism left — 218 lines and six good tests — but it is inert without a detour of the title's
    `tex_mip_request_eligible_q` whose ABI this tree has in a different shape, and it *raises* the title's
