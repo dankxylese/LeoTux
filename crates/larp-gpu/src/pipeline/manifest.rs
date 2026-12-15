@@ -131,6 +131,16 @@ const RUNTIME_ONLY: &[&str] = &[
     // recorded differently, not a pipeline described differently
     // (`crates/larp-gpu/src/barriers.rs`, `LARP_BARRIER_MERGE`).
     "LARP_BARRIER_MERGE",
+    // Host-runtime knobs, none reaching a pipeline's description or a
+    // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
+    // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
+    // shadow lookups (`descriptor::host`), and
+    // `LARP_OPT_SKIP_UNTOUCHED_LISTS` skips submitting a title list given
+    // back with nothing recorded (`host`). An A/B of any of them keeps the
+    // warm manifest.
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_COPY_MEMO",
+    "LARP_OPT_SKIP_UNTOUCHED_LISTS",
     // Audio: the APU heap's lock and the titles' own audio counters and haptics
     // routing. Nothing here is described.
     "LARP_AUDIO_LOCK",
@@ -725,6 +735,7 @@ mod tests {
             "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_DESCRIPTOR_STRIPES", "LARP_COPY_MEMO", "LARP_OPT_SKIP_UNTOUCHED_LISTS",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
@@ -735,7 +746,18 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            // The host-runtime knobs upstream covers in its own analogue of this
+            // test: neither side of an A/B of them may invalidate the manifest.
+            ("LARP_DESCRIPTOR_STRIPES", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "1"),
+            ("LARP_COPY_MEMO", "0"),
+            ("LARP_COPY_MEMO", "1"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
+            ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
