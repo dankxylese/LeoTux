@@ -66,7 +66,14 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
-    let _ = tracing_subscriber::registry()
+    let _ = subscriber(filter, None).try_init();
+}
+
+fn subscriber(
+    filter: EnvFilter,
+    _path: Option<&std::path::Path>,
+) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
@@ -74,5 +81,58 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
-        .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A directory of this test's own, outside every source tree.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-core-logging-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn the_named_file_mirrors_the_filtered_events_of_the_run() {
+        let dir = scratch("mirror");
+        let path = dir.join("last run.log");
+        fs::write(&path, "previous run").unwrap();
+        let sub = subscriber(EnvFilter::new("warn"), Some(&path));
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("filtered out");
+            tracing::warn!("current run");
+        });
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains("current run"), "{log:?}");
+        // The file is the run's, not its predecessor's, and it is plain text.
+        assert!(!log.contains("previous run"), "{log:?}");
+        assert!(!log.contains("filtered out"), "{log:?}");
+        assert!(!log.contains('\x1b'), "{log:?}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stderr_keeps_working_when_the_file_is_off_or_refused() {
+        let dir = scratch("refused");
+        let inside = dir.join("tree");
+        fs::create_dir(&inside).unwrap();
+        fs::write(inside.join(crate::policy::ROOT_MARKER), "").unwrap();
+        let refused = inside.join("last.log");
+        // Nothing, an empty value and a directory are no destination; a path
+        // inside a source tree is refused by the same guard as every other
+        // game-derived output.
+        for dest in [None, Some(Path::new("")), Some(dir.as_path()), Some(refused.as_path())] {
+            let sub = subscriber(EnvFilter::new("info"), dest);
+            tracing::subscriber::with_default(sub, || {
+                assert!(tracing::enabled!(tracing::Level::INFO), "{dest:?}");
+            });
+        }
+        assert!(!refused.exists(), "wrote into a source tree");
+        let _ = fs::remove_dir_all(dir);
+    }
 }
