@@ -127,6 +127,39 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RESOLUTION",
     "LARP_PERF_OVERLAY",
     "LARP_REFLEX",
+    // Start options of the settings menu that `larp run` sets from the menu's
+    // file (`crates/larp-hle/src/settings/extra.rs`'s `STARTS`): the
+    // performance panel and its look (`overlay`), the advisor, the picture's
+    // stretch (`planes`), the window's display mode (the presenter; Alt+Enter
+    // keeps it for the next start), the DualSense options and the input and
+    // camera rows (`larp_hle`'s input module and `controls.ini`). The overlay
+    // and the planes make their own pipelines on the device, apart from the
+    // title's pipelines and their blobs, so none of these reaches a title
+    // pipeline's description or a translation's settings. In the identity,
+    // each change of one of them in the menu threw the warm manifest away at
+    // the next start. The menu's frame-generation options stay in it.
+    "LARP_PANEL_SCALE",
+    "LARP_PANEL_CORNER",
+    "LARP_PANEL_OPACITY",
+    "LARP_PANEL_COLOR",
+    "LARP_PANEL_SMALL_DETAIL",
+    "LARP_NO_ADVISOR",
+    "LARP_STRETCH",
+    "LARP_DISPLAY_MODE",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    // The controls and camera rows of the same menu (`controls.ini` and the
+    // input module): what the layer feeds the title's input, never a pipeline.
+    // Upstream's own list names `LARP_CONTROLS`, `LARP_PROMPTS` and
+    // `LARP_MOUSE_CAMERA`; this tree's menu spells the camera rows out and
+    // carries the pad takeover row, so all of ours are named here.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_WHEEL_SCROLL_INVERT",
+    "LARP_VEHICLE_AUTO_CENTER",
     // What is recorded for the title's barriers: an entry merged is a barrier
     // recorded differently, not a pipeline described differently
     // (`crates/larp-gpu/src/barriers.rs`, `LARP_BARRIER_MERGE`).
@@ -658,7 +691,7 @@ fn runtime_only(key: &str) -> bool {
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
-fn affects_blobs(key: &OsStr) -> bool {
+pub(super) fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_")) && !runtime_only(&key)
 }
@@ -764,6 +797,52 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// The settings menu's start options (the values `larp run` sets from
+    /// the menu's file, `crates/larp-hle/src/settings/extra.rs`'s `STARTS`)
+    /// change only the overlay, the presenter's window and input, so changing
+    /// one in the menu keeps the warm manifest at the next start. A
+    /// description input still changes the identity.
+    #[test]
+    fn settings_menu_start_options_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_PERF_OVERLAY", "medium"),
+            ("LARP_PANEL_SCALE", "150"),
+            ("LARP_PANEL_CORNER", "bottom-right"),
+            ("LARP_PANEL_OPACITY", "0"),
+            ("LARP_PANEL_COLOR", "navy"),
+            ("LARP_PANEL_SMALL_DETAIL", "0"),
+            ("LARP_NO_ADVISOR", "1"),
+            ("LARP_STRETCH", "1"),
+            ("LARP_DISPLAY_MODE", "borderless"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+            ("LARP_DS_LIGHTBAR", "red"),
+            ("LARP_DS_HAPTICS", "0"),
+            ("LARP_HAPTICS_GAIN_DB", "10"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_SENS", "2"),
+            ("LARP_MOUSE_INVERT_Y", "1"),
+            ("LARP_WHEEL_SCROLL_INVERT", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "auto"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), base.identity(), "{key}={value} changed the identity");
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
