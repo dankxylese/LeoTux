@@ -3698,6 +3698,34 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_is_stored_on_the_creation_it_was_taken_for() {
+        // The branch's load-bearing line: `created` stores the mark, and only a
+        // marked creation is queued to be made (`queue_skips_warmed`). Asked of
+        // the two atomics a creation carries, so that it needs no device — a
+        // suite that stays green with the store deleted is a suite that has not
+        // read this line at all.
+        let warmed = AtomicBool::new(false);
+        let world = AtomicBool::new(false);
+        mark_at_creation(false, &warmed, &world, false, || true, || true);
+        assert!(!world.load(Ordering::Relaxed), "a cold creation was marked");
+
+        let warmed = AtomicBool::new(true);
+        let world = AtomicBool::new(false);
+        mark_at_creation(false, &warmed, &world, false, || true, || true);
+        assert!(world.load(Ordering::Relaxed), "the mark was not stored: its first draw would make it");
+
+        let warmed = AtomicBool::new(true);
+        let world = AtomicBool::new(false);
+        mark_at_creation(false, &warmed, &world, false, || true, || false);
+        assert!(!world.load(Ordering::Relaxed), "a refused mark was stored");
+
+        let warmed = AtomicBool::new(true);
+        let world = AtomicBool::new(false);
+        mark_at_creation(true, &warmed, &world, true, || true, || true);
+        assert!(!world.load(Ordering::Relaxed), "a compute creation was marked");
+    }
+
+    #[test]
     fn a_make_counts_at_load_only_when_it_made_one_the_load_keeps() {
         // `WARMED_AT_LOAD` is counted in `Pending::make`, where the making
         // happens, so that a mark whose making came to nothing is not in it: a
