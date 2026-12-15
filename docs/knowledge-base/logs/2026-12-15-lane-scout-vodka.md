@@ -128,7 +128,8 @@ the visible grid from taking a list slot away from a valid fog tile. These are r
 rewrites of the kind this tree's `CODE` table exists for, and they cost a table entry each.
 
 **What landed.** Entries in `emit/by_hash/code.rs` (+141) and one new data file, `by_hash/fog_tile_bounds.rs`
-(7 lines). No code changed: `emit/by_hash.rs`'s `code_rules` already reads the table, keys each program on
+(7 lines), then the test that decodes them, `crates/larp-shader/tests/fog_tile_bounds.rs` (178 lines). No
+code changed: `emit/by_hash.rs`'s `code_rules` already reads the table, keys each program on
 its code's length and FNV, and spells the stretch out word by word. Both are `every_host`, so they hold on
 this AMD host as well as the fork's.
 
