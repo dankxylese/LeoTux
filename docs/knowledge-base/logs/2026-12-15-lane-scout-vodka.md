@@ -48,6 +48,7 @@ of the range's merges carry the items the report triages: `0439dc8` (#1634, `LAR
 | 4 | `54608da7` | `feat(larp-shader)`: the water resolve's and the fog bounds' code rewrites, data only | `by_hash/code.rs`, `by_hash/fog_tile_bounds.rs` |
 | 5 | `d41f038d` | `docs`: the scout record's corrections — the by_hash class, the cost model, the gate, the four figures | this log, `docs/environment-variables.md` |
 | 6 | `142a8e3f` | `test(larp-shader)`: the fog guard's masks, decoded and run on synthetic grids | `crates/larp-shader/tests/fog_tile_bounds.rs` |
+| 7 | this commit | `docs`: §5 names that test in what landed, so the record's account of the pick matches the branch | this log |
 
 Each carries its provenance in the body: `Adapted from vodka <hash> (…, #<pr>)`, or `Ported from` where
 the commit is that file's rather than an adaptation of it (the test, row 6).
