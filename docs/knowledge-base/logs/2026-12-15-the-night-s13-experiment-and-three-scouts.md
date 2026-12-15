@@ -80,10 +80,16 @@ lands second drops both hunks. Keep amd's *diagnosis* wording beside vodka's fig
    refs, after which the reflog (`master → scout/vodka → scout/larp-amd → master`) and two ~52 s recompiles are
    the proof the branches were built at all.
 
+4. A gate script detached three worktrees and its re-attach step failed silently ("already used by worktree"),
+   leaving them on **detached HEAD** while two fixing agents were about to commit there — a commit made in that state
+   lands off the branch. Caught by reading `rev-parse --abbrev-ref` per worktree after the run, and re-attached at the
+   same commits.
+
 **The rule that follows:** build and run in the same step, delete the exe first, take the path from the build's
 own `Executable` line, and **check the "running N tests" line against the count the branch is supposed to
 have**, and **print the branch and the HEAD sha the gate was built from** — a gate that reports a number you did
-not predict is not a pass, it is a question, and a gate whose checkout silently failed is not a gate.
+not predict is not a pass, it is a question; a gate whose checkout silently failed is not a gate; and a script
+that detaches state must prove it restored it.
 
 ## Staged for the owner
 
@@ -93,6 +99,22 @@ not predict is not a pass, it is a question, and a gate whose checkout silently 
   `scout/larp-amd` `fdd848c0` (2 picks, one of which fixes a live bug here) — all gated, none merged.
 - The reports: `../upstream-checks/2026-12-15-scout-{larp,larp-amd,vodka}.md`, with the next scout's starting
   commit in each.
+
+## Verification, closed
+
+Every branch went through the fresh-context loop: each round a new reviewer with no memory of the previous one.
+
+- **`scout/larp-amd`** — final round **NO ISSUES**, its two facts checked against the PR diffs fetched from GitHub
+  rather than the report's own quotations.
+- **`scout/larp`** — code cleared as faithful; every remaining finding was in the record, and the last round closed
+  with a tree-identical message amend plus two nits.
+- **`scout/vodka`** — code and the ported test cleared; five documentation defects closed, including one worth
+  remembering: `include!` proves the guard's **words** cannot drift, but the entry offsets are literals in the test, so
+  a moved entry would not be caught.
+- **`lane/s13-restore`** — four rounds, all in the record; §5 states exactly what one run can and cannot settle.
+
+The gates above were re-confirmed from the runs' own output — `scout/vodka @ 98650291` and `scout/larp-amd @ fdd848c0`,
+each with the branch printed and a real 52-second recompile — after a loop had reported master's counts as theirs.
 
 ## Still needing a human
 
