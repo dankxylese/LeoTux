@@ -75,7 +75,7 @@ reads `p.computes()`, one relaxed atomic and one `OnceLock`, and stops, in any r
 | the finding | the repair, and where |
 |---|---|
 | **`world_load_marked` unreadable on the default arm** — `WORLD_LOAD_KEPT` and `WARMED_AT_LOAD` are incremented under the same `if`, so with the switch off they are equal by construction; the count that separates marks from makes is `WORLD_LOAD_MARKED`, which printed only on the switch-gated line | `world_load_marked` on both arms of the render-phases line, beside the other two (`make.rs:2059`, `:2072`): §5, §10 |
-| **§10's confirming check was tautological** (`world_load_kept ≥ warmed_at_load`, true by construction) | replaced by the two that can fail — `skipped_warmed` down by ≈N, and `loaded_with_blob` up by ≈N against base, with `created_without_blob` up instead as the refutation (§10). §1.1's withdrawal of the `skipped_warmed` cross-check was an **over-correction**: a marked creation never reaches `SKIPPED_WARMED`, so the fall is a real signal, and it is restored |
+| **§10's confirming check was tautological** (`world_load_kept ≥ warmed_at_load`, true by construction) | replaced by the two that can fail — `skipped_warmed` down by ≈M against base (base prints that field), and the window's own Δ`loaded_with_blob` / Δ`created_without_blob` between the hold-end line and the render-phases line in the same run (base prints no blob counter on that line), with Δ`C` ≈ M as the refutation (§10). §1.1's withdrawal of the `skipped_warmed` cross-check was an **over-correction**: a marked creation never reaches `SKIPPED_WARMED`, so the fall is a real signal, and it is restored |
 | **§1/§5's "a run tells a mark from a make" was unsupported** | true now, and only now, because `world_load_marked` prints (§5) |
 | **§4.3's menu case was not sized** | ≈**44 MB** for ≤256 kept (the branch's own figure: 17 GB of blobs over 102,687 of them, ≈170 KB each), and the case is **unobservable on this branch** — the render-phases line prints only from `wait_until_all_made`, which a menu-only start never reaches (§4.3) |
 | **two counter-doc over-claims**: a make the guard passed over is not excluded for good (both latches stay set, a later make can count it); and "a blob read + a driver create, never a translation" says nothing about a blob read that misses or is refused, which is a full compile | the counter's doc now says the printed number is a **lower bound**; §8's workers row adds the compile and names `created_without_blob` as what would show it (§5, §8) |
@@ -259,7 +259,7 @@ What a creation costs on `created`, the title's creation path:
 
 | the creation | what it reads |
 |---|---|
-| a compute one | `p.computes()` and out — one match on the shader list |
+| a compute one | `p.computes()` and out of the mark path — but it still pays the `keep_world_load()` `OnceLock` read and one `warmed` atomic before `!computes` is tested; the clock and the commit sample are what it avoids |
 | a graphics one that is neither warmed nor switched (the ordinary creation of a run with no load in it) | `p.computes()`, `p.warmed` (one atomic), `keep_world_load()` (a `OnceLock` read) and out — **no clock read, no commit sample**, in any run |
 | a warmed or switched graphics one | the above, then `in_load_window()` — `hooked` first, then three atomic loads, then the clock **if** the detour is placed, the hold is over, the phases are not built and the hold's end is set — then `world_load_admits`, whose Windows commit sample is taken once per 64 marks |
 
@@ -315,8 +315,8 @@ without ever building its render phases keeps the window **open** for up to ten 
 - **the mark is latched** (`Pending::world` is never cleared), so such a pipeline is not released again in
   that run — its draws find it made.
 
-That is bounded (§8) and **unobservable on this branch**: the render-phases line — the only line that carries `world_load_marked`, `warmed_at_load` and
-`world_load_kept`, and the only one that carries the blob counters at the window's *close* — is printed from
+That is bounded (§8) and **unobservable on this branch**: the render-phases line — it carries `world_load_marked`, `warmed_at_load` and `world_load_kept`, and it
+is the only line that carries the blob counters at the window's *close* — is printed from
 `wait_until_all_made`, which a title left at its menu never reaches — so a menu-only start
 would show the cost in RSS and nowhere else, and the counters this branch added cannot size it. The
 progress thread's own line does print on such a start (the hold ends normally: the queue drains, `progress`
@@ -335,7 +335,7 @@ default.
 |---|---|---|---|
 | `WORLD_LOAD_MARKED` | every creation a load window **admitted** a mark for, both arms (the switch's cold creations and the warmed ones) — the `admit` term of `marks_at_creation`. **It counts admission *requests*, not marks taken:** the `fetch_add` sits *before* the cap's final test (`… fetch_add(1) < WORLD_LOAD_MAX`), and a creation already marked (`p.world` set) returns from `world_load_admits` without touching it, so a mark a later make drops is still in `M` | `world_load_admits`, once per creation that passed `world_load_may_mark` | `world_load_marked`, on both arms of the render-phases INFO line |
 | `WARMED_AT_LOAD` | a creation **made and kept** by a load window that was warmed from a blob and released before — `made && kept && warmed` (`made_at_load`), with `kept` the mark **re-read at the make** under the commit guard | `Pending::make`, in the branch where the pipeline is kept — not in `created` | `warmed_at_load`, on the same line |
-| `WORLD_LOAD_KEPT` | the kept total, **both arms** (the switch's cold creations and the warmed ones) | `Pending::make`, beside the line above | `world_load_kept`, on the same line (unconditional since this round; it printed only under the switch) |
+| `WORLD_LOAD_KEPT` | the kept total, **both arms** (the switch's cold creations and the warmed ones) | `Pending::make`, beside the line above | `world_load_kept`, on the same line (unconditional since `0f08c167`; it printed only under the switch) |
 | `loaded_with_blob` (`blobs.rs`'s `LOADED`) | host pipelines loaded from a blob, process-wide, cumulative | `super::blobs`, at every blob load | `loaded_with_blob`, on the same line |
 | `created_without_blob` (`blobs.rs`'s `MADE`) | host pipelines **compiled** since the start (no blob found, or the driver refused it), process-wide, cumulative | `super::blobs`, at every compile | `created_without_blob`, on the same line since this round — the window's **closing** sample; the hold-end line's copy of both blob counters is its **opening** sample, and the window's counts are the difference between the two (§10) |
 
@@ -542,7 +542,7 @@ pipelines: the title's render phases are built, it was held until every queued p
   warmed_at_load=N world_load_marked=M world_load_kept=K loaded_with_blob=L1 created_without_blob=C1 ms=…
 ```
 
-**The refutation, in the three lines it takes to read it:**
+**The refutation, and the two lines it takes to read it:**
 
 - **The window's own Δ, both samples in one run.** `loaded_with_blob` and `created_without_blob` are
   process-wide counters, so the window's blob reads and compiles are their value at the render-phases line
@@ -636,7 +636,7 @@ above; the withdrawal was an over-correction.
   is in the crate's suite and in the probe; the crate's own binary runs it at the gate. Likewise
   **`in_load_window`'s `hooked`-before-the-clock order is read, not tested**: no host test can observe a
   clock read, and the probe cannot hold the statics the function reads.
-- **§4.3's menu-held cost is unobservable on this branch** (§10): the only line that carries the counters is
+- **§4.3's menu-held cost is unobservable on this branch** (§10): the line that carries the counters is
   printed from `wait_until_all_made`, which a menu-only start never reaches. It is bounded (≈44 MB, §4.3) and
   unmeasured, and it is the case a run on this branch cannot speak to at all.
 - **Which creations are warmed on a given start** depends on the blob cache; the counters say it per run.
