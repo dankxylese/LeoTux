@@ -4,7 +4,10 @@
 //! `LARP_LOG=larp_loader=trace,info`. A plain release build logs info
 //! and above whatever the filter asks for; a build with the `diagnostics`
 //! feature can log every level and by default logs the layer's own debug
-//! lines too.
+//! lines too. `LARP_LOG_FILE`, an absolute path outside the source tree,
+//! mirrors the same events, under the same filter, to a plain-text file it
+//! replaces: a wrapper that loses the console's output (Proton and umu
+//! under Wine) then still leaves the run's own lines behind.
 //!
 //! # Levels
 //!
@@ -66,13 +69,38 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
-    let _ = subscriber(filter, None).try_init();
+    let path = std::env::var_os("LARP_LOG_FILE");
+    let _ = subscriber(filter, path.as_deref().map(std::path::Path::new)).try_init();
 }
 
+/// Opens the run's own log file, replacing an earlier run's. Refused inside a
+/// source tree, as every game-derived output is ([`crate::policy`]).
+fn open_log(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    anyhow::ensure!(path.is_absolute(), "LARP_LOG_FILE is not an absolute path");
+    crate::policy::ensure_outside_repo(path)?;
+    Ok(std::fs::File::create(path)?)
+}
+
+/// The subscriber stderr and, when `path` names one, a file layer under the
+/// same capability and filter. A file that cannot be opened leaves stderr
+/// alone: the console is the run's log then, as without the switch.
 fn subscriber(
     filter: EnvFilter,
-    _path: Option<&std::path::Path>,
+    path: Option<&std::path::Path>,
 ) -> impl tracing::Subscriber + Send + Sync {
+    let file = path
+        .filter(|path| !path.as_os_str().is_empty())
+        .and_then(|path| match open_log(path) {
+            Ok(file) => Some(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file)),
+            ),
+            Err(error) => {
+                eprintln!("logging: cannot open {path:?}: {error}; the console keeps the run's log");
+                None
+            }
+        });
     tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -81,6 +109,7 @@ fn subscriber(
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file)
 }
 
 #[cfg(test)]
