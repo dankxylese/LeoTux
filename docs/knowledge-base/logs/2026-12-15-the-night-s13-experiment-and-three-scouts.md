@@ -82,8 +82,8 @@ lands second drops both hunks. Keep amd's *diagnosis* wording beside vodka's fig
 
 4. A gate script detached three worktrees and its re-attach step failed silently ("already used by worktree"),
    leaving them on **detached HEAD** while two fixing agents were about to commit there — a commit made in that state
-   lands off the branch. Caught by reading `rev-parse --abbrev-ref` per worktree after the run, and re-attached at the
-   same commits.
+   lands off the branch. Caught by reading each worktree's branch name after the run, and re-attached at the same
+   commits.
 
 **The rule that follows:** build and run in the same step, delete the exe first, take the path from the build's
 own `Executable` line, and **check the "running N tests" line against the count the branch is supposed to
