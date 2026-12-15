@@ -2059,6 +2059,7 @@ pub fn wait_until_all_made() {
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
             ms = began.elapsed().as_millis() as u64,
             "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
         ),
@@ -2071,6 +2072,7 @@ pub fn wait_until_all_made() {
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
             ms = began.elapsed().as_millis() as u64,
             "pipelines: the title's render phases are built with pipelines still waiting, it went on without them"
         ),
