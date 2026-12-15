@@ -90,6 +90,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STALL_S",
     "LARP_STALL_STACKS",
     "LARP_SAFECOPY_SPLIT",
+    // Shader dump output only; the saved containers are not inputs to a pipeline.
+    "LARP_SHADER_SAVE",
     // Storage and streaming: threads, priorities, the device's answer, read
     // merging and its bounds, the decoded store, the mip cache and the
     // inflater. These decide how bytes are read and kept, not what is
@@ -722,7 +724,7 @@ mod tests {
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
             "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
