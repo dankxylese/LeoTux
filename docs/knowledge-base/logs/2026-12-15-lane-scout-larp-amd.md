@@ -55,11 +55,20 @@ and `nice -n 19` throughout. Two other lanes had cargo running; nothing of their
 
 | Command | Result |
 |---|---|
+| `cargo check --locked -p larp-gpu -p larp-formats --target x86_64-pc-windows-msvc` — plain library, no `--tests` | exit 0, 0 warnings |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --features diagnostics` — plain library with the feature (`larp-formats` has none) | exit 0, 0 warnings |
 | `cargo check --locked --tests -p larp-gpu -p larp-formats --target x86_64-pc-windows-msvc` | exit 0, 0 warnings |
 | the same, `--features diagnostics` | exit 0, 0 warnings |
 | `cargo test -p larp-formats` (host, pure crate) | 56 passed, 0 failed, 4 ignored |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | `for t in tests/test_*.py` (11 files) | all OK |
+
+The plain library arms are here because a `--tests`-only gate misses a helper that only tests read: it compiles there and warns `never used` in the
+library `linux/build.sh` carries. Both were re-run, with the two `--tests` arms, when the report was corrected.
+
+**Port B still owes a gate that is not a check.** `cargo check` never links, so no exe came out of any arm above, and `LARP_COPY_SLAB` has no test of
+its own: its gate is the `larp-gpu` Wine serial (`cargo test -p larp-gpu --lib --target x86_64-pc-windows-msvc -- --test-threads=1`, vkd3d-proton
+prefix) read against the baseline, and then a run that reads the heap feed with the switch set and unset. The link and the exe are the orchestrator's.
 
 **Shader cache**: neither pick re-keys it. The key hashes `larp_shader::sources()` and `include_str!("shader_cache.rs")`
 (`shader_cache.rs:62`); no file in that set changed.
@@ -70,21 +79,43 @@ and `nice -n 19` throughout. Two other lanes had cargo running; nothing of their
   card. The claim that our tree was showing the cloud bug is larpcity's bisect plus the fact that our code is that
   pre-image — it is not something this scout measured on screen.
 - **The `LARP_COPY_SLAB` switch has no test.** It is a process-global `OnceLock` read once, and its default leaves the
-  behaviour `place_in` already had; there is nothing to assert without a process of its own. Its gate is the Windows check
-  above and, later, a run that reads the heap feed with it set and unset.
-- **The Windows test binaries were not built or run** (hard rule). The `larp-gpu` gate is `cargo check --tests`, which
-  type-checks the test code without linking a binary.
+  behaviour `place_in` already had; there is nothing to assert without a process of its own. Its gate is the `larp-gpu` Wine
+  serial named above (still owed) and, later, a run that reads the heap feed with it set and unset.
+- **The Windows test binaries were not built or run** (hard rule). The four `cargo check` arms type-check the test and library
+  code without linking a binary; none of them is a build gate.
 
 ## Left for a human
 
-1. **`#1291` and `#1251` are blocked by the in-flight lane.** `s13-restore` has `descriptor/host.rs` modified and an
-   unresolved `UU` in `crates/larp-shader/src/emit/lower.rs` with 23 mentions of `SLOT_STRIDE_CBV`. `#1291` rewrites
-   `write_shift`/`Shifts` in `descriptor/stage.rs` and `descriptor/host.rs`; `#1251` edits `lower.rs` and re-keys the cache.
-   Both were read and deliberately not ported. Nothing in this lane touches the sentinel or slot-kind routing.
+1. **`#1291` and `#1251` are blocked by the in-flight lane.** `lane/s13-restore` is not in conflict — clean at `12de22ab` when
+   this was read, one test commit on since (`81f17042`) with only its lane log touched — but it owns the region: it redefines the
+   stride dword in `crates/larp-gpu/src/descriptor/host.rs` (a buffer view's stride; the CBV sentinel `SLOT_STRIDE_CBV` for a
+   genuine constant buffer; `0` for neither path) and writes it from `note_buffer`. `#1291` widens `Shifts<B>::new` and adds
+   `null_for_retired`/`write_null` in that same file, and rewrites `Ended::drop`/`Kept::drop` in `crates/larp-gpu/src/descriptor/stage.rs`
+   to null a returning slot's view and *zero that dword* — the one value the lane gave a meaning to; its ignored test asserts the
+   zero, so both must be re-derived once s13 lands. It leaves `write_shift` (`crates/larp-gpu/src/descriptor/host.rs`) and
+   `SLOT_STRIDES_COUNT` alone. `#1251` edits `crates/larp-shader/src/emit/lower.rs` and re-keys the cache. Both were read and
+   deliberately not ported. Nothing in this lane touches the sentinel or slot-kind routing.
 2. **The watch table's refresh line for this fork no longer reaches the work.** It says `6b5c936..origin/main`; that range
    has been empty since 2026-12-13. A lane may not edit the tracker.
 3. **The larpcity row's "read" was not a judgement of every commit it covered**: `98afe781` was inside the range and never
    became a row.
+
+## Corrections after review
+
+A fresh-context reviewer read the branch: **no code defect** — both ports are line-for-line faithful to their sources and the test-first
+history is honest. Four reporting defects, corrected here and in the report; the code is untouched.
+
+1. **`#1256`'s rationale was inverted.** The fork's change *is* the `b != ACCESS_COMMON` clause, which our `barriers.rs` already carries;
+   the guard it keeps and we dropped is `b != ACCESS_NO_ACCESS`, inert against our non-zero `NO_ACCESS` sentinel. "Nothing to take"
+   over-claimed by one test: the fork's dedup-level both-orders case has no twin here, and the report now names it as the one thing
+   worth taking.
+2. **`#1291`'s subject was misnamed.** It does not rewrite `write_shift` or `SLOT_STRIDES_COUNT`; it widens `Shifts<B>::new`'s visibility
+   and adds `null_for_retired`/`write_null`, rewriting the two staging drops. The real collision is stronger than "same crate": the stride
+   dword `lane/s13-restore` redefines is the one `#1291` zeroes to clear a retired slot. The stale claim that the worktree was mid-merge-conflict
+   is gone — it is clean.
+3. **The tag count is 18, not 14**, local and remote.
+4. **The gate table now carries the plain library arms** (default, and `--features diagnostics`) beside the `--tests` ones, for the two
+   crates the picks touch, and names the `larp-gpu` Wine serial as the gate port B still owes: a check is not a build gate.
 
 ## Next scout
 
