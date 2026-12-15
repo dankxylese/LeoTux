@@ -9,8 +9,9 @@ Nothing launched, no Windows test binary built or run, no game data, shader dump
 written. `AGENTS.md`, `TODO.md`, the work register and the run tracker are untouched. Nothing merged,
 pushed or rewritten; the main checkout was not touched.
 
-**Outcome: three picks (4 commits, one measured RED), eleven items left `port later` with their reading,
-five read-only ideas, the rest closed as not-for-us in the areas the report's §6 names. Report:
+**Outcome: three picks (5 commits — the data pick's test was ported after it, see §5 — one RED measured
+in-lane and one by mutation), eleven items left `port later` with their reading, five read-only ideas,
+the rest closed as not-for-us in the areas the report's §6 names. Report:
 `../upstream-checks/2026-12-15-scout-vodka.md` (paths here are from the repository root, as the register's
 are).**
 
@@ -19,7 +20,8 @@ are).**
 
 `git -C ../vodka fetch --all` moved `main` `ad61e45` → **`bd9b7c2`** (2026-12-14) and added tags
 `v0.7.1`, `v0.7.2`, `v0.7.3`. **85 commits, 417 files, +106,107 / −22,529**, and the churn is three
-release squashes (`0585b40`, `60e4ffd`, `8ae22b0`) carrying about 95 % of it. Files by area: `launcher/`
+release squashes (`0585b40`, `60e4ffd`, `8ae22b0`) carrying **99,306 of the 128,636 changed lines, 77 %**
+(44,919 + 41,058 + 13,329). Files by area: `launcher/`
 162, `crates/` 186, `shaders/replace/` 24, `apps/` 11, `linux/` 11, `scripts/` 10. The two largest single
 files are `crates/larp-shader/src/emit/lower.rs` (+11,306 lines touched) and `emit/bitcode/opt.rs`
 (+7,307) — the first is this week's in-flight lane's file and the second is an optimizer upstream rewrote
@@ -31,7 +33,8 @@ of the range's merges carry the items the report triages: `0439dc8` (#1634, `LAR
 (`crates/larp-shader/src/lib.rs`'s `sources()`) and no `shader_cache.rs` changes: the branch touches
 `crates/larp-core/src/logging.rs`, `crates/larp-gpu/src/ownedslab.rs`,
 `crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md`, and adds data entries to
-`crates/larp-shader/src/emit/by_hash/code.rs` (with `fog_tile_bounds.rs`). `emit/by_hash/*.rs` and
+`crates/larp-shader/src/emit/by_hash/code.rs` (with `fog_tile_bounds.rs`) and the test that decodes them
+(`crates/larp-shader/tests/fog_tile_bounds.rs`, §5). `emit/by_hash/*.rs` and
 `emit/sites/table.rs` are deliberately outside `sources()` (`lib.rs:44-56`) and keyed per program instead
 (`emit::rules_for`): those entries change the key of the two programs they name and of no other.
 
@@ -43,9 +46,11 @@ of the range's merges carry the items the report triages: `0439dc8` (#1634, `LAR
 | 2 | `b5afc975` | `feat(larp-core)`: `LARP_LOG_FILE` mirrors the run's events to a file of its own | `logging.rs`, `docs/environment-variables.md` |
 | 3 | `e81f8ccc` | `feat(larp-gpu)`: `LARP_COPY_SLAB`, the owned-copy slabs' arm | `ownedslab.rs`, `manifest.rs`, `docs/environment-variables.md` |
 | 4 | `54608da7` | `feat(larp-shader)`: the water resolve's and the fog bounds' code rewrites, data only | `by_hash/code.rs`, `by_hash/fog_tile_bounds.rs` |
-| 5 | this commit | `docs`: the scout record's corrections — the by_hash class, the cost model, the gate, the four figures | this log, `docs/environment-variables.md` |
+| 5 | `d41f038d` | `docs`: the scout record's corrections — the by_hash class, the cost model, the gate, the four figures | this log, `docs/environment-variables.md` |
+| 6 | `142a8e3f` | `test(larp-shader)`: the fog guard's masks, decoded and run on synthetic grids | `crates/larp-shader/tests/fog_tile_bounds.rs` |
 
-Each carries its provenance in the body: `Adapted from vodka <hash> (…, #<pr>)`.
+Each carries its provenance in the body: `Adapted from vodka <hash> (…, #<pr>)`, or `Ported from` where
+the commit is that file's rather than an adaptation of it (the test, row 6).
 
 ## 3. Pick 1 — `LARP_LOG_FILE` (`60e4ffd`, v0.7.2, #1890 @YusufDemirtasGit)
 
@@ -142,7 +147,33 @@ hashed into the key", which is false and misstates this very cost model — corr
 **What deviates from upstream.** Upstream ships the same data inside a larger v0.7.2/v0.7.3 by_hash rework
 (`WATER_TAPS` and `SUN_TILE_PACK` A/B arms, the `OptProfile` mechanism, a water ray-ID lowering in
 `lower.rs`) — those are §4.7–§4.10 of the report, left `port later` with reasons; only the unconditional
-`Code` data is here. No test: the entries are values, and the table's transform is already covered.
+`Code` data is here.
+
+**The test, ported, and what it proves.** The earlier draft of this record said the entries were values
+and that the one thing they carry could not be checked on the host. That was wrong for the fog: the guard
+is three words, so they can be decoded and run. `crates/larp-shader/tests/fog_tile_bounds.rs` (3 tests) is
+vodka `0585b40`'s same-named file, kept case for case and run on this tree's `gfx10::decode` on a
+synthetic program. It asserts the decode (two `v_cmpx_gt_u32` masks, `s12 > v0` = width > x then
+`s13 > v5` = height > y, and one `s_cbranch_execz` exiting before the atomic and the store — the mapping
+the rewrite depends on, read out of the encoding rather than trusted from the comment); then that mapping
+as an EXEC mask over every 2x2 group of grids {1, 2, 159, 160, 161} on a side with one padded group
+included, at every class split {0, 1, 2, n−1, n, n+1} — each visible tile in exactly one list exactly
+once, no padded tile taking a slot, a wholly padded group taking the early exit; that `u32::MAX` (−1) and
+`1<<31` (INT_MIN) never pass a bound and that the bound's sign bit is the lane's limit; and that the
+largest D3D12 grid (16384 texels = 2048 tiles a side) keeps both lists inside a signed 32-bit stride
+(last index 8,388,607). **The RED is a mutation RED, and that is the honest label**: the entries were
+committed before the test (`54608da7`), so nothing failed first. Changing the width register `s12`→`s13`
+fails 2 of 3; deleting the exit branch fails all 3 (the decode yields 3 instructions, not 5); both
+mutations were reverted, the guard is `git diff`-clean.
+
+**What the test does not cover, in either tree.** `replace_code` and `code_key` themselves. This tree's
+only test in `emit/by_hash.rs` is `tables_name_each_program_once` — that no table names a program twice,
+`CODE` excluded because it legitimately holds several stretches of one program — so nothing exercises the
+splice or the FNV here; the fork's `reflection_tests.rs:91` calls `replace_code` on a zero buffer whose
+key names no rule and asserts it is left alone, a negative only. The call sites are
+`crates/larp-shader/src/native.rs:175` and `apps/larp/src/shader.rs:132`. The five water stretches have no
+test at all: their claim (half-resolution dispatch, no 0.5 scale after a skip, the join's stores) is
+reachable only in a run of the title.
 
 ## 6. The rest of the triage
 
@@ -175,13 +206,14 @@ Two findings worth naming here because they save a future reader time:
 
 ## 7. Gates, and their results
 
-All from the worktree root, at the branch's head (the corrections commit; the gate rows were also run at
-`54608da7`, where the code changed):
+All from the worktree root, at the branch's head (this commit; the gate rows were also run at
+`d41f038d` and at `54608da7`, where the code changed):
 
 | gate | result |
 |---|---|
 | `cargo test -p larp-core` (host, pure crate) | **96 passed, 0 failed, 0 ignored** — 94 at base; the two logging tests are this branch's |
-| `cargo test -p larp-shader` (host, the crate pick 3 changes) | **56 passed, 0 failed, 4 ignored** (the four `#[ignore]` benchmarks), 3 integration binaries 3/0; no test count moves, because the entries are values |
+| `cargo test -p larp-shader` (host, the crate pick 3 changes) | **56 passed, 0 failed, 4 ignored** (the four `#[ignore]` benchmarks), 4 integration binaries **6 passed**; this branch is why there are four and not three — §5's test is the three new ones |
+| `cargo check --locked -p larp-shader --target x86_64-pc-windows-msvc --tests` | **exit 0**, no warnings, 28.36s — the new test compiles for the target as well as the host |
 | `for t in tests/test_*.py; do python3 -I "$t"; done` | clean (11 files, no failure) |
 | `python3 -I scripts/check_no_game_data.py` | **exit 0** |
 | `./play.sh --self-test` | `self-test: ok` |
@@ -218,6 +250,9 @@ The first check's own tail, for the record:
 - **Pick 2's arm, in a run.** Whether the slabs' arm is faster or slower here has not been measured; the
   lane only made it measurable. The figures in the doc row are `ownedslab`'s own doc (upstream's
   measurement), not ours.
+- **Pick 3's water stretches.** The fog guard is now decoded and run on the host (§5); the five water
+  stretches are not, and `replace_code`/`code_key` have no test in either tree — so what holds them is
+  the table's provenance and a revert, not a check.
 - **Pick 1's value under our own harness.** `linux/run.sh` already captures the console to
   `LARP_LINUX_LOG` and tails it, so on a launcher run the file is redundant; its value is the start
   outside the harness and the wrapper that eats the console. Whether the file layer costs anything
