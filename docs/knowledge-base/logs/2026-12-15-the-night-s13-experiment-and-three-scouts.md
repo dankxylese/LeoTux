@@ -61,8 +61,8 @@ lands second drops both hunks. Keep amd's *diagnosis* wording beside vodka's fig
 |---|---|
 | `lane/s13-restore` `f72af05d` | `larp-gpu` **776 / 0 / 35**, `larp-hle` **408 / 0 / 8** (+ host `larp-shader` 68/0/4) |
 | `scout/larp` `d7da80ab` | **793 / 0 / 35** — master's 776 plus its 17; `larp-hle` 408 / 0 / 8 |
-| `scout/vodka` `98650291` | 776 / 0 / 35 and 408 / 0 / 8 |
-| `scout/larp-amd` `fdd848c0` | 776 / 0 / 35 and 408 / 0 / 8 |
+| `scout/vodka` `98650291` | 776 / 0 / 35 and 408 / 0 / 8 — re-gated with the right refs (see catch 3); 811 and 416 tests compiled, both recompiled ~52 s |
+| `scout/larp-amd` `fdd848c0` | 776 / 0 / 35 and 408 / 0 / 8 — same, and correct: neither branch adds `larp-gpu` or `larp-hle` tests (vodka's new test is a `larp-shader` integration test, amd's are `larp-formats` host tests) |
 
 **Two catches, same family, both mine:**
 
@@ -74,9 +74,16 @@ lands second drops both hunks. Keep amd's *diagnosis* wording beside vodka's fig
    branches share the same exe name, so a "0.05 s" no-op build re-ran the previous branch's binary and reported
    master's counts for a branch that adds 17 tests.
 
+3. A three-branch loop used `git checkout scout-larp` where the branch is **`scout/larp`**. The checkout failed
+   on every iteration, HEAD stayed on master, and the loop gated **master's binary three times** and printed
+   master's counts as each branch's. Caught from the notification's own error line, and re-run with the right
+   refs, after which the reflog (`master → scout/vodka → scout/larp-amd → master`) and two ~52 s recompiles are
+   the proof the branches were built at all.
+
 **The rule that follows:** build and run in the same step, delete the exe first, take the path from the build's
 own `Executable` line, and **check the "running N tests" line against the count the branch is supposed to
-have**. A gate that reports a number you did not predict is not a pass — it is a question.
+have**, and **print the branch and the HEAD sha the gate was built from** — a gate that reports a number you did
+not predict is not a pass, it is a question, and a gate whose checkout silently failed is not a gate.
 
 ## Staged for the owner
 
