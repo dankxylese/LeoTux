@@ -114,7 +114,8 @@ repaired in this round.
 | `f722959c` | `docs(knowledge-base)`: the record for the second review's round — §1.2, §2.2-§2.3, §6.2's sixteen | — |
 | `3c075101` | `fix(larp-gpu)`: `created_without_blob` beside `loaded_with_blob` on both arms of the render-phases line — the window's **closing** sample (§1.3, §10). The commit is `5d7ffb67` **reworded** this round, its tree unchanged: the message said that line "already reads four" (it read six counters) and that the comparison was one line against the base run's (base has no such line — §10) | **GREEN** — `cargo check --tests` both arms, 0 warnings, at the commit (§9) |
 | `521428d5` | `docs(knowledge-base)`: the record for the third review's round — §1.3, the seven corrections it carries, and the refutation said to be readable off one line | — |
-| this file's commit | `docs(knowledge-base)`: §1.3 and its seven corrections — the `M − N` qualifier, the hold-end line's direction, the menu-only hold, the counts, `M`'s meaning, §4.2's two reads, §6.2's limits — and, in the same commit, §10's reading rewritten as the window's own Δ across two lines of one run, §1.3's row 1 corrected again, and §7's one size figure | — |
+| `0f490b1a` | `docs(knowledge-base)`: the fourth review's round — §10's refutation rewritten as the window's **own Δ** (hold-end line = opening, render-phases line = close), since base prints no blob counter on that line; §1.3's row 1 corrected to say so; §7's single size figure; `5d7ffb67` reworded in place as `3c075101` | — |
+| this file's commit (`a73fba36`) | `docs(knowledge-base)`: §1.2's row no longer prescribes the base arm base cannot supply (≈M, and the blob counters as the window's Δ); §5's unconditional-print note dated to `0f08c167`; §4.2's compute row given the `OnceLock` read and one atomic it had elided; the "three lines" heading and two "only line" phrases narrowed — the `M − N` qualifier, the hold-end line's direction, the menu-only hold, the counts, `M`'s meaning, §4.2's two reads, §6.2's limits — and, in the same commit, §10's reading rewritten as the window's own Δ across two lines of one run, §1.3's row 1 corrected again, and §7's one size figure | — |
 
 ## 2.1 The first RED, measured
 
@@ -513,7 +514,7 @@ Cross-compilation with AGENTS.md's environment, `CARGO_BUILD_JOBS=2 nice -n 19`,
 | `cargo check …` without `--tests`, `--features diagnostics` (the library arm lane s20 found a warning on) | **exit 0**, 0 warnings |
 | **`3c075101`** (the code commit; `5d7ffb67` reworded, same tree): `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests`, plain | **exit 0**, 0 warnings — 5.81 s on the tree that commit carries, re-confirmed 0.06 s (cached) at the commit itself |
 | the same, `--features diagnostics` | **exit 0**, 0 warnings — 7.04 s, re-confirmed 0.03 s (cached) at the commit |
-| **this round's head** (the record commit on top of `3c075101`; this round changed no `.rs`, so the code is `3c075101`'s): the same plain arm | **exit 0**, 0 warnings — 4.80 s |
+| **this branch's head** (`a73fba36`: three docs commits on top of `3c075101`, no `.rs` changed since it, so the code is `3c075101`'s): the same plain arm | **exit 0**, 0 warnings — 4.80 s |
 | the same `--features diagnostics` | **exit 0**, 0 warnings — 6.40 s |
 | the probe on the committed text, seven tests (§6.2) | **7 passed, 0 failed** |
 | the mutation run (§6.2) | **16 of 16 killed** |
