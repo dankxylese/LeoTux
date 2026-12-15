@@ -36,9 +36,9 @@ did not, and §2 is that correction.
 | `b9fb4f5e` | `1a5c5002`, #6542 | `crates/larp-hle/src/modules/placement.rs` | `SetThreadAffinityMask` answers the thread's live mask, passes `mask == 0` through, and translates a console mask in `Mode::Title` |
 | `0b7b4421` | `300595df`, #6531 | `crates/larp-gpu/src/sampler.rs`, `crates/larp-gpu/src/descriptor/host.rs` | console sampler words are sanitised before `CreateSampler` (`NaN`/infinite LOD, bias, border colour, address and comparison enums), and the device's `D3D12_OPTIONS19` point-mip answer picks the anisotropic filter |
 | `56031038` | `485281ae`, #6482 | `crates/larp-gpu/src/pipeline/manifest.rs`, `docs/environment-variables.md` | `LARP_SHADER_SAVE` leaves the warm manifest's identity: a shader dump request is not a reason to describe every pipeline again. The doc row the switch never had is here too (see §2.1) |
-| `0f2f4ec5` | `29028088`, #6640 | `crates/larp-gpu/src/pipeline/manifest.rs` | `LARP_DESCRIPTOR_STRIPES`, `LARP_COPY_MEMO` and `LARP_OPT_SKIP_UNTOUCHED_LISTS` leave the identity: an A/B flip of a host-runtime knob keeps the manifest, and six value rows in this tree's analogue of upstream's test say so (see §2.1) |
-| `51dc591b` | `729379e1`, #6794 | `crates/larp-gpu/src/pipeline.rs`, `crates/larp-gpu/src/pipeline/manifest.rs`, `crates/larp-hle/src/settings/extra.rs` | the settings menu's start options leave the identity, so changing the panel, the display mode or a haptics row no longer describes every drawn pipeline again; a menu test makes every start variable classified |
-| `28ddca03` | `56a02957`, #6539 | `locales/zh-CN.json`, `locales/zh-TW.json` | the Chinese catalogues describe DittoSR, MVFG and the render scale instead of the pre-DittoSR text |
+| `3732ce92` | `29028088`, #6640 | `crates/larp-gpu/src/pipeline/manifest.rs` | `LARP_DESCRIPTOR_STRIPES`, `LARP_COPY_MEMO` and `LARP_OPT_SKIP_UNTOUCHED_LISTS` leave the identity: an A/B flip of a host-runtime knob keeps the manifest, and six value rows in this tree's analogue of upstream's test say so (see §2.1) |
+| `bca07bf3` | `729379e1`, #6794 | `crates/larp-gpu/src/pipeline.rs`, `crates/larp-gpu/src/pipeline/manifest.rs`, `crates/larp-hle/src/settings/extra.rs` | the settings menu's start options leave the identity, so changing the panel, the display mode or a haptics row no longer describes every drawn pipeline again; a menu test makes every start variable classified |
+| `51755ee9` | `56a02957`, #6539 | `locales/zh-CN.json`, `locales/zh-TW.json` | the Chinese catalogues describe DittoSR, MVFG and the render scale instead of the pre-DittoSR text |
 
 Each is one commit so it can be dropped alone. Each message carries the upstream sha, the PR number, what
 the tree had instead, and the run reading that would judge it.
@@ -123,7 +123,7 @@ themselves.
   `LARP_SHADER_SAVE` row. The row is in the commit now — upstream's text verbatim, after `LARP_DXIL`
   where upstream puts it — and the message says what the first cut dropped instead of claiming a fidelity
   it did not have. (The tree changed, so the sha did.)
-- **`0f2f4ec5` (was `633211a6`) said the same and was not.** Upstream `29028088` also adds six value-flip
+- **`3732ce92` (was `633211a6`) said the same and was not.** Upstream `29028088` also adds six value-flip
   rows — `LARP_DESCRIPTOR_STRIPES` 0/1, `LARP_COPY_MEMO` 0/1, `LARP_OPT_SKIP_UNTOUCHED_LISTS` 0/1 — to
   `changing_runtime_knobs_reuses_the_warm_manifest`, a test this tree does not have. Its analogue here is
   `changing_tracy_settings_reuses_the_warm_manifest` (`manifest.rs:779`), which carried only the two tracy
@@ -143,10 +143,17 @@ themselves.
 No cargo ran while a `leotux*` unit was active — `systemctl --user list-units 'leotux*' --state=active`
 said `0 loaded units listed` and no `leotux` process was running before either arm.
 
-What moved: `56031038` and `0f2f4ec5` are the two rewritten ports (each re-cut and reworded, so the first
-cut's `9701030a` and `633211a6` no longer exist), `51dc591b` and `28ddca03` were replayed on them and took
-new shas without a tree change, `484bae39` is the review-round record reworded to cite those, and this
-file's own commit follows it. Nothing merged, nothing pushed.
+What moved: `56031038` and `3732ce92` are the two rewritten ports (each re-cut and reworded, so the first
+cut's `9701030a` and `633211a6` no longer exist), `bca07bf3` and `51755ee9` (was `51dc591b` and
+`28ddca03`) were replayed on them and took new shas without a tree change, `52535aa9` (was `484bae39`) is
+the review-round record reworded to cite those, and this file's own commit follows it. A third amend,
+message-only, corrected the Risk line of `0f2f4ec5` — now `3732ce92`: it claimed
+`changing_tracy_settings_reuses_the_warm_manifest`'s "second half" asserts that a description input changes
+the identity, and that test ends at its loop (`manifest.rs:797`). The assertion is in
+`settings_menu_start_options_keep_the_warm_manifest` (`manifest.rs:841-845`, the `LARP_SHADER_REPLACE`
+tail) and in `every_part_changes_the_identity` (`manifest.rs:756`); the line says so now. That amend
+replayed the four commits above it with no tree change, and this record cites the replayed shas — the
+first cuts and `0f2f4ec5` are named only as superseded. Nothing merged, nothing pushed.
 
 ## 3. The gates
 
@@ -167,7 +174,13 @@ each arm was started after a `touch` on `crates/larp-gpu/src/sampler.rs`,
 `crates/larp-hle/src/modules/placement.rs` and `crates/larp-gpu/src/pipeline/manifest.rs`, so the log
 carries the `Compiling`/`Checking` lines above rather than the `0.06s`/`0.03s` a cached re-run prints — the
 earlier record quoted the compiling figures but filed the cached logs, which §2.1 corrects. The tree the
-arms ran on is `484bae39`'s, whose `.rs` content is this record's (the commit after it changes docs only).
+arms ran on is `52535aa9`'s, whose `.rs` content is this record's (the commit after it changes docs only).
+
+The logs carry no command line themselves — `arm-default.log` and `arm-diagnostics.log` are nine lines each:
+the `Compiling`/`Checking` lines above, `Finished` and `EXIT=0` — so the commands in the table are this
+record's statement of what was run, not something the logs can be read back to confirm. `0` warnings is that
+kind of reading too: a clean run prints no `warning:` line at all, and neither log holds one, so the claim
+rests on real runs that printed none, not on a summary line that counts them.
 
 ### 3.1 What the two arms are worth
 
@@ -183,7 +196,7 @@ behave: no test of theirs has run (§4).
   crate: **`larp-gpu` +17, `larp-hle` +5 — 22 in all** (§2.1). Picks 6 and 7 extend the manifest's existing
   identity test rather than adding one (pick 7's extension is the six value rows §2.1 describes), and picks
   2 and 9 carry none. **Two of the 22 need a live surface** — `sampler.rs:291`
-  (`the_host_takes_its_anisotropic_samplers`) a D3D12 device, `placement.rs:828`
+  (`the_host_takes_its_anisotropic_samplers`) a D3D12 device (WARP included), `placement.rs:828`
   (`current_thread_mask_reports_live_non_zero_affinity_and_rejects_null`) a thread handle, since it asks the
   live host thread and the null handle through `GetThreadGroupAffinity`; the other 20 are pure functions or
   read the environment through `blob_env`/`STARTS`.
@@ -191,11 +204,12 @@ behave: no test of theirs has run (§4).
   verified by reading the two call sites (`kernel_wrote`, and `writing`'s guard drop, both through
   `write_told`) and the callee (`heapfeed::layer_wrote`'s range test).
 - **Pick 5's device test skips green without a device, so a headless gate does not prove the query.**
-  `the_host_takes_its_anisotropic_samplers` (`sampler.rs:291`) prints `skipped: no D3D12 device available`
-  and returns when the prefix has none — a pass. So a headless Wine gate reports the whole suite green with
-  the `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported` query **unproven**, and with it the `0x54`/`0x55`
-  choice: only a prefix with a real adapter exercises either. The other eight sampler tests are pure
-  conversions and do run everywhere.
+  `the_host_takes_its_anisotropic_samplers` (`sampler.rs:291`) asks `bare_d3d12_device` (`sampler.rs:190`),
+  which tries the default adapter and then WARP, and prints `skipped: no D3D12 device available` and
+  returns only when neither yields a device — a pass. So a gate whose prefix has no device at all reports
+  the whole suite green with the `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported` query **unproven**,
+  and with it the `0x54`/`0x55` choice: the query needs a device (WARP included), and any prefix with one
+  exercises it. The other eight sampler tests are pure conversions and do run everywhere.
 - **The title's other sampler path is still unsanitised.** Pick 5 covers `View::ConsoleSampler` — the
   console's 27 words, through `crate::sampler::console`. `View::Sampler` (`descriptor/host.rs:3693-3699`)
   reads the title's own 13-word `D3D12_SAMPLER_DESC` and passes it to `CreateSampler` as given. Upstream
