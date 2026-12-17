@@ -5546,6 +5546,16 @@ struct Deferred {
     owned_reads: Vec<(usize, usize, usize)>,
     /// The keys of `owned_reads` already in it ([`HostList::owned_touch`]).
     owned_seen: FastSet<(usize, usize, usize)>,
+    /// With `LARP_COPY_WAIT_SMART`: the published owned spans of the view
+    /// heaps this list's dynamic-resource stages pick buffers from
+    /// ([`HostList::owned_touch_snapshot`]): each a heap's picked owned
+    /// views, `(host copy, from, to)`, shared with the heap's cache.
+    heap_reads: Vec<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
+    /// With `LARP_COPY_WAIT_SMART`: this list picked buffers from a view
+    /// heap whose picked views the layer cannot vouch for (no view pass
+    /// yet, or a slot the title wrote since): any copied byte may be read
+    /// ([`HostList::owned_unknown_heap_views`]).
+    owned_unknown: bool,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
     open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
@@ -5603,6 +5613,8 @@ impl Deferred {
             open_uses,
             owned_reads,
             owned_seen,
+            heap_reads,
+            owned_unknown,
             at_close,
             #[cfg(feature = "diagnostics")]
             heap_constants,
@@ -5631,6 +5643,8 @@ impl Deferred {
         open_uses.reuse();
         owned_reads.reuse();
         owned_seen.reuse();
+        heap_reads.reuse();
+        *owned_unknown = false;
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
         heap_constants.reuse();
@@ -6260,6 +6274,13 @@ struct Touch {
     /// title address ranges the lists touch (read or write), sorted and
     /// joined; for the conditional copy-queue wait (`crate::copywait`).
     owned: FastMap<usize, Vec<(usize, usize)>>,
+    /// With `LARP_COPY_WAIT_SMART`: the published owned spans of the view
+    /// heaps the lists picked buffers from (shared snapshots, deduplicated
+    /// by pointer).
+    heap: Vec<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>,
+    /// With `LARP_COPY_WAIT_SMART`: a list touched a heap pick the layer
+    /// cannot vouch for.
+    owned_unknown: bool,
     /// What the layer's copies on the card read ([`HostList::card_constants`],
     /// the card copies of [`refresh_late`]).
     steps: FastMap<usize, Vec<(usize, usize)>>,
@@ -6311,6 +6332,15 @@ impl Touch {
             for &(shadow, from, to) in &list.deferred().owned_reads {
                 add(&mut t.owned, shadow, from, to);
             }
+            {
+                let deferred = list.deferred();
+                for spans in &deferred.heap_reads {
+                    if !t.heap.iter().any(|s| std::sync::Arc::ptr_eq(s, spans)) {
+                        t.heap.push(spans.clone());
+                    }
+                }
+                t.owned_unknown |= deferred.owned_unknown;
+            }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
             }
@@ -6344,13 +6374,25 @@ impl Touch {
 
     /// With `LARP_COPY_WAIT_SMART`: the ranges this submission touches of
     /// host copies whose card buffer is the layer's, as
-    /// [`crate::copywait::Dest`]s.
+    /// [`crate::copywait::Dest`]s (its named ranges and the owned spans of
+    /// the view heaps its dynamic-resource stages pick from).
     fn owned_dests(&self, out: &mut Vec<crate::copywait::Dest>) {
         for (&shadow, ranges) in &self.owned {
             for &(from, to) in ranges {
                 out.push(crate::copywait::Dest { shadow, from: from as u64, to: to as u64 });
             }
         }
+        for spans in &self.heap {
+            for &(ref shadow, from, to) in spans.iter() {
+                out.push(crate::copywait::Dest { shadow: std::sync::Arc::as_ptr(shadow) as usize, from, to });
+            }
+        }
+    }
+
+    /// Whether the submission touched a heap pick the layer cannot vouch
+    /// for (`LARP_COPY_WAIT_SMART`).
+    fn owned_unknown(&self) -> bool {
+        self.owned_unknown
     }
 
     /// Whether the submission names host copy `shadow` at all.
@@ -9419,7 +9461,7 @@ impl Host {
     /// submission's retirement still waits for this submission's copies
     /// through `FINISHED` ([`Host::copy_safe_finished`]). Counted
     /// ([`COPY_WAIT_SKIPS`]) where the wait was skipped.
-    fn behind_copies_for_lists(&self, queue: usize, current: &mut Vec<crate::copywait::Dest>, earlier: &mut Vec<crate::copywait::Dest>) {
+    fn behind_copies_for_lists(&self, queue: usize, current: &mut crate::copywait::Touched, earlier: &mut crate::copywait::Touched) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -12567,18 +12609,34 @@ impl Host {
         // ([`Host::behind_copies_for_lists`]). Taken before the queue's
         // order lock (the line's lock is not taken under it).
         let smart_copy_wait = late && crate::perf_flags::copy_wait_smart();
-        let mut copy_current: Vec<crate::copywait::Dest> = Vec::new();
-        let mut copy_earlier: Vec<crate::copywait::Dest> = Vec::new();
+        let mut copy_current = crate::copywait::Touched::default();
+        let mut copy_earlier = crate::copywait::Touched::default();
         if smart_copy_wait {
+            let mut seen_heaps: Vec<usize> = Vec::new();
             for list in runs {
-                for &(shadow, from, to) in &list.deferred().owned_reads {
-                    copy_current.push(crate::copywait::Dest { shadow, from: from as u64, to: to as u64 });
+                let deferred = list.deferred();
+                for &(shadow, from, to) in &deferred.owned_reads {
+                    copy_current.add_range(shadow, from as u64, to as u64);
                 }
+                for spans in &deferred.heap_reads {
+                    let key = std::sync::Arc::as_ptr(spans) as *const () as usize;
+                    if seen_heaps.contains(&key) {
+                        continue;
+                    }
+                    seen_heaps.push(key);
+                    copy_current.add_picked(
+                        spans
+                            .iter()
+                            .map(|(shadow, from, to)| (std::sync::Arc::as_ptr(shadow) as usize, *from, *to)),
+                    );
+                }
+                copy_current.unknown |= deferred.owned_unknown;
             }
             let _ = self.flights(queue, 0, |flights, _| {
                 for (_, t) in flights {
                     if let Some(t) = t {
-                        t.owned_dests(&mut copy_earlier);
+                        t.owned_dests(&mut copy_earlier.ranges);
+                        copy_earlier.unknown |= t.owned_unknown();
                     }
                 }
             });
@@ -14658,6 +14716,34 @@ impl HostList {
         if deferred.owned_seen.insert(key) {
             deferred.owned_reads.push(key);
         }
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: records the published owned spans of a
+    /// view heap this list's dynamic-resource stage picks buffers from
+    /// (`spans`, shared with the heap's cache; once per snapshot per list).
+    /// Every `heap_buffers` call records them — the list whose call ran the
+    /// frame's view pass, and the frame's later lists that return early,
+    /// and the lists whose refresh `whole_due` skips — since each of them
+    /// may read any owned view its shader's computed index names.
+    pub(crate) fn owned_touch_snapshot(&self, spans: std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>) {
+        if !crate::perf_flags::copy_wait_smart() {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(&spans) as *const () as usize;
+        let mut deferred = self.deferred();
+        if !deferred.heap_reads.iter().any(|s| std::sync::Arc::as_ptr(s) as *const () as usize == key) {
+            deferred.heap_reads.push(spans);
+        }
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: this list picks buffers from a view
+    /// heap whose picked views the layer cannot vouch for: the wait is kept
+    /// whatever ranges the list names ([`crate::copywait::Touched::unknown`]).
+    pub(crate) fn owned_unknown_heap_views(&self) {
+        if !crate::perf_flags::copy_wait_smart() {
+            return;
+        }
+        self.deferred().owned_unknown = true;
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.

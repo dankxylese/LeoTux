@@ -73,6 +73,39 @@ impl Pending {
     }
 }
 
+/// What a submission's lists touch of host copies whose card buffer is the
+/// layer's: title ranges, and whether a touch is unknown (a dynamic heap
+/// pick over a view heap whose picked views the layer cannot vouch for:
+/// any copied byte may be read).
+#[derive(Default, Debug)]
+pub(crate) struct Touched {
+    pub(crate) ranges: Vec<Dest>,
+    /// A heap-picked view's span was unknown (no view pass yet, or a slot
+    /// the title wrote since it): the wait is kept whatever the ranges say.
+    pub(crate) unknown: bool,
+}
+
+impl Touched {
+    /// Adds the touched range `[from, to)` of host copy `shadow`; an empty
+    /// range is nothing.
+    pub(crate) fn add_range(&mut self, shadow: usize, from: u64, to: u64) {
+        if from < to {
+            self.ranges.push(Dest { shadow, from, to });
+        }
+    }
+
+    /// Adds a heap's picked owned spans (host copy pointer, from, to), as a
+    /// list that runs a shader picking buffers from a view heap touches
+    /// them: every owned view the heap's slots show is a candidate,
+    /// whatever index the shader computes, on every list that binds such
+    /// a stage (not only the list that ran the frame's view pass).
+    pub(crate) fn add_picked(&mut self, picked: impl IntoIterator<Item = (usize, u64, u64)>) {
+        for (shadow, from, to) in picked {
+            self.add_range(shadow, from, to);
+        }
+    }
+}
+
 /// Sorts `ranges` by `(shadow, from)` and joins ranges of one host copy
 /// that touch or overlap; drops empty ones.
 pub(crate) fn join(ranges: &mut Vec<Dest>) {
@@ -124,47 +157,52 @@ fn meets(a: &[Dest], b: &[Dest]) -> bool {
 /// was sent for this host queue since it last went behind it; `current` the
 /// ranges this submission's lists touch of host copies whose card buffer is
 /// the layer's; `earlier` those of earlier submissions on the same host
-/// queue the card may still run. Joins all three in place.
+/// queue the card may still run. Joins the ranges in place.
 ///
 /// `false` (the wait is kept) with the switch off, with nothing pending
-/// recorded (no proof), with a copy whose destination is not known, or
-/// where any range touched meets any pending destination — in this
-/// submission's lists or in an earlier submission's.
-pub(crate) fn skip_wait(smart: bool, pending: &mut Pending, current: &mut Vec<Dest>, earlier: &mut Vec<Dest>) -> bool {
-    if !smart || pending.untracked || pending.dests.is_empty() {
+/// recorded (no proof), with a copy whose destination is not known, with a
+/// range the lists touch that is unknown (a heap pick the layer cannot
+/// vouch for), or where any range touched meets any pending destination —
+/// in this submission's lists or in an earlier submission's.
+pub(crate) fn skip_wait(smart: bool, pending: &mut Pending, current: &mut Touched, earlier: &mut Touched) -> bool {
+    if !smart || pending.untracked || pending.dests.is_empty() || current.unknown || earlier.unknown {
         return false;
     }
     join(&mut pending.dests);
     if pending.dests.is_empty() {
         return false;
     }
-    join(current);
-    join(earlier);
-    !meets(&pending.dests, current) && !meets(&pending.dests, earlier)
+    join(&mut current.ranges);
+    join(&mut earlier.ranges);
+    !meets(&pending.dests, &current.ranges) && !meets(&pending.dests, &earlier.ranges)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Dest, Pending, join, skip_wait};
+    use super::{Dest, Pending, Touched, join, skip_wait};
 
     fn d(shadow: usize, from: u64, to: u64) -> Dest {
         Dest { shadow, from, to }
+    }
+
+    fn t(ranges: Vec<Dest>) -> Touched {
+        Touched { ranges, unknown: false }
     }
 
     #[test]
     fn the_switch_off_keeps_the_wait_even_when_nothing_is_touched() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = Vec::new();
-        let mut earlier = Vec::new();
+        let mut current = Touched::default();
+        let mut earlier = Touched::default();
         assert!(!skip_wait(false, &mut pending, &mut current, &mut earlier), "switch off must keep master's wait");
     }
 
     #[test]
     fn nothing_pending_keeps_the_wait() {
         let mut pending = Pending::default();
-        let mut current = vec![d(1, 0x1000, 0x2000)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x1000, 0x2000)]);
+        let mut earlier = Touched::default();
         assert!(
             !skip_wait(true, &mut pending, &mut current, &mut earlier),
             "no pending destination is no proof: wait as master does"
@@ -176,8 +214,8 @@ mod tests {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
         pending.add(None);
-        let mut current = Vec::new();
-        let mut earlier = Vec::new();
+        let mut current = Touched::default();
+        let mut earlier = Touched::default();
         assert!(!skip_wait(true, &mut pending, &mut current, &mut earlier), "an unknown destination may be read anywhere");
     }
 
@@ -185,8 +223,8 @@ mod tests {
     fn lists_touching_nothing_copied_skip_the_wait() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = vec![d(1, 0x2000, 0x3000), d(2, 0x1000, 0x2000)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x2000, 0x3000), d(2, 0x1000, 0x2000)]);
+        let mut earlier = Touched::default();
         assert!(skip_wait(true, &mut pending, &mut current, &mut earlier), "disjoint ranges and another host copy are no consumer");
     }
 
@@ -194,8 +232,8 @@ mod tests {
     fn a_list_touching_a_copied_byte_keeps_the_wait() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = vec![d(1, 0x1f00, 0x2001)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x1f00, 0x2001)]);
+        let mut earlier = Touched::default();
         assert!(!skip_wait(true, &mut pending, &mut current, &mut earlier), "the lists read a byte the copy writes");
     }
 
@@ -203,8 +241,8 @@ mod tests {
     fn a_range_ending_where_a_copy_begins_does_not_meet_it() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = vec![d(1, 0x0000, 0x1000), d(1, 0x2000, 0x3000)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x0000, 0x1000), d(1, 0x2000, 0x3000)]);
+        let mut earlier = Touched::default();
         assert!(skip_wait(true, &mut pending, &mut current, &mut earlier), "half-open ranges touch without meeting");
     }
 
@@ -212,8 +250,8 @@ mod tests {
     fn the_same_offsets_in_another_host_copy_do_not_meet() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = vec![d(2, 0x1000, 0x2000)];
-        let mut earlier = vec![d(3, 0x1000, 0x2000)];
+        let mut current = t(vec![d(2, 0x1000, 0x2000)]);
+        let mut earlier = t(vec![d(3, 0x1000, 0x2000)]);
         assert!(skip_wait(true, &mut pending, &mut current, &mut earlier), "a copy's destinations are its own host copy's bytes");
     }
 
@@ -221,8 +259,8 @@ mod tests {
     fn an_earlier_in_flight_submission_touching_a_copied_byte_keeps_the_wait() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = Vec::new();
-        let mut earlier = vec![d(1, 0x1800, 0x1900)];
+        let mut current = Touched::default();
+        let mut earlier = t(vec![d(1, 0x1800, 0x1900)]);
         assert!(!skip_wait(true, &mut pending, &mut current, &mut earlier), "an earlier in-flight list may still read the copied bytes");
     }
 
@@ -230,8 +268,8 @@ mod tests {
     fn earlier_in_flight_submissions_touching_nothing_copied_skip_the_wait() {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x1000, 0x2000)));
-        let mut current = Vec::new();
-        let mut earlier = vec![d(1, 0x0000, 0x1000), d(4, 0x1000, 0x2000)];
+        let mut current = Touched::default();
+        let mut earlier = t(vec![d(1, 0x0000, 0x1000), d(4, 0x1000, 0x2000)]);
         assert!(skip_wait(true, &mut pending, &mut current, &mut earlier));
     }
 
@@ -241,11 +279,11 @@ mod tests {
         pending.add(Some(d(1, 0x1000, 0x2000)));
         pending.add(Some(d(1, 0x3000, 0x4000)));
         pending.add(Some(d(2, 0x5000, 0x6000)));
-        let mut current = vec![d(1, 0x3f00, 0x4100)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x3f00, 0x4100)]);
+        let mut earlier = Touched::default();
         assert!(!skip_wait(true, &mut pending, &mut current, &mut earlier), "one met copy needs the wait");
-        let mut earlier2 = vec![d(2, 0x5f00, 0x6100)];
-        let mut current2 = Vec::new();
+        let mut earlier2 = t(vec![d(2, 0x5f00, 0x6100)]);
+        let mut current2 = Touched::default();
         assert!(!skip_wait(true, &mut pending, &mut current2, &mut earlier2), "an earlier submission meeting another copy needs it too");
     }
 
@@ -256,8 +294,8 @@ mod tests {
         assert!(pending.is_empty());
         pending.add(Some(d(1, 0x1000, 0x1020)));
         pending.add(Some(d(1, 0x40, 0x40)));
-        let mut current = vec![d(1, 0x100, 0x104)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x100, 0x104)]);
+        let mut earlier = Touched::default();
         assert!(skip_wait(true, &mut pending, &mut current, &mut earlier), "a zero-byte copy writes nothing to wait for");
         pending.clear();
         assert!(pending.is_empty());
@@ -284,8 +322,73 @@ mod tests {
         let mut pending = Pending::default();
         pending.add(Some(d(1, 0x100, 0x110)));
         pending.add(Some(d(1, 0x110, 0x120)));
-        let mut current = vec![d(1, 0x118, 0x11c), d(1, 0x000, 0x010)];
-        let mut earlier = Vec::new();
+        let mut current = t(vec![d(1, 0x118, 0x11c), d(1, 0x000, 0x010)]);
+        let mut earlier = Touched::default();
         assert!(!skip_wait(true, &mut pending, &mut current, &mut earlier), "the seam of two joined copies is still copied");
+    }
+
+    #[test]
+    fn an_unknown_heap_pick_on_the_current_lists_keeps_the_wait() {
+        let mut pending = Pending::default();
+        pending.add(Some(d(1, 0x1000, 0x2000)));
+        let mut current = Touched { ranges: Vec::new(), unknown: true };
+        let mut earlier = Touched::default();
+        assert!(
+            !skip_wait(true, &mut pending, &mut current, &mut earlier),
+            "a heap pick the layer cannot vouch for may read any copied byte"
+        );
+    }
+
+    #[test]
+    fn an_unknown_heap_pick_on_an_earlier_submission_keeps_the_wait() {
+        let mut pending = Pending::default();
+        pending.add(Some(d(1, 0x1000, 0x2000)));
+        let mut current = Touched::default();
+        let mut earlier = Touched { ranges: Vec::new(), unknown: true };
+        assert!(
+            !skip_wait(true, &mut pending, &mut current, &mut earlier),
+            "an earlier in-flight list with an unvouched heap pick may still read them"
+        );
+    }
+
+    #[test]
+    fn a_second_list_in_the_same_frame_records_the_picked_heap_spans() {
+        // The frame's first list ran the view pass; a second list in the same
+        // frame gets the same published owned spans recorded into its own
+        // touches, and a pending copy into one of them keeps its wait.
+        let picked = [(7usize, 0x100, 0x200), (9, 0x300, 0x380)];
+        let mut first = Touched::default();
+        let mut second = Touched::default();
+        first.add_picked(picked);
+        second.add_picked(picked);
+        assert_eq!(second.ranges, vec![d(7, 0x100, 0x200), d(9, 0x300, 0x380)]);
+        let mut pending = Pending::default();
+        pending.add(Some(d(9, 0x340, 0x400)));
+        let mut earlier = Touched::default();
+        assert!(!skip_wait(true, &mut pending, &mut second, &mut earlier), "the second list's picked span is a consumer");
+        let mut pending_elsewhere = Pending::default();
+        pending_elsewhere.add(Some(d(7, 0x200, 0x300)));
+        let mut second2 = Touched::default();
+        second2.add_picked(picked);
+        assert!(skip_wait(true, &mut pending_elsewhere, &mut second2, &mut earlier), "a copy beside the picked spans is not met");
+    }
+
+    #[test]
+    fn an_empty_picked_snapshot_is_known_and_adds_nothing() {
+        let mut touched = Touched::default();
+        touched.add_picked(std::iter::empty());
+        assert!(touched.ranges.is_empty());
+        assert!(!touched.unknown);
+        let mut pending = Pending::default();
+        pending.add(Some(d(1, 0x10, 0x20)));
+        let mut earlier = Touched::default();
+        assert!(skip_wait(true, &mut pending, &mut touched, &mut earlier));
+    }
+
+    #[test]
+    fn a_zero_length_picked_span_is_not_a_touch() {
+        let mut touched = Touched::default();
+        touched.add_range(7, 0x100, 0x100);
+        assert!(touched.ranges.is_empty());
     }
 }

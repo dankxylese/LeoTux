@@ -1343,6 +1343,14 @@ impl HostHeap {
         std::mem::take(&mut *changed).into_iter().collect()
     }
 
+    /// Whether any title slot's buffer view was written, or went, since
+    /// the last [`HostHeap::buffer_changes`] took them (nothing taken):
+    /// what a view-heap span snapshot from the last pass may miss
+    /// (`crate::draw`'s `heap_picked_owned`).
+    pub(crate) fn buffer_changes_waiting(&self) -> bool {
+        !self.changed.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
