@@ -535,6 +535,112 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
+/// One thread's fold of the layer's own ahead lists into the submission it is
+/// preparing: the closed lists, in the order recorded, and the work that used
+/// to follow each list's own `ExecuteCommandLists` (the send flag
+/// `crate::mips::sent`) to run once the submission's call has queued them.
+struct AheadFoldState {
+    lists: Vec<Option<ID3D12CommandList>>,
+    after: Vec<Box<dyn FnOnce()>>,
+}
+
+thread_local! {
+    /// The fold in progress on this thread ([`AheadFold`]): `None` where the
+    /// thread is not folding and every ahead list is executed as it is closed,
+    /// as before.
+    static AHEAD_FOLD: std::cell::RefCell<Option<AheadFoldState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While this scope lives, the lists of the layer's own recorded ahead of the
+/// submission on this thread ([`Host::small_list`]'s callers) are closed and
+/// kept for the submission's `ExecuteCommandLists`, in front of its title
+/// lists, instead of each going to the graphics queue on its own. Their
+/// deferred send work is kept too, and run once that call has been queued.
+/// Dropped without taking: the kept lists and closures are dropped silently
+/// (the caller's normal path took them; only an early panic loses them).
+struct AheadFold;
+
+impl AheadFold {
+    /// Starts folding on this thread (one submission at a time, under the
+    /// submission lock).
+    fn begin() -> Self {
+        AHEAD_FOLD.with(|fold| {
+            *fold.borrow_mut() = Some(AheadFoldState { lists: Vec::new(), after: Vec::new() });
+        });
+        AheadFold
+    }
+
+    /// Takes the lists recorded so far and the work to run behind them, in
+    /// the order recorded. Later lists on this thread are no longer folded.
+    fn take(&self) -> (Vec<Option<ID3D12CommandList>>, Vec<Box<dyn FnOnce()>>) {
+        AHEAD_FOLD
+            .with(|fold| fold.borrow_mut().take())
+            .map(|state| (state.lists, state.after))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for AheadFold {
+    fn drop(&mut self) {
+        AHEAD_FOLD.with(|fold| *fold.borrow_mut() = None);
+    }
+}
+
+/// Whether lists of the layer's own recorded ahead on this thread are folded
+/// into the submission's `ExecuteCommandLists` ([`AheadFold`]).
+fn folding() -> bool {
+    AHEAD_FOLD.with(|fold| fold.borrow().is_some())
+}
+
+/// How many ahead lists have been folded on this thread so far (0 where not
+/// folding).
+fn folded_count() -> usize {
+    AHEAD_FOLD.with(|fold| fold.borrow().as_ref().map_or(0, |state| state.lists.len()))
+}
+
+/// Keeps closed ahead list `list` for the submission's `ExecuteCommandLists`
+/// ([`AheadFold`]); false where this thread is not folding and the caller must
+/// execute it now.
+fn fold_ahead(list: Option<ID3D12CommandList>) -> bool {
+    AHEAD_FOLD.with(|fold| match fold.borrow_mut().as_mut() {
+        Some(state) => {
+            state.lists.push(list);
+            true
+        }
+        None => false,
+    })
+}
+
+/// Runs `after` now, or keeps it to run once the submission's
+/// `ExecuteCommandLists` has queued the folded lists (while `folded`).
+fn after_ahead_sent(folded: bool, after: impl FnOnce() + 'static) {
+    if folded {
+        let kept = AHEAD_FOLD.with(|fold| {
+            let mut fold = fold.borrow_mut();
+            match fold.as_mut() {
+                Some(state) => {
+                    state.after.push(Box::new(after));
+                    true
+                }
+                None => false,
+            }
+        });
+        if !kept {
+            fail(format_args!("an ahead send's work was kept while not folding"));
+        }
+    } else {
+        after();
+    }
+}
+
+/// Runs the work kept behind a submission's folded ahead lists, now that its
+/// `ExecuteCommandLists` has been queued.
+fn run_ahead_after(after: Vec<Box<dyn FnOnce()>>) {
+    for f in after {
+        f();
+    }
+}
+
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
@@ -8863,6 +8969,26 @@ impl Host {
         }
     }
 
+    /// Closes `list`, a list of the layer's own recorded ahead of the
+    /// submission, and sends it: kept for the submission's
+    /// `ExecuteCommandLists` when folding ([`AheadFold`]), else executed on the
+    /// graphics queue here, as before.
+    fn send_ahead(&self, list: &ID3D12GraphicsCommandList, folded: bool) -> windows::core::Result<()> {
+        crate::submitzones::host(|| -> windows::core::Result<()> {
+            // SAFETY: an open list of ours, closed once.
+            crate::cardcalls::close(list, || unsafe { list.Close() })?;
+            let cast = list.cast::<ID3D12CommandList>()?;
+            if folded {
+                if !fold_ahead(Some(cast)) {
+                    fail(format_args!("an ahead list was recorded for folding after the fold was taken"));
+                }
+            } else {
+                crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(cast)]);
+            }
+            Ok(())
+        })
+    }
+
     /// A list of ours with the title's wait for earlier work as
     /// `crate::barriers::sync_wait` records it, for a title list submitted
     /// again with no reset since ([`Repeat`]): one of the small lists, kept
@@ -9043,6 +9169,7 @@ impl Host {
         // (`/ readback`): a list claimed, the barrier and the copies recorded,
         // the list closed and run, and kept with them.
         let _readback = crate::submitzones::part(crate::submitzones::Place::SmallReadback);
+        let folded = folding();
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -9051,7 +9178,11 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        if folded {
+            crate::cardzones::layer_folded(&list, "layer: readback objects' bytes up");
+        } else {
+            crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        }
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
@@ -9064,18 +9195,16 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(&list, || list.Close())?;
-                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.send_ahead(&list, folded)?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        if !folded {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_bytes: usize = 0;
@@ -9147,11 +9276,16 @@ impl Host {
         // (`/ readback`): a list claimed, the barrier and the copies recorded,
         // the list closed and run, and kept with them.
         let _readback = crate::submitzones::part(crate::submitzones::Place::SmallReadback);
+        let folded = folding();
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        if folded {
+            crate::cardzones::layer_folded(&list, "layer: readback objects' bytes up");
+        } else {
+            crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        }
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
@@ -9163,18 +9297,16 @@ impl Host {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(&list, || list.Close())?;
-                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.send_ahead(&list, folded)?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        if !folded {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for send in owned {
             // Until this submission has finished (it is counted started);
@@ -9659,12 +9791,17 @@ impl Host {
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
+            let folded = folding();
             self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
-            crate::cardzones::layer(&list, true, "layer: texture uploads");
+            if folded {
+                crate::cardzones::layer_folded(&list, "layer: texture uploads");
+            } else {
+                crate::cardzones::layer(&list, true, "layer: texture uploads");
+            }
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = std::collections::BTreeSet::new();
@@ -9714,11 +9851,7 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        crate::cardcalls::close(&list, || list.Close())?;
-                        crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
+                    self.send_ahead(&list, folded)?;
                     Ok(())
                 })()
             };
@@ -9729,7 +9862,9 @@ impl Host {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
-            self.card_sent(crate::queues::GRAPHICS);
+            if !folded {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
         }
         // Until this submission has finished (it is counted started).
         // The upload buffers and the bytes they copy, for the frame line behind
@@ -9755,6 +9890,9 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
+        // Descriptor writes stay before the submission's call, even when the
+        // drain's list was folded (`aheadfold::Publish::Descriptor`): the
+        // same submission's title lists can bind these slots.
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -9814,10 +9952,15 @@ impl Host {
             }
         }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        let folded = folding();
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
-        crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        if folded {
+            crate::cardzones::layer_folded(&list, "layer: mip handles' copies");
+        } else {
+            crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+        }
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
@@ -9887,16 +10030,15 @@ impl Host {
                     list.ResourceBarrier(&barriers);
                 }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(&list, || list.Close())?;
-                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.send_ahead(&list, folded)?;
                 Ok(())
             })()
         };
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
+        }
+        if !folded {
+            self.card_sent(crate::queues::GRAPHICS);
         }
         for s in &seen {
             s.hosted.drained();
@@ -9907,12 +10049,8 @@ impl Host {
             // the handle's entry: it is the entry from here on, before the
             // handle's slots are made again below.
             crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
         // The uploads this send made and the bytes they copy, for the frame
@@ -9937,17 +10075,40 @@ impl Host {
         // The send is over: the slot work below is `mips`' own glue (`/ slots`),
         // not part of what was sent.
         drop(send);
+        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        // Only `crate::mips::sent` waits for the submission's call when the
+        // list was folded (`aheadfold::Publish::MipsSent`): the level
+        // read-back (`Host::read_now`) queues a copy list directly on the
+        // graphics queue, and must find the upload memory or a copy behind the
+        // folded one. Every descriptor write below stays before the call
+        // (`Publish::Descriptor`): the same submission's title lists can bind
+        // these slots.
+        let sent_after_call = crate::aheadfold::after_the_call(folded, crate::aheadfold::Publish::MipsSent);
+        debug_assert!(!crate::aheadfold::after_the_call(folded, crate::aheadfold::Publish::Descriptor));
+        if !sent_after_call {
+            for &handle in &handles {
+                crate::mips::sent(handle);
+            }
+        }
         // Every handle the drain showed, in the order it showed them: their
         // slots are made again in one pass, and the registry is asked once
         // for all of them (`crate::texevents::slots_showing_batch`), which
         // `crate::mips::remade` counts makes for.
         let _slots = crate::submitzones::part(crate::submitzones::Place::MipsSlots);
-        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         crate::texsend::shown(slots.len() as u64);
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        if sent_after_call {
+            after_ahead_sent(true, move || {
+                for handle in handles {
+                    // A loaded handle's upload is on the queue ahead of anything
+                    // sent from here on (`crate::mips::level_image`).
+                    crate::mips::sent(handle);
+                }
+            });
         }
     }
 
@@ -9964,6 +10125,7 @@ impl Host {
             return;
         }
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
+        let folded = folding();
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
@@ -9979,7 +10141,11 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        if folded {
+            crate::cardzones::layer_folded(&list, "layer: uploads into texture objects");
+        } else {
+            crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
@@ -10003,11 +10169,7 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    crate::cardcalls::close(&list, || list.Close())?;
-                    crate::cardcalls::execute(crate::queues::GRAPHICS, &self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-                    Ok(())
-                })?;
+                self.send_ahead(&list, folded)?;
                 Ok(())
             })()
         };
@@ -10015,7 +10177,9 @@ impl Host {
             fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
         }
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
+        if !folded {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -12075,7 +12239,9 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
+        let fold = AheadFold::begin();
         self.object_send(number);
+        let (ahead, ahead_after) = fold.take();
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -12094,7 +12260,10 @@ impl Host {
         // (the drop backstop covers an unwind).
         let mut cut_executed = CutExecuted::executed(number);
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(ahead.len() + 1);
+            lists.extend(ahead);
+            lists.push(list.list.cast().ok());
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &lists)
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -12104,6 +12273,7 @@ impl Host {
             }
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
+        run_ahead_after(ahead_after);
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
@@ -12285,6 +12455,7 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
+        let fold = (late && queue == crate::queues::GRAPHICS).then(AheadFold::begin);
         self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -12605,7 +12776,16 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        // With ahead lists folded in front of this submission's lists, the
+        // earliest fence behind those sends is the submission's own fence
+        // (below), not a signal queued before it; `sends_signal` would
+        // otherwise signal ahead of the folded sends and let a compute
+        // submission overtake them.
+        let fold_defers_signal =
+            crate::aheadfold::sends_signal_after_lists(late, queue, crate::queues::GRAPHICS, folded_count());
+        if !fold_defers_signal {
+            self.sends_signal(&mut submitted, late);
+        }
         if late && crate::perf_flags::copy_wait_smart() {
             self.note_copy_value(this_submission, self.copy_sent.load(Ordering::Acquire));
         }
@@ -12691,6 +12871,20 @@ impl Host {
             });
         }
         if late {
+            let (ahead, ahead_after) = fold.as_ref().map(AheadFold::take).unwrap_or_default();
+            if !ahead.is_empty() {
+                // The layer's own lists go in front of every list of this
+                // submission, in its first `ExecuteCommandLists` group
+                // (`send_groups` may still split the submission's own lists at
+                // a bottom-of-pipe write).
+                let combined = crate::aheadfold::prepend(ahead, lists, &firsts, &ends);
+                lists = combined.lists;
+                ends = combined.ends;
+                // (`combined.firsts` is the runs' places in the combined
+                // call; the per-run timing below is the synchronous path's,
+                // where no lists are folded.)
+                let _ = combined.firsts;
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -12721,6 +12915,18 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if fold_defers_signal {
+                // The earliest fence behind the folded ahead lists is this
+                // submission's own final fence (there is no queue signal inside
+                // one ExecuteCommandLists); every compute submission from here
+                // on goes behind it (`Host::compute_lists`, `sends_at`). This
+                // is a superset of the sends (the submission's own lists too)
+                // and inherently wider than the old pre-list signal; see the
+                // lane record for the compute-queue trade and wait discipline.
+                self.sends_made.store(false, Ordering::Relaxed);
+                self.sends_at.store(fence, Ordering::Release);
+            }
+            run_ahead_after(ahead_after);
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();

@@ -75,6 +75,7 @@ pub mod capture;
 pub mod console;
 pub mod copyback;
 mod copywait;
+mod aheadfold;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
