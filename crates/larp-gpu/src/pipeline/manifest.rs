@@ -427,7 +427,7 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
     ),
     (
         "LARP_HOST_FLOAT",
-        "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul, bit 2 med3 clamp), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
+        "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul with one never-zero factor, bit 2 med3 clamp, bit 3 plain-product legacy_mul), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
     ),
     (
         "LARP_REFUSED_WRITE_REPORT",
