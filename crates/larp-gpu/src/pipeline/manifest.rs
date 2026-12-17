@@ -390,6 +390,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
         "which replacement variant a shadow shader takes (`1`/`o3`/`od`/`skip`); the replacement is a name's `code` part",
     ),
     (
+        "LARP_SHADOW_PS_PROBE",
+        "whether the measurement-only replacement for pixel `4a399c417a239bc8` is selected; the replacement is a name's `code` part",
+    ),
+    (
         "LARP_PIPELINE_BLOBS",
         "the blobs' own switch: off, no pipeline is read by or written to its blob, so a run with it off cannot share a manifest made with it on",
     ),
@@ -1437,6 +1441,7 @@ mod tests {
         "LARP_SHADER_OPT",
         "LARP_SHADER_REPLACE",
         "LARP_SHADER_SAVE",
+        "LARP_SHADOW_PS_PROBE",
         "LARP_SHARPENING",
         "LARP_SKIP_BINK",
         "LARP_SKIP_INTRO",
