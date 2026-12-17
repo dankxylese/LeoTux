@@ -256,7 +256,7 @@ fn bit_four_changes_only_the_f16_narrow() {
         );
     }
     let bit4 = with_float_bits(0b1_0000, || dxil_of(&body));
-    assert_ne!(bit4, base, "bit 4 must change the nearest-even f16 narrow");
+    assert_ne!(bit4.len(), base.len(), "bit 4 must change the nearest-even f16 narrow");
     assert!(bit4.len() < base.len(), "bit 4 must shrink the DXIL");
 }
 
@@ -276,6 +276,18 @@ fn default_off_output_is_identical_to_master() {
     let dxil = with_float_bits(0, || dxil_of(&fixture));
     assert_eq!(dxil.len(), 2804);
     assert_eq!(fnv(&dxil), 0xeeaf_e707_aadb_897b);
+}
+
+/// The nearest-even f16 narrow at default (bit 4 off) is master's output: the
+/// FNV-1a of a `v_cvt_f16_f32` program's DXIL at master `3eb86bec` before this
+/// change (2768 bytes), including the NaN arm (the named edge cases and the
+/// sweep in `rne_tests` hold the NaN payloads bit-exact).
+#[test]
+fn f16_narrow_default_output_is_identical_to_master() {
+    let body = [vop1(0x0A, 0, vgpr(1))];
+    let dxil = with_float_bits(0, || dxil_of(&body));
+    assert_eq!(dxil.len(), 2768);
+    assert_eq!(fnv(&dxil), 0x8d16_3b59_aa73_07f4);
 }
 
 const fn v_mov_lit(vdst: u8, lit: u32) -> [u32; 2] {
