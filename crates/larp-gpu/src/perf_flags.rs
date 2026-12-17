@@ -40,6 +40,18 @@ pub(crate) fn fed_gpu_upload() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_FED_GPU_UPLOAD"))
 }
 
+/// `LARP_COPY_WAIT_SMART=1` (opt-in, default off): a submission's lists go
+/// behind the copy queue's fence only where they touch bytes a pending copy
+/// writes, or an earlier submission on its queue the card may still run
+/// does; a copy whose destination is not known keeps the wait
+/// (`crate::copywait`). The submission's retirement still waits for the
+/// copy queue's fence behind what it sent.
+#[inline]
+pub(crate) fn copy_wait_smart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_COPY_WAIT_SMART"))
+}
+
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

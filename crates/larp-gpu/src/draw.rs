@@ -1729,7 +1729,13 @@ struct Picks<T = crate::shadow::Shadow> {
     /// or a span's outer `[min_from, max_to)` boundary changed). Avoids
     /// cloning ~6,000 `Arc<Shadow>`s and walking 12,000 `BTreeMap`s every frame.
     published: std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>,
+    /// Cached snapshot of [`Picks::published`] restricted to host copies
+    /// whose card buffer is the layer's (`Shadow::only_held`), for the
+    /// conditional copy wait (`LARP_COPY_WAIT_SMART`): rebuilt with
+    /// `published` when `owned_dirty` is set.
+    published_owned: std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>,
     spans_dirty: bool,
+    owned_dirty: bool,
 }
 
 impl<T> Default for Picks<T> {
@@ -1746,7 +1752,9 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: std::sync::Arc::from([]),
+            published_owned: std::sync::Arc::from([]),
             spans_dirty: false,
+            owned_dirty: false,
         }
     }
 }
@@ -1784,6 +1792,76 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
     forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+impl Picks<crate::shadow::Shadow> {
+    /// [`Picks::published_spans`] restricted to host copies whose card
+    /// buffer is the layer's (`Shadow::only_held`: the fed heap, buffer
+    /// objects, taken buffers, pieces, memory the GPU owns) — the copies
+    /// the copy queue writes, and so the only spans the conditional copy
+    /// wait (`LARP_COPY_WAIT_SMART`, `crate::copywait`) needs. A list that
+    /// runs a shader picking buffers from the heap may read any of them.
+    fn published_owned_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]> {
+        let _ = self.published_spans();
+        if self.owned_dirty {
+            let built: Vec<_> = self
+                .spans
+                .values()
+                .filter(|span| span.shadow.only_held())
+                .map(|span| (span.shadow.clone(), span.min_from, span.max_to))
+                .collect();
+            self.published_owned = std::sync::Arc::from(built);
+            self.owned_dirty = false;
+        }
+        self.published_owned.clone()
+    }
+}
+
+/// What a view heap's picked buffer views are for the conditional copy
+/// wait (`LARP_COPY_WAIT_SMART`): its published owned spans, and whether
+/// the snapshot can be trusted — `false` when the layer has not run its
+/// view pass for the heap yet, or when the title wrote slots in the heap
+/// or changed the host copies' views since the last pass (the next pass
+/// folds them; until then a picked view may show any copy). An untrusted
+/// snapshot is recorded as unknown so the wait is kept.
+fn heap_picked_owned(
+    host: &crate::descriptor::host::HostHeap,
+) -> (Option<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>>, bool) {
+    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(picks) = kept
+        .as_mut()
+        .and_then(|kept| kept.get_mut(&(std::ptr::from_ref(host) as usize)))
+    else {
+        return (None, true);
+    };
+    if picks.passes == 0 {
+        return (None, true);
+    }
+    let seq = crate::descriptor::stage::seq();
+    let ended = crate::descriptor::ended_count();
+    let stale = host.buffer_changes_waiting()
+        || crate::descriptor::ended_in(picks.ended, ended).is_none_or(|gone| !gone.is_empty())
+        || crate::descriptor::stage::changes_in(picks.seq, seq).is_none_or(|changes| !changes.is_empty());
+    (Some(picks.published_owned_spans()), stale)
+}
+
+/// Records a view heap's picked owned spans for `list`'s conditional copy
+/// wait: every `heap_buffers` call records them, whether it ran the
+/// frame's view pass or returned early (the frame's later lists, a list
+/// already past its once-per-list gate, a refresh `whole_due` skips), so
+/// each list's submission covers the views its dynamic-resource stage may
+/// pick. Nothing with the switch off.
+fn record_heap_touch(list: &HostList, host: &crate::descriptor::host::HostHeap) {
+    if !crate::perf_flags::copy_wait_smart() {
+        return;
+    }
+    let (spans, stale) = heap_picked_owned(host);
+    if let Some(spans) = spans {
+        list.owned_touch_snapshot(spans);
+    }
+    if stale {
+        list.owned_unknown_heap_views();
+    }
 }
 
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
@@ -1906,6 +1984,7 @@ impl<T> Picks<T> {
                 self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
             self.published = std::sync::Arc::from(built);
             self.spans_dirty = false;
+            self.owned_dirty = true;
         }
         self.published.clone()
     }
@@ -3899,9 +3978,7 @@ impl State {
         }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
-            return Some(gpu);
-        }
+        let once = list.first_use(ONCE);
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
@@ -3910,15 +3987,25 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        let pass_guard = if once && FRAME.load(Ordering::Acquire) < frame.saturating_add(1) {
+            // Serialize admitted passes through refresh so a later frame cannot
+            // overtake an earlier frame's copies.
+            let pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+            admit_heap_pass_frame(&FRAME, frame).then_some(pass)
+        } else {
+            None
+        };
+        let Some(_pass) = pass_guard else {
+            // With `LARP_COPY_WAIT_SMART`: a list that does not run the view
+            // pass (this frame's pass already taken, the list's once gate
+            // used, or its refresh skipped) still runs a stage whose shader
+            // may pick any owned view of the heap; the heap's published
+            // picked owned spans are recorded for the list here too (or the
+            // list's touches marked unknown if the snapshot cannot be
+            // trusted), so its submission's copy wait covers them.
+            record_heap_touch(list, host);
             return Some(gpu);
-        }
-        // Serialize admitted passes through refresh so a later frame cannot
-        // overtake an earlier frame's copies.
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
-            return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4112,6 +4199,10 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        // With `LARP_COPY_WAIT_SMART`: the pass has just folded the heap's
+        // changes; record its picked owned spans for this list (the whole
+        // set, including any span the `whole_due` gate skipped above).
+        record_heap_touch(list, host);
         drop(_pass);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

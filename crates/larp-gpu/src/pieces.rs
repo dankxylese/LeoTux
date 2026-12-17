@@ -809,12 +809,30 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+    let Some((to, offset_in, slot)) = s
+        .pieces
+        .get(&address)
+        .filter(|p| p.id == id)
+        .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset, p.slot)))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
         return;
     };
-    let (to, offset_in) = to;
+    // The destination in its host copy's title-address space, for the
+    // conditional copy wait (`LARP_COPY_WAIT_SMART`, `crate::copywait`).
+    let dest = SHADOWS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(slot as usize)
+        .and_then(|s| s.as_ref())
+        .map(|shadow| {
+            let (start, _) = shadow.span();
+            crate::copywait::Dest {
+                shadow: Arc::as_ptr(shadow) as usize,
+                from: start + offset_in + at,
+                to: start + offset_in + at + len as u64,
+            }
+        });
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -822,6 +840,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         offset,
         at: offset_in + at,
         len: len as u64,
+        dest,
     });
     HAS_COPIES.store(true, Ordering::Release);
 }

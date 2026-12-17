@@ -3369,9 +3369,20 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// What the fed heap's queued copies go up as for a submission: the copies,
+/// their destination's card buffer, and the host copy's identity and title
+/// start (`crate::copywait::Dest`'s space) for the conditional copy wait
+/// (`LARP_COPY_WAIT_SMART`).
+pub(crate) struct Drain {
+    pub(crate) queued: Vec<Queued>,
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) shadow: usize,
+    pub(crate) start: u64,
+}
+
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
-/// needed) and returns `(queued, card_buffer)` for submission `number`.
-fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+/// needed) and returns what the submission's copy send carries.
+fn drain_for_send(number: u64) -> Option<Drain> {
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
@@ -3407,7 +3418,12 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let queued = std::mem::take(&mut guard.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
         direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
-        guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+        guard.heap.as_ref().map(|h| Drain {
+            queued,
+            buffer: h.shadow.buffer.clone(),
+            shadow: std::sync::Arc::as_ptr(&h.shadow) as usize,
+            start: h.start as u64,
+        })
     };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
@@ -3417,12 +3433,12 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number)?;
+pub(crate) fn take_for_send(number: u64) -> Option<Drain> {
+    let drained = drain_for_send(number)?;
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&drained.queued);
     }
-    Some((queued, buffer))
+    Some(drained)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -3430,7 +3446,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let Some(Drain { queued, buffer, shadow, start }) = drain_for_send(number) else { return };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -3445,6 +3461,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             offset: q.offset,
             at: q.at,
             len: q.len,
+            dest: Some(crate::copywait::Dest {
+                shadow,
+                from: start + q.at,
+                to: start + q.at + q.len,
+            }),
         })
         .collect();
     host.copy_send_refs(number, &copies);
