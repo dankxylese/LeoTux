@@ -9,7 +9,7 @@ the stutter hunt; its open rows are re-cut here, and the rows it closed are not 
 ## Where the tree stands
 
 The runtime is larpcity/larp `645cc19` plus our delta, and the policy is cherry-picks, never a base
-move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `8303a986` (code `4b7b0973` + docs): the sixteen-pick batch with **s13 reverted**, warm-on-create
+move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `4e903c1d` (the /save docs commit on code `4b7b0973`), with the drift-fix docs commit above it: the sixteen-pick batch with **s13 reverted**, warm-on-create
 merged, and the three 2026-12-15 scout branches merged (`scout/vodka`, `scout/larp`, and `scout/larp-amd` by
 cherry-pick minus its duplicate `LARP_COPY_SLAB`) — and regression-checked by `scouts-regress-1`
 ([`logs/2026-12-17-save-scouts-merged-s13-reverted.md`](logs/2026-12-17-save-scouts-merged-s13-reverted.md)).
@@ -110,13 +110,15 @@ pre-s13 raw read is the one thing that works and is not understood — then the 
    manifest warmth, so the back-to-back on/off pair (checkpoint B, with S20's `identity=` and
    `entries=` read from both logs) is what makes it evidence. Not a default until then.
 
-3. **Warm on create for area loads** — the cheapest fix for the remaining first-use waits, priced but
-   not built. Today a pipeline the title creates during a load is queued unless it was warmed from a
-   blob and released (`queue_skips_warmed`), which is exactly the interior's case; the change is to
-   queue a warmed-and-released pipeline when the title creates it inside a load window. **~5 lines in
-   `crates/larp-gpu/src/pipeline/make.rs`, one counter, no new switch.** Price, risk and what a run
-   would read: `../run-dirs/fleet/2026-12-12-hospital-spike-dig.md` §4a. It is the item that needs no
-   game run to write, only one to judge.
+3. **Warm on create for area loads** — **done 2026-12-15, merged (`9c482dde`)**. A warmed-and-released
+   pipeline the title creates inside a load window is made there: the mechanism fires in `warmload-1`
+   (`warmed_at_load=256`, `world_load_marked=256`, `world_load_kept=256`, the cap binding, and
+   `created_without_blob=0` so no mark paid a compile; `skipped_warmed` 22,521 → 20,542 against the
+   base arm). The entry window read **265.7 → 117.0 ms** and its longest frame 6,738.8 → 4,130.1 ms, and
+   the worst frame of the run moved 185.9 → 405.2 ms; the route was not identical, so the pair is
+   consistent with checkpoint B and not attributable on its own. Both arms are in the store
+   (`warmload-base-1`, `warmload-1`) and the tracker's rows. Price, risk and the design:
+   `../run-dirs/fleet/2026-12-12-hospital-spike-dig.md` §4a.
 
 4. **The world-entry frame as a split** — **answered 2026-12-14, and not as assumed.** At the entry second
    on the warm pair, the frame window reads preparing **0.3 ms** and copies **0.0 ms** — the texture sends

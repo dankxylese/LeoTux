@@ -127,6 +127,8 @@ the instrument runs are not the game's experience. The stutter itself: see
 | entry-keep-on-1 | 2026-12-14 22:53 | `9df63837` | the launcher defaults + `LARP_KEEP_WORLD_LOAD=1`; the same short route as the off arm, ~6 min, no timer | 34.0 | 29.4 | 49 | **0/0** | 6,493 | 5.1 · 0.2 · 3.2 | **B on**: `world_load_kept=136` of 256, the entry window **145.6 ms** (longest frame in it 3,498.3 ms) and the run's worst frame 173.9 ms; RSS peak 7.65 GB; 90.2 s translated before the entry. Against the off arm this is the confirmation row 2 needed — the arm that won translated *more*, so manifest warmth is not the explanation |
 | entry-keep-off-1 | 2026-12-14 23:00 | `9df63837` | the launcher defaults, `LARP_KEEP_WORLD_LOAD` deliberately unset; same route | 38.8 | 25.8 | 34 | **0/0** | 7,459 | 5.3 · 0.2 · 4.0 | **B off**: the entry window **532.0 ms** (longest 5,170.2 ms), worst frame 432.3 ms, RSS peak 7.57 GB, 62.7 s translated. Caveats: the route was longer (34 samples against 49, 7,459 draws against 6,493), so the medians are a scene comparison and only the entry and worst-frame figures are the switch's; `manifest_skipped=0` on both arms |
 | audio-quota-1 | 2026-12-14 23:06 | `9df63837` | the launcher defaults + `LARP_AUDIO_LOCK=1`; the dense area, ~8 min | 42.2 | 23.7 | 49 | **0/0** | 9,090 | 4.9 · 0.2 · 6.6 | **arm void, and the reason is final**: the working set was asked for (553 MB min, 1,074 MB max) and Wine reports **32 MB**, so `VirtualLock` refused the heap block (420,720,544 bytes, retried). It still read `late` 5 of 513 takes (~1 %) and the ring **23 of 23** at a late take, longest gap 25.7–35.4 ms against `audio-lock-1`'s 100.2 — so the crackle is the title's mixer under CPU pressure, closed pending a Wine change |
+| warmload-base-1 | 2026-12-15 03:40 | `9df63837` | the launcher defaults, warm-on-create absent — the base arm of the A/B; ~5 min | 39.45 | 25.3 | 30 | **0/0** | 7,201 | 5.9 · 0.2 · 1.9 | **base arm of the warm-on-create A/B**: `skipped_warmed=22521`, `queued_at_its_start=0`, `preloaded_on_creation=0`; entry window **265.7 ms** with the longest frame 6,738.8 ms at 0.2 ms preparing; worst frame 185.9 ms; 30 samples, below the 32 gate |
+| warmload-1 | 2026-12-15 03:45 | `9c482dde` | the same launcher defaults with warm-on-create merged; ~5 min | 39.4 | 25.4 | 29 | **0/0** | 7,120 | 5.6 · 0.2 · 1.9 | **the mechanism fires**: `warmed_at_load=256`, `world_load_marked=256`, `world_load_kept=256` (marks are makes and the cap bound them), `created_without_blob=0` so no mark paid a compile, `skipped_warmed` 22,521 → 20,542 (−1,979); entry **265.7 → 117.0 ms**, longest frame 6,738.8 → 4,130.1 ms; worst frame 405.2 ms; consistent with checkpoint B but not attributable on a non-identical route; 29 samples, below the gate |
 | scouts-regress-1 | 2026-12-17 12:38 | `4b7b0973` | the three scout merges on master — `LARP_LOG_FILE`, `LARP_COPY_SLAB`, the `by_hash` data, the sampler sanitise, three warm-manifest identity fixes, zh-CN/TW, the D3D12 spec guards, the fed-heap runtime write, alias-view refresh, `SetThreadAffinityMask`, the thick 3D slab layout; the owner's route, ~5 min | 34.9 | 28.7 | 46 | **0/0** | 5,783 | 4.8 · 0.2 · 2.9 | **the regression check for the merged scouts**: no crash, no device removal, 0 faults, the picture clean; the dense busy spot read 44–46 ms to the owner against 42–44 pre-merge dense — in family; one startup stall (frame 237, during the load) |
 
 **The 2026-12-13 batch (the five rows above)** ran the launcher's own defaults, uncapped, 8–12 minutes
@@ -145,6 +147,14 @@ stall notes, not the sample statistics, say what the frame was. The em dashes in
 **prep · copies · GPU** are *not tracked* for these rows: the harness reads both from the run's log and
 the record has no field for either, so neither is invented here (see
 [What a record contains](#what-a-record-contains)).
+
+**2026-12-17 — diagnostic arms dropped.** The bisect, probe and experiment arms that never went
+into the store stay out of it and off this page by the owner's decision: `barrier-merge-on-1`,
+`barrier-merge-off-1`, `s13fix-1`, `cbvmade-1`, `nos6-1`, `nos6-nos13-1`, `probe-heap-cbv-1`,
+`probe-pick-1`, `s13reverted-1`, `s13restore-1`, and the older unrecorded arms `fourlanes-1`,
+`keptmips2048-2`, `ninelanes-1`, `prebatch-1`, `stutter-all-in`, `stutter-cpu`. Each keeps its
+log and conditions file under the session's run directory; the s13 arms' outcomes are written up in
+the 2026-12-15 and 2026-12-17 session logs.
 
 ### Base larpcity/larp `645cc19` + our delta (2026-12-08, master `c3321854`, binary `81a7c64c…` from `cd6c9620`)
 
