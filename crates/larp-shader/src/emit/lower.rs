@@ -16215,6 +16215,74 @@ mod rne_tests {
             assert_eq!(bit_path(x), want, "{label}: the reference bit path of {x:#010x}");
         }
     }
+
+    /// The bit-4 form of `f16_bits_rne` (no NaN select: the clamp carries a
+    /// NaN to infinity) is the same as the exact form everywhere outside NaN:
+    /// the same `3 << 20`-input sweep, excluding inputs with `a > 0x7F800000`.
+    #[test]
+    fn without_nan_arm_matches_the_bit_path_outside_nan() {
+        let mut checked = 0u64;
+        for hi in 0u32..1 << 16 {
+            for m in 0u32..16 {
+                for d in [-1i32, 0, 1] {
+                    let x = (hi << 16).wrapping_add((m << 12).wrapping_add_signed(d) & 0xFFFF);
+                    if x & 0x7FFF_FFFF > 0x7F80_0000 {
+                        continue;
+                    }
+                    let want = bit_path(x);
+                    for ftz in [false, true] {
+                        let got = f16_bits_rne_model_nonan(x, ftz);
+                        assert_eq!(
+                            got, want,
+                            "no-NaN form {x:#010x} (ftz {ftz}): {got:#06x}, want {want:#06x}"
+                        );
+                        assert_eq!(
+                            got,
+                            f16_bits_rne_model(x, ftz),
+                            "no-NaN form differs from the exact form outside NaN at {x:#010x}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 3_100_000, "sweep skipped too much: {checked}");
+    }
+
+    /// With the NaN arm dropped, any NaN narrows to infinity of its sign (the
+    /// clamp carries it to 0x7C00 before the sign is added): positive NaN to
+    /// +inf 0x7C00, negative NaN to -inf 0xFC00. The exact form still quiets
+    /// and keeps the payload.
+    #[test]
+    fn without_nan_arm_nan_inputs_narrow_to_infinity() {
+        let positive_nans = [0x7F80_0001, 0x7FA0_2000, 0x7FBF_E000, 0x7FC0_0000, 0x7FFF_FFFF];
+        for x in positive_nans {
+            for ftz in [false, true] {
+                assert_eq!(
+                    f16_bits_rne_model_nonan(x, ftz),
+                    0x7C00,
+                    "positive NaN {x:#010x} (ftz {ftz}) must narrow to +inf"
+                );
+            }
+        }
+        let negative_nans = [0xFF80_0001, 0xFFA0_2000, 0xFFC0_0000, 0xFFFF_FFFF];
+        for x in negative_nans {
+            for ftz in [false, true] {
+                assert_eq!(
+                    f16_bits_rne_model_nonan(x, ftz),
+                    0xFC00,
+                    "negative NaN {x:#010x} (ftz {ftz}) must narrow to -inf"
+                );
+            }
+        }
+        // Infinity is unchanged by dropping the NaN arm.
+        for x in [0x7F80_0000, 0xFF80_0000] {
+            assert_eq!(f16_bits_rne_model_nonan(x, false), f16_bits_rne_model(x, false));
+        }
+        // The default (NaN arm kept) is master's: quieted, payload kept.
+        assert_eq!(f16_bits_rne_model(0x7FC0_0000, false), 0x7E00);
+        assert_eq!(f16_bits_rne_model(0x7FFF_FFFF, false), 0x7FFF);
+    }
 }
 
 #[cfg(test)]

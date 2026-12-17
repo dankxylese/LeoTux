@@ -405,6 +405,69 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `LARP_HOST_FLOAT` bit 4 (`16`) through the emitter, on the hardware adapter and
+    /// WARP: the no-NaN form matches `f16_bits_rne_model_nonan` over the same sweep
+    /// outside NaN, and a NaN input narrows to infinity of its sign (positive NaN
+    /// 0x7C00, negative NaN 0xFC00) instead of a quieted payload.
+    #[test]
+    fn f16_narrowing_without_the_nan_arm_matches_its_model_and_maps_nan_to_infinity() {
+        let mut inputs = vec![
+            0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001,
+            0x3380_0000, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_0000, 0x477F_E000,
+            0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000,
+        ];
+        for h in (0u32..0x7C00).step_by(37).chain([0x3FF, 0x400, 0x7BFF]) {
+            let v = if h < 0x400 {
+                (h as f32 * 2f32.powi(-24)).to_bits()
+            } else {
+                (h & 0x3FF | 0x400) << 13 & 0x7F_FFFF | ((h >> 10) + 112) << 23
+            };
+            let tie = ((f32::from_bits(v) as f64 + 2f64.powi(((h >> 10).max(1) as i32) - 26)) as f32).to_bits();
+            for b in [v, tie] {
+                inputs.extend([b.wrapping_sub(1), b, b + 1]);
+            }
+        }
+        let inputs: Vec<u32> = inputs
+            .iter()
+            .flat_map(|&x| [x, x | 0x8000_0000])
+            .filter(|&x| x & 0x7FFF_FFFF <= 0x7F80_0000)
+            .collect();
+        let cases: Vec<[u32; 4]> = inputs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        let shader = host_float_tests::with_float_bits(0b1_0000, || {
+            build_valu_cs(&[vop1(0x0A, 0, vgpr(1))])
+        });
+        let mut wrong = Vec::new();
+        run_cases(&shader, &cases, |label, [x, ..], got| {
+            let want = crate::emit::lower::f16_bits_rne_model_nonan(x, false);
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{label}: {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        let nan_cases: Vec<[u32; 4]> = [
+            0x7F80_0001,
+            0x7FA0_2000,
+            0x7FBF_E000,
+            0x7FC0_0000,
+            0x7FFF_FFFF,
+            0xFF80_0001,
+            0xFFC0_0000,
+            0xFFFF_FFFF,
+        ]
+        .into_iter()
+        .map(|x| [x, 0, 0, 0])
+        .collect();
+        let mut wrong = Vec::new();
+        run_cases(&shader, &nan_cases, |label, [x, ..], got| {
+            let want = if x & 0x8000_0000 != 0 { 0xFC00 } else { 0x7C00 };
+            if got & 0xFFFF != want && wrong.len() < 20 {
+                wrong.push(format!("{label}: NaN {x:#010x} -> {:#06x}, want {want:#06x}", got & 0xFFFF));
+            }
+        });
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
