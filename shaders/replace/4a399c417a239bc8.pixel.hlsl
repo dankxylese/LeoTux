@@ -31,6 +31,14 @@
 // TEXCOORD7 (register 8, xyzw, nointerpolation), TEXCOORD8 (register 9, uint3,
 // nointerpolation), SV_Barycentrics<0> (linear, y and z read); outputs SV_Target0
 // (register 0, xyzw) and SV_DepthGreaterEqual (x).
+//
+// The include is what makes `apps/larp/build.rs` emit the `heap-2097152` wide
+// variant of this file: the variant's constants are unused here, but without the
+// include `shader_replace::missing_wide_variants()` counts the probe and every run
+// drops to the 1,000,000-view heap, and `pick_heap_variant` would refuse this file
+// on a wide host (both arms must run at master's view-heap limit for the A/B).
+
+#include "view_heap_layout.hlsli"
 
 struct PSIn
 {
