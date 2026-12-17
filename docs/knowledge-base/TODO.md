@@ -18,13 +18,15 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
 - Reference route: `tenlanes-1` 31.1 ms / 32.2 fps median, 4,777 draws, zero over 60 ms. The four
   2026-12-17 runs read 37.05 / 37.5 / 40.5 / 41.2 ms at 6,667 / 7,307 / 7,832 / 7,913 draws — a scene
   comparison, no controlled A/B has moved the median yet.
-- **The dense scene is card-bound and one pixel program is the frame.** `launcher-defaults-2` (dense
-  area) read 43.6 ms with the card 100 % busy on every line, and pixel program `4a399c417a239bc8`
-  (vertex `5d627391703fcb4c`) was **15.5 ms of 43.6 (35 %)**, drawn 22–41 times; the next heaviest
-  pixel program was 0.95 ms. `pass-name-1` names the same pair at 5.5 ms a frame over 109 indirect
-  draws: **targets none, depth D16_UNORM, triangle list, with a pixel shader bound, all-indirect**
-  (arguments on the card, counts not printed). In light windows the same program costs 0.19–0.26 ms at
-  43–55 draws.
+- **The dense scene is card-bound and one shader pair is the frame.** `dense-profile-1` (2026-12-17,
+  `bec81250`): dense window median **42.15 ms**, prep 4.8 ms, copies 0.2, GPU column 4.6; vertex
+  `5d627391703fcb4c` + pixel `4a399c417a239bc8` (targets none, depth D16_UNORM, triangle list, all
+  indirect) across **four pipeline keys** = **12.24 ms a frame** (max 23.2) — **29 % of the frame**;
+  ~375 indirect executions a frame; the argument records are in no CPU-readable host copy. Earlier
+  `launcher-defaults-2` read 43.6 ms with the same pair at 15.5 ms; `pass-name-1` 5.5 ms at 109 draws.
+  The audit (`2026-12-17-depth-pass-audit.md`) says this is the title's shadow-map caster; the PS is
+  alpha-tested and cannot be dropped; the pair includes a 43 KB vertex shader (1,026 calls, 193 raw
+  loads). The DXIL is dumped in `run-dirs/leotux-645cc19/shader-dump-dense-profile-1/`.
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.
