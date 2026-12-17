@@ -48,6 +48,8 @@ pub(crate) struct Figures {
     pub objects: u64,
     /// Buffer views left null as the host would refuse them, since the start.
     pub refused: u64,
+    /// Heap stores or atomics through a slot a refusal guard would drop, so far.
+    pub refused_writes: u32,
     /// Title slots of the host view heaps holding a buffer view now.
     pub held: usize,
     /// Title slots of the host view heaps now.
@@ -59,8 +61,10 @@ pub(crate) fn text(f: &Figures) -> String {
     format!(
         "heap buffer views picked by index per frame: {:.1} passes, {:.1} ms, {:.0} buffer views looked at, \
          {:.0} host copies refreshed; title slots holding a buffer view now: {} of {}; texture slots written \
-         so far: {} placed, {} of objects; buffer views left null as the host would refuse them, so far: {}",
-        f.picked, f.picked_ms, f.picked_views, f.picked_copies, f.held, f.title, f.placed, f.objects, f.refused
+         so far: {} placed, {} of objects; buffer views left null as the host would refuse them, so far: {}; \
+         heap stores or atomics through a slot the guard would refuse, so far: {}",
+        f.picked, f.picked_ms, f.picked_views, f.picked_copies, f.held, f.title, f.placed, f.objects, f.refused,
+        f.refused_writes
     )
 }
 
@@ -87,6 +91,7 @@ mod tests {
             placed: 4,
             objects: 1,
             refused: 0,
+            refused_writes: 0,
             held: 7,
             title: 100,
         }

@@ -16106,6 +16106,10 @@ impl Meter {
                     freed[1],
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            let refused_writes = crate::refusedwrite::count();
+            #[cfg(not(feature = "diagnostics"))]
+            let refused_writes = 0u32;
             let (held, title) = crate::descriptor::buffer_slot_gauge();
             crate::heapline::line(&crate::heapline::Figures {
                 picked,
@@ -16115,6 +16119,7 @@ impl Meter {
                 placed: crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects: crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused: crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+                refused_writes,
                 held,
                 title,
             });

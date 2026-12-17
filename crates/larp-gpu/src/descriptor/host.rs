@@ -521,7 +521,9 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let loop_report = cfg!(feature = "diagnostics") && larp_shader::emit::loop_report();
+        let refused = cfg!(feature = "diagnostics") && larp_shader::emit::refused_write_report();
+        let fixed = if refused { 3 } else if loop_report { 2 } else { 1 };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -586,6 +588,8 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            #[cfg(feature = "diagnostics")]
+            crate::refusedwrite::show(&h, dynamic_base);
         }
         Some(h)
     }

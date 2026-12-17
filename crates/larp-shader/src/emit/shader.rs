@@ -136,6 +136,14 @@ pub fn loop_report_slot() -> u32 {
     heap_view_slot() + 1
 }
 
+/// The view-heap slot of the refused heap write counter's buffer
+/// ([`super::refused_write_report`]): the slot after [`loop_report_slot`], the
+/// same in every shader translated under one limit. The host shows a one-dword
+/// raw UAV there; where it does not, the slot is null and the counts do nothing.
+pub fn refused_write_slot() -> u32 {
+    loop_report_slot() + 1
+}
+
 /// What the loop at console offset `offset` of program `hash` stores when a
 /// lane of it is stopped by the iteration limit: the entry it stores to,
 /// and the entry's dwords (the hash's halves, the offset, and the three
@@ -754,6 +762,23 @@ impl Shader {
             props0
         };
         self.annotate(block, h, props0, props.1)
+    }
+
+    /// Adds one to the refused heap write counter through the view at
+    /// [`refused_write_slot`], in `block`: one lane that reaches a heap store or
+    /// atomic through a slot the host's table does not call a buffer view.
+    pub fn count_refused_heap_write(&mut self, block: usize) {
+        let slot = self.m.i32(refused_write_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        let (add, at) = (self.m.i32(0), self.m.i32(0));
+        let undef = self.m.undef(self.t.i32);
+        let one = self.m.i32(1);
+        let i32t = self.t.i32;
+        self.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, at, undef, undef, one]);
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
