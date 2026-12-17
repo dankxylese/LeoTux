@@ -41,6 +41,16 @@
 # applies only when neither does. Coalesce and dedupe take 0/1 only; both were
 # measured inert on this title.
 #
+# The three dense-scene switches from the 2026-12-17 batch-4 arms are on too:
+# LARP_HOST_FLOAT=24 (bits 3+4: the plain legacy_mul product and the f16 NaN
+# arm dropped — a documented fast-math lowering), LARP_FED_GPU_UPLOAD=1 (the
+# fed heap written in place where the device supports it, staging otherwise)
+# and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread). A value in
+# the environment or ~/.config/larp/linux.env wins; LARP_HOST_FLOAT=0,
+# LARP_FED_GPU_UPLOAD=0 and LARP_SUBMIT_AHEAD=0 turn them off.
+# LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
+# mode is a race.
+#
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
 # D3D12.X device, which answers D3D12_OPTIONS5 with E_NOTIMPL, and ray tracing
 # is inherent to the series-x profile. rt=off is refused with that explanation.
@@ -270,6 +280,25 @@ dittosr_ready() {
   [ -e "$d/dittosr/amd_fidelityfx_dx12.dll" ]
 }
 
+# A value the user's linux.env sets for one of the switches the launcher
+# defaults. `linux/run.sh` sources that file through `larp_load_config`
+# (linux/common.sh), where a value from the caller's environment still wins;
+# read it the same way here, so `--print` composes what the run will use and a
+# linux.env value beats the launcher's default. /dev/null (the tests' setting)
+# and an absent file answer nothing.
+linux_env_value() { # name
+  local name="$1"
+  local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+  [ -f "$cfg" ] && [ "$cfg" != "/dev/null" ] || return 0
+  (
+    set +u
+    set -a
+    # shellcheck source=/dev/null
+    source "$cfg" >/dev/null 2>&1 || true
+    printf '%s' "${!name-}"
+  )
+}
+
 warnings() {
   case "${CFG[upscaler]}" in
     fsr)     fsr_ready || warn "warning: upscaler=fsr needs LARP_FSR_PATH (the folder holding amd_fidelityfx_loader_dx12.dll); FSR will stay off" ;;
@@ -331,6 +360,15 @@ compose() {
   case "${CFG[priority]}" in auto) ;; *) ENVV+=( "LARP_DSTORAGE_PRIORITY=${CFG[priority]}" ) ;; esac
   case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
   ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
+  # The three dense-scene switches are the launcher's defaults now (T30-27).
+  # The caller's environment wins, then linux.env, then the default;
+  # linux/run.sh repeats the same defaults for a direct launch.
+  local sw name val
+  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1; do
+    name="${sw%%=*}"; val="${!name:-}"
+    [ -n "$val" ] || val="$(linux_env_value "$name")"
+    ENVV+=( "$name=${val:-${sw#*=}}" )
+  done
   case "${CFG[upscaler]}" in
     # auto: export neither, so run.sh's own detection (and the title) decide.
     auto) ;;
@@ -503,7 +541,7 @@ self_test() {
   tmp="$(mktemp -d)" || exit 1
   mkdir -p "$tmp/leotux"
 
-  run() { XDG_CONFIG_HOME="$tmp" PLAY_SELFTEST_NESTED=1 "$SELF" "$@"; }
+  run() { LARP_LINUX_CONFIG=/dev/null XDG_CONFIG_HOME="$tmp" PLAY_SELFTEST_NESTED=1 "$SELF" "$@"; }
   ok()   { printf 'ok   %s\n' "$1"; }
   no()   { printf 'FAIL %s: %s\n' "$1" "$2"; fail=1; }
 
@@ -810,6 +848,26 @@ self_test() {
   printf 'priority=highest\n' > "$tmp/leotux/play.conf"
   refuse_conf conf_priority priority --print
   rm -f "$tmp/leotux/play.conf"
+
+  # T30-27: the three dense-scene switches are the launcher's defaults now
+  # (2026-12-17 batch-4 arms), and a value from the environment or linux.env
+  # still wins over the default.
+  expect_word host_float_default   "LARP_HOST_FLOAT=24" --print
+  expect_word fed_upload_default   "LARP_FED_GPU_UPLOAD=1" --print
+  expect_word submit_ahead_default "LARP_SUBMIT_AHEAD=1" --print
+  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_wins
+  expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_wins
+  expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_wins
+  mkdir -p "$tmp/larp"
+  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\n' > "$tmp/larp/linux.env"
+  out="$(LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_file_wins
+  expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_file_wins
+  expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_file_wins
+  out="$(LARP_HOST_FLOAT=8 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_HOST_FLOAT=8" host_float_shell_beats_env_file
+  rm -f "$tmp/larp/linux.env"
 
   # N4: a named run hands the name on, so the log run.sh writes is `<name>.play.log`
   # and `--print`, captured in the run directory, says so. Unnamed composes nothing.

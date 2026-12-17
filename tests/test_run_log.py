@@ -293,6 +293,51 @@ class RunLogTest(unittest.TestCase):
         self.assertIn("first-run.play.log", result.stdout)
         self.assertIn("LARP_RUN_NAME", result.stdout)
 
+    # --- T30-27: the three dense-scene switches default on --------------------------------
+
+    SWITCH_DEFAULTS = (
+        ("LARP_HOST_FLOAT", "24"),
+        ("LARP_FED_GPU_UPLOAD", "1"),
+        ("LARP_SUBMIT_AHEAD", "1"),
+    )
+
+    def printed_switches(self, **extra):
+        result = self.launch(args=("--print-env",), **extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {}
+        for line in result.stdout.splitlines():
+            for name, _ in self.SWITCH_DEFAULTS:
+                if line.startswith(name + ":"):
+                    rows[name] = line.split(":", 1)[1].strip()
+        for name, _ in self.SWITCH_DEFAULTS:
+            self.assertIn(name, rows, "%s missing from --print-env:\n%s" % (name, result.stdout))
+        return rows
+
+    def test_run_sh_exports_the_dense_scene_switch_defaults(self):
+        # A direct `linux/run.sh` launch gets the same defaults the launcher composes.
+        rows = self.printed_switches()
+        self.assertEqual(rows, dict(self.SWITCH_DEFAULTS))
+
+    def test_a_hand_set_switch_in_the_environment_beats_the_default(self):
+        rows = self.printed_switches(
+            LARP_HOST_FLOAT="0", LARP_FED_GPU_UPLOAD="0", LARP_SUBMIT_AHEAD="0",
+        )
+        self.assertEqual(rows, {"LARP_HOST_FLOAT": "0", "LARP_FED_GPU_UPLOAD": "0",
+                                "LARP_SUBMIT_AHEAD": "0"})
+
+    def test_linux_env_beats_the_default_and_the_environment_beats_linux_env(self):
+        cfg = self.tmp / "switch-linux.env"
+        cfg.write_text(
+            "LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\n",
+            encoding="utf-8",
+        )
+        rows = self.printed_switches(LARP_LINUX_CONFIG=str(cfg))
+        self.assertEqual(rows, {"LARP_HOST_FLOAT": "0", "LARP_FED_GPU_UPLOAD": "0",
+                                "LARP_SUBMIT_AHEAD": "0"})
+        rows = self.printed_switches(LARP_LINUX_CONFIG=str(cfg), LARP_HOST_FLOAT="8")
+        self.assertEqual(rows["LARP_HOST_FLOAT"], "8", "the environment did not beat linux.env")
+        self.assertEqual(rows["LARP_FED_GPU_UPLOAD"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()
