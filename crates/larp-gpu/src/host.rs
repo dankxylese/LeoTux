@@ -546,6 +546,24 @@ static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// queue's wait (`LARP_COPY_WAIT_SMART`, [`Host::behind_copies_for_lists`]).
 static COPY_WAIT_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// With `LARP_COPY_WAIT_SMART` and `LARP_CARD_TIMES`: since the last copy
+/// queue line, [`Host::note_copy_dests`]' longest wait to take its pending
+/// guard and its longest push loop, in microseconds, and how many of each
+/// took [`crate::copywait::HOLD_SLOW_US`] or more — the shape of
+/// `crate::cardcalls`' `SLOW_US`.
+static COPY_NOTE_GUARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static COPY_NOTE_PUSH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Records one hold of `us` microseconds into `[max, slow]` — one
+/// `fetch_max`, and one `fetch_add` once over the bar, as `crate::cardcalls`
+/// counts a slow call.
+fn note_hold(stat: &[std::sync::atomic::AtomicU64; 2], us: u64) {
+    stat[0].fetch_max(us, Ordering::Relaxed);
+    if us >= crate::copywait::HOLD_SLOW_US {
+        stat[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// With `LARP_COPY_WAIT_SMART`: per submission sent ahead, the copy queue's
 /// fence value behind every copy it sent — (submission number, value),
 /// oldest first. The submission's retirement (`FINISHED`) waits for that
@@ -1045,10 +1063,19 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[1]),
     );
     if crate::perf_flags::copy_wait_smart() {
+        let guard = crate::copywait::Holds {
+            max_us: COPY_NOTE_GUARD[0].swap(0, Ordering::Relaxed),
+            slow: COPY_NOTE_GUARD[1].swap(0, Ordering::Relaxed),
+        };
+        let push = crate::copywait::Holds {
+            max_us: COPY_NOTE_PUSH[0].swap(0, Ordering::Relaxed),
+            slow: COPY_NOTE_PUSH[1].swap(0, Ordering::Relaxed),
+        };
         copy_say!(
-            "the copy queue's wait with LARP_COPY_WAIT_SMART, per frame: {:.1} submissions put behind it, {:.1} skipped where their lists touched nothing it copies",
+            "the copy queue's wait with LARP_COPY_WAIT_SMART, per frame: {:.1} submissions put behind it, {:.1} skipped where their lists touched nothing it copies{}",
             n(waits[0]),
             n(skips),
+            crate::copywait::note_holds_text(guard, push),
         );
     }
 }
@@ -8921,50 +8948,54 @@ impl Host {
             // recorded, the list claimed, closed and run.
             {
                 let _copies = crate::submitzones::part(crate::submitzones::Place::SmallCopies);
-                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-                for c in &pieces {
-                    copies.push(CopyRef {
-                        class: c.class,
-                        to: &c.to,
-                        from: &c.from,
-                        offset: c.offset,
-                        at: c.at,
-                        len: c.len,
-                        dest: c.dest,
-                    });
-                }
-                for send in &up {
-                    copies.push(CopyRef {
-                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                        to: &send.copy.buffer,
-                        from: &send.upload,
-                        offset: send.offset,
-                        at: 0,
-                        len: send.len,
-                        dest: Some(crate::copywait::Dest {
-                            shadow: std::sync::Arc::as_ptr(&send.copy) as usize,
-                            from: send.copy.span().0,
-                            to: send.copy.span().0 + send.len,
-                        }),
-                    });
-                }
-                if let Some(crate::heapfeed::Drain { ref queued, ref buffer, shadow, start }) = heap {
-                    for q in queued {
+                let copies: Vec<CopyRef<'_>> = {
+                    let _gather = crate::submitzones::part(crate::submitzones::Place::CopiesGather);
+                    let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                    for c in &pieces {
                         copies.push(CopyRef {
-                            class: CopyClass::Heap,
-                            to: buffer,
-                            from: &q.buffer,
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
+                            class: c.class,
+                            to: &c.to,
+                            from: &c.from,
+                            offset: c.offset,
+                            at: c.at,
+                            len: c.len,
+                            dest: c.dest,
+                        });
+                    }
+                    for send in &up {
+                        copies.push(CopyRef {
+                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            to: &send.copy.buffer,
+                            from: &send.upload,
+                            offset: send.offset,
+                            at: 0,
+                            len: send.len,
                             dest: Some(crate::copywait::Dest {
-                                shadow,
-                                from: start + q.at,
-                                to: start + q.at + q.len,
+                                shadow: std::sync::Arc::as_ptr(&send.copy) as usize,
+                                from: send.copy.span().0,
+                                to: send.copy.span().0 + send.len,
                             }),
                         });
                     }
-                }
+                    if let Some(crate::heapfeed::Drain { ref queued, ref buffer, shadow, start }) = heap {
+                        for q in queued {
+                            copies.push(CopyRef {
+                                class: CopyClass::Heap,
+                                to: buffer,
+                                from: &q.buffer,
+                                offset: q.offset,
+                                at: q.at,
+                                len: q.len,
+                                dest: Some(crate::copywait::Dest {
+                                    shadow,
+                                    from: start + q.at,
+                                    to: start + q.at + q.len,
+                                }),
+                            });
+                        }
+                    }
+                    copies
+                };
                 self.copy_send_refs(number, &copies);
             }
             // What the list carried let go behind it (`/ retire`): the upload
@@ -9223,6 +9254,7 @@ impl Host {
             return;
         }
         if crate::perf_flags::copy_wait_smart() {
+            let _note = crate::submitzones::part(crate::submitzones::Place::CopiesNote);
             self.note_copy_dests(copies);
         }
         let opt = crate::perf_flags::opt_copy_batch();
@@ -9373,7 +9405,10 @@ impl Host {
     /// of no bytes writes nothing; one with no known destination makes the
     /// proof unavailable for the copies pending on both queues.
     fn note_copy_dests(&self, copies: &[CopyRef<'_>]) {
+        let timed = crate::cardzones::times();
+        let began = timed.then(now_us);
         let mut pending = self.copy_pending.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = timed.then(now_us);
         for c in copies {
             if c.len == 0 {
                 continue;
@@ -9381,6 +9416,10 @@ impl Host {
             for queue in pending.iter_mut() {
                 queue.add(c.dest);
             }
+        }
+        if let (Some(began), Some(taken)) = (began, taken) {
+            note_hold(&COPY_NOTE_GUARD, taken.saturating_sub(began));
+            note_hold(&COPY_NOTE_PUSH, now_us().saturating_sub(taken));
         }
     }
 

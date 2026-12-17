@@ -124,15 +124,28 @@ pub(crate) struct Holds {
 
 impl Holds {
     /// Records one hold of `us` microseconds.
-    pub(crate) fn record(&mut self, _us: u64) {}
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record(&mut self, us: u64) {
+        self.max_us = self.max_us.max(us);
+        if us >= HOLD_SLOW_US {
+            self.slow += 1;
+        }
+    }
 }
 
 /// The copy-wait line's clause after the skip count: the longest hold of
 /// the pending-destinations guard and of its push loop in
 /// `Host::note_copy_dests`, in microseconds, and how many of each took
 /// [`HOLD_SLOW_US`] or more.
-pub(crate) fn note_holds_text(_guard: Holds, _push: Holds) -> String {
-    String::new()
+pub(crate) fn note_holds_text(guard: Holds, push: Holds) -> String {
+    format!(
+        "; note_copy_dests' longest pending-guard wait {} us and push loop {} us ({} and {} at {} ms or more)",
+        guard.max_us,
+        push.max_us,
+        guard.slow,
+        push.slow,
+        HOLD_SLOW_US / 1000
+    )
 }
 
 /// Sorts `ranges` by `(shadow, from)` and joins ranges of one host copy
