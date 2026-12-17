@@ -323,7 +323,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{DRAINS, Drain, LATE, N, Work, drain, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -374,5 +374,21 @@ mod tests {
             began.elapsed()
         );
         assert!(*done.lock().unwrap());
+    }
+
+    /// The per-drain telemetry slots sit below `LATE`, and a drain with nothing pending returns.
+    #[test]
+    fn drain_slots_fit_below_late_and_an_idle_drain_returns() {
+        assert_eq!(DRAINS, 11);
+        assert_eq!(LATE, DRAINS + 10);
+        assert_eq!(N, LATE + 1);
+        assert!(2 * Drain::Suspend as usize + 1 < LATE);
+        let began = std::time::Instant::now();
+        drain(Drain::Present);
+        assert!(
+            began.elapsed() < std::time::Duration::from_millis(50),
+            "an idle drain took {:?}",
+            began.elapsed()
+        );
     }
 }
