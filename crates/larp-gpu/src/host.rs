@@ -11787,12 +11787,24 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
+        // `LARP_FED_GPU_UPLOAD`: `execute_own` advances `STARTED`, so its
+        // number can be the number a stripe's first viewer carries (`direct`):
+        // every submission number that can retire a viewer must be a cut, or
+        // `CUT + 1` would stamp the present copy's number and its finish
+        // would retire a later cut submission's view (`direct <= finished`).
+        crate::heapfeed::cut(number);
+        // P0: close the post-cut window only once the lists are handed over
+        // (the drop backstop covers an unwind).
+        let mut cut_executed = CutExecuted::executed(number);
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
-            Ok(fence) => fence,
+            Ok(fence) => {
+                cut_executed.fire();
+                fence
+            }
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
@@ -12433,7 +12445,6 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
-                        cut_executed.fire();
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -12509,6 +12520,7 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        cut_executed.fire();
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();

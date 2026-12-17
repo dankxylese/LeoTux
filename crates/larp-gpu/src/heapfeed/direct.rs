@@ -469,6 +469,20 @@ mod tests {
     }
 
     #[test]
+    fn a_present_copy_cut_stamps_the_next_submission() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let m = Marks::new(SPAN);
+        m.sent([(0, SPAN as u64)].into_iter(), 1);
+        // Submission 2 is the present copy (execute_own); it is a cut too, so
+        // a write decided after its cut is first seen by submission 3.
+        m.wrote(0, 16, 2);
+        assert_eq!(m.direct[0].load(Relaxed), 3);
+        // Submission 3 is cut and running while submission 2 has finished:
+        // the stripe stays queued, not written in place.
+        assert_eq!(m.check(0, 16, 2, 3), Verdict::InFlight);
+    }
+
+    #[test]
     fn post_cut_window_and_epoch_wait() {
         use std::sync::atomic::Ordering::Relaxed;
         // P0: CUT past EXECUTED reads as post-cut until the execute fires.
