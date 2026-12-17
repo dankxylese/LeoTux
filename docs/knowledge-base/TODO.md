@@ -33,6 +33,11 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   instructions (45.7 % of the PS, 23.1 % of the pair). The VS has 330 `legacy_mul` guards (1,043 instr,
   21.5 %; the merged #6284 caps that at 10.6 % of the pair). Host-float #484 is ~1.3 % of the pair
   (bit 0 only), #5515 has zero sites, CFG simplify ≤0.7 %.
+- **The f16 narrowing landed and moved the dense scene**: `dense-verify-1` (2026-12-17, `38541b78`)
+  draw-matched against `dense-profile-1`: the heavy pair 12.91 → **6.56 ms** median (down 49 %), the
+  frame 22–24 → **26–28.6 fps** at 6–9.5k draws (35.0 ms median in its 33 in-world samples, p90 39.7,
+  zero over 60). 30 fps is ~3–6 ms away; the next read is the PS probe (`dense-probe-1`) and the
+  host-float arm (`dense-hostfloat-1`).
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.
