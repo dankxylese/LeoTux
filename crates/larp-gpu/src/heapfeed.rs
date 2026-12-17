@@ -3799,6 +3799,22 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn a_pending_stripe_leaves_buffered_small_writes_buffered() {
+        // `direct::may` false: the stripe holds a pending copy or an in-flight
+        // write, so this range is queued whatever the buffered small writes
+        // hold. They must stay buffered and coalesce even when they overlap
+        // this range: both then go into the one chronological buffer.
+        assert_eq!(direct_plan(false, false), DirectPlan::NotDirect);
+        assert_eq!(direct_plan(false, true), DirectPlan::NotDirect);
+        // Allowed in place: a range disjoint from the buffered small writes is
+        // written without flushing them; one that overlaps or lies within a
+        // bridgeable gap flushes them first and asks `may` again (the flush
+        // itself holds the stripe).
+        assert_eq!(direct_plan(true, false), DirectPlan::WriteInPlace);
+        assert_eq!(direct_plan(true, true), DirectPlan::FlushThenRecheck);
+    }
+
+    #[test]
     fn long_overlap_chain_stays_within_max_span_and_preserves_order() {
         let heap_start = 0x7000_0000usize;
         let max_span = 128u64;
