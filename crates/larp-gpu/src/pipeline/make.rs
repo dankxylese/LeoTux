@@ -5026,6 +5026,145 @@ mod ask_tests {
     }
 
     #[test]
+    fn the_menu_hold_is_bounded_when_nothing_is_made() {
+        // The menu hold's own bound: with pipelines still waiting and none made,
+        // it gives up after HOLD_STUCK exactly as the render-phase hold does.
+        let now = Instant::now();
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(
+            hold.tick(true, 1_000, 5, now + Duration::from_secs(1)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(true, 1_000, 5, now + HOLD_STUCK - Duration::from_millis(1)),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 5,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(true, 1_000, 5, now + HOLD_STUCK),
+            MenuHoldTick::GiveUp(expected)
+        );
+    }
+
+    #[test]
+    fn the_menu_hold_still_ends_when_the_queue_has_been_empty_for_three_seconds() {
+        // The bound does not replace the release: an empty queue still ends the
+        // hold after HOLD_EMPTY, and only once the listed pipelines are queued.
+        let now = Instant::now();
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(hold.tick(false, 1_000, 0, now), MenuHoldTick::Keep);
+        assert_eq!(
+            hold.tick(true, 1_000, 0, now + HOLD_EMPTY - Duration::from_millis(1)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(true, 1_000, 0, now + HOLD_EMPTY),
+            MenuHoldTick::Release
+        );
+        // A queue that fills again before the three seconds starts them anew,
+        // and nothing is given up while it is being made.
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(
+            hold.tick(true, 1_000, 0, now + Duration::from_secs(2)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(true, 1_000, 4, now + Duration::from_secs(2)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(
+                true,
+                1_001,
+                4,
+                now + Duration::from_secs(2) + HOLD_STUCK - Duration::from_millis(1)
+            ),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 4,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(
+                true,
+                1_001,
+                4,
+                now + Duration::from_secs(2) + HOLD_STUCK
+            ),
+            MenuHoldTick::GiveUp(expected)
+        );
+        // The same hold, looked at again: nothing more is said.
+        assert_eq!(
+            hold.tick(
+                true,
+                1_001,
+                4,
+                now + Duration::from_secs(2) + HOLD_STUCK + Duration::from_secs(10)
+            ),
+            MenuHoldTick::Keep
+        );
+    }
+
+    #[test]
+    fn the_menu_hold_gives_up_once_and_a_making_begins_another() {
+        let now = Instant::now();
+        let mut hold = MenuHold::new(10, now);
+        let expected = StuckHold {
+            waiting: 3,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(true, 10, 3, now + HOLD_STUCK),
+            MenuHoldTick::GiveUp(expected)
+        );
+        // Once the hold has given up, looking again says nothing more.
+        assert_eq!(
+            hold.tick(true, 10, 3, now + HOLD_STUCK * 4),
+            MenuHoldTick::Keep
+        );
+        // One made: the hold begins again, from that making.
+        let made_at = now + HOLD_STUCK * 4;
+        assert_eq!(hold.tick(true, 11, 3, made_at), MenuHoldTick::Keep);
+        assert_eq!(
+            hold.tick(true, 11, 3, made_at + HOLD_STUCK - Duration::from_millis(1)),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 3,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(true, 11, 3, made_at + HOLD_STUCK),
+            MenuHoldTick::GiveUp(expected)
+        );
+        // A queue that runs empty and fills again begins another too: 179 s of
+        // waiting does not fire.
+        let emptied = made_at + HOLD_STUCK * 2;
+        assert_eq!(hold.tick(true, 11, 0, emptied), MenuHoldTick::Keep);
+        assert_eq!(
+            hold.tick(true, 11, 4, emptied + Duration::from_secs(1)),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 4,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(
+                true,
+                11,
+                4,
+                emptied + Duration::from_secs(1) + HOLD_STUCK
+            ),
+            MenuHoldTick::GiveUp(expected)
+        );
+    }
+
+    #[test]
     fn a_drop_reaches_the_figures_and_the_read_clears_them() {
         // How a drop reaches the two figures the frame line prints, and that
         // the read empties them so the next window starts from nothing. The
