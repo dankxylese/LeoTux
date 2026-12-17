@@ -39,6 +39,9 @@ pub(crate) struct Dest {
 
 /// The destinations of the copies the copy queue was sent, for one host
 /// queue, since that queue last went behind the copy queue's fence.
+/// Touched only under the submission lock (`Host::submitted`: `note_copy_dests`
+/// from `copy_send_refs`, `behind_copies` and `behind_copies_for_lists` from
+/// `Host::submit`), so it needs no lock of its own.
 #[derive(Default, Debug)]
 pub(crate) struct Pending {
     /// Joined per host copy ([`join`]) in place once [`skip_wait`] has run.
@@ -104,6 +107,48 @@ impl Touched {
             self.add_range(shadow, from, to);
         }
     }
+}
+
+/// A hold of this long is not the critical section: it waited (or the host
+/// paused). Ten milliseconds, as `crate::cardcalls`' `SLOW_US` takes it.
+pub(crate) const HOLD_SLOW_US: u64 = 10_000;
+
+/// A small critical section's longest hold in microseconds and how many
+/// holds took [`HOLD_SLOW_US`] or more — the shape of `crate::cardcalls`'
+/// slow-call count, for the pending-destinations guard and its push loop in
+/// `Host::note_copy_dests`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Holds {
+    /// The longest hold, in microseconds.
+    pub(crate) max_us: u64,
+    /// How many holds took [`HOLD_SLOW_US`] or more.
+    pub(crate) slow: u64,
+}
+
+impl Holds {
+    /// Records one hold of `us` microseconds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record(&mut self, us: u64) {
+        self.max_us = self.max_us.max(us);
+        if us >= HOLD_SLOW_US {
+            self.slow += 1;
+        }
+    }
+}
+
+/// The copy-wait line's clause after the skip count: the longest hold of
+/// the pending-destinations guard and of its push loop in
+/// `Host::note_copy_dests`, in microseconds, and how many of each took
+/// [`HOLD_SLOW_US`] or more.
+pub(crate) fn note_holds_text(guard: Holds, push: Holds) -> String {
+    format!(
+        "; note_copy_dests' longest pending-guard wait {} us and push loop {} us ({} and {} at {} ms or more)",
+        guard.max_us,
+        push.max_us,
+        guard.slow,
+        push.slow,
+        HOLD_SLOW_US / 1000
+    )
 }
 
 /// Sorts `ranges` by `(shadow, from)` and joins ranges of one host copy
@@ -179,7 +224,7 @@ pub(crate) fn skip_wait(smart: bool, pending: &mut Pending, current: &mut Touche
 
 #[cfg(test)]
 mod tests {
-    use super::{Dest, Pending, Touched, join, skip_wait};
+    use super::{Dest, HOLD_SLOW_US, Holds, Pending, Touched, join, note_holds_text, skip_wait};
 
     fn d(shadow: usize, from: u64, to: u64) -> Dest {
         Dest { shadow, from, to }
@@ -390,5 +435,29 @@ mod tests {
         let mut touched = Touched::default();
         touched.add_range(7, 0x100, 0x100);
         assert!(touched.ranges.is_empty());
+    }
+
+    #[test]
+    fn holds_keep_the_longest_and_count_slow_at_the_bar() {
+        let mut holds = Holds::default();
+        holds.record(4);
+        holds.record(HOLD_SLOW_US - 1);
+        assert_eq!(holds, Holds { max_us: HOLD_SLOW_US - 1, slow: 0 }, "under the bar is no slow hold");
+        holds.record(HOLD_SLOW_US);
+        assert_eq!(holds, Holds { max_us: HOLD_SLOW_US, slow: 1 }, "the bar counts, as in cardcalls");
+        holds.record(7);
+        holds.record(1_050_400);
+        assert_eq!(holds, Holds { max_us: 1_050_400, slow: 2 }, "a longer slow hold keeps the maximum");
+    }
+
+    #[test]
+    fn note_holds_text_names_both_maxes_and_the_slow_counts() {
+        let text = note_holds_text(
+            Holds { max_us: 12, slow: 0 },
+            Holds { max_us: 1_050_400, slow: 1 },
+        );
+        assert!(text.contains("longest pending-guard wait 12 us and push loop 1050400 us"), "{text}");
+        assert!(text.contains("(0 and 1 at 10 ms or more)"), "{text}");
+        assert_eq!(HOLD_SLOW_US, 10_000);
     }
 }

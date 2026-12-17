@@ -116,6 +116,13 @@ pub(crate) enum Place {
     /// recorded, the list claimed, closed and run, and kept — what the stage
     /// packages and submits.
     SmallCopies,
+    /// `small_send / copies`' gather of the copies it sends: the
+    /// `Vec::with_capacity` and the three push loops of `small_and_heap_send`.
+    CopiesGather,
+    /// `small_send / copies`' pending destinations noted with
+    /// `LARP_COPY_WAIT_SMART` (`Host::note_copy_dests`), under the pending
+    /// guard.
+    CopiesNote,
     /// `small_send / copies`' runs planned: the linear pass that proves the
     /// copies are already in emission order (`crate::host::copy_stream`) or
     /// the planner behind it (`copy_runs`).
@@ -212,6 +219,8 @@ impl Place {
         Place::SmallSend,
         Place::SmallTake,
         Place::SmallCopies,
+        Place::CopiesGather,
+        Place::CopiesNote,
         Place::CopiesPlan,
         Place::CopiesEmit,
         Place::CopiesOpen,
@@ -269,7 +278,7 @@ impl Place {
             | Place::SmallHeap
             | Place::SmallTiles
             | Place::SmallSignal => Some(Place::SmallSend),
-            Place::CopiesPlan | Place::CopiesEmit | Place::CopiesOpen | Place::CopiesClose => {
+            Place::CopiesGather | Place::CopiesNote | Place::CopiesPlan | Place::CopiesEmit | Place::CopiesOpen | Place::CopiesClose => {
                 Some(Place::SmallCopies)
             }
             _ => None,
@@ -308,6 +317,8 @@ impl Place {
             Place::SmallSend => "submit: small_send",
             Place::SmallTake => "submit: small_send / take",
             Place::SmallCopies => "submit: small_send / copies",
+            Place::CopiesGather => "submit: small_send / copies / gather",
+            Place::CopiesNote => "submit: small_send / copies / note",
             Place::CopiesPlan => "submit: small_send / copies / plan",
             Place::CopiesEmit => "submit: small_send / copies / emit",
             Place::CopiesOpen => "submit: small_send / copies / open",
@@ -394,14 +405,22 @@ pub(crate) const SMALL_PARTS: [Place; 7] = [
     Place::SmallSignal,
 ];
 
-/// The parts of `copies`, in the order they run inside the stage: the runs
-/// planned, the copies recorded on the list, the list claimed, and the list
-/// closed and executed. Their rows add up to the stage's but for the glue
-/// between them. `copies` is where 70 % of a 12,635-draw prepare is
-/// (`small_send / copies` 6.92 ms of 9.91 ms of preparing) and none of it
-/// could be told apart from the driver's own calls before these.
-pub(crate) const COPIES_PARTS: [Place; 4] =
-    [Place::CopiesPlan, Place::CopiesEmit, Place::CopiesOpen, Place::CopiesClose];
+/// The parts of `copies`, in the order they run inside the stage: the copies
+/// gathered, the pending destinations noted, the runs planned, the copies
+/// recorded on the list, the list claimed, and the list closed and executed.
+/// Their rows add up to the stage's but for the glue between them. `copies` is
+/// where 70 % of a 12,635-draw prepare is (`small_send / copies` 6.92 ms of
+/// 9.91 ms of preparing) and none of it could be told apart from the driver's
+/// own calls before these; the 1,050 ms glue of one run is split by
+/// `CopiesGather` and `CopiesNote`.
+pub(crate) const COPIES_PARTS: [Place; 6] = [
+    Place::CopiesGather,
+    Place::CopiesNote,
+    Place::CopiesPlan,
+    Place::CopiesEmit,
+    Place::CopiesOpen,
+    Place::CopiesClose,
+];
 
 /// The parts [`text`] subtracts from `place`'s row to name its glue (`/ other`
 /// beside it): a stage with no parts has no glue to name. Every part of a stage
@@ -580,6 +599,8 @@ fn of(place: Place) -> Zone {
         Place::SmallSend => at!("submit: small_send"),
         Place::SmallTake => at!("submit: small_send / take"),
         Place::SmallCopies => at!("submit: small_send / copies"),
+        Place::CopiesGather => at!("submit: small_send / copies / gather"),
+        Place::CopiesNote => at!("submit: small_send / copies / note"),
         Place::CopiesPlan => at!("submit: small_send / copies / plan"),
         Place::CopiesEmit => at!("submit: small_send / copies / emit"),
         Place::CopiesOpen => at!("submit: small_send / copies / open"),
@@ -1045,6 +1066,8 @@ mod tests {
     /// glue (`/ other`) is what is left between them.
     #[test]
     fn a_part_of_copies_is_named_with_its_whole_path() {
+        assert_eq!(Place::CopiesGather.name(), "submit: small_send / copies / gather");
+        assert_eq!(Place::CopiesNote.name(), "submit: small_send / copies / note");
         assert_eq!(Place::CopiesPlan.name(), "submit: small_send / copies / plan");
         assert_eq!(Place::CopiesEmit.name(), "submit: small_send / copies / emit");
         assert_eq!(Place::CopiesOpen.name(), "submit: small_send / copies / open");
@@ -1053,10 +1076,31 @@ mod tests {
             assert_eq!(part.part_of(), Some(Place::SmallCopies), "{part:?} splits copies");
             assert!(parts(Place::SmallCopies).contains(&part), "{part:?} is not in copies' glue list");
         }
-        assert_eq!(COPIES_PARTS.len(), 4, "plan, emit, open, close");
+        assert_eq!(COPIES_PARTS.len(), 6, "gather, note, plan, emit, open, close");
         assert_eq!(Place::SmallCopies.part_of(), Some(Place::SmallSend), "copies is small_send's");
         // And up the chain: a part of the copies is the send's whole too.
         assert_eq!(whole_root(Place::CopiesEmit), Some(Place::SmallSend));
+    }
+
+    /// The two parts the 1,050 ms glue of `small_send / copies` is split
+    /// into: the `copies` vec gathered in `small_and_heap_send` and the
+    /// pending destinations noted in `copy_send_refs` (`/ gather` and
+    /// `/ note`). Their rows sit under `copies` and come out of its glue,
+    /// so a window reading `copies / other` at 1,050 ms says neither.
+    #[test]
+    fn the_copies_glue_is_split_into_gather_and_note() {
+        let frames = 1000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::SmallSend.id() as usize] = 7_000_000;
+        spent[Place::SmallCopies.id() as usize] = 7_000_000;
+        spent[Place::CopiesGather.id() as usize] = 1_000_000; // 1.00 ms a frame
+        spent[Place::CopiesNote.id() as usize] = 2_000_000; // 2.00
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: small_send / copies / gather 1.00 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies / note 2.00 ms"), "{text}");
+        assert!(text.contains("submit: small_send / copies / other 4.00 ms"), "the glue is what neither part covers: {text}");
+        assert_eq!(whole_root(Place::CopiesGather), Some(Place::SmallSend), "gather is copies' and the send's");
+        assert_eq!(whole_root(Place::CopiesNote), Some(Place::SmallSend), "note is copies' and the send's");
     }
 
     /// The inside of `copies` is counted once, through the stage: its parts'
