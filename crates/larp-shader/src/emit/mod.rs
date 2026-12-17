@@ -114,6 +114,10 @@ mod no_live_quads_tests;
 /// (`LARP_AMD_SPLIT_JOINS`).
 #[cfg(test)]
 mod split_joins_tests;
+/// Whether UAV heap handles are marked globally coherent in a compute program across
+/// `s_barrier` (`LARP_COHERENT_VIEWS`).
+#[cfg(test)]
+mod coherent_views_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
