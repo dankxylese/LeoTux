@@ -70,6 +70,37 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+/// `LARP_FED_GPU_UPLOAD` (opt-in, default off): announcements written in place.
+mod direct;
+
+/// Whether the fed heap may be made in card memory the CPU maps
+/// (`GPUUploadHeapSupported`, `crate::heapfeed::direct`).
+pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
+    direct::mapped_heap_allowed(upload_heaps)
+}
+
+/// `Host::submit`, under the submission lock, right after its last take of
+/// the queued copies ([`send`], [`take_for_send`]): host submission `number`
+/// is cut, and a write in place decided from here on is first seen by the
+/// next one; waits for the bytes of those decided before ([`direct`]).
+/// Nothing with `LARP_FED_GPU_UPLOAD` off (one load).
+pub(crate) fn cut(number: u64) {
+    if direct::in_use() {
+        let epoch = {
+            let _feed = feed();
+            direct::cut_locked(number)
+        };
+        direct::wait_written(epoch);
+    }
+}
+
+/// Submission `number`'s lists were handed to the card ([`cut`]): closes the
+/// post-cut window ([`direct`]). Fired on every path past the cut (a guard in
+/// `Host::submit`).
+pub(crate) fn executed(number: u64) {
+    direct::executed(number);
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -553,6 +584,9 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// `LARP_FED_GPU_UPLOAD`: where the CPU maps the card buffer, when
+    /// announcements are written in place ([`direct`]); 0 otherwise.
+    direct: usize,
     queued: Vec<Queued>,
     /// Small writes buffered for coalescing ([`coalesce_on`]), in the order
     /// they were announced, their snapshots back to back in `scratch`.
@@ -597,6 +631,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: 0,
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -982,10 +1017,16 @@ impl Feed {
         {
             prev.len = merged_len;
             prev.pieces += 1;
+            if self.direct != 0 {
+                direct::queued(prev.at as usize, (prev.at + prev.len) as usize);
+            }
             return;
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1093,6 +1134,50 @@ impl Feed {
         Ok(kept_out)
     }
 
+    /// `LARP_FED_GPU_UPLOAD`: title bytes `[from, to)` of the heap to be
+    /// written in place into the card buffer, where [`direct::may`] allows
+    /// it. The decision and the stripes' marks are made in this section of
+    /// the feed's lock, so in order with the copies queued around it; the
+    /// bytes themselves are written by the caller once the lock is let go
+    /// (`later`, counted in [`direct::writing`] so a cut waits for them).
+    /// With the check they are written here, through the model. False: not
+    /// taken (always, with the switch off); the caller queues the range.
+    fn put_direct(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        later: &mut Vec<(usize, *mut u8, usize)>,
+    ) -> Result<bool, Want> {
+        if self.direct == 0 {
+            return Ok(false);
+        }
+        // Buffered small writes hold older bytes: queue them first (marked
+        // pending, so `may` below holds the stripe if they overlap).
+        self.flush_pending(made)?;
+        if !direct::may(from - start, to - start) {
+            return Ok(false);
+        }
+        let dst = (self.direct + (from - start)) as *mut u8;
+        direct::wrote(from - start, to - start);
+        // With the check: take into the model first, then the card buffer
+        // (write-combined: not read back).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let Model { bytes, unread } = model;
+            let beside = &mut bytes[from - start..to - start];
+            let read = take(from, beside.as_mut_ptr(), to - from);
+            mark(unread, from - start, to - from, read);
+            // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
+            // heap's range lies in it), apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return Ok(true);
+        }
+        later.push((from, dst, to - from));
+        Ok(true)
+    }
+
     /// With the check: records a small write's snapshot in the model, at `rel`
     /// in the heap, as the direct path records the bytes it takes. The bytes
     /// recorded are the snapshot's, so a later title write does not rewrite
@@ -1171,16 +1256,36 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // `LARP_FED_GPU_UPLOAD`: announcements written in place, once this
+        // fill's copy has run ([`direct`]).
+        let mut direct_on = false;
+        if let Some(mapped) = shadow.fed_mapping() {
+            feed.direct = mapped as usize;
+            direct::start(end - start);
+            direct_on = true;
+            tracing::info!(
+                "the fed graphics heap in card memory the CPU maps (LARP_FED_GPU_UPLOAD=1): announcements written in place, \
+                 no copy queue, once the first fill has run"
+            );
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if direct_on {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory the CPU maps, fed from \
+                 title memory at the title's announcements written in place; nothing compared, nothing fetched back, \
+                 no guards"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -1355,6 +1460,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // `LARP_FED_GPU_UPLOAD`: ranges taken for writing in place, written once
+    // the lock is let go.
+    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
     // Whether a span of this announcement went up without being recorded
     // (the control's class), counted once per announcement and not once per
     // span: an announcement cut by the card's own ranges is several spans.
@@ -1377,22 +1485,29 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made, Some(event)) {
-                    Ok(this_kept_out) => {
-                        kept_out |= this_kept_out;
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, &model.bytes, start);
-                        }
-                    }
+                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+                    Ok(direct) => direct,
                     Err(want) => {
                         wanted = Some((want, a));
                         break;
                     }
+                };
+                if !direct {
+                    match feed.queue(start, a, b, &mut made, Some(event)) {
+                        Ok(this_kept_out) => kept_out |= this_kept_out,
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
+                    }
+                }
+                kept += b - a;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (b - a) as u64);
+                // With the check: the differing runs this covers are stated.
+                #[cfg(feature = "diagnostics")]
+                if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                    follow.stated(a, b, event, &model.bytes, start);
                 }
             }
             // The control kept this announcement out of the expectation: one
@@ -1411,8 +1526,27 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // `LARP_FED_GPU_UPLOAD`: the memcpy order taken while the feed's lock
+        // is still held (P1: concurrent announcements' bytes land in decision
+        // order, never interleaved), the epoch entered under it too so the
+        // cut waits for these bytes.
+        let direct = if in_place.is_empty() {
+            None
+        } else {
+            Some((direct::write_order(), direct::writing(in_place.len())))
+        };
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        // `LARP_FED_GPU_UPLOAD`: the bytes taken in place, with no feed lock
+        // held but serialized against each other in announcement order.
+        if let Some((order, direct_epoch)) = direct {
+            for &(from, dst, len) in &in_place {
+                take(from, dst, len);
+            }
+            direct::written(direct_epoch, in_place.len());
+            drop(order);
+            in_place.clear();
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -3108,6 +3242,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    direct::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -3235,6 +3370,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     } else {
         let queued = std::mem::take(&mut guard.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+        direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
