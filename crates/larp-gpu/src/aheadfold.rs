@@ -25,9 +25,14 @@ pub(crate) struct Folded<L> {
 /// the submission's fence signals end at (`Host::send_groups`). An ahead list
 /// is in the combined call before every run's lists, and no place in `firsts`
 /// or `ends` names it.
-pub(crate) fn prepend<L>(ahead: Vec<L>, lists: Vec<L>, firsts: &[usize], ends: &[usize]) -> Folded<L> {
-    let _ = ahead;
-    Folded { lists, firsts: firsts.to_vec(), ends: ends.to_vec() }
+pub(crate) fn prepend<L>(mut ahead: Vec<L>, mut lists: Vec<L>, firsts: &[usize], ends: &[usize]) -> Folded<L> {
+    let k = ahead.len();
+    ahead.append(&mut lists);
+    Folded {
+        lists: ahead,
+        firsts: firsts.iter().map(|&i| i + k).collect(),
+        ends: ends.iter().map(|&i| i + k).collect(),
+    }
 }
 
 /// Whether the send fence of a late submission has to be the submission's own
@@ -37,8 +42,7 @@ pub(crate) fn prepend<L>(ahead: Vec<L>, lists: Vec<L>, firsts: &[usize], ends: &
 /// lists were folded. A compute submission's lists are not folded; with
 /// nothing folded the separate signal stays where it was, before the lists.
 pub(crate) fn sends_signal_after_lists(late: bool, queue: usize, graphics: usize, folded: usize) -> bool {
-    let _ = (late, queue, graphics, folded);
-    false
+    late && queue == graphics && folded > 0
 }
 
 #[cfg(test)]

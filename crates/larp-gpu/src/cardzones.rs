@@ -33,7 +33,10 @@
 //! card copies brought up to date, copies between card copies), and among
 //! its lists on its queue the title's waits recorded again, the state
 //! preludes, the copies back behind the lists, the compare of card copies,
-//! and the present's copy. Their marks are kept on the thread that
+//! and the present's copy. A send ahead may be folded into the submission's
+//! one ExecuteCommandLists call ahead of its title lists ([`layer_folded`]):
+//! its run is then counted with the submission's [`Sending`] and placed
+//! before its first title list. Their marks are kept on the thread that
 //! prepares the submission ([`LAYERS`]) and go with its flight
 //! ([`layers_sent`]), whose landing lands them in the order the queues ran
 //! them ([`layers_landed`]). The time between two lists' zones on a queue
@@ -495,6 +498,11 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Folded into the submission's one ExecuteCommandLists call before its
+    /// title lists ([`layer_folded`]); ahead of its lists like `ahead`, but
+    /// sent as the submission's own, its run counted with the submission's
+    /// [`Sending`].
+    folded: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
@@ -534,11 +542,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, folded: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.folded, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
     open_mark(list, &layer.zones, key(name), None, || Cow::Borrowed(name), Extra::default());
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -561,6 +570,24 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
             }
+        }
+    });
+}
+
+/// [`layer`] for a list of the layer's own folded into its submission's one
+/// ExecuteCommandLists call before its title lists (`crate::host`'s fold of
+/// the sends ahead): it runs among the submission's lists, its run counted
+/// with the submission's [`Sending`] ([`layers_landed`]), at the place before
+/// the submission's first title list.
+pub(crate) fn layer_folded(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    layer(list, false, name);
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+            (layer.at, layer.folded) = (Some(0), true);
         }
     });
 }
@@ -774,7 +801,10 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     }
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    // Sent ahead on their own first, then the folded ones (before every
+    // title list, as the submission's own call runs them), then the rest.
+    let rank = |l: &Layer| if l.ahead { 0 } else if l.folded { 1 } else { 2 };
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), rank(l)));
     layers
 }
 
