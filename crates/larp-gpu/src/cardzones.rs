@@ -1403,30 +1403,32 @@ mod passname_tests {
     }
 
     /// The console's rectangles and quads are made as triangles, so the line
-    /// names the type the pipeline *was made with*: a rectangle pipeline
-    /// reads `type triangle`, never `type 17`, and the name cannot contradict
-    /// the pipeline it describes.
+    /// names the type the pipeline *was made with*: the field is the PSO
+    /// topology **type** (pipeline-state subobject 14), whose console values
+    /// are `host`'s own (`RECTANGLES = 19`, `QUADS = 32`), not `draw`'s IA
+    /// list topologies (`17` / `19`; register row S26). A rectangle pipeline
+    /// reads `type triangle`, never the raw number, and the name cannot
+    /// contradict the pipeline it describes.
     #[test]
     fn a_rectangle_pipeline_is_named_by_the_type_it_was_made_with() {
-        use crate::pipeline::host::{GraphicsState, topology_type};
+        use crate::pipeline::host::{GraphicsState, QUADS, RECTANGLES, topology_type};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         };
         let mut g = GraphicsState::default();
-        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(crate::draw::RECTANGLES as i32);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
         assert_eq!(topology_type(&g).0, 3, "rectangles are made as triangles");
         assert_eq!(passname::topology_type_name(topology_type(&g).0 as u32), Some("triangle"));
-        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(crate::draw::QUADS as i32);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(QUADS);
         assert_eq!(topology_type(&g).0, 3, "quads are made as triangles");
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         assert_eq!(topology_type(&g).0, 3);
         g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
         assert_eq!(topology_type(&g).0, 2, "a line pipeline is a line pipeline");
-        // The module-level pair's quad value (32), whichever reading of the field is
-        // right (register row S26): a console value must never reach the driver's
-        // topology type unmapped.
-        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(32);
-        assert_eq!(topology_type(&g).0, 3, "the legacy quad value is made as triangles");
+        // 17 is the IA rectangle-list topology, not a PSO type, but a console
+        // value must never reach the driver's topology type unmapped either.
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(17);
+        assert_eq!(topology_type(&g).0, 3, "a console value never reaches the driver unmapped");
     }
 }
 
