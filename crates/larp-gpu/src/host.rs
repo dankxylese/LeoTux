@@ -12701,7 +12701,8 @@ impl Host {
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
+        // the check's sweep, once a frame. Its own stage (`/ bufobj uses`),
+        // not the send's: it is not texture work.
         // An object a list used under an open write lock: the title wrote
         // the bytes the list reads before it recorded the use, and the
         // close that would send them up has not come or comes later. Its
@@ -12709,15 +12710,28 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        crate::submitzones::to(crate::submitzones::Place::BufObjUses);
+        let mut seen_objects = SeenObjects::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+            // One visit per object in the submission, the class check
+            // included: `Object::in_class` is its `left` byte alone (the one
+            // writer of it is `Object::leave`, and nothing here calls it or
+            // anything that does), so a later use of the same object would
+            // get the same answer. `object_written` below is not repeatable —
+            // it queues the object's bytes — so the one visit is what keeps
+            // the upload to once a submission however many lists used it.
+            // `SeenObjects` holds the object for the loop, so a freed
+            // address cannot be taken by a new object between two lists.
+            for object in used.iter() {
+                if !seen_objects.first(object) {
+                    continue;
+                }
+                if !object.in_class() {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -13426,6 +13440,28 @@ impl Host {
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+}
+
+/// The buffer objects' open-uses loop's per-submission set: every object it
+/// has visited, keyed by address, and a reference to it for as long as the
+/// set lives. The loop keys on the address (`Arc::as_ptr`), so a plain set
+/// of raw pointers could skip a new object that got a freed one's address
+/// between two lists; holding the reference makes the address un-recyclable
+/// until the submission's loop is done.
+pub(crate) struct SeenObjects {
+    held: std::collections::HashMap<*const crate::bufobj::Object, std::sync::Arc<crate::bufobj::Object>>,
+}
+
+impl SeenObjects {
+    pub(crate) fn new() -> Self {
+        Self { held: std::collections::HashMap::new() }
+    }
+
+    /// Whether `object` is the first of its address in this set; the
+    /// reference the set keeps holds the object until the set goes.
+    pub(crate) fn first(&mut self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+        self.held.insert(std::sync::Arc::as_ptr(object), object.clone()).is_none()
     }
 }
 
@@ -21865,5 +21901,35 @@ mod fed_upload_line_tests {
         assert!(fallback.contains("GPUUploadHeapSupported=false"), "{fallback}");
         assert!(fallback.contains("falling back to the staging path"), "{fallback}");
         assert!(!fallback.contains("written in mapped"), "{fallback}");
+    }
+}
+
+#[cfg(test)]
+mod seen_objects_tests {
+    use super::SeenObjects;
+
+    fn obj(start: usize) -> std::sync::Arc<crate::bufobj::Object> {
+        crate::bufobj::Object::new(start, 0x80, 0, 0, crate::bufobj::Heap::Coherent, false, false)
+    }
+
+    /// The open-uses loop's set visits an object once, and holds the object
+    /// it visited until the submission's set goes: the key is the address,
+    /// so the address must not be recyclable by a new object mid-loop.
+    #[test]
+    fn the_seen_objects_set_visits_once_and_holds_the_objects_it_saw() {
+        let mut seen = SeenObjects::new();
+        let a = obj(0x1000);
+        let b = obj(0x2000);
+        let (weak_a, weak_b) = (std::sync::Arc::downgrade(&a), std::sync::Arc::downgrade(&b));
+        assert!(seen.first(&a), "the first use of an object is a visit");
+        assert!(!seen.first(&a), "a second use of the same object is skipped");
+        assert!(seen.first(&b), "another object is a visit of its own");
+        let a_again = weak_a.upgrade().expect("the set holds the object it saw");
+        assert!(!seen.first(&a_again), "the same object's address is still the one seen");
+        drop((a, b, a_again));
+        assert!(weak_a.upgrade().is_some(), "the set still holds the first object: its address cannot be recycled");
+        assert!(weak_b.upgrade().is_some(), "and the second");
+        drop(seen);
+        assert!(weak_a.upgrade().is_none(), "once the submission's set goes, the object is let go");
     }
 }
