@@ -46,6 +46,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
+use crate::emit::lower::f16_to_f32_bits;
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
@@ -2145,6 +2146,15 @@ impl Module {
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        // A half widening of an integer constant is that constant's f32 value.
+        if let Op::Call(f, args) = &self.insts[i as usize].op
+            && self.funcs[*f as usize].name == "dx.op.legacyF16ToF32"
+            && args.len() == 2
+            && let Some((_, k)) = self.int_k(args[1])
+        {
+            let bits = f16_to_f32_bits(k as u32);
+            return Some(self.f32(bits));
+        }
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
