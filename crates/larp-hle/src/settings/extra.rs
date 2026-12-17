@@ -592,6 +592,36 @@ pub(super) fn set_heap(mb: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// `larp run` sets each start option's variable from the menu's file, so
+    /// a variable in the warm manifest's identity throws the manifest away at
+    /// the next start whenever the option changes in the menu. Every option's
+    /// variable keeps the manifest, except the ones named here, which a
+    /// pipeline may depend on: an option added later is classified here.
+    #[test]
+    fn every_start_variable_is_classified_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 2] = ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND"];
+        let vars: Vec<&str> = STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("LARP_")).collect();
+        for named in [
+            "LARP_PANEL_COLOR",
+            "LARP_DISPLAY_MODE",
+            "LARP_CONTROLS",
+            "LARP_MOUSE_SENS",
+            "LARP_VEHICLE_AUTO_CENTER",
+        ]
+        .iter()
+        .chain(&IN_THE_IDENTITY)
+        {
+            assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
+        }
+        for var in vars {
+            assert_eq!(
+                larp_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: a start option's variable the warm manifest's identity treats otherwise than listed here"
+            );
+        }
+    }
+
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.
     #[test]
