@@ -25,6 +25,10 @@ The hand port is upstream `6dfc156c` plus `236f4d10`'s final form of `legacy_mul
 
 - **bit 0 (`1`) — native FMax/FMin**: `max_min()` returns the raw `FMax`/`FMin` directly, skipping
   the 9-op `-0`/`+0` fix-up (upstream ported from longroad `630bdb4` / VIctory-RTX `7ef45ba4`).
+  This ports `6dfc156c`'s gate; the unconditional exact `max_min` shortcuts that `eba0bf25` added
+  and `236f4d10` still carries (identical operands, a non-zero non-subnormal constant, both
+  operands provably non-negative — all cases where `-0`/`+0` cannot occur) are **not** ported:
+  semantics match, only fewer optimisations without bit 0.
 - **bit 1 (`2`) — `legacy_mul` with one never-zero factor**: with one factor proven
   `is_provably_nonzero_finite_f32` (normal constant or the range/recusion proof already in
   `opt.rs` from the #6284 port), only the other factor's zero compare is emitted; two dynamic
@@ -54,7 +58,14 @@ production port therefore lives in `lower.rs`.
 Upstream's variable accepts (and this port keeps): trimmed, case-insensitive `0`/`off` → off;
 `1`/`on` → `0b111`; any other value parsed as a **decimal** `u32` and masked with `0b111`
 (so `2`, `4`, `7` select bits; `8` → `0`; `0x3`/`true`/`yes`/garbage → `0`). Unset/empty → `0`.
-**Default is OFF**, so the default translation and picture are master's until measured.
+**Default is OFF** (bits 0/1/2 off; no vendor auto-enable), so the default translation's semantics
+are master's until measured. The unconditional exact `legacy_mul` shortcuts in `236f4d10`'s final
+body (`lower.rs:5595-5620`: the constant-zero fold, the both-finite-non-negative plain product and
+the both-factors-proven-never-zero plain product) are not behind a bit and also run at default off;
+they are bit-exact with master's 5-op legacy lowering, and under the default clean-up passes the
+final DXIL matches master for the pinned fixture. With `LARP_SHADER_OPT=0` the lowerer's
+unoptimised DXIL can differ from master (fewer compares, same result bits — the golden pin is for
+the default passes).
 
 **The NVIDIA-only auto-enable is deliberately not kept.** Upstream's `resolve_host_float_bits(raw,
 is_nvidia)` returns `0` unless the DXGI adapter is one vendor's, with `LARP_HOST_NVIDIA` as a
@@ -80,7 +91,7 @@ cost, not GPU cost). Changing the switch's value also changes the key:
 - `manifest.rs`: `LARP_HOST_FLOAT` added to `DESCRIPTION_INPUTS` (with its reason) and to the
   code-side `CODE_READS` list (sorted); a test `a_host_float_mode_changes_the_translation_identity`
   pins 0 vs 1 vs 7. `docs/environment-variables.md` has its row (words, bits, non-exact
-  `0 × Inf/NaN` note, no vendor gate, cache-key consequence).
+  signed-zero/legacy `+0` semantics note, no vendor gate, cache-key consequence).
 
 ## 2. Tests and the measured RED
 
@@ -90,9 +101,10 @@ Tests added first, no implementation:
 
 - `crates/larp-shader/src/emit/host_float_tests.rs` (**4** host-runnable tests over a tiny lowered
   console compute program): switch parse (unset/empty/words/case/whitespace/bitmask/out-of-range/
-  non-decimal/invalid, `SWITCHES` membership); **default-off output identical to master** (FNV-1a
-  of the DXIL for a fixture exercising max, min, both legacy-mul forms and med3 is pinned to
-  `0xeeafe707aadb897b`, 2804 bytes, measured at master `ef8c3c30` before the change); each bit
+  non-decimal/invalid, `SWITCHES` membership); **default-off final DXIL (default passes) matches
+  master** (FNV-1a of the DXIL for a fixture exercising max, min, both legacy-mul forms and med3 is
+  pinned to `0xeeafe707aadb897b`, 2804 bytes, measured at master `ef8c3c30` before the change; with
+  `LARP_SHADER_OPT=0` the unoptimised lowering can differ bit-exactly, see §1d); each bit
   changes only its own family (bit 0 max/min, bit 1 legacy_mul with a normal constant — seen with
   the clean-up passes off via a test-only `shader_opt` override, because #6284's FOLD already folds
   the constant compare under the default 127 — and bit 2 med3 in all three positions, with NaN
@@ -213,3 +225,4 @@ Counts read from `git show --stat` at the commits themselves.
 | `fdcb121a` | `cherry-pick(shader): host float fast paths behind LARP_HOST_FLOAT (upstream 6dfc156c, 236f4d10, #484, #3059)` | 3 files, **141 insertions(+), 1 deletion(-)** — `lower.rs` 121, `mod.rs` 19/1, `lib.rs` 2 (SWITCHES + sources) |
 | `ebb625a0` | `chore(gpu,docs): classify LARP_HOST_FLOAT for the shader cache and warm manifest (T30-16)` | 3 files, **31 insertions(+), 2 deletions(-)** — `manifest.rs` 26/1, `shader_cache.rs` 6/1, `docs/environment-variables.md` 1 |
 | this page's commit | `docs(knowledge-base): the record for lane s30-host-float` | 1 file, this record |
+| this follow-up commit | `docs: correct the LARP_HOST_FLOAT row and record wording (T30-16 follow-up)` | 2 files, **19 insertions(+), 6 deletions(-)** — `docs/environment-variables.md` 1/1, record wording 18/5 (`0 × Inf/NaN` caveat, default-off exactness, omitted `max_min` shortcuts) |
