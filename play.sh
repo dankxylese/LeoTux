@@ -41,6 +41,16 @@
 # applies only when neither does. Coalesce and dedupe take 0/1 only; both were
 # measured inert on this title.
 #
+# The three dense-scene switches from the 2026-12-17 batch-4 arms are on too:
+# LARP_HOST_FLOAT=24 (bits 3+4: the plain legacy_mul product and the f16 NaN
+# arm dropped — a documented fast-math lowering), LARP_FED_GPU_UPLOAD=1 (the
+# fed heap written in place where the device supports it, staging otherwise)
+# and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread). A value in
+# the environment or ~/.config/larp/linux.env wins; LARP_HOST_FLOAT=0,
+# LARP_FED_GPU_UPLOAD=0 and LARP_SUBMIT_AHEAD=0 turn them off.
+# LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
+# mode is a race.
+#
 # Ray tracing has no switch and cannot have one: the title gets the layer's own
 # D3D12.X device, which answers D3D12_OPTIONS5 with E_NOTIMPL, and ray tracing
 # is inherent to the series-x profile. rt=off is refused with that explanation.
@@ -270,6 +280,25 @@ dittosr_ready() {
   [ -e "$d/dittosr/amd_fidelityfx_dx12.dll" ]
 }
 
+# A value the user's linux.env sets for one of the switches the launcher
+# defaults. `linux/run.sh` sources that file through `larp_load_config`
+# (linux/common.sh), where a value from the caller's environment still wins;
+# read it the same way here, so `--print` composes what the run will use and a
+# linux.env value beats the launcher's default. /dev/null (the tests' setting)
+# and an absent file answer nothing.
+linux_env_value() { # name
+  local name="$1"
+  local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+  [ -f "$cfg" ] && [ "$cfg" != "/dev/null" ] || return 0
+  (
+    set +u
+    set -a
+    # shellcheck source=/dev/null
+    source "$cfg" >/dev/null 2>&1 || true
+    printf '%s' "${!name-}"
+  )
+}
+
 warnings() {
   case "${CFG[upscaler]}" in
     fsr)     fsr_ready || warn "warning: upscaler=fsr needs LARP_FSR_PATH (the folder holding amd_fidelityfx_loader_dx12.dll); FSR will stay off" ;;
@@ -331,6 +360,15 @@ compose() {
   case "${CFG[priority]}" in auto) ;; *) ENVV+=( "LARP_DSTORAGE_PRIORITY=${CFG[priority]}" ) ;; esac
   case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
   ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
+  # The three dense-scene switches are the launcher's defaults now (T30-27).
+  # The caller's environment wins, then linux.env, then the default;
+  # linux/run.sh repeats the same defaults for a direct launch.
+  local sw name val
+  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1; do
+    name="${sw%%=*}"; val="${!name:-}"
+    [ -n "$val" ] || val="$(linux_env_value "$name")"
+    ENVV+=( "$name=${val:-${sw#*=}}" )
+  done
   case "${CFG[upscaler]}" in
     # auto: export neither, so run.sh's own detection (and the title) decide.
     auto) ;;

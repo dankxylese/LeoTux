@@ -217,6 +217,15 @@ export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
+# The three dense-scene switches measured on 2026-12-17 are on by default
+# (T30-27): the host float fast bits 3+4 (a documented fast-math lowering),
+# the fed heap written in place where the device supports it (staging
+# otherwise) and title queue calls on their own thread. A value from the
+# environment or linux.env wins; 0 turns each off. LARP_COPY_WAIT_SMART stays
+# off: 0 skips in the dense scene and its failure mode is a race.
+export LARP_HOST_FLOAT="${LARP_HOST_FLOAT:-24}"
+export LARP_FED_GPU_UPLOAD="${LARP_FED_GPU_UPLOAD:-1}"
+export LARP_SUBMIT_AHEAD="${LARP_SUBMIT_AHEAD:-1}"
 # The dump's device, asked here because the guest cannot: Wine refuses the
 # volume's seek-penalty ioctl, so `LARP_DSTORAGE_SEEK_PENALTY=auto` has no
 # answer inside the prefix. This is the same fact read off
@@ -356,6 +365,9 @@ LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_DSTORAGE_DEVICE:         $LARP_DSTORAGE_DEVICE
+LARP_HOST_FLOAT:              $LARP_HOST_FLOAT
+LARP_FED_GPU_UPLOAD:          $LARP_FED_GPU_UPLOAD
+LARP_SUBMIT_AHEAD:            $LARP_SUBMIT_AHEAD
 LARP_MEMORY_LIMIT_MB:         ${LARP_MEMORY_LIMIT_MB:-}
 LARP_MEMORY_USED_MB:          ${LARP_MEMORY_USED_MB:-}
 LARP_MEMORY_CGROUP_DIR:       ${LARP_MEMORY_CGROUP_DIR:-}
