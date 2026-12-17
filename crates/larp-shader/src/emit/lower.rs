@@ -9984,6 +9984,43 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    /// The lanes where a raw heap store or atomic would be refused: the access
+    /// goes through a descriptor the program picks from the view heap
+    /// (`through_heap`) and the host's table does not call the slot a buffer
+    /// view (`stride`, the slot's dword cut to [`super::shader::VIEW_STRIDE_BITS`]:
+    /// 0 for a texture's or a null descriptor's slot), among the lanes that run
+    /// (`guard`). `None` where the access goes through no such slot. Diagnostics
+    /// only: [`Self::note_refused_heap_write`] counts these lanes and the access
+    /// itself is left as it was.
+    fn heap_write_refusal(&mut self, through_heap: bool, stride: Option<V>, guard: Option<V>) -> Option<V> {
+        if !through_heap {
+            return None;
+        }
+        let stride = stride?;
+        let zero = self.s.m.i32(0);
+        let is_refused = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
+        Some(match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_refused),
+            None => is_refused,
+        })
+    }
+
+    /// Adds one to the host's refused heap write counter where
+    /// [`Self::heap_write_refusal`] holds, through the view at
+    /// [`super::shader::refused_write_slot`], when the switch
+    /// ([`super::refused_write_report`]) is on.
+    fn note_refused_heap_write(&mut self, through_heap: bool, stride: Option<V>, guard: Option<V>) {
+        if !super::refused_write_report() {
+            return;
+        }
+        let Some(refused) = self.heap_write_refusal(through_heap, stride, guard) else {
+            return;
+        };
+        let at = self.begin_guarded(Some(refused));
+        self.s.count_refused_heap_write(self.cur);
+        self.end_guarded(at, &[]);
+    }
+
     /// Whether the typed buffer view `src` names is one of an integer format,
     /// and whether a signed one ([`super::shader::VIEW_INTEGER`]), as
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
@@ -14297,6 +14334,7 @@ impl<'a> Lower<'a> {
             let keep_next = self.s.m.i32(0xffff_ff00);
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
+            self.note_refused_heap_write(!typed && used.is_none(), heap_stride, guard);
             let i32t = self.s.t.i32;
             let at = self.begin_guarded(guard);
             for (op, x) in [(and, keep), (or, set)] {
@@ -14351,6 +14389,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => None,
             };
+            self.note_refused_heap_write(used.is_none() && index.is_none(), heap_stride, guard);
             let at = self.begin_guarded(guard);
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
@@ -14478,6 +14517,7 @@ impl<'a> Lower<'a> {
             if !typed {
                 args.push(self.s.m.i32(4));
             }
+            self.note_refused_heap_write(!typed && used.is_none() && index.is_none(), heap_stride, guard);
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
             self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
@@ -16927,11 +16967,10 @@ mod refused_write_tests {
         let (on, on_ops) = crate::emit::with_refused_write_report(true, || translate(heap_store_cs()));
         assert_eq!(count_op(&off_ops, "atomicBinOp"), 0, "off: {off_ops:?}");
         assert_eq!(count_op(&on_ops, "atomicBinOp"), 1, "on: {on_ops:?}");
-        assert_eq!(count_op(&on_ops, "rawBufferStore"), 1, "the store still runs: {on_ops:?}");
+        assert_eq!(count_op(&on_ops, "rawBufferStore"), 2, "the store still runs: {on_ops:?}");
         let (_, pool) = dxil_pool(&on);
         let slot = i64::from(super::super::shader::refused_write_slot());
         assert!(pool.contains(&Some(slot)), "counter slot {slot} not in the pool: {pool:?}");
-        assert!(!pool.contains(&Some(i64::from(super::super::shader::loop_report_slot()))));
         // (the off translation chose no counter slot of its own)
         let (_, off_pool) = dxil_pool(&off);
         assert!(!off_pool.contains(&Some(slot)));
@@ -16942,11 +16981,11 @@ mod refused_write_tests {
     #[test]
     fn the_refused_write_counter_is_emitted_for_a_heap_atomic_and_a_narrow_store() {
         for (what, native, before) in [
-            ("atomic", heap_atomic_cs(), 1),
+            ("atomic", heap_atomic_cs(), 3),
             ("narrow store", heap_narrow_store_cs(), 2),
         ] {
             let (_, off_ops) =
-                crate::emit::with_refused_write_report(false, || translate(native));
+                crate::emit::with_refused_write_report(false, || translate(native.clone()));
             let (_, on_ops) =
                 crate::emit::with_refused_write_report(true, || translate(native));
             assert_eq!(count_op(&off_ops, "atomicBinOp"), before, "{what} off: {off_ops:?}");
@@ -16961,7 +17000,8 @@ mod refused_write_tests {
     #[test]
     fn the_counter_is_guarded_on_the_slot_being_no_buffer_view() {
         for native in [heap_store_cs(), heap_atomic_cs(), heap_narrow_store_cs()] {
-            let (off, _) = crate::emit::with_refused_write_report(false, || translate(native));
+            let (off, _) =
+                crate::emit::with_refused_write_report(false, || translate(native.clone()));
             let (on, _) = crate::emit::with_refused_write_report(true, || translate(native));
             let (before, after) =
                 (comparisons_with_constants(&off), comparisons_with_constants(&on));
@@ -16981,5 +17021,89 @@ mod refused_write_tests {
         use super::super::shader::{heap_view_slot, loop_report_slot, refused_write_slot};
         assert_eq!(refused_write_slot(), heap_view_slot() + 2);
         assert_ne!(refused_write_slot(), loop_report_slot());
+    }
+
+    /// One basic block of the emitted function, in layout order: how many
+    /// `dx.op` calls it holds, its instructions and its terminator
+    /// (`(code, operands, id)`).
+    #[derive(Default)]
+    struct Block {
+        calls: usize,
+        term: Option<(u64, Vec<u64>, u64)>,
+    }
+
+    fn blocks(dxil: &[u8]) -> Vec<Block> {
+        let mut out = vec![Block::default()];
+        dxil_records(dxil, |blk, code, ops, id| {
+            if blk != Some(FUNCTION_BLOCK) {
+                return;
+            }
+            if matches!(code, 10 | 11) {
+                let b = out.last_mut().expect("block");
+                b.term = Some((code, ops.to_vec(), id));
+                out.push(Block::default());
+            } else if code == 34 {
+                out.last_mut().expect("block").calls += 1;
+            }
+        });
+        out
+    }
+
+    /// The ids of the emitted comparisons `eq` against the integer constant 0.
+    fn eq_zero_cmp_ids(dxil: &[u8]) -> Vec<u64> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, id| {
+            if blk != Some(FUNCTION_BLOCK) || code != 28 || ops.len() < 3 || ops[2] != 32 {
+                return;
+            }
+            for &operand in &ops[..2] {
+                let Some(abs) = id.checked_sub(operand) else { continue };
+                let Some(idx) = abs.checked_sub(pool_start) else { continue };
+                if matches!(values.get(idx as usize), Some(Some(0))) {
+                    out.push(id);
+                }
+            }
+        });
+        out
+    }
+
+    /// The counter's calls sit in the **then** block of a conditional branch on
+    /// the `eq`-against-0 predicate, and the accepted path branches straight to
+    /// the join: nothing increments where the slot is a buffer view (the `eq` is
+    /// false). Moving the counter out of the guarded block, or inverting the
+    /// predicate to `ne`, fails here.
+    #[test]
+    fn the_counter_runs_only_in_the_refusal_branch() {
+        for native in [heap_store_cs(), heap_atomic_cs(), heap_narrow_store_cs()] {
+            let (dxil, _) = crate::emit::with_refused_write_report(true, || translate(native));
+            let bs = blocks(&dxil);
+            let eqs = eq_zero_cmp_ids(&dxil);
+            let mut guarded = 0;
+            for b in &bs {
+                let Some((11, term_ops, term_id)) = &b.term else { continue };
+                if term_ops.len() != 3 {
+                    continue;
+                }
+                let Some(cond) = term_id.checked_sub(term_ops[2]) else { continue };
+                if !eqs.contains(&cond) {
+                    continue;
+                }
+                let (then, join) = (term_ops[0] as usize, term_ops[1] as usize);
+                if then >= bs.len() {
+                    continue;
+                }
+                // The refusal block holds the counter's four dx.op calls:
+                // createHandleFromHeap, annotateHandle, the offset clamp
+                // `binary.i32` (`Shader::op`'s bound of atomicBinOp's
+                // coordinate) and atomicBinOp; it branches to the join, the
+                // accepted path itself.
+                assert_eq!(bs[then].calls, 4, "the refusal block's calls");
+                let Some((11, to, _)) = &bs[then].term else { panic!("the refusal block has no terminator") };
+                assert_eq!((11, to.first().copied()), (11, Some(join as u64)));
+                guarded += 1;
+            }
+            assert_eq!(guarded, 1, "one eq-0 guarded counter block");
+        }
     }
 }

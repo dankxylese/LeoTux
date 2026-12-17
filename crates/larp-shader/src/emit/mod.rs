@@ -141,7 +141,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, refused_write_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -185,6 +185,45 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+/// Whether a translation counts heap stores and atomics through a view-heap
+/// slot the host's table does not call a buffer view (what a refusal guard
+/// drops; `Lower::heap_write_refusal`): with the `diagnostics` feature and
+/// `LARP_REFUSED_WRITE_REPORT` set (not `0`), each such lane adds one to the
+/// counter at [`refused_write_slot`], and the host prints the count on the
+/// heap-pass line (`larp-gpu`'s `refusedwrite`). The count is diagnostics only:
+/// the access itself is left as it was. The store changes the translation, so
+/// the switch is part of the shader cache's key ([`crate::SWITCHES`]).
+pub fn refused_write_report() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REFUSED_WRITE_REPORT.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && std::env::var_os("LARP_REFUSED_WRITE_REPORT").is_some_and(|v| v != "0")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REFUSED_WRITE_REPORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`refused_write_report`] answering `on` on this thread (tests).
+#[cfg(test)]
+pub(crate) fn with_refused_write_report<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_REFUSED_WRITE_REPORT.with(|c| c.set(self.0));
+        }
+    }
+    let old = TEST_REFUSED_WRITE_REPORT.with(|c| c.replace(Some(on)));
+    let _reset = Reset(old);
+    f()
 }
 
 /// The clean-up passes that run over a translated program before it is

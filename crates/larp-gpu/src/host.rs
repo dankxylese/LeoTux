@@ -16106,10 +16106,15 @@ impl Meter {
                     freed[1],
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            let refused_writes = crate::refusedwrite::count();
+            #[cfg(not(feature = "diagnostics"))]
+            let refused_writes = 0u32;
             tracing::debug!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}; \
+                 heap stores or atomics through a slot the guard would refuse, so far: {refused_writes}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
