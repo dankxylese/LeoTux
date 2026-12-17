@@ -550,7 +550,8 @@ impl HostHeap {
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
+            // the report's, `crate::loopreport`, and with the refused-write
+            // report its third is the counter's, `crate::refusedwrite`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),

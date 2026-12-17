@@ -103,7 +103,7 @@ After `a1cbbc97`, the module's four tests pass and the full host lib suite:
 
 ```
 $ CARGO_BUILD_JOBS=2 nice -n 19 cargo test --locked -p larp-shader --lib
-test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 4 ignored
+test result: ok. 60 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out
 ```
 
 (60 passed, 4 ignored; 64 total — the 56 pre-existing passing tests and the 4 pre-existing ignored
@@ -120,7 +120,7 @@ Environment per the common lane brief: rustup `1.98.1-x86_64-unknown-linux-gnu`,
 |---|---|
 | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0, **0 warnings**, `Finished dev profile ... in 5m 30s` |
 | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | exit 0, **0 warnings**, `Finished dev profile ... in 1m 04s` |
-| `cargo test --locked -p larp-shader --lib` (host) | `test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 4 ignored` |
+| `cargo test --locked -p larp-shader --lib` (host) | `test result: ok. 60 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out` |
 | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 files OK (totals: 8+4+4+7+3+2+2+3+2+2+11 tests) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 

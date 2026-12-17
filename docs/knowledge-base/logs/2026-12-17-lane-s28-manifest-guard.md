@@ -18,7 +18,8 @@ The launcher-side guard scanned the two scripts and nothing else. `LARP_PASS_NAM
 were read by the crates, exported by no launcher, and in neither `RUNTIME_ONLY` nor `DESCRIPTION_INPUTS`, so
 an A/B arm of either re-described the manifest (the cross-lane review, `ed8fa207`; both were added by hand).
 Carrying the guard over to the code side found the rest of the same class: of the **229** `LARP_` names the
-crates read, **138** were in neither list.
+crates read, **144** were in neither list (corrected 2026-12-17 by the verifier's re-measurement: the
+commit messages say 138; 144 = the 134 classed RUNTIME_ONLY + the 10 added to DESCRIPTION_INPUTS).
 
 ## 1. The code-side list: `CODE_READS`
 
@@ -112,8 +113,11 @@ or to DESCRIPTION_INPUTS with the reason it changes what a pipeline is described
 test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
-The panic listed **138** names — the 6 `larp_shader::SWITCHES` and the 132 other unclassified reads — which is
-the exact failure the test commit's message predicted (`138 of the 229`). `cargo check … --tests` at
+The panic listed **144** names — the 134 since classed RUNTIME_ONLY and the 10 since added to
+DESCRIPTION_INPUTS (`LARP_NVIDIA_SHADOW_REPLACE` and `LARP_PIPELINE_BLOBS` were among the ten unclassified
+at the RED because `unclassified()` does not consult `description_inputs()`'s hardcoded extend; the commit
+message's 138 was a miscount the verifier's own probe found) — which is the exact failure the test commit's
+message predicted (`138 of the 229`). `cargo check … --tests` at
 `dbecbb33` is not a RED (the list is data), so the probe is the measured RED.
 
 ## 5. The GREEN
@@ -141,7 +145,7 @@ Cross-compilation with the lane brief's environment, `CARGO_BUILD_JOBS=1 nice -n
 | `systemctl --user list-units 'leotux*' --state=active --no-legend` before the cargo run | empty, 0 units |
 | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` at `0f031265` (plain) | **exit 0**, 0 warnings, `Finished dev profile … in 5m 42s` (cold) |
 | the same with `--features diagnostics` | **exit 0**, 0 warnings, `Finished … in 1m 04s` |
-| host probe at `dbecbb33` (§4) | 2 passed, **1 failed** — the 138-name signal (the RED) |
+| host probe at `dbecbb33` (§4) | 2 passed, **1 failed** — the 144-name signal (the RED) |
 | host probe at `0f031265` (§5) | **3 passed, 0 failed** |
 | `git diff --check` | exit 0 |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
