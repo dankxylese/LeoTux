@@ -427,7 +427,7 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
     ),
     (
         "LARP_HOST_FLOAT",
-        "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul with one never-zero factor, bit 2 med3 clamp, bit 3 plain-product legacy_mul), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
+        "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul with one never-zero factor, bit 2 med3 clamp, bit 3 plain-product legacy_mul, bit 4 drops the f16 NaN arm), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
     ),
     (
         "LARP_REFUSED_WRITE_REPORT",
@@ -1009,7 +1009,12 @@ mod tests {
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
         assert_ne!(translation_settings_for(0), translation_settings_for(0b1000));
         assert_ne!(translation_settings_for(0b111), translation_settings_for(0b1111));
+        assert_ne!(translation_settings_for(0), translation_settings_for(0b1_0000));
+        assert_ne!(translation_settings_for(0b1_0000), translation_settings_for(0b1_0111));
+        assert_ne!(translation_settings_for(0b0_1111), translation_settings_for(0b1_1111));
+        assert_ne!(translation_settings_for(0b1_0000), translation_settings_for(0b1_1000));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_eq!(translation_settings_for(0b1_1111), translation_settings_for(0b1_1111));
     }
 
     #[test]

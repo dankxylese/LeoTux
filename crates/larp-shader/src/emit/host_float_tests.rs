@@ -1,14 +1,16 @@
 //! Host float fast-paths (`LARP_HOST_FLOAT`): bit 0 native `FMax`/`FMin`, bit 1
 //! `legacy_mul` with one never-zero factor, bit 2 `med3` clamp for two non-NaN
-//! constants, bit 3 plain-product `legacy_mul`. Bits 0..2 ported from larpcity
-//! `6dfc156c`/`236f4d10` (#484, #3059); bit 3 is the fork fast-math form
-//! measured in larp-amd #1386.
+//! constants, bit 3 plain-product `legacy_mul`, bit 4 drops the NaN arm of the
+//! nearest-even f16 narrow (NaN -> infinity of its sign). Bits 0..2 ported from
+//! larpcity `6dfc156c`/`236f4d10` (#484, #3059); bit 3 is the fork fast-math
+//! form measured in larp-amd #1386; bit 4 is local.
 //!
 //! These run on the host (no GPU device): they lower a tiny console compute
 //! program and read the emitted DXIL, pinning that each bit is inactive until
 //! `LARP_HOST_FLOAT` enables it, that the default (off) output is the master's,
 //! that the signed finite legacy-multiply form keeps its zero compares without
-//! bit 3, and that bit 3 drops them for the plain `fmul`.
+//! bit 3, that bit 3 drops them for the plain `fmul`, and that bit 4 drops the
+//! f16 NaN arm.
 //! The bit-exact GPU/WARP cases live in `buffer_tests` (`host_float_tests`).
 
 use crate::native::{
@@ -165,8 +167,9 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// `LARP_HOST_FLOAT`'s words and bitmask: trimmed, case-insensitive `0`/`off`
 /// (off), `1`/`on` (bits 0..2, the exact forms), or a decimal or `0x`-hex
-/// bitmask masked to bits 0..3; default off. `on` stays `0b111`: bit 3 is the
-/// inexact plain product and is asked for explicitly (`8`).
+/// bitmask masked to bits 0..4; default off. `on` stays `0b111`: bit 3 (the
+/// inexact plain product) and bit 4 (the f16 NaN arm drop) are asked for
+/// explicitly (`8`, `16`).
 #[test]
 fn the_switch_parses_as_upstream_documents_it() {
     assert_eq!(lower::parse_host_float_bits(None), 0, "unset is off");
@@ -177,24 +180,36 @@ fn the_switch_parses_as_upstream_documents_it() {
         assert_eq!(lower::parse_host_float_bits(Some(on)), 0b111, "{on:?}");
     }
     for (word, bits) in [
-        ("2", 0b010),
-        ("3", 0b011),
-        ("4", 0b100),
-        ("5", 0b101),
-        ("6", 0b110),
-        ("7", 0b111),
-        (" 7\n", 0b111),
-        ("8", 0b1000),
-        ("9", 0b1001),
-        ("10", 0b1010),
-        ("12", 0b1100),
-        ("14", 0b1110),
-        ("15", 0b1111),
-        ("0x8", 0b1000),
-        ("0x9", 0b1001),
-        ("0Xf", 0b1111),
-        (" 0x8\n", 0b1000),
-        ("0x10", 0),
+        ("2", 0b0_0010),
+        ("3", 0b0_0011),
+        ("4", 0b0_0100),
+        ("5", 0b0_0101),
+        ("6", 0b0_0110),
+        ("7", 0b0_0111),
+        (" 7\n", 0b0_0111),
+        ("8", 0b0_1000),
+        ("9", 0b0_1001),
+        ("10", 0b0_1010),
+        ("12", 0b0_1100),
+        ("14", 0b0_1110),
+        ("15", 0b0_1111),
+        ("16", 0b1_0000),
+        ("17", 0b1_0001),
+        ("18", 0b1_0010),
+        ("20", 0b1_0100),
+        ("23", 0b1_0111),
+        ("24", 0b1_1000),
+        ("26", 0b1_1010),
+        ("31", 0b1_1111),
+        ("32", 0),
+        ("0x8", 0b0_1000),
+        ("0x9", 0b0_1001),
+        ("0Xf", 0b0_1111),
+        (" 0x8\n", 0b0_1000),
+        ("0x10", 0b1_0000),
+        ("0x18", 0b1_1000),
+        ("0x1f", 0b1_1111),
+        ("0x20", 0),
     ] {
         assert_eq!(lower::parse_host_float_bits(Some(word)), bits, "{word:?}");
     }
@@ -206,10 +221,70 @@ fn the_switch_parses_as_upstream_documents_it() {
     assert_eq!(lower::resolve_host_float_bits(0b101), 0b101);
     assert_eq!(lower::resolve_host_float_bits(0b1000), 0b1000);
     assert_eq!(lower::resolve_host_float_bits(0b1111), 0b1111);
-    assert_eq!(lower::resolve_host_float_bits(0b10000), 0);
+    assert_eq!(lower::resolve_host_float_bits(0b10000), 0b10000);
+    assert_eq!(lower::resolve_host_float_bits(0b11111), 0b11111);
+    assert_eq!(lower::resolve_host_float_bits(0b100000), 0);
+    assert_eq!(lower::resolve_host_float_bits(u32::MAX), 0b11111);
     assert!(
         crate::SWITCHES.contains(&"LARP_HOST_FLOAT"),
         "the switch changes translated code and must key the shader cache"
+    );
+}
+
+/// The combined mask is `0b11111` (bits 0..4): the existing words keep their
+/// meaning, `1`/`on` stays bits 0..2 only (never bits 3 or 4), the new bit 4
+/// values map as `16`..`31`, and bit 5 is dropped.
+#[test]
+fn combined_mask_keeps_all_five_bits_and_existing_words() {
+    for (word, bits) in [
+        ("0", 0),
+        ("off", 0),
+        ("1", 0b0_0111),
+        ("on", 0b0_0111),
+        ("7", 0b0_0111),
+        ("8", 0b0_1000),
+        ("15", 0b0_1111),
+        ("16", 0b1_0000),
+        ("17", 0b1_0001),
+        ("23", 0b1_0111),
+        ("24", 0b1_1000),
+        ("31", 0b1_1111),
+        ("32", 0),
+        ("0x10", 0b1_0000),
+        ("0x18", 0b1_1000),
+        ("0x1f", 0b1_1111),
+    ] {
+        assert_eq!(lower::parse_host_float_bits(Some(word)), bits, "{word:?}");
+    }
+    assert_eq!(lower::resolve_host_float_bits(0b0_1000), 0b0_1000);
+    assert_eq!(lower::resolve_host_float_bits(0b1_0000), 0b1_0000);
+    assert_eq!(lower::resolve_host_float_bits(0b1_1000), 0b1_1000);
+    assert_eq!(lower::resolve_host_float_bits(0b1_1111), 0b1_1111);
+    assert_eq!(lower::resolve_host_float_bits(0b10_0000), 0);
+    assert_eq!(lower::resolve_host_float_bits(u32::MAX), 0b1_1111);
+}
+
+/// Bit 4 is the only `LARP_HOST_FLOAT` bit that changes the nearest-even f16
+/// narrow; bits 0..3 leave the emitted DXIL equal to master's, and with bit 4
+/// on it is smaller (the NaN arm is gone).
+#[test]
+fn bit_four_changes_only_the_f16_narrow() {
+    let body = [vop1(0x0A, 0, vgpr(1))]; // v_cvt_f16_f32 v0, v1
+    let base = with_float_bits(0, || dxil_of(&body));
+    for bits in [1, 2, 4, 8, 0b0_0111, 0b0_1111] {
+        assert_eq!(
+            with_float_bits(bits, || dxil_of(&body)),
+            base,
+            "bits={bits} must leave the nearest-even f16 narrow unchanged"
+        );
+    }
+    let bit4 = with_float_bits(0b1_0000, || dxil_of(&body));
+    assert_ne!(bit4.len(), base.len(), "bit 4 must change the nearest-even f16 narrow");
+    assert!(bit4.len() < base.len(), "bit 4 must shrink the DXIL");
+    assert_eq!(
+        with_float_bits(0b1_1111, || dxil_of(&body)),
+        bit4,
+        "the combined five-bit mask must give the same f16 narrow as bit 4 alone"
     );
 }
 
@@ -229,6 +304,18 @@ fn default_off_output_is_identical_to_master() {
     let dxil = with_float_bits(0, || dxil_of(&fixture));
     assert_eq!(dxil.len(), 2804);
     assert_eq!(fnv(&dxil), 0xeeaf_e707_aadb_897b);
+}
+
+/// The nearest-even f16 narrow at default (bit 4 off) is master's output: the
+/// FNV-1a of a `v_cvt_f16_f32` program's DXIL at master `3eb86bec` before this
+/// change (2768 bytes), including the NaN arm (the named edge cases and the
+/// sweep in `rne_tests` hold the NaN payloads bit-exact).
+#[test]
+fn f16_narrow_default_output_is_identical_to_master() {
+    let body = [vop1(0x0A, 0, vgpr(1))];
+    let dxil = with_float_bits(0, || dxil_of(&body));
+    assert_eq!(dxil.len(), 2768);
+    assert_eq!(fnv(&dxil), 0x8d16_3b59_aa73_07f4);
 }
 
 const fn v_mov_lit(vdst: u8, lit: u32) -> [u32; 2] {
@@ -252,6 +339,8 @@ fn each_bit_only_changes_its_own_lowering() {
         assert_eq!(d0, d4, "op {op:#x}: bit 2 must not affect it");
         let d8 = with_float_bits(8, || dxil_of(&body));
         assert_eq!(d0, d8, "op {op:#x}: bit 3 must not affect it");
+        let d16 = with_float_bits(16, || dxil_of(&body));
+        assert_eq!(d0, d16, "op {op:#x}: bit 4 must not affect it");
     }
 
     // Bit 1: legacy_mul with one never-zero factor. Two dynamic operands stay
@@ -263,6 +352,8 @@ fn each_bit_only_changes_its_own_lowering() {
         (2, "bit 1"),
         (4, "bit 2"),
         (7, "bits 0..2"),
+        (16, "bit 4"),
+        (23, "bits 0..2 and 4"),
     ] {
         let got = with_float_bits(bits, || dxil_of(&dynamic_mul));
         assert_eq!(got, m0, "{what} must leave two dynamic legacy_mul operands unchanged");
@@ -276,9 +367,11 @@ fn each_bit_only_changes_its_own_lowering() {
     let plain0 = with_float_bits(0, || dxil_of(&plain_mul));
     let d8 = with_float_bits(8, || dxil_of(&dynamic_mul));
     let d15 = with_float_bits(15, || dxil_of(&dynamic_mul));
+    let d31 = with_float_bits(31, || dxil_of(&dynamic_mul));
     assert_ne!(d8, m0, "bit 3 must drop the legacy_mul guards");
     assert_eq!(d8, plain0, "bit 3 must emit the plain fmul");
-    assert_eq!(d15, plain0, "bit 3 with every bit set must emit the plain fmul");
+    assert_eq!(d15, plain0, "bit 3 with bits 0..3 set must emit the plain fmul");
+    assert_eq!(d31, plain0, "bit 3 with all five bits set must emit the plain fmul");
     with_shader_opt(0, || {
         let base = with_float_bits(0, || dxil_of(&dynamic_mul));
         let plain = with_float_bits(0, || dxil_of(&plain_mul));
@@ -304,8 +397,10 @@ fn each_bit_only_changes_its_own_lowering() {
         let b1 = with_float_bits(1, || dxil_of(&normal_const));
         let b2 = with_float_bits(2, || dxil_of(&normal_const));
         let b4 = with_float_bits(4, || dxil_of(&normal_const));
+        let b16 = with_float_bits(16, || dxil_of(&normal_const));
         assert_eq!(b1, base, "bit 0 must not affect legacy_mul");
         assert_eq!(b4, base, "bit 2 must not affect legacy_mul");
+        assert_eq!(b16, base, "bit 4 must not affect legacy_mul");
         assert_ne!(b2, base, "bit 1 must change legacy_mul with a normal constant");
         assert!(b2.len() < base.len(), "bit 1 must not bloat the DXIL");
         let sub0 = with_float_bits(0, || dxil_of(&subnormal));
@@ -329,6 +424,8 @@ fn each_bit_only_changes_its_own_lowering() {
         assert_ne!(d0, d4, "bit 2 must change the two-constant med3 clamp");
         let d8 = with_float_bits(8, || dxil_of(&body));
         assert_eq!(d0, d8, "bit 3 must not affect med3");
+        let d16 = with_float_bits(16, || dxil_of(&body));
+        assert_eq!(d0, d16, "bit 4 must not affect med3");
     }
 
     // No clamp when a constant is NaN or all three operands are dynamic.

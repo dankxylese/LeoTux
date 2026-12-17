@@ -2315,20 +2315,21 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.with(|c| c.replace(bits))
 }
 
-/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..3, masked.
+/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..4, masked
+/// (`0b11111` = 31).
 ///
 /// Upstream gates the forms to one vendor's cards (`resolve_host_float_bits`
 /// takes `is_nvidia` there); our hosts are AMD/RADV, so there is no vendor
 /// gate here — the switch is how this GPU class turns them on.
 pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
-    raw_bits & 0b1111
+    raw_bits & 0b11111
 }
 
 /// `LARP_HOST_FLOAT`'s value: trimmed, case-insensitive `0`/`off` (off),
 /// `1`/`on` (bits 0..2, the exact forms, `0b111`), or a decimal or `0x`-hex
-/// bitmask masked to bits 0..3 (bit 3, the inexact plain product, is asked for
-/// explicitly); unset, empty or unreadable is `0` (off), so the default
-/// lowering is the master's.
+/// bitmask masked to bits 0..4 (bit 3, the inexact plain product, and bit 4,
+/// the f16 NaN arm drop, are asked for explicitly); unset, empty or unreadable
+/// is `0` (off), so the default lowering is the master's.
 pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
     value
         .and_then(|v| {
@@ -2342,7 +2343,7 @@ pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
                     None => s.parse::<u32>().ok(),
                 };
-                parsed.map(|b| b & 0b1111)
+                parsed.map(|b| b & 0b11111)
             }
         })
         .unwrap_or(0)
@@ -2351,15 +2352,17 @@ pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
 /// Bitmask of the enabled host float fast-paths: bit 0 native `FMax`/`FMin`,
 /// bit 1 `legacy_mul` with one never-zero factor, bit 2 `med3` clamp for two
 /// non-NaN constants, bit 3 plain-product `legacy_mul` (no zero guard; the
-/// fork fast-math form, inexact for `0 * Inf/NaN` and signed zero). Default
-/// `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on` (bits 0..2) or a decimal or
-/// `0x`-hex bitmask `1..15`. Part of the translation: `crate::SWITCHES` and
-/// `larp-gpu`'s shader cache hash it, so an entry made under one mode is not
-/// served under another.
+/// fork fast-math form, inexact for `0 * Inf/NaN` and signed zero), bit 4
+/// (`16`) drops the NaN arm of the nearest-even f32→f16 narrowing (NaN then
+/// narrows to infinity of its sign instead of a quieted payload). Default
+/// `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on` (bits 0..2) or a decimal
+/// or `0x`-hex bitmask over bits 0..4 (`0b11111`). Part of the translation:
+/// `crate::SWITCHES` and `larp-gpu`'s shader cache hash it, so an entry made
+/// under one mode is not served under another.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b1111;
+        return bits & 0b11111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -5386,7 +5389,8 @@ impl<'a> Lower<'a> {
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
-    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+    /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts) unless bit 4
+    /// of `LARP_HOST_FLOAT` drops that arm (`f16_bits_rne`), where it narrows to infinity.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if !rtz {
             // The nearest-even branches below are kept as the reference this
@@ -5478,6 +5482,13 @@ impl<'a> Lower<'a> {
     /// (#3825) checked the same bits as the bit path for all 2^32 inputs on the CPU (with
     /// and without FTZ) and on an RTX 5070 Ti (driver 610.88); `rne_tests` checks the model
     /// below.
+    ///
+    /// With bit 4 (`16`) of `LARP_HOST_FLOAT` set, the NaN arm below is not emitted (five
+    /// operations per site): the clamp carries a NaN to `0x7C00`, so a NaN narrows to
+    /// infinity of its sign (positive NaN `0x7C00` = +inf, negative NaN `0xFC00` = -inf)
+    /// instead of a quieted payload. That is a deliberate divergence from the console's
+    /// quieted NaN, off by default; the exact form stays the default and `1`/`on` does not
+    /// set the bit.
     fn f16_bits_rne(&mut self, f: V) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5504,15 +5515,21 @@ impl<'a> Lower<'a> {
         let h = self.s.m.bin(c, Bin::Add, h, s);
         // A NaN keeps the top of its payload, quieted: ((a >> 13) | 0x200) - 0x38000 is
         // 0x7E00 | a[22:13]. Both arms carry +K, taken off with the sign below.
-        let infinity = k(self, 0x7F80_0000);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-        let k13 = k(self, 13);
-        let p = self.s.m.bin(c, Bin::LShr, a, k13);
-        let quiet = k(self, 0x200);
-        let p = self.s.m.bin(c, Bin::Or, p, quiet);
-        let nk = k(self, F16_RNE_K.wrapping_sub(0x38000));
-        let nan = self.s.m.bin(c, Bin::Add, p, nk);
-        let h = self.s.m.select(c, is_nan, nan, h);
+        // Bit 4 drops this arm: the clamp above carries a NaN to 0x7C00 (the overflow
+        // edge), so it narrows to infinity (the sign below makes it ±inf) instead.
+        let h = if host_float_bits() & 0b1_0000 != 0 {
+            h
+        } else {
+            let infinity = k(self, 0x7F80_0000);
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let k13 = k(self, 13);
+            let p = self.s.m.bin(c, Bin::LShr, a, k13);
+            let quiet = k(self, 0x200);
+            let p = self.s.m.bin(c, Bin::Or, p, quiet);
+            let nk = k(self, F16_RNE_K.wrapping_sub(0x38000));
+            let nan = self.s.m.bin(c, Bin::Add, p, nk);
+            self.s.m.select(c, is_nan, nan, h)
+        };
         // The half is below 0x8000, so its sign is added.
         let k16 = k(self, 16);
         let t = self.s.m.bin(c, Bin::LShr, x, k16);
@@ -16001,6 +16018,19 @@ pub(crate) fn f16_to_f32_bits(h: u32) -> u32 {
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
 #[cfg(test)]
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
+    f16_bits_rne_model_form(x, ftz, true)
+}
+
+/// [`Lower::f16_bits_rne`] with `LARP_HOST_FLOAT` bit 4 set: the same except the NaN
+/// arm is dropped, so a NaN narrows to infinity of its sign (`0x7C00` / `0xFC00`).
+#[cfg(test)]
+pub(crate) fn f16_bits_rne_model_nonan(x: u32, ftz: bool) -> u32 {
+    f16_bits_rne_model_form(x, ftz, false)
+}
+
+/// [`f16_bits_rne_model`]'s shared form; `nan_arm` false is the bit-4 lowering.
+#[cfg(test)]
+fn f16_bits_rne_model_form(x: u32, ftz: bool, nan_arm: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
     let a = x & 0x7FFF_FFFF;
     let ac = a.min(0x477F_F000);
@@ -16008,8 +16038,12 @@ pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let cb = (n << 23).wrapping_add(13 << 23);
     let s = flush((f32::from_bits(flush(ac)) + f32::from_bits(cb)).to_bits());
     let h = n.wrapping_mul(F16_RNE_STEP).wrapping_add(s);
-    let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
-    let h = if a > 0x7F80_0000 { nan } else { h };
+    let h = if nan_arm {
+        let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
+        if a > 0x7F80_0000 { nan } else { h }
+    } else {
+        h
+    };
     h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
 }
 
@@ -16119,6 +16153,41 @@ mod f16_narrow_tests {
         let extra = narrow - mov;
         assert!(extra <= 32, "v_cvt_f16_f32 emits {extra} instructions over a move");
     }
+
+    fn with_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<u32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::set_test_host_float_bits(self.0);
+            }
+        }
+        let _reset = Reset(super::set_test_host_float_bits(Some(bits)));
+        f()
+    }
+
+    /// Bit 4 (`16`) of `LARP_HOST_FLOAT` drops the NaN arm of `f16_bits_rne`:
+    /// the `is_nan` compare, the payload shift, the quiet bit, the K add and
+    /// the select — five fewer emitted instructions per narrowing site.
+    /// Default (off) is unchanged: bits 0..2 do not touch this lowering.
+    #[test]
+    fn bit_four_drops_the_nan_arm_of_the_nearest_even_narrow() {
+        const V1: u16 = 256 + 1;
+        let body = [vop1(0x00A, 0, V1)]; // v_cvt_f16_f32 v0, v1
+        let d0 = with_bits(0, || emit_image_load_cs(&body));
+        let d7 = with_bits(0b111, || emit_image_load_cs(&body));
+        let d15 = with_bits(0b1111, || emit_image_load_cs(&body));
+        let d16 = with_bits(0b1_0000, || emit_image_load_cs(&body));
+        assert_eq!(d0, d7, "bits 0..2 must leave the nearest-even narrow unchanged");
+        assert_eq!(d0, d15, "bit 3 must leave the nearest-even narrow unchanged");
+        assert_ne!(d0, d16, "bit 4 must change the nearest-even narrow");
+        let base = function_insts(&d0);
+        let no_nan = function_insts(&d16);
+        assert_eq!(
+            base - no_nan,
+            5,
+            "bit 4 must drop the five-op NaN arm: {base} -> {no_nan} instructions"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -16197,7 +16266,7 @@ mod f16_widen_tests {
 
 #[cfg(test)]
 mod rne_tests {
-    use super::f16_bits_rne_model;
+    use super::{f16_bits_rne_model, f16_bits_rne_model_nonan};
 
     /// The bit path of `Lower::f16_bits` to nearest even, op for op.
     fn bit_path(x: u32) -> u32 {
@@ -16283,6 +16352,74 @@ mod rne_tests {
             }
             assert_eq!(bit_path(x), want, "{label}: the reference bit path of {x:#010x}");
         }
+    }
+
+    /// The bit-4 form of `f16_bits_rne` (no NaN select: the clamp carries a
+    /// NaN to infinity) is the same as the exact form everywhere outside NaN:
+    /// the same `3 << 20`-input sweep, excluding inputs with `a > 0x7F800000`.
+    #[test]
+    fn without_nan_arm_matches_the_bit_path_outside_nan() {
+        let mut checked = 0u64;
+        for hi in 0u32..1 << 16 {
+            for m in 0u32..16 {
+                for d in [-1i32, 0, 1] {
+                    let x = (hi << 16).wrapping_add((m << 12).wrapping_add_signed(d) & 0xFFFF);
+                    if x & 0x7FFF_FFFF > 0x7F80_0000 {
+                        continue;
+                    }
+                    let want = bit_path(x);
+                    for ftz in [false, true] {
+                        let got = f16_bits_rne_model_nonan(x, ftz);
+                        assert_eq!(
+                            got, want,
+                            "no-NaN form {x:#010x} (ftz {ftz}): {got:#06x}, want {want:#06x}"
+                        );
+                        assert_eq!(
+                            got,
+                            f16_bits_rne_model(x, ftz),
+                            "no-NaN form differs from the exact form outside NaN at {x:#010x}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 3_100_000, "sweep skipped too much: {checked}");
+    }
+
+    /// With the NaN arm dropped, any NaN narrows to infinity of its sign (the
+    /// clamp carries it to 0x7C00 before the sign is added): positive NaN to
+    /// +inf 0x7C00, negative NaN to -inf 0xFC00. The exact form still quiets
+    /// and keeps the payload.
+    #[test]
+    fn without_nan_arm_nan_inputs_narrow_to_infinity() {
+        let positive_nans = [0x7F80_0001, 0x7FA0_2000, 0x7FBF_E000, 0x7FC0_0000, 0x7FFF_FFFF];
+        for x in positive_nans {
+            for ftz in [false, true] {
+                assert_eq!(
+                    f16_bits_rne_model_nonan(x, ftz),
+                    0x7C00,
+                    "positive NaN {x:#010x} (ftz {ftz}) must narrow to +inf"
+                );
+            }
+        }
+        let negative_nans = [0xFF80_0001, 0xFFA0_2000, 0xFFC0_0000, 0xFFFF_FFFF];
+        for x in negative_nans {
+            for ftz in [false, true] {
+                assert_eq!(
+                    f16_bits_rne_model_nonan(x, ftz),
+                    0xFC00,
+                    "negative NaN {x:#010x} (ftz {ftz}) must narrow to -inf"
+                );
+            }
+        }
+        // Infinity is unchanged by dropping the NaN arm.
+        for x in [0x7F80_0000, 0xFF80_0000] {
+            assert_eq!(f16_bits_rne_model_nonan(x, false), f16_bits_rne_model(x, false));
+        }
+        // The default (NaN arm kept) is master's: quieted, payload kept.
+        assert_eq!(f16_bits_rne_model(0x7FC0_0000, false), 0x7E00);
+        assert_eq!(f16_bits_rne_model(0x7FFF_FFFF, false), 0x7FFF);
     }
 }
 
