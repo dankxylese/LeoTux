@@ -48,7 +48,7 @@ stay the run harness's:
 The 1–2 s command-pool freeze the 2026-12-10/12 records chased is closed: the supply is sized to the
 lists in flight and a 2.5-hour run never took that path. What remains is first-use work — a pipeline
 at a new effect, a texture at a new area — and it is bounded rather than frozen (below). Instruments:
-`LARP_CARD_TIMES`, `LARP_PASS_NAME` (what the heaviest draws are), `LARP_STALL_S`, `LARP_STORE_STATS`,
+`LARP_CARD_TIMES`, `LARP_PASS_NAME` (what the heaviest draws are), `LARP_PASS_COUNTS` (the real counts read back from the indirect draws' arguments), `LARP_STALL_S`, `LARP_STORE_STATS`,
 `LARP_AUDIO_DEADLINE`, `LARP_PIPELINE_WAIT_MS`, and `scripts/larp_mem_sample.py` beside a run. Every
 run, with its conditions, statistics and verdict, is in
 [docs/knowledge-base/run-performance-tracker.md](docs/knowledge-base/run-performance-tracker.md).
@@ -139,7 +139,8 @@ hand-written tracker page mirrors. The instruments that make a run readable ship
 behind switches, so the log itself is the evidence: `LARP_CARD_TIMES` (per-second stage rows, the host
 calls and the longest, the mip store, the heap feed), `LARP_PASS_NAME` (the heaviest draws by their
 program pair, with the counts they draw, their topology, and every target's format, blend, depth and
-sample count — what a pass *is*), `LARP_STALL_S` (the stage a stall sits in and
+sample count — what a pass *is*), `LARP_PASS_COUNTS` (the indirect draws' real counts read back from
+their argument records, per program pair), `LARP_STALL_S` (the stage a stall sits in and
 which thread held which lock), `LARP_STORE_STATS` (the read path's queue, its six phases and the CPU
 per window) and `LARP_AUDIO_DEADLINE` (per voice and ring, with the taker named). A burst second, a
 second the title is asleep on its own timers, and the sustained window are read apart, because one

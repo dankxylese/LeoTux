@@ -195,6 +195,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // The pass-name line and the alias pool: what is printed, and where host
     // memory for it is shared. Neither is in a blob's kind, root signature, code
     // or state text.
+    "LARP_PASS_COUNTS",
     "LARP_PASS_NAME",
     "LARP_ALIAS_SHARE",
     "LARP_AUDIO_DEADLINE",
@@ -1365,6 +1366,7 @@ mod tests {
         "LARP_PANEL_OPACITY",
         "LARP_PANEL_SCALE",
         "LARP_PANEL_SMALL_DETAIL",
+        "LARP_PASS_COUNTS",
         "LARP_PASS_NAME",
         "LARP_PERF_OVERLAY",
         "LARP_PIPELINE_BLOBS",

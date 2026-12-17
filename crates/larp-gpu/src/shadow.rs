@@ -3483,6 +3483,32 @@ impl Shadow {
         }
         stored
     }
+
+    /// Diagnostics (`crate::cardzones`, `LARP_PASS_COUNTS`): copies the
+    /// copy's CPU-visible bytes `[offset, offset + out.len())` into `out`.
+    /// False for memory the GPU owns, the fed heap, a window mapped in the
+    /// card's memory (write-combined: the CPU does not read it), and a range
+    /// outside the copy. The CPU side's lock is held, so the bytes of a copy
+    /// in the card's memory cannot be taken while a landing merges into it.
+    pub(crate) fn cpu_bytes(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Ok(at) = usize::try_from(offset) else {
+            return false;
+        };
+        let Some(end) = at.checked_add(out.len()) else {
+            return false;
+        };
+        if end > self.len as usize || self.data.is_null() || self.owned || self.fed || self.mapped {
+            return false;
+        }
+        if out.is_empty() {
+            return true;
+        }
+        let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the range lies in the copy's mapping (`data`, of `len`
+        // bytes) and the CPU side's lock keeps a card merge out of it.
+        unsafe { std::ptr::copy_nonoverlapping(self.data.add(at), out.as_mut_ptr(), out.len()) };
+        true
+    }
 }
 
 /// Diagnostics. Nothing here changes a copy or counts as a use of it.

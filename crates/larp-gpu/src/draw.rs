@@ -7074,6 +7074,18 @@ impl State {
                 self.topology,
                 larp_core::passname::Shape::Indirect { records: (max != 0).then_some(max) },
             );
+        // `LARP_PASS_COUNTS`: note where the arguments (and the count) lie,
+        // for the report to read from their host copies; nothing is read and
+        // nothing waits here.
+        if matches!(kind, DRAW | INDEXED | MESH) && crate::cardzones::pass_counts() {
+            crate::cardzones::indirect_draw(
+                p,
+                (kind, stride, max),
+                &args,
+                at,
+                counter.as_ref().map(|(s, at)| (s, s.offset(*at))),
+            );
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),

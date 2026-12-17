@@ -133,9 +133,19 @@ pub(crate) fn times() -> bool {
 /// Whether a draw's pass is described once an interval (`LARP_PASS_NAME`:
 /// `1`, `on`, `true` or `yes`; read once). It turns the sums on too, and a
 /// draw is marked by its pipeline rather than by its targets.
+/// `LARP_PASS_COUNTS` turns it on too, its line being the pairs this one
+/// names.
 pub(crate) fn pass_names() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_PASS_NAME"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PASS_NAME") || pass_counts())
+}
+
+/// Whether the indirect draws' argument records are read back behind the
+/// pass-name line (`LARP_PASS_COUNTS`: the switch words, read once). Default
+/// off. It turns `LARP_PASS_NAME` on, whose program pairs its line names.
+pub(crate) fn pass_counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PASS_COUNTS"))
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -919,6 +929,145 @@ struct Found {
     pass: larp_core::passname::Pass,
 }
 
+/// One indirect draw execution's argument records, as the layer knows them
+/// when it records the execution (`LARP_PASS_COUNTS`): the program pair, the
+/// record kind, stride and max the title gave, and the host copies of the
+/// arguments (and of the count buffer, where the title gave one) with their
+/// offsets.
+struct IndirectUse {
+    pair: &'static str,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    args: std::sync::Arc<crate::shadow::Shadow>,
+    at: u64,
+    count: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+}
+
+/// The key one [`IndirectUse`] is counted under: two executions of one pair
+/// over the same copies, offsets and layout are one entry with their count.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct IndirectKey {
+    pair: usize,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    args: usize,
+    at: u64,
+    count: Option<(usize, u64)>,
+}
+
+/// Indirect draw executions since the last report, by what they execute
+/// (`LARP_PASS_COUNTS`). `None` until the switch records one.
+static INDIRECT: Mutex<Option<std::collections::HashMap<IndirectKey, (IndirectUse, u64)>>> =
+    Mutex::new(None);
+
+/// The most bytes of one argument range the report reads: a guard on the
+/// title's `max` (52,428 20-byte indexed records).
+const INDIRECT_READ_MOST: u64 = 1 << 20;
+
+/// Records one indirect draw execution (`LARP_PASS_COUNTS`): the pipeline's
+/// program pair, the argument layout, and the host copies the arguments and
+/// count live in. Nothing is read and nothing waits here.
+pub(crate) fn indirect_draw(
+    p: &crate::pipeline::host::HostPipeline,
+    (kind, stride, max): (u32, u32, u32),
+    args: &std::sync::Arc<crate::shadow::Shadow>,
+    at: u64,
+    count: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64)>,
+) {
+    let pair = match pipeline(p) {
+        Cow::Borrowed(name) => name,
+        Cow::Owned(name) => Box::leak(name.into_boxed_str()),
+    };
+    let key = IndirectKey {
+        pair: pair.as_ptr() as usize,
+        kind,
+        stride,
+        max,
+        args: std::sync::Arc::as_ptr(args) as usize,
+        at,
+        count: count.map(|(s, o)| (std::sync::Arc::as_ptr(s) as usize, o)),
+    };
+    let mut all = INDIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    match all.get_mut(&key) {
+        Some((_, n)) => *n = n.saturating_add(1),
+        None => {
+            all.insert(
+                key,
+                (
+                    IndirectUse {
+                        pair,
+                        kind,
+                        stride,
+                        max,
+                        args: args.clone(),
+                        at,
+                        count: count.map(|(s, o)| (s.clone(), o)),
+                    },
+                    1,
+                ),
+            );
+        }
+    }
+}
+
+/// With `LARP_PASS_COUNTS`, behind the pass-name line: what the indirect
+/// draws' argument records ask for, read from the host copies of the
+/// arguments, per program pair (heaviest first).
+fn indirect_report(frames: f64) {
+    let taken = INDIRECT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(taken) = taken else {
+        return;
+    };
+    if taken.is_empty() {
+        return;
+    }
+    let mut pairs: std::collections::BTreeMap<&'static str, larp_core::passname::IndirectTotals> = Default::default();
+    for (use_, executions) in taken.into_values() {
+        let totals = pairs.entry(use_.pair).or_default();
+        let mut named = u64::from(use_.max);
+        let counter_ok = match &use_.count {
+            Some((shadow, at)) => {
+                let mut word = [0u8; 4];
+                if shadow.cpu_bytes(*at, &mut word) {
+                    named = named.min(u64::from(u32::from_le_bytes(word)));
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if !counter_ok {
+            totals.unreadable(executions, named);
+            continue;
+        }
+        let bytes_len = named.saturating_mul(u64::from(use_.stride)).min(INDIRECT_READ_MOST);
+        let mut bytes = vec![0u8; usize::try_from(bytes_len).unwrap_or(0)];
+        if use_.args.cpu_bytes(use_.at, &mut bytes) {
+            let counts = larp_core::passname::indirect_counts(use_.kind, use_.stride, named, &bytes);
+            totals.add(executions, named, &counts);
+        } else {
+            totals.unreadable(executions, named);
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(&'static str, larp_core::passname::IndirectTotals)> = pairs.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.executions.cmp(&a.1.executions).then_with(|| a.0.cmp(b.0)));
+    let text: Vec<String> = pairs
+        .iter()
+        .map(|(name, totals)| larp_core::passname::indirect_pair_text(name, totals, frames))
+        .collect();
+    tracing::info!(
+        "the indirect draws' argument records read back (LARP_PASS_COUNTS), per frame over {frames:.0} frames: {}",
+        text.join("; ")
+    );
+}
+
 /// Adds a landed list's draws to the sums of `queue`: each draw mark's
 /// stretch under its name and its pipeline's formats, and its counts. One
 /// hash lookup a draw mark, under the queue's lock.
@@ -1221,6 +1370,10 @@ pub(crate) fn report() {
             );
         }
     }
+    // `LARP_PASS_COUNTS`: what the indirect draws' argument records ask for.
+    if pass_counts() {
+        indirect_report(frames);
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1246,15 +1399,30 @@ const PASSES_SHOWN: usize = 8;
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
+        let stages: Vec<(&str, &str)> = p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())).collect();
+        let programs: Vec<Cow<'static, str>> = stages.iter().map(|&(stage, hash)| program(stage, hash)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
             (true, false) => programs.join(" + "),
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
+        if pass_names() {
+            note_shader_files(&text, &stages);
+        }
         Box::leak(text.into_boxed_str())
     }))
+}
+
+/// Logs once per program pair the shader files `LARP_SHADER_SAVE` writes for
+/// its stages ([`larp_core::passname::shader_files_line`]).
+fn note_shader_files(pair: &str, stages: &[(&str, &str)]) {
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if larp_core::passname::first_sighting(&mut seen, pair) {
+        tracing::info!("{}", larp_core::passname::shader_files_line(pair, stages));
+    }
 }
 
 /// A pipeline's formats as the pass-name line gives them (`LARP_PASS_NAME`),
