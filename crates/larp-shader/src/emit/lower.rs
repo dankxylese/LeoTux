@@ -2305,6 +2305,64 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 
 #[cfg(test)]
 thread_local! {
+    /// For tests on this thread: [`host_float_bits`] as given (`Some(bits)`), or
+    /// the environment's answer (`None`), whatever `LARP_HOST_FLOAT` says.
+    static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
+    TEST_HOST_FLOAT_BITS.with(|c| c.replace(bits))
+}
+
+/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..2, masked.
+///
+/// Upstream gates the forms to one vendor's cards (`resolve_host_float_bits`
+/// takes `is_nvidia` there); our hosts are AMD/RADV, so there is no vendor
+/// gate here — the switch is how this GPU class turns them on.
+pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
+    raw_bits & 0b111
+}
+
+/// `LARP_HOST_FLOAT`'s value, as upstream's variable accepts it: trimmed,
+/// case-insensitive `0`/`off` (off), `1`/`on` (all three bits), or a decimal
+/// bitmask masked to bits 0..2; unset, empty or unreadable is `0` (off), so
+/// the default lowering is the master's.
+pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") {
+                Some(0)
+            } else if s == "1" || s.eq_ignore_ascii_case("on") {
+                Some(0b111)
+            } else {
+                s.parse::<u32>().ok().map(|b| b & 0b111)
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Bitmask of the enabled host float fast-paths: bit 0 native `FMax`/`FMin`,
+/// bit 1 `legacy_mul` with one never-zero factor, bit 2 `med3` clamp for two
+/// non-NaN constants. Default `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on`
+/// (all three) or a bitmask `1..7`. Part of the translation: `crate::SWITCHES`
+/// and `larp-gpu`'s shader cache hash it, so an entry made under one mode is
+/// not served under another.
+pub fn host_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
+        return bits & 0b111;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let bits = *ASKED.get_or_init(|| {
+        parse_host_float_bits(std::env::var("LARP_HOST_FLOAT").ok().as_deref())
+    });
+    resolve_host_float_bits(bits)
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -5151,6 +5209,11 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // Host float bit 0: the native FMax/FMin (upstream 6dfc156c, #484;
+        // ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
+        if host_float_bits() & 1 != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5430,6 +5493,25 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Host float bit 2: native clamp for med3(x, lo_const, hi_const)
+        // (upstream 6dfc156c, #484; ported from longroad 630bdb4 / Darner).
+        if host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary(35, v, lo);
+                return self.binary(36, raised, hi);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5511,7 +5593,46 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        // `0 * anything = +0.0` (even for Inf/NaN).
+        let is_zero = |x: V| self.s.m.float_k(x).is_some_and(|k| k == 0.0);
+        if is_zero(a) || is_zero(b) {
+            return self.s.m.f32(0);
+        }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // Both provably finite and non-negative: neither can be Inf/NaN/-0.0, so
+        // plain `fmul` is 100% bit-exact everywhere and unlocks hardware FFMA.
+        if self.s.m.is_provably_finite_f32(a, 6)
+            && self.s.m.is_provably_finite_f32(b, 6)
+            && self.s.m.is_provably_nonneg_f32(a, 6)
+            && self.s.m.is_provably_nonneg_f32(b, 6)
+        {
+            return m;
+        }
+        // A factor that is never zero (a normal constant, or a value proven to lie away
+        // from zero, which no host's compare flushes) needs no compare: with both such,
+        // the plain product is the legacy one.
+        let nonzero_a = self.s.m.is_provably_nonzero_finite_f32(a);
+        let nonzero_b = self.s.m.is_provably_nonzero_finite_f32(b);
+        if nonzero_a && nonzero_b {
+            return m;
+        }
+        // Host float bit 1: with one never-zero factor, only the other one's
+        // compare is left (upstream 236f4d10, #3059). Finite factors are not
+        // enough to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
+        if host_float_bits() & 2 != 0 {
+            let asked = if nonzero_a {
+                Some(b)
+            } else if nonzero_b {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(asked) = asked {
+                let zero = self.s.m.f32(0);
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);

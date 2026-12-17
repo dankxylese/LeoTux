@@ -46,7 +46,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, whether a join is kept per lane
-/// (`larp_shader::emit::split_joins_per_lane`), and every
+/// (`larp_shader::emit::split_joins_per_lane`), the host's float lowering mode
+/// (`larp_shader::emit::host_float_bits`), and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
@@ -75,6 +76,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And the host's float lowering mode (`LARP_HOST_FLOAT`): a translation
+        // made under one mode must not be served under another.
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether a scalar descriptor joined after a per-lane skip keeps each
         // lane's own handle (`split_joins_per_lane`: the Windows AMD host bit,
         // which is no switch, and `LARP_AMD_SPLIT_JOINS`): the widened form and

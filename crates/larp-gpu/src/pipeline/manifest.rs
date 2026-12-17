@@ -422,6 +422,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
         "the translator's globally coherent UAV handles across `s_barrier`, part of the translation; in `larp_shader::SWITCHES`, and the two forms are different code",
     ),
     (
+        "LARP_HOST_FLOAT",
+        "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul, bit 2 med3 clamp), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
+    ),
+    (
         "LARP_REFUSED_WRITE_REPORT",
         "a diagnostics build's counter for heap stores and atomics a refusal guard would drop; it adds the counting atomic to the emitted program, so the translated code differs",
     ),
@@ -829,7 +833,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32 (`host_uses_wave32`),
 /// whether a descriptor joined after a per-lane skip is kept per lane
-/// (`split_joins_per_lane`), every switch a translation reads
+/// (`split_joins_per_lane`), the host's float lowering mode
+/// (`host_float_bits`), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -837,6 +842,12 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
+    translation_settings_for(larp_shader::emit::host_float_bits())
+}
+
+/// [`translation_settings`], with the host's float bits given so a test can
+/// prove they change the identity.
+fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -847,6 +858,9 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     // (the host's join form: the Windows AMD bit is no switch, so it is named here)
     hash.update(&[u8::from(larp_shader::emit::split_joins_per_lane())]);
+    // `LARP_HOST_FLOAT`: the shader cache hashes it too, so a warm entry made
+    // under another mode must not be reused.
+    hash.update(&float_bits.to_le_bytes());
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -981,6 +995,15 @@ mod tests {
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
         }
+    }
+
+    #[test]
+    fn a_host_float_mode_changes_the_translation_identity() {
+        // `shader_cache::build` hashes the same bits; a warm entry made under
+        // one mode must not be reused under another.
+        assert_ne!(translation_settings_for(0), translation_settings_for(1));
+        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
+        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
     }
 
     #[test]
@@ -1315,6 +1338,7 @@ mod tests {
         "LARP_HEAP_COALESCE",
         "LARP_HEAP_LINE",
         "LARP_HEAP_SMALL_MAX",
+        "LARP_HOST_FLOAT",
         "LARP_HOST_RAM_FLOOR_MB",
         "LARP_HUD_PLACEMENT",
         "LARP_HUD_SCALE",

@@ -62,6 +62,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/halves.rs"),
         include_str!("emit/halves_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/host_float_tests.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/perm.rs"),
@@ -98,6 +99,7 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_AMD_SPLIT_JOINS",
     "LARP_COHERENT_VIEWS",
+    "LARP_HOST_FLOAT",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_NO_LIVE_QUADS",
