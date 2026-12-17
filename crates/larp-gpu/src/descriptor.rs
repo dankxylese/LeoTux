@@ -369,6 +369,26 @@ fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]
     n[0]
 }
 
+/// The title slots of the shader-visible view heaps made so far, and how many of
+/// them hold a buffer view now: the heap line's gauge (`crate::heapline`).
+pub(crate) fn buffer_slot_gauge() -> (usize, usize) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut held = 0;
+    let mut title = 0;
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
+        let heap = unsafe { &*(heap as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            held += host.buffer_slot_count();
+            title += host.title_slot_count();
+        }
+    }
+    (held, title)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
