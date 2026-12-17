@@ -1,8 +1,8 @@
 # TODO — the plan to 30 fps in the dense scene (2026-12-17)
 
-The tree: larpcity/larp `645cc19` plus our delta, master `82292d0a` (30 fps batch 3: f16-imm fold,
-`LARP_HOST_FLOAT` bits 3+4 — combined mask `0b11111`), Wine gate `larp-gpu` 833 / 0 / 35 and
-`larp-hle` 413 / 0 / 8, host `larp-shader` 120 / 0 / 4, release `415e7546…`. The checklist is
+The tree: larpcity/larp `645cc19` plus our delta, master `a792e161` (30 fps batch 4: f16-imm fold,
+`LARP_HOST_FLOAT` bits 3+4 — combined mask `0b11111` — and `LARP_COPY_WAIT_SMART`), Wine gate
+`larp-gpu` 851 / 0 / 35 and `larp-hle` 413 / 0 / 8, host `larp-shader` 120 / 0 / 4, release `5fcc2e3b…`. The checklist is
 [`work-register-2026-12-17-30fps.md`](work-register-2026-12-17-30fps.md) (T30-1..T30-11, the session's
 task list); this page is the narrative — the measurements the plan rests on and what would falsify
 it. The queue before this rewrite is [`work-register-2026-12-17.md`](work-register-2026-12-17.md) and
