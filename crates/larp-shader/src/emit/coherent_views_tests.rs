@@ -154,6 +154,41 @@ fn a_compute_program_reading_views_across_s_barrier_marks_its_uav_handles_global
     );
 }
 
+/// `LARP_COHERENT_VIEWS`: on unless the literal `0` (trimmed); the switch is part of the
+/// shader cache's key.
+#[test]
+fn the_switch_is_on_unless_it_is_the_literal_zero() {
+    for on in [None, Some(""), Some("1"), Some("on"), Some("off"), Some("00")] {
+        assert!(super::parse_coherent_views(on), "{on:?}");
+    }
+    assert!(!super::parse_coherent_views(Some("0")));
+    assert!(!super::parse_coherent_views(Some(" 0 ")));
+    assert!(crate::SWITCHES.contains(&"LARP_COHERENT_VIEWS"));
+}
+
+/// A typed UAV load in such a program is followed by a store that writes nothing, so the
+/// handle counts as written as well as read; without `s_barrier` it is not.
+#[test]
+fn a_typed_uav_load_is_followed_by_a_store_that_writes_nothing() {
+    let store = mubuf(0x1C, 1, 0, 8, false, 0);
+    let load = mubuf(0x00, 0, 1, 8, true, 0);
+    let mut marked = store.to_vec();
+    marked.push(S_BARRIER);
+    marked.extend_from_slice(&load);
+    let ops = ops_of(&marked);
+    let at = ops.iter().position(|o| o == "bufferLoad.f32").expect("a typed UAV load");
+    let next = ops[at + 1..]
+        .iter()
+        .find(|o| o.contains("Store") || o.as_str() == "bufferLoad.f32");
+    assert_eq!(next.map(String::as_str), Some("bufferStore.f32"), "{ops:?}");
+
+    let mut plain = store.to_vec();
+    plain.extend_from_slice(&load);
+    let ops = ops_of(&plain);
+    assert!(ops.iter().any(|o| o == "bufferLoad.f32"), "{ops:?}");
+    assert!(!ops.iter().any(|o| o == "bufferStore.f32"), "{ops:?}");
+}
+
 /// Controls: the same program without `s_barrier`, and one with `s_barrier` but no view read,
 /// mark nothing globally coherent.
 #[test]
