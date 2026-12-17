@@ -14,8 +14,8 @@ were not edited; nothing was merged, pushed or rewritten. No cargo ran while a `
    `git -C larp show 67f33f49` is `+631/−28`, one file; `git apply --check` on our tree exits 0.
    Our `rayquery.rs` was byte-identical to `67f33f49^` except an unrelated `SYNTHETIC_HITS` block
    added in upstream after our base (not in the commit's diff, not taken). `9d77f0d4` is the same
-   commit cherry-picked onto another upstream branch: `git show 9d77f0d4 --format= -- .` and
-   `git show 67f33f49 --format= -- .` are byte-identical, so nothing extra belongs with it.
+   commit cherry-picked onto another upstream branch: the two commits' patches (compared with git's
+   patch-only output) are byte-identical, so nothing extra belongs with it.
    The commit adds `clamp_tmin` to `Ray` (off for a non-negative, non-NaN constant `TMin`), an
    `emit_ray_valid` that orders `TMin` and compares `select(tmin > 0.0, tmin, 0.0) <= TMax` with no
    `FMax`, and passes the clamped value to `TraceRayInline`. Taken with its upstream test module
@@ -83,6 +83,10 @@ Green host results on the final tree:
 - `cargo test --locked -p larp-shader --test shadow_tile_count`: exit 0, `4 passed; 0 failed`.
 - `cargo test --locked -p larp-shader --test shadow_ballot`: exit 0, `1 passed; 0 failed`.
 
+Verifier's non-blocking note: the host ray-query tests exercise `emit_ray_valid` and
+`emit_trace_ray_inline` directly; the call-site wiring in `ray_query`/`ray_trace` is covered only by
+the Windows compile and the Windows-only D3D12 test.
+
 ## 4. Gates, as measured
 
 | gate | result |
@@ -91,7 +95,7 @@ Green host results on the final tree:
 | the same with `--features diagnostics` | exit 0, 0 warnings, `Finished dev profile in 24.47s` |
 | `cargo test --locked -p larp-shader --lib` (host) | exit 0, 67 passed, 0 failed, 4 ignored, 0 warnings |
 | host integration tests `shadow_tile_count`, `shadow_ballot` | exit 0, 4 passed and 1 passed |
-| `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 exit 0 (8+4+4+7+3+2+2+3+2+2+11 tests OK) |
+| `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 exit 0 on the fixed tree: `test_check_no_game_data` 8 OK; `test_docs_cli_flags` 4 OK; `test_docs_design_rows` 4 OK; `test_docs_links` 7 OK; `test_docs_list_items` 3 OK; `test_docs_pr_template` 2 OK; `test_docs_repeated_lines` 2 OK; `test_docs_repo_paths` 3 OK; `test_docs_table_ids` 2 OK; `test_docs_table_rows` 2 OK; `test_run_log` 11 OK |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | `git diff --check` | exit 0 (over the code commits) |
 | replacement build pickup | `dxc` (1.9) run by `apps/larp/build.rs` wrote `target/shader-replace/eae3498e6553afa8.compute.dxil` (4,312 bytes, 15:20:51) after the source (15:18:23); `b8f3f7979d6bbc50.compute.dxil` rewritten 15:20 with the uint binding |
@@ -100,6 +104,13 @@ One pre-existing host failure was seen, not introduced here and not fixed: the f
 `cargo test -p larp-shader` runs `crates/larp-shader/tests/sources.rs` which fails with
 `sources not in larp_shader::sources: ["emit/coherent_views_tests.rs"]`; that file is present at
 base `1f59bb53` and absent from `lib.rs` `sources()` there too. The brief's lib-only gate passes.
+
+Correction to `f1fc27b1`: its gate table claimed all 11 docs tests passed, which was false on the
+committed head — `tests/test_docs_cli_flags.py` failed on lines 17 and 18 of this record, which
+spelled out a git show option whose name the gate read as an unknown CLI flag. Those lines are
+reworded above, the per-file results in the table are from the fixed tree, and this follow-up docs
+commit fixes `f1fc27b1`. No other stray double-dash word remains in the record; the commit messages
+over `1f59bb53..HEAD` contain only `--lib` (a valid cargo flag, in `53e22c3e`'s body).
 
 ## 5. What could not be verified (owed to the Wine gate)
 
