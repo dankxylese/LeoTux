@@ -266,6 +266,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_EVEN_PACING",
     "LARP_FAST_HEAP_TABLES",
     "LARP_HEAP_COALESCE",
+    "LARP_HEAP_LINE",
     "LARP_MEMORY_ORPHANS",
     "LARP_ONE_QUEUE",
     "LARP_OPT_COPY_BATCH",
@@ -406,6 +407,14 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
     (
         "LARP_SHADER_OPT",
         "the clean-up passes over a translated program, part of the translation; hashed by the translation settings (`larp_shader::SWITCHES`)",
+    ),
+    (
+        "LARP_COHERENT_VIEWS",
+        "the translator's globally coherent UAV handles across `s_barrier`, part of the translation; in `larp_shader::SWITCHES`, and the two forms are different code",
+    ),
+    (
+        "LARP_REFUSED_WRITE_REPORT",
+        "a diagnostics build's counter for heap stores and atomics a refusal guard would drop; it adds the counting atomic to the emitted program, so the translated code differs",
     ),
     (
         "LARP_FG_BACKEND",
@@ -1228,6 +1237,7 @@ mod tests {
         "LARP_CAPTURE_WORLD_EVERY",
         "LARP_CARD_BUFFERS_PLACED",
         "LARP_CARD_TIMES",
+        "LARP_COHERENT_VIEWS",
         "LARP_CONTROLS",
         "LARP_CONTROLS_INI",
         "LARP_COPY_MEMO",
@@ -1293,6 +1303,7 @@ mod tests {
         "LARP_HDR_PAPER_WHITE",
         "LARP_HEAP_CHECK",
         "LARP_HEAP_COALESCE",
+        "LARP_HEAP_LINE",
         "LARP_HOST_RAM_FLOOR_MB",
         "LARP_HUD_PLACEMENT",
         "LARP_HUD_SCALE",
@@ -1377,6 +1388,7 @@ mod tests {
         "LARP_RECORD_TOGGLE_GB",
         "LARP_REFLEX",
         "LARP_REFLEX_SLEEP",
+        "LARP_REFUSED_WRITE_REPORT",
         "LARP_RELAUNCHED_FROM",
         "LARP_RESIDENCY_PRIORITY",
         "LARP_RESOLUTION",
