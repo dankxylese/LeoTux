@@ -36,8 +36,13 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
 - **The f16 narrowing landed and moved the dense scene**: `dense-verify-1` (2026-12-17, `38541b78`)
   draw-matched against `dense-profile-1`: the heavy pair 12.91 → **6.56 ms** median (down 49 %), the
   frame 22–24 → **26–28.6 fps** at 6–9.5k draws (35.0 ms median in its 33 in-world samples, p90 39.7,
-  zero over 60). 30 fps is ~3–6 ms away; the next read is the PS probe (`dense-probe-1`) and the
-  host-float arm (`dense-hostfloat-1`).
+  zero over 60).
+- **The whole 6.56 ms was the pixel stage, and cutting it exposed the next limit**: `dense-probe-1`
+  (measurement-only pixel probe) dropped the graphics queue 32.51 → 26.87 ms and removed the pair
+  from the card-time list entirely, yet the frame stayed 35.8 ms — the card is now starved by
+  **between-lists gaps of 9.4 ms** (submission not yet sent 5.1, sent and not begun 3.7, copy-queue
+  wait 3.1). `dense-verify-1` was GPU-near-saturated (32.5 of 35 ms). So 30 fps needs both: a further
+  PS cut (post-f16 re-profile running) and the CPU/submission pacing (submit-ahead, fed-upload arms).
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.
