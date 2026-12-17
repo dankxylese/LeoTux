@@ -503,7 +503,7 @@ self_test() {
   tmp="$(mktemp -d)" || exit 1
   mkdir -p "$tmp/leotux"
 
-  run() { XDG_CONFIG_HOME="$tmp" PLAY_SELFTEST_NESTED=1 "$SELF" "$@"; }
+  run() { LARP_LINUX_CONFIG=/dev/null XDG_CONFIG_HOME="$tmp" PLAY_SELFTEST_NESTED=1 "$SELF" "$@"; }
   ok()   { printf 'ok   %s\n' "$1"; }
   no()   { printf 'FAIL %s: %s\n' "$1" "$2"; fail=1; }
 
@@ -810,6 +810,26 @@ self_test() {
   printf 'priority=highest\n' > "$tmp/leotux/play.conf"
   refuse_conf conf_priority priority --print
   rm -f "$tmp/leotux/play.conf"
+
+  # T30-27: the three dense-scene switches are the launcher's defaults now
+  # (2026-12-17 batch-4 arms), and a value from the environment or linux.env
+  # still wins over the default.
+  expect_word host_float_default   "LARP_HOST_FLOAT=24" --print
+  expect_word fed_upload_default   "LARP_FED_GPU_UPLOAD=1" --print
+  expect_word submit_ahead_default "LARP_SUBMIT_AHEAD=1" --print
+  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_wins
+  expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_wins
+  expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_wins
+  mkdir -p "$tmp/larp"
+  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\n' > "$tmp/larp/linux.env"
+  out="$(LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_file_wins
+  expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_file_wins
+  expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_file_wins
+  out="$(LARP_HOST_FLOAT=8 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_HOST_FLOAT=8" host_float_shell_beats_env_file
+  rm -f "$tmp/larp/linux.env"
 
   # N4: a named run hands the name on, so the log run.sh writes is `<name>.play.log`
   # and `--print`, captured in the run directory, says so. Unnamed composes nothing.
