@@ -16286,6 +16286,7 @@ impl Meter {
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            crate::submitahead::line(line_frames);
             crate::reflex::line();
             // Where a second between a worker taking a pipeline and the
             // driver's create went (`LARP_CARD_TIMES`): beside the frame's

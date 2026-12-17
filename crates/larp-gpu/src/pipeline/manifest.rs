@@ -180,13 +180,15 @@ const RUNTIME_ONLY: &[&str] = &[
     // Host-runtime knobs, none reaching a pipeline's description or a
     // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
     // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
-    // shadow lookups (`descriptor::host`), and
+    // shadow lookups (`descriptor::host`),
     // `LARP_OPT_SKIP_UNTOUCHED_LISTS` skips submitting a title list given
-    // back with nothing recorded (`host`). An A/B of any of them keeps the
-    // warm manifest.
+    // back with nothing recorded (`host`), and `LARP_SUBMIT_AHEAD` moves the
+    // title's queue calls to a layer thread (`submitahead`). An A/B of any of
+    // them keeps the warm manifest.
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_COPY_MEMO",
     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+    "LARP_SUBMIT_AHEAD",
     // Audio: the APU heap's lock and the titles' own audio counters and haptics
     // routing. Nothing here is described.
     "LARP_AUDIO_LOCK",
