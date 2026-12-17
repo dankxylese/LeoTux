@@ -127,3 +127,12 @@ history is honest. Four reporting defects, corrected here and in the report; the
 `main` is still `3b762b7`, so the commit range is still empty — start with `pulls?state=open` on the fork, sorted by
 `updated`, and anything above 2026-12-14T23:38Z is new. Where a PR re-ports a larpcity commit, diff it against `../larp`
 first and take the merged source: that is the only thing that paid in this batch.
+
+## What landed on master, and the one commit that did not
+
+Merged by cherry-pick: `871edf1c`/`295d6716` (the thick 3D slab layout — the live `slices = 1` bug) and the three
+record commits. **`e25564f9` (`LARP_COPY_SLAB`) was dropped as a duplicate**: `scout/vodka` landed the same switch
+first (`e81f8ccc`), and it is the superset — it also joins `RUNTIME_ONLY`, without which the first A/B arm would
+re-describe the whole pipeline cache (the S20 trap). This branch carried no `manifest.rs` change, so landing it
+first would have shipped exactly that. Its diagnosis wording ("a device-removed blamed on a slab's heap") was kept
+and folded into that switch's `docs/environment-variables.md` row instead.
