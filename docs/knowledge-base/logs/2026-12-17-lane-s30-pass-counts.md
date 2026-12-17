@@ -36,13 +36,13 @@ Counts read from `git show --stat` at the commits themselves:
 |---|---|---|
 | `a1e547ac` | `test(core/passname): pin the indirect-count reading, the shader-file mapping and its dedup (T30-2)` | `crates/larp-core/src/passname.rs` — 1 file changed, 201 insertions(+) |
 | `3f2139b6` | `feat(core/passname): read indirect argument records and map program hashes to shader files (T30-2)` | `crates/larp-core/src/passname.rs` — 1 file changed, 228 insertions(+), 6 deletions(-) — also corrects two per-execution expectations in the tests committed first (counts were written as if totals, not per execution) |
-| `e119b4da` | `feat(gpu): read back indirect draw counts and map program pairs to shader files (T30-2)` | `crates/larp-gpu/src/cardzones.rs` (+171/-1), `crates/larp-gpu/src/draw.rs` (+12), `crates/larp-gpu/src/pipeline/manifest.rs` (+2), `crates/larp-gpu/src/shadow.rs` (+26) — 4 files changed, 210 insertions(+), 2 deletions(-) |
+| `e119b4da` | `feat(gpu): read back indirect draw counts and map program pairs to shader files (T30-2)` | `crates/larp-gpu/src/cardzones.rs` (+170/-2), `crates/larp-gpu/src/draw.rs` (+12), `crates/larp-gpu/src/pipeline/manifest.rs` (+2), `crates/larp-gpu/src/shadow.rs` (+26) — 4 files changed, 210 insertions(+), 2 deletions(-) |
 | `044d0891` | `docs: document LARP_PASS_COUNTS and the pass program's shader files (T30-2)` | `README.md` (+3/-2), `docs/environment-variables.md` (+2/-1) — 2 files changed, 5 insertions(+), 3 deletions(-) |
 | this file's commit | `docs(knowledge-base): the record for lane s30-pass-counts` | `docs/knowledge-base/logs/2026-12-17-lane-s30-pass-counts.md` — 1 file, new |
 
 ## 2. Test first — the RED, measured
 
-Commit `a1e547ac` added seven host-free tests in `crates/larp-core/src/passname.rs`
+Commit `a1e547ac` added eight host-free tests (corrected 2026-12-17 by the verifier's count) in `crates/larp-core/src/passname.rs`
 (`indirect_tests`): D3D12 record parsing at the stride (padded stride included), draw/mesh counts,
 short reads and unknown kinds, totals/executions/unreadable arithmetic, the exact pair text
 (instances omitted when one a record), the draw+mesh+unread multi-frame text, the exact shader-files
@@ -60,8 +60,8 @@ exit 101
 ```
 
 Commit `3f2139b6` implemented the module and turned those two expectations to per-execution
-counts; `cargo test --locked -p larp-core --lib` then reported **104 passed; 0 failed** (97 before
-the lane plus 7). Re-run at the final code head: **104 passed; 0 failed**, exit 0.
+counts; `cargo test --locked -p larp-core --lib` then reported **104 passed; 0 failed** (96 before
+the lane plus 8). Re-run at the final code head: **104 passed; 0 failed**, exit 0.
 
 ### The mutations, run (each restored; 104 passed again)
 
@@ -96,7 +96,7 @@ the lane plus 7). Re-run at the final code head: **104 passed; 0 failed**, exit 
   - `indirect_report(frames)` takes the map at the report, reads the count word where the title gave
     a count buffer (`min(max, counter)`), reads the arguments range from the host copy (at most
     `INDIRECT_READ_MOST` = 1 MiB an entry), parses it with the core function, and logs the line per
-    program pair, heaviest first. Records/executions whose host copy has no CPU-readable side are
+    program pair, most executions first (then by name; not by ms). Records/executions whose host copy has no CPU-readable side are
     counted in `not read` (never as zero records).
   - `pipeline()` logs, once per distinct pair string (dedup in `note_shader_files`), the
     `larp_core::passname::shader_files_line` when `pass_names()` is on.
