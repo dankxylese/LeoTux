@@ -45,9 +45,32 @@ pub(crate) fn sends_signal_after_lists(late: bool, queue: usize, graphics: usize
     late && queue == graphics && folded > 0
 }
 
+/// Work a folded ahead send does for the textures/handles it sent, and when
+/// it may run relative to the submission's `ExecuteCommandLists` call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Publish {
+    /// A write into the shader-visible descriptor heap (a slot made again or
+    /// mirrored): must be before the call, or the same submission's title
+    /// lists can read the old/null descriptor and `Create*View` races the GPU.
+    Descriptor,
+    /// `crate::mips::sent`: marks a handle's copy on the queue for a level
+    /// read-back (`Host::read_now`, which executes directly on the queue with
+    /// no submission lock): must be after the call when folded, or the
+    /// read-back's copy list is queued ahead of the folded copy.
+    MipsSent,
+}
+
+/// Whether `publish` runs after the submission's `ExecuteCommandLists` call
+/// when its ahead lists were folded (`folded`): only [`Publish::MipsSent`];
+/// every descriptor write stays before the call.
+pub(crate) fn after_the_call(folded: bool, publish: Publish) -> bool {
+    let _ = (folded, publish);
+    false
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Folded, prepend, sends_signal_after_lists};
+    use super::{Folded, Publish, after_the_call, prepend, sends_signal_after_lists};
 
     fn run(ahead: Vec<&'static str>, lists: Vec<&'static str>, firsts: &[usize], ends: &[usize]) -> Folded<&'static str> {
         prepend(ahead, lists, firsts, ends)
@@ -91,5 +114,17 @@ mod tests {
         assert!(!sends_signal_after_lists(true, 0, 0, 0), "nothing folded: before the lists as before");
         assert!(!sends_signal_after_lists(true, 1, 0, 2), "a compute submission's lists are not folded");
         assert!(!sends_signal_after_lists(false, 0, 0, 2), "a synchronous submission folds nothing");
+    }
+
+    #[test]
+    fn descriptor_writes_stay_before_the_submission_call() {
+        assert!(!after_the_call(true, Publish::Descriptor), "a folded drain still rewrites descriptors before the call");
+        assert!(!after_the_call(false, Publish::Descriptor), "an observed drain rewrites them before its own call");
+    }
+
+    #[test]
+    fn only_the_mips_send_flag_waits_for_the_call_when_folded() {
+        assert!(after_the_call(true, Publish::MipsSent), "a folded mip send publishes the send flag after the call");
+        assert!(!after_the_call(false, Publish::MipsSent), "an observed mip send publishes it after its own call, as before");
     }
 }
