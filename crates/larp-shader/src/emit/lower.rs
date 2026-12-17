@@ -2315,21 +2315,21 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.with(|c| c.replace(bits))
 }
 
-/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..2 and bit 4,
-/// masked (`0b10111` = 23).
+/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..4, masked
+/// (`0b11111` = 31).
 ///
 /// Upstream gates the forms to one vendor's cards (`resolve_host_float_bits`
 /// takes `is_nvidia` there); our hosts are AMD/RADV, so there is no vendor
 /// gate here — the switch is how this GPU class turns them on.
 pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
-    raw_bits & 0b10111
+    raw_bits & 0b11111
 }
 
-/// `LARP_HOST_FLOAT`'s value, as upstream's variable accepts it: trimmed,
-/// case-insensitive `0`/`off` (off), `1`/`on` (the three exact fast-path
-/// bits `0b111`; the new bit 4 is opt-in only), or a decimal bitmask masked
-/// to bits 0..2 and 4 (`0b10111`); unset, empty or unreadable is `0` (off),
-/// so the default lowering is the master's.
+/// `LARP_HOST_FLOAT`'s value: trimmed, case-insensitive `0`/`off` (off),
+/// `1`/`on` (bits 0..2, the exact forms, `0b111`), or a decimal or `0x`-hex
+/// bitmask masked to bits 0..4 (bit 3, the inexact plain product, and bit 4,
+/// the f16 NaN arm drop, are asked for explicitly); unset, empty or unreadable
+/// is `0` (off), so the default lowering is the master's.
 pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
     value
         .and_then(|v| {
@@ -2339,7 +2339,11 @@ pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
                 Some(0b111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b10111)
+                let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => s.parse::<u32>().ok(),
+                };
+                parsed.map(|b| b & 0b11111)
             }
         })
         .unwrap_or(0)
@@ -2347,16 +2351,18 @@ pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
 
 /// Bitmask of the enabled host float fast-paths: bit 0 native `FMax`/`FMin`,
 /// bit 1 `legacy_mul` with one never-zero factor, bit 2 `med3` clamp for two
-/// non-NaN constants, bit 4 (`16`) drops the NaN arm of the nearest-even
-/// f32→f16 narrowing (NaN then narrows to infinity of its sign instead of a
-/// quieted payload). Default `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on`
-/// (bits 0..2 only) or a bitmask over bits 0..2 and 4 (`0b10111`). Part of
-/// the translation: `crate::SWITCHES` and `larp-gpu`'s shader cache hash it,
-/// so an entry made under one mode is not served under another.
+/// non-NaN constants, bit 3 plain-product `legacy_mul` (no zero guard; the
+/// fork fast-math form, inexact for `0 * Inf/NaN` and signed zero), bit 4
+/// (`16`) drops the NaN arm of the nearest-even f32→f16 narrowing (NaN then
+/// narrows to infinity of its sign instead of a quieted payload). Default
+/// `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on` (bits 0..2) or a decimal
+/// or `0x`-hex bitmask over bits 0..4 (`0b11111`). Part of the translation:
+/// `crate::SWITCHES` and `larp-gpu`'s shader cache hash it, so an entry made
+/// under one mode is not served under another.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b10111;
+        return bits & 0b11111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -3725,11 +3731,10 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
             let h = l.s.m.bin(c, Bin::And, x, low);
-            l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+            l.f16_to_f32(c, h)
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
@@ -5046,6 +5051,17 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// `h`'s low 16 bits as an f32 by `dx.op.legacyF16ToF32`: a constant is
+    /// widened here, bit-exact ([`f16_to_f32_bits`]), and any other value
+    /// goes to the operation.
+    fn f16_to_f32(&mut self, block: usize, h: V) -> V {
+        if let Some(k) = self.s.m.int_value(h) {
+            return self.s.m.f32(f16_to_f32_bits(k as u32));
+        }
+        self.s
+            .op(block, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+    }
+
     /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
     /// modifiers (sign-bit moves that preserve denormals and NaN payloads).
     fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
@@ -5674,6 +5690,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        // Host float bit 3: the plain product for every legacy multiply (the
+        // fork fast-math form measured in larp-amd #1386), before the constant
+        // folds and zero guards. Gives up the console rule: a zero factor's
+        // sign is the product's (`-3 * 0` is -0) and `0 * Inf/NaN` is NaN.
+        if host_float_bits() & 8 != 0 {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         // `0 * anything = +0.0` (even for Inf/NaN).
         let is_zero = |x: V| self.s.m.float_k(x).is_some_and(|k| k == 0.0);
@@ -9362,9 +9385,7 @@ impl<'a> Lower<'a> {
                             self.s.m.bin(c, Bin::Shl, field, sh)
                         }
                     };
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+                    let f = self.f16_to_f32(c, h);
                     float(self, f)
                 }
             };
@@ -11375,8 +11396,7 @@ impl<'a> Lower<'a> {
                         } else {
                             x
                         };
-                        self.s
-                            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                        self.f16_to_f32(c, h)
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -11468,9 +11488,7 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
                 let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
+                let r = self.f16_to_f32(c, a);
                 float(self, r)
             }
             "v_cndmask_b32" => {
@@ -11962,6 +11980,12 @@ impl<'a> Lower<'a> {
             Some(x) if k == 0 => x,
             _ => self.f16_operand(inst, &op)?,
         };
+        // A constant half is masked and shifted here, so `legacyF16ToF32`
+        // sees the immediate and widens it ([`Self::f16_to_f32`]).
+        if let Some(k) = self.s.m.int_value(x) {
+            let bits = if high { k as u32 >> 16 } else { k as u32 };
+            return Ok(self.s.m.i32(bits & 0xFFFF));
+        }
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -11979,10 +12003,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let h = self.half_src(inst, k)?;
-        let f32t = self.s.t.f32;
-        let mut f = self
-            .s
-            .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        let mut f = self.f16_to_f32(self.cur, h);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -12167,8 +12188,7 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                self.f16_to_f32(c, x)
             } else {
                 self.half_fsrc(inst, 2)?
             };
@@ -12430,16 +12450,13 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
                 if float {
-                    let mut f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+                    let mut f = self.f16_to_f32(c, h);
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
@@ -13556,9 +13573,7 @@ impl<'a> Lower<'a> {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
-                    let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    self.f16_to_f32(self.cur, x)
                 } else {
                     self.float_of(v)?
                 });
@@ -13693,8 +13708,7 @@ impl<'a> Lower<'a> {
             // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
-                    let f = l.s.t.f32;
-                    l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x])
+                    l.f16_to_f32(l.cur, x)
                 } else {
                     l.as_float(x)
                 }
@@ -14693,10 +14707,7 @@ impl<'a> Lower<'a> {
                         wide.push(self.s.m.bin(c, Bin::And, x, low));
                         continue;
                     }
-                    let f32t = self.s.t.f32;
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    let f = self.f16_to_f32(c, x);
                     let mut w = self.as_int(f);
                     if let Some((int, signed)) = integer {
                         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
@@ -15084,10 +15095,7 @@ impl<'a> Lower<'a> {
                     let k16 = self.s.m.i32(16);
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                let f = self.f16_to_f32(c, x);
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
@@ -15988,6 +15996,25 @@ const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 /// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
 const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
 
+/// The f32 bits of half `h`'s low 16 bits, as `dx.op.legacyF16ToF32` gives
+/// them: subnormals normalize, the sign moves to bit 31, and a NaN moves its
+/// sign and 10-bit mantissa to the top of f32's mantissa (the quiet bit with
+/// them). Exact for every 16-bit pattern; tested exhaustively.
+pub(crate) fn f16_to_f32_bits(h: u32) -> u32 {
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1F;
+    let man = h & 0x3FF;
+    match exp {
+        0 if man == 0 => sign,
+        0 => {
+            let f = man as f32 * 2f32.powi(-24);
+            f.to_bits() | sign
+        }
+        0x1F => sign | 0x7F80_0000 | (man << 13),
+        e => sign | ((e + 112) << 23) | (man << 13),
+    }
+}
+
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
 #[cfg(test)]
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
@@ -16148,8 +16175,10 @@ mod f16_narrow_tests {
         let body = [vop1(0x00A, 0, V1)]; // v_cvt_f16_f32 v0, v1
         let d0 = with_bits(0, || emit_image_load_cs(&body));
         let d7 = with_bits(0b111, || emit_image_load_cs(&body));
+        let d15 = with_bits(0b1111, || emit_image_load_cs(&body));
         let d16 = with_bits(0b1_0000, || emit_image_load_cs(&body));
         assert_eq!(d0, d7, "bits 0..2 must leave the nearest-even narrow unchanged");
+        assert_eq!(d0, d15, "bit 3 must leave the nearest-even narrow unchanged");
         assert_ne!(d0, d16, "bit 4 must change the nearest-even narrow");
         let base = function_insts(&d0);
         let no_nan = function_insts(&d16);
@@ -16158,6 +16187,80 @@ mod f16_narrow_tests {
             5,
             "bit 4 must drop the five-op NaN arm: {base} -> {no_nan} instructions"
         );
+    }
+}
+
+#[cfg(test)]
+mod f16_widen_tests {
+    use super::f16_to_f32_bits;
+
+    /// The f32 bits of half `h`, written independently: finite values through
+    /// f64 arithmetic, NaNs by the payload rule (sign and mantissa move to
+    /// the top of f32's mantissa, the quiet bit with them).
+    fn model(h: u32) -> u32 {
+        let h = h & 0xFFFF;
+        let sign = (h & 0x8000) << 16;
+        let exp = (h >> 10) & 0x1F;
+        let man = h & 0x3FF;
+        match (exp, man) {
+            (0, 0) => sign,
+            (0, m) => {
+                let v = f64::from(m) * 2f64.powi(-24);
+                let f = if sign != 0 { -v } else { v };
+                (f as f32).to_bits()
+            }
+            (31, 0) => sign | 0x7F80_0000,
+            (31, m) => sign | 0x7F80_0000 | (m << 13),
+            (e, m) => {
+                let v = (1.0 + f64::from(m) / 1024.0) * 2f64.powi(e as i32 - 15);
+                let f = if sign != 0 { -v } else { v };
+                (f as f32).to_bits()
+            }
+        }
+    }
+
+    /// Every one of the 65536 half patterns widens bit-exactly, including
+    /// signed zeros, subnormals, infinities and NaN payloads.
+    #[test]
+    fn every_half_pattern_widens_bit_exactly() {
+        let mut checked = 0u32;
+        for h in 0..=0xFFFFu32 {
+            let got = f16_to_f32_bits(h);
+            let want = model(h);
+            assert_eq!(got, want, "half {h:#06x}");
+            checked += 1;
+        }
+        assert_eq!(checked, 65536);
+    }
+
+    #[test]
+    fn named_half_edge_cases() {
+        let cases = [
+            ("signed zero", 0x0000, 0x0000_0000),
+            ("negative signed zero", 0x8000, 0x8000_0000),
+            ("min subnormal", 0x0001, 0x3380_0000),
+            ("negative min subnormal", 0x8001, 0xB380_0000),
+            ("min normal", 0x0400, 0x3880_0000),
+            ("half", 0x3800, 0x3F00_0000),
+            ("one", 0x3C00, 0x3F80_0000),
+            ("negative one", 0xBC00, 0xBF80_0000),
+            ("two", 0x4000, 0x4000_0000),
+            ("three", 0x4200, 0x4040_0000),
+            ("dense subnormal", 0x068E, 0x38D1_C000),
+            ("max finite", 0x7BFF, 0x477F_E000),
+            ("infinity", 0x7C00, 0x7F80_0000),
+            ("negative infinity", 0xFC00, 0xFF80_0000),
+            ("quiet nan", 0x7E00, 0x7FC0_0000),
+            ("signaling nan payload", 0x7C01, 0x7F80_2000),
+            ("negative signaling nan", 0xFC01, 0xFF80_2000),
+            ("top payload nan", 0x7FFF, 0x7FFF_E000),
+        ];
+        for (label, h, want) in cases {
+            let got = f16_to_f32_bits(h);
+            assert_eq!(got, want, "{label}: {h:#06x} -> {got:#010x}");
+        }
+        // Only the low 16 bits are the half.
+        assert_eq!(f16_to_f32_bits(0x1234_5678), f16_to_f32_bits(0x5678));
     }
 }
 
