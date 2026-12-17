@@ -118,6 +118,8 @@ mod split_joins_tests;
 /// `s_barrier` (`LARP_COHERENT_VIEWS`).
 #[cfg(test)]
 mod coherent_views_tests;
+#[cfg(test)]
+mod host_float_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;

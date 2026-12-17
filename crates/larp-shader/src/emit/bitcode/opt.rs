@@ -4538,6 +4538,52 @@ mod tests {
         assert_eq!(wave_calls(&k.m), 2, "wave op in join must not reuse pre-branch wave op");
         k.m.write();
     }
+
+    /// The legacy-multiply selects keep their compares for finite factors of unknown
+    /// sign with every `LARP_HOST_FLOAT` bit: `select(b == 0, 0, a * b)` and
+    /// `select(a == 0 || b == 0, 0, a * b)` give +0 for `a = -3, b = 0`, the plain
+    /// product -0 (upstream `236f4d10`).
+    #[test]
+    fn legacy_mul_selects_of_signed_finite_factors_stay() {
+        struct FloatBitsGuard(Option<u32>);
+        impl Drop for FloatBitsGuard {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_host_float_bits(self.0);
+            }
+        }
+        let _guard = FloatBitsGuard(crate::emit::lower::set_test_host_float_bits(Some(0)));
+        for bits in [0, 2, 7] {
+            crate::emit::lower::set_test_host_float_bits(Some(bits));
+            let mut k = kit();
+            let (i32t, f32t) = (k.m.int(32), k.m.float());
+            let (z0, z1) = (k.m.i32(0), k.m.i32(1));
+            let a_i = k.m.call(k.b, k.reads, vec![z0, z0]);
+            let b_i = k.m.call(k.b, k.reads, vec![z0, z1]);
+            // Finite (|x| <= 2^31) and of either sign.
+            let a = k.m.cast(k.b, Cast::SiToFp, a_i, f32t);
+            let b = k.m.cast(k.b, Cast::SiToFp, b_i, f32t);
+            let f0 = k.m.f32(0.0f32.to_bits());
+            let m_half = k.m.bin(k.b, Bin::Mul, a, b);
+            let b_zero = k.m.cmp(k.b, pred::OEQ, b, f0);
+            let half = k.m.select(k.b, b_zero, f0, m_half);
+            let m_full = k.m.bin(k.b, Bin::Mul, a, b);
+            let a_zero = k.m.cmp(k.b, pred::OEQ, a, f0);
+            let b_zero2 = k.m.cmp(k.b, pred::OEQ, b, f0);
+            let either = k.m.bin(k.b, Bin::Or, a_zero, b_zero2);
+            let full = k.m.select(k.b, either, f0, m_full);
+            let out0 = k.m.cast(k.b, Cast::Bitcast, half, i32t);
+            let out1 = k.m.cast(k.b, Cast::Bitcast, full, i32t);
+            k.m.call(k.b, k.writes, vec![out0, out1]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            let body = &k.m.blocks[k.b].body;
+            let count = |f: fn(&Op) -> bool| body.iter().filter(|&&id| f(&k.m.insts[id as usize].op)).count();
+            // (the two products and the zero compares of `b` may merge; each select stays)
+            assert_eq!(count(|op| matches!(op, Op::Select(..))), 2, "bits={bits}: both selects must stay");
+            assert!(count(|op| matches!(op, Op::Cmp(..))) >= 2, "bits={bits}: compares of a and b must stay");
+            k.m.write();
+        }
+    }
 }
 
 #[cfg(test)]
