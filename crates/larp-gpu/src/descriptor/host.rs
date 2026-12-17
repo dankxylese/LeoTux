@@ -1322,9 +1322,13 @@ impl HostHeap {
     }
 
     /// How many title slots hold buffer views.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// How many slots mirror the title's in this heap.
+    pub(crate) fn title_slot_count(&self) -> usize {
+        self.count as usize
     }
 
     /// The title slots whose buffer view was written, or went, since the
