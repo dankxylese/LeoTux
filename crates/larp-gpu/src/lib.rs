@@ -87,6 +87,8 @@ pub use copystat::Counting;
 /// build: `crate::copystat` is the diagnostics build's, and a recorded run
 /// has to be able to say where its copies went.
 mod readcost;
+/// The heap's buffer-view line, at INFO in every build under `LARP_HEAP_LINE=1`.
+mod heapline;
 pub mod descriptor;
 pub mod device;
 mod draw;
