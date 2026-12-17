@@ -594,7 +594,9 @@ fn emit_ray_valid(
 mod tests {
     use super::*;
     use crate::emit::shader::{Shader, recording};
-    use crate::emit::{HostShader, UserData, validator};
+    use crate::emit::{HostShader, UserData};
+    #[cfg(windows)]
+    use crate::emit::validator;
     use crate::native::HwStage;
 
     fn build_ray_valid_shader(clamp_tmin: bool) -> (HostShader, Vec<String>) {
@@ -672,10 +674,12 @@ mod tests {
 
     #[test]
     fn ray_valid_emits_select_clamp_and_validates() {
-        let (mut shader, ops) = build_ray_valid_shader(true);
+        let (shader, ops) = build_ray_valid_shader(true);
+        assert!(!shader.dxil.is_empty(), "ray_valid shader container");
         assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
         #[cfg(windows)]
         {
+            let mut shader = shader;
             let explicit = validator::Validator::default_path();
             if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
                 let mut val = validator::Validator::load(explicit.as_deref())
