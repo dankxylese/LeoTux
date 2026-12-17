@@ -3721,11 +3721,10 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
             let h = l.s.m.bin(c, Bin::And, x, low);
-            l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+            l.f16_to_f32(c, h)
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
@@ -5040,6 +5039,17 @@ impl<'a> Lower<'a> {
 
     fn as_int(&mut self, f: V) -> V {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
+    }
+
+    /// `h`'s low 16 bits as an f32 by `dx.op.legacyF16ToF32`: a constant is
+    /// widened here, bit-exact ([`f16_to_f32_bits`]), and any other value
+    /// goes to the operation.
+    fn f16_to_f32(&mut self, block: usize, h: V) -> V {
+        if let Some(k) = self.s.m.int_value(h) {
+            return self.s.m.f32(f16_to_f32_bits(k as u32));
+        }
+        self.s
+            .op(block, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
     }
 
     /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
@@ -9344,9 +9354,7 @@ impl<'a> Lower<'a> {
                             self.s.m.bin(c, Bin::Shl, field, sh)
                         }
                     };
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+                    let f = self.f16_to_f32(c, h);
                     float(self, f)
                 }
             };
@@ -11357,8 +11365,7 @@ impl<'a> Lower<'a> {
                         } else {
                             x
                         };
-                        self.s
-                            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                        self.f16_to_f32(c, h)
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -11450,9 +11457,7 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
                 let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
+                let r = self.f16_to_f32(c, a);
                 float(self, r)
             }
             "v_cndmask_b32" => {
@@ -11944,6 +11949,12 @@ impl<'a> Lower<'a> {
             Some(x) if k == 0 => x,
             _ => self.f16_operand(inst, &op)?,
         };
+        // A constant half is masked and shifted here, so `legacyF16ToF32`
+        // sees the immediate and widens it ([`Self::f16_to_f32`]).
+        if let Some(k) = self.s.m.int_value(x) {
+            let bits = if high { k as u32 >> 16 } else { k as u32 };
+            return Ok(self.s.m.i32(bits & 0xFFFF));
+        }
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -11961,10 +11972,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let h = self.half_src(inst, k)?;
-        let f32t = self.s.t.f32;
-        let mut f = self
-            .s
-            .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        let mut f = self.f16_to_f32(self.cur, h);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -12149,8 +12157,7 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                self.f16_to_f32(c, x)
             } else {
                 self.half_fsrc(inst, 2)?
             };
@@ -12412,16 +12419,13 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
                 if float {
-                    let mut f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+                    let mut f = self.f16_to_f32(c, h);
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
@@ -13538,9 +13542,7 @@ impl<'a> Lower<'a> {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
-                    let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    self.f16_to_f32(self.cur, x)
                 } else {
                     self.float_of(v)?
                 });
@@ -13675,8 +13677,7 @@ impl<'a> Lower<'a> {
             // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
-                    let f = l.s.t.f32;
-                    l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x])
+                    l.f16_to_f32(l.cur, x)
                 } else {
                     l.as_float(x)
                 }
@@ -14675,10 +14676,7 @@ impl<'a> Lower<'a> {
                         wide.push(self.s.m.bin(c, Bin::And, x, low));
                         continue;
                     }
-                    let f32t = self.s.t.f32;
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    let f = self.f16_to_f32(c, x);
                     let mut w = self.as_int(f);
                     if let Some((int, signed)) = integer {
                         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
@@ -15066,10 +15064,7 @@ impl<'a> Lower<'a> {
                     let k16 = self.s.m.i32(16);
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                let f = self.f16_to_f32(c, x);
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
@@ -15969,6 +15964,25 @@ const RCP_CARRIERS: &[&str] = &[
 const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 /// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
 const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
+
+/// The f32 bits of half `h`'s low 16 bits, as `dx.op.legacyF16ToF32` gives
+/// them: subnormals normalize, the sign moves to bit 31, and a NaN moves its
+/// sign and 10-bit mantissa to the top of f32's mantissa (the quiet bit with
+/// them). Exact for every 16-bit pattern; tested exhaustively.
+pub(crate) fn f16_to_f32_bits(h: u32) -> u32 {
+    let sign = (h & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1F;
+    let man = h & 0x3FF;
+    match exp {
+        0 if man == 0 => sign,
+        0 => {
+            let f = man as f32 * 2f32.powi(-24);
+            f.to_bits() | sign
+        }
+        0x1F => sign | 0x7F80_0000 | (man << 13),
+        e => sign | ((e + 112) << 23) | (man << 13),
+    }
+}
 
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
 #[cfg(test)]

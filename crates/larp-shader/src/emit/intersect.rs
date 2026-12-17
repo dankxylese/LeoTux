@@ -319,14 +319,7 @@ impl<'a> Lower<'a> {
                 h = self.s.m.bin(half_block, Bin::LShr, h, k16);
             }
             // The conversion reads the low 16 bits.
-            halves.push(self.s.op(
-                half_block,
-                "legacyF16ToF32",
-                Attr::ReadNone,
-                f32t,
-                131,
-                &[h],
-            ));
+            halves.push(self.f16_to_f32(half_block, h));
         }
         self.s.m.terminate(half_block, Term::Br(join));
         self.cur = join;
