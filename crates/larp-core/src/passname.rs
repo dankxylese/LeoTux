@@ -550,6 +550,228 @@ pub fn heaviest(mut pairs: Vec<Pair<'_>>, frames: f64, top: usize) -> Vec<String
     pairs.iter().take(top).map(|pair| pair_text(pair, frames)).collect()
 }
 
+/// The indirect argument types of D3D12's `D3D12_INDIRECT_ARGUMENT_TYPE`
+/// whose records this reads counts from: a draw, an indexed draw, and a
+/// mesh dispatch (the title's indirect draws use these).
+pub const INDIRECT_DRAW: u32 = 0;
+pub const INDIRECT_INDEXED_DRAW: u32 = 1;
+pub const INDIRECT_MESH_DISPATCH: u32 = 10;
+
+/// What one indirect execution's argument records ask for, read from the
+/// bytes at its arguments range (`LARP_PASS_COUNTS`). The counts are per
+/// record, as D3D12's argument structures hold them: an index or vertex
+/// count and an instance count, not multiplied together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndirectCounts {
+    /// Records that were read.
+    pub records: u64,
+    /// Indexed-draw records, and the indices they ask for (the sum of their
+    /// index counts a record).
+    pub indexed_records: u64,
+    pub indices: u64,
+    /// Draw records, and the vertices they ask for.
+    pub vertex_records: u64,
+    pub vertices: u64,
+    /// Mesh-dispatch records, and the groups they ask for (their first
+    /// group count: the title's mesh programs take x only).
+    pub mesh_records: u64,
+    pub groups: u64,
+    /// Instances, over the draw and indexed-draw records (the sum of their
+    /// instance counts).
+    pub instances: u64,
+}
+
+impl IndirectCounts {
+    /// Adds `other`'s counts `times` times (one argument range executed
+    /// several times).
+    pub fn add_scaled(&mut self, other: &IndirectCounts, times: u64) {
+        let add = |to: &mut u64, from: u64| {
+            *to = to.saturating_add(from.saturating_mul(times));
+        };
+        add(&mut self.records, other.records);
+        add(&mut self.indexed_records, other.indexed_records);
+        add(&mut self.indices, other.indices);
+        add(&mut self.vertex_records, other.vertex_records);
+        add(&mut self.vertices, other.vertices);
+        add(&mut self.mesh_records, other.mesh_records);
+        add(&mut self.groups, other.groups);
+        add(&mut self.instances, other.instances);
+    }
+}
+
+/// What the indirect draws of one program pair asked for, read back from
+/// their argument records (`LARP_PASS_COUNTS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndirectTotals {
+    /// Executions recorded for the pair.
+    pub executions: u64,
+    /// Executions whose arguments (and count, where the title gave one) were
+    /// read from a CPU-readable host copy.
+    pub read: u64,
+    /// Executions whose arguments were in no CPU-readable host copy.
+    pub unread: u64,
+    /// Records the executions named, summed: the title's max where it gave
+    /// no count buffer, else its counter clamped to max.
+    pub named: u64,
+    /// The most records one execution named.
+    pub most_named: u64,
+    /// What the records read ask for.
+    pub counts: IndirectCounts,
+}
+
+impl IndirectTotals {
+    /// Adds `executions` executions that each named `named` records and read
+    /// as `counts`.
+    pub fn add(&mut self, executions: u64, named: u64, counts: &IndirectCounts) {
+        self.executions = self.executions.saturating_add(executions);
+        self.read = self.read.saturating_add(executions);
+        self.named = self.named.saturating_add(named.saturating_mul(executions));
+        self.most_named = self.most_named.max(named);
+        self.counts.add_scaled(counts, executions);
+    }
+
+    /// Adds `executions` executions that each named `named` records whose
+    /// arguments could not be read: counted apart, never as zero records.
+    pub fn unreadable(&mut self, executions: u64, named: u64) {
+        self.executions = self.executions.saturating_add(executions);
+        self.unread = self.unread.saturating_add(executions);
+        self.named = self.named.saturating_add(named.saturating_mul(executions));
+        self.most_named = self.most_named.max(named);
+    }
+}
+
+/// Reads `records` indirect argument records of `kind`, `stride` bytes
+/// apart, from `bytes` (the arguments range as the GPU reads it). Only
+/// records that fit in `bytes` are counted; a stride below the record's size
+/// and a kind this does not read count none. The layouts are D3D12's: draw
+/// `{vertices, instances, ..}` (16 bytes), indexed draw `{indices,
+/// instances, ..}` (20 bytes), mesh dispatch `{groups, ..}` (12 bytes).
+pub fn indirect_counts(kind: u32, stride: u32, records: u64, bytes: &[u8]) -> IndirectCounts {
+    let least = match kind {
+        INDIRECT_DRAW => 16u64,
+        INDIRECT_INDEXED_DRAW => 20,
+        INDIRECT_MESH_DISPATCH => 12,
+        _ => return IndirectCounts::default(),
+    };
+    let stride = u64::from(stride);
+    if stride < least {
+        return IndirectCounts::default();
+    }
+    let mut out = IndirectCounts::default();
+    let word = |rec: &[u8], k: usize| u32::from_le_bytes([rec[k * 4], rec[k * 4 + 1], rec[k * 4 + 2], rec[k * 4 + 3]]);
+    for i in 0..records {
+        let Some(at) = i.checked_mul(stride) else {
+            break;
+        };
+        let Some(end) = at.checked_add(least) else {
+            break;
+        };
+        if end > bytes.len() as u64 {
+            break;
+        }
+        let rec = &bytes[at as usize..end as usize];
+        match kind {
+            INDIRECT_DRAW => {
+                out.vertex_records = out.vertex_records.saturating_add(1);
+                out.vertices = out.vertices.saturating_add(u64::from(word(rec, 0)));
+                out.instances = out.instances.saturating_add(u64::from(word(rec, 1)));
+            }
+            INDIRECT_INDEXED_DRAW => {
+                out.indexed_records = out.indexed_records.saturating_add(1);
+                out.indices = out.indices.saturating_add(u64::from(word(rec, 0)));
+                out.instances = out.instances.saturating_add(u64::from(word(rec, 1)));
+            }
+            INDIRECT_MESH_DISPATCH => {
+                out.mesh_records = out.mesh_records.saturating_add(1);
+                out.groups = out.groups.saturating_add(u64::from(word(rec, 0)));
+            }
+            _ => {}
+        }
+        out.records = out.records.saturating_add(1);
+    }
+    out
+}
+
+/// A count a record: the average over the records that named it.
+fn a_record(count: u64, records: u64) -> u64 {
+    (count as f64 / records.max(1) as f64).round() as u64
+}
+
+/// One program pair's read-back line (`LARP_PASS_COUNTS`): its indirect
+/// executions a frame, the argument records read and named, what the records
+/// ask for, and what could not be read.
+pub fn indirect_pair_text(name: &str, totals: &IndirectTotals, frames: f64) -> String {
+    let frames = if frames < 1.0 { 1.0 } else { frames };
+    let exec = totals.executions as f64 / frames;
+    let counts = &totals.counts;
+    let mut text = format!(
+        "{name} {exec:.1} indirect executions a frame, {:.1} argument records a frame (of {:.1} named, up to {} an \
+         execution)",
+        counts.records as f64 / frames,
+        totals.named as f64 / frames,
+        totals.most_named
+    );
+    if counts.indexed_records > 0 {
+        text.push_str(&format!(
+            ", {} indices a frame in {:.1} indexed records ({} a record)",
+            a_frame(counts.indices, frames),
+            counts.indexed_records as f64 / frames,
+            a_record(counts.indices, counts.indexed_records)
+        ));
+    }
+    if counts.vertex_records > 0 {
+        text.push_str(&format!(
+            ", {} vertices a frame in {:.1} draw records ({} a record)",
+            a_frame(counts.vertices, frames),
+            counts.vertex_records as f64 / frames,
+            a_record(counts.vertices, counts.vertex_records)
+        ));
+    }
+    if counts.mesh_records > 0 {
+        text.push_str(&format!(
+            ", {} groups a frame in {:.1} mesh records ({} a record)",
+            a_frame(counts.groups, frames),
+            counts.mesh_records as f64 / frames,
+            a_record(counts.groups, counts.mesh_records)
+        ));
+    }
+    if counts.instances != 0 && counts.instances != counts.records {
+        text.push_str(&format!(", {} instances a frame", a_frame(counts.instances, frames)));
+    }
+    if totals.unread > 0 {
+        text.push_str(&format!(
+            ", {:.1} of {exec:.1} executions a frame not read (their arguments are in no CPU-readable host copy)",
+            totals.unread as f64 / frames
+        ));
+    }
+    text
+}
+
+/// The line that maps the program pair `pair` (as `LARP_PASS_NAME` shows it)
+/// to the shader files `LARP_SHADER_SAVE` writes: each stage's hash in the
+/// pair is the same 16-hex-digit hash the saved files are named by, so
+/// `<hash>.<stage>.cdxil` is the title's container and `<hash>.<stage>.dxil`
+/// the translated code.
+pub fn shader_files_line(pair: &str, stages: &[(&str, &str)]) -> String {
+    if stages.is_empty() {
+        return format!("the pass program's shader files (LARP_PASS_NAME): {pair} -> no stages");
+    }
+    let files: Vec<String> = stages
+        .iter()
+        .map(|&(stage, hash)| format!("{stage} {hash} = {hash}.{stage}.cdxil and {hash}.{stage}.dxil"))
+        .collect();
+    format!(
+        "the pass program's shader files (LARP_PASS_NAME): {pair} -> {}",
+        files.join("; ")
+    )
+}
+
+/// Whether `key` is new among `seen`, inserting it: one line a program pair
+/// (`LARP_PASS_NAME`'s shader files).
+pub fn first_sighting(seen: &mut std::collections::HashSet<String>, key: &str) -> bool {
+    seen.insert(key.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1116,10 +1338,10 @@ mod indirect_tests {
     #[test]
     fn an_indirect_pair_is_its_executions_records_and_what_they_ask_for() {
         let counts = IndirectCounts {
-            records: 4,
-            indexed_records: 4,
-            indices: 40,
-            instances: 6,
+            records: 2,
+            indexed_records: 2,
+            indices: 20,
+            instances: 3,
             ..Default::default()
         };
         let mut totals = IndirectTotals::default();
@@ -1132,7 +1354,7 @@ mod indirect_tests {
         );
         // One instance a record: nothing to add.
         let mut one = IndirectTotals::default();
-        one.add(2, 2, &IndirectCounts { records: 4, indexed_records: 4, indices: 40, instances: 4, ..Default::default() });
+        one.add(2, 2, &IndirectCounts { records: 2, indexed_records: 2, indices: 20, instances: 2, ..Default::default() });
         assert!(!indirect_pair_text("d", &one, 1.0).contains("instances"));
     }
 
@@ -1154,7 +1376,7 @@ mod indirect_tests {
         totals.unreadable(1, 3);
         let text = indirect_pair_text("d", &totals, 5.0);
         assert!(text.starts_with(
-            "d 0.8 indirect executions a frame, 1.2 argument records a frame (of 2.4 named, up to 3 an execution), \
+            "d 0.8 indirect executions a frame, 1.8 argument records a frame (of 2.4 named, up to 3 an execution), \
              12 vertices a frame in 1.2 draw records (10 a record), 6 groups a frame in 0.6 mesh records (10 a \
              record), 5 instances a frame, 0.2 of 0.8 executions a frame not read (their arguments are in no \
              CPU-readable host copy)"
