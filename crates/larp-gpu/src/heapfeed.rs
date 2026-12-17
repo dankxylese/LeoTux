@@ -291,8 +291,9 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` small-write coalescer).
+/// Default maximum announcement size buffered into cached RAM for coalescing
+/// before upload staging (`heapfeed` small-write coalescer). `LARP_HEAP_SMALL_MAX`
+/// overrides it ([`small_max`]); unset keeps this value.
 const SMALL_MAX: usize = 4096;
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
@@ -319,6 +320,41 @@ fn coalesce_on() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+/// [`small_max`] from `LARP_HEAP_SMALL_MAX`: a decimal byte count in
+/// `0..=MAX_SPAN_BYTES` (one coalesced span); unset, empty, junk or a larger
+/// number is [`SMALL_MAX`], master's ceiling.
+fn small_max_from(value: Option<&str>) -> usize {
+    value
+        .map(str::trim)
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n <= MAX_SPAN_BYTES as usize)
+        .unwrap_or(SMALL_MAX)
+}
+
+/// The largest announcement buffered by the small-write coalescer
+/// (`LARP_HEAP_SMALL_MAX`, read once). Default [`SMALL_MAX`] (4 KiB); a raised
+/// value lets medium ranges take the buffered/coalesced path instead of one
+/// direct staging cut each.
+fn small_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = small_max_from(std::env::var("LARP_HEAP_SMALL_MAX").ok().as_deref());
+        if max != SMALL_MAX {
+            tracing::info!(
+                "the fed graphics heap's small-write coalescer: announcements up to {max} bytes are buffered \
+                 (LARP_HEAP_SMALL_MAX); the default is {SMALL_MAX}"
+            );
+        }
+        max
+    })
+}
+
+/// Whether an announcement of `byte_len` bytes takes the buffered small-write
+/// path: coalescing is on and the range is no larger than the ceiling.
+fn buffers_small(byte_len: usize, coalesce: bool, small_max: usize) -> bool {
+    coalesce && byte_len <= small_max
 }
 
 /// Whether a small write of `next` bytes must flush first: the buffered
@@ -1062,7 +1098,7 @@ impl Feed {
         // up as it is and is not recorded: the expectation keeps what an
         // earlier copy put there, so the bytes it carried read as a difference.
         let kept_out = self.model.is_some() && event.is_some_and(|event| !event.recorded(drop_event()));
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        if buffers_small(byte_len, coalesce_on(), small_max()) {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
