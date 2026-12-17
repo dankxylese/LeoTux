@@ -113,6 +113,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MEMORY_USED_MB",
     "LARP_MEMORY_CGROUP_DIR",
     "LARP_HOST_RAM_FLOOR_MB",
+    // Where an owned copy's bytes live: a range in a heap that stays or a
+    // committed allocation of its own. The copy's bytes are the same either
+    // way, and no description holds an address (`crate::ownedslab`).
+    "LARP_COPY_SLAB",
     // Presentation: the frame interval, generated frames, the upscaler and its
     // render scale, the output size and the panel. A name holds no size and no
     // interval (viewport and scissor are dynamic state, and the formats are
@@ -721,6 +725,7 @@ mod tests {
             "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
             "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
+            "LARP_COPY_SLAB",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
