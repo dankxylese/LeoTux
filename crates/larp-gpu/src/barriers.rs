@@ -2251,3 +2251,107 @@ mod merge_tests {
         assert_eq!(single, vec![a]);
     }
 }
+
+/// The merge figures' reporting switch and line (`super::merged`): the line
+/// an `LARP_BARRIER_MERGE` A/B arm is read from in a recorded run, in a
+/// release build too.
+#[cfg(test)]
+mod merged_tests {
+    use super::merged::{self, Figures};
+
+    /// One test at a time: the counters and the test switch are the process's,
+    /// so two tests counting into them would read each other's calls.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Turns the line's switch to the environment's and clears the counters on
+    /// the way in and out, so a test's figures are its own.
+    struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Clean {
+        fn take() -> Clean {
+            let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            merged::reset_for_test();
+            Clean(guard)
+        }
+    }
+
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            merged::reset_for_test();
+        }
+    }
+
+    /// The line carries the two figures the A/B is read from, the switch it
+    /// needs, the frames it divides by and the pass's saving as their
+    /// difference.
+    #[test]
+    fn the_line_names_both_figures_the_savings_and_the_switch() {
+        let figures = Figures { calls: 50, kept: 4000, recorded: 3000 };
+        let text = merged::text(100.0, 4887, &figures);
+        assert!(text.contains("(LARP_CARD_TIMES)"), "the line says the switch it needs: {text}");
+        assert!(text.contains("per frame over 100 frames, to frame 4887"), "{text}");
+        assert!(text.contains("0.5 calls"), "{text}");
+        assert!(text.contains("40.0 kept as global barriers"), "{text}");
+        assert!(text.contains("30.0 of them recorded after the merge pass"), "{text}");
+        assert!(text.contains("10.0 dropped"), "the saving is the two figures' difference: {text}");
+        assert!(text.contains("80.00 kept and 60.00 recorded a call"), "{text}");
+    }
+
+    /// With the merge off the pass is the identity, and the line reads that
+    /// way: the two figures equal and nothing dropped.
+    #[test]
+    fn the_switch_off_reads_the_two_figures_equal() {
+        let figures = Figures { calls: 50, kept: 4000, recorded: 4000 };
+        let text = merged::text(100.0, 1, &figures);
+        assert!(
+            text.contains("40.0 kept as global barriers, 40.0 of them recorded after the merge pass"),
+            "{text}"
+        );
+        assert!(text.contains("0.0 dropped"), "{text}");
+    }
+
+    /// A window in which the title read no barrier call is no line at all,
+    /// rather than a line of zeros: nothing prints per barrier, and nothing
+    /// prints for a window without one.
+    #[test]
+    fn a_window_with_no_title_call_is_no_line() {
+        assert_eq!(merged::text(100.0, 1, &Figures::default()), "");
+    }
+
+    /// The line is the card-times family's switch (`crate::cardzones::times`),
+    /// not a switch of its own and not always on: left to the environment it
+    /// answers as that family does.
+    #[test]
+    fn the_reporting_switch_is_the_card_times_family() {
+        let _clean = Clean::take();
+        merged::set_on_for_test(None);
+        assert_eq!(
+            merged::on(),
+            crate::cardzones::times(),
+            "the reporting switch is the card-times family's"
+        );
+    }
+
+    /// Off, a call is not counted and the counters hold nothing; on, each call
+    /// adds its before and after counts; and a line takes the window it
+    /// printed, so the next counts its own.
+    #[test]
+    fn the_line_is_the_switches_and_the_switch_off_counts_nothing() {
+        let _clean = Clean::take();
+        merged::set_on_for_test(Some(false));
+        assert!(!merged::on(), "the test override is off");
+        merged::call(5, 3);
+        assert_eq!(merged::take(), Figures::default(), "no call is counted with the switch off");
+
+        merged::set_on_for_test(Some(true));
+        assert!(merged::on(), "the test override is on");
+        merged::call(5, 3);
+        merged::call(1, 1);
+        assert_eq!(
+            merged::take(),
+            Figures { calls: 2, kept: 6, recorded: 4 },
+            "each call adds its before and after counts"
+        );
+        assert_eq!(merged::take(), Figures::default(), "a line takes the window it printed");
+    }
+}
