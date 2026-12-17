@@ -2006,6 +2006,60 @@ impl StuckWatch {
     }
 }
 
+/// What the menu hold does on one [`progress`] tick ([`MenuHold::tick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuHoldTick {
+    /// The hold goes on.
+    Keep,
+    /// The queue has been empty for [`HOLD_EMPTY`] with the listed pipelines queued: the hold
+    /// ends and the title gets its input.
+    Release,
+    /// Nothing was made for [`HOLD_STUCK`] with some still waiting: the hold ends anyway, and
+    /// what waits is said once ([`say_menu_stuck`]).
+    GiveUp(StuckHold),
+}
+
+/// The menu hold as [`progress`] sees it tick by tick: [`HOLD_EMPTY`] on an empty queue, and
+/// [`HOLD_STUCK`] on a queue that makes nothing ([`StuckWatch`]).
+#[derive(Clone, Copy, Debug)]
+struct MenuHold {
+    /// Since when the queue has been empty, while it is.
+    empty_since: Option<Instant>,
+    /// The watch over a queue that waits and makes nothing.
+    watch: StuckWatch,
+}
+
+impl MenuHold {
+    /// A hold beginning at `now`, with `made` as [`FINISHED`] stood then.
+    fn new(made: u64, now: Instant) -> Self {
+        Self {
+            empty_since: None,
+            watch: StuckWatch::new(made, now),
+        }
+    }
+
+    /// One tick: `listed` says the list has queued all it had, `made` and `waiting` are the
+    /// counters as they stand, and `now` the clock. An empty queue ends the hold after
+    /// [`HOLD_EMPTY`]; one that waits with nothing made gives up after [`HOLD_STUCK`], once
+    /// per hold, and a making or an empty queue begins the hold anew.
+    fn tick(&mut self, listed: bool, made: u64, waiting: u64, now: Instant) -> MenuHoldTick {
+        if waiting == 0 {
+            let since = *self.empty_since.get_or_insert(now);
+            // An empty queue begins the watch's hold anew.
+            let _ = self.watch.look(made, 0, now);
+            if listed && now.saturating_duration_since(since) >= HOLD_EMPTY {
+                return MenuHoldTick::Release;
+            }
+            return MenuHoldTick::Keep;
+        }
+        self.empty_since = None;
+        match self.watch.look(made, waiting, now) {
+            Some(report) => MenuHoldTick::GiveUp(report),
+            None => MenuHoldTick::Keep,
+        }
+    }
+}
+
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
@@ -2090,7 +2144,7 @@ pub fn wait_until_all_made() {
 /// at, and which lane holds what — the counts, the key at each lane's front, and how long each
 /// lane has been filled. INFO, because it has to read in a release build; a run that is not
 /// stuck never says it.
-fn say_stuck(report: StuckHold) {
+fn say_stuck_with(report: StuckHold, message: &str) {
     let lanes = stuck_lanes(Instant::now());
     tracing::info!(
         waiting = report.waiting,
@@ -2099,7 +2153,24 @@ fn say_stuck(report: StuckHold) {
         workers_making = BUSY.load(Ordering::Relaxed),
         title_threads_making = HERE_NOW.load(Ordering::Relaxed),
         lanes = ?lanes,
-        "pipelines: none was made for three minutes with some still waiting; the render phases go on without them (a graphics draw of one not made is left out, a compute or bake dispatch still waits for it)"
+        "{}",
+        message
+    );
+}
+
+/// Says the render-phase hold giving up ([`HOLD_STUCK`]) once.
+fn say_stuck(report: StuckHold) {
+    say_stuck_with(
+        report,
+        "pipelines: none was made for three minutes with some still waiting; the render phases go on without them (a graphics draw of one not made is left out, a compute or bake dispatch still waits for it)",
+    );
+}
+
+/// Says the menu hold giving up ([`HOLD_STUCK`]) once: the same fields as [`say_stuck`].
+fn say_menu_stuck(report: StuckHold) {
+    say_stuck_with(
+        report,
+        "pipelines: none was made for three minutes while the title is held at its menu; the title gets its input and goes on without them (a graphics draw of one not made is left out, a compute or bake dispatch still waits for it)",
     );
 }
 
@@ -2120,6 +2191,54 @@ fn finished() {
     }
 }
 
+/// Says the menu hold ended ([`progress`]): every queued pipeline made, or the hold giving up
+/// with some still waiting ([`HOLD_STUCK`]).
+fn say_hold_ended(made: u64, gave_up: Option<StuckHold>) {
+    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+    // The `_s` times are thread-seconds summed over every
+    // thread since the start, as in the "host pipelines: all
+    // made" line: they run past the wall time with workers
+    // side by side.
+    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+    match gave_up {
+        None => tracing::info!(
+            made,
+            resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+            manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+            translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
+            waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
+            workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
+            pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
+            blob_writer_queue_peak = super::blobs::queue_peak(),
+            shader_cache_hits,
+            shader_cache_misses,
+            worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+            "pipelines: every queued one is made, the title gets its input"
+        ),
+        Some(report) => tracing::info!(
+            made,
+            still_waiting = report.waiting,
+            resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+            manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+            translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
+            waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
+            workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
+            pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
+            blob_writer_queue_peak = super::blobs::queue_peak(),
+            shader_cache_hits,
+            shader_cache_misses,
+            worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+            "pipelines: the title gets its input with pipelines still waiting, it goes on without them"
+        ),
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -2129,11 +2248,11 @@ fn progress() {
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
-        // What was finished when the batch began, and since when the queue is empty.
+        // What was finished when the batch began, and the menu hold's watch.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-        let mut empty_since: Option<Instant> = None;
+        let mut menu_hold = MenuHold::new(FINISHED.load(Ordering::Relaxed), Instant::now());
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
@@ -2163,55 +2282,45 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
-            if waiting == 0 {
-                let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
-                    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
-                    // The `_s` times are thread-seconds summed over every
-                    // thread since the start, as in the "host pipelines: all
-                    // made" line: they run past the wall time with workers
-                    // side by side.
-                    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
-                    tracing::info!(
-                        made,
-                        resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
-                        translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
-                        waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
-                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
-                        pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
-                        blob_writer_queue_peak = super::blobs::queue_peak(),
-                        shader_cache_hits,
-                        shader_cache_misses,
-                        worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
-                    if quad_prewarm() {
-                        tracing::info!(
-                            quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
-                            "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
-                        );
+            if hold {
+                let tick = menu_hold.tick(
+                    LISTED_QUEUED.load(Ordering::Relaxed),
+                    FINISHED.load(Ordering::Relaxed),
+                    waiting,
+                    Instant::now(),
+                );
+                match tick {
+                    MenuHoldTick::Keep => {}
+                    MenuHoldTick::Release => {
+                        note_hold_ended();
+                        HOLD.store(false, Ordering::Relaxed);
+                        say_hold_ended(made, None);
+                        if quad_prewarm() {
+                            tracing::info!(
+                                quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
+                                "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+                            );
+                        }
+                        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                            preload_done(made);
+                        }
                     }
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
-                        preload_done(made);
+                    MenuHoldTick::GiveUp(report) => {
+                        say_menu_stuck(report);
+                        note_hold_ended();
+                        HOLD.store(false, Ordering::Relaxed);
+                        say_hold_ended(made, Some(report));
                     }
                 }
-                if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
-                    batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-                    batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
-                    if shown.take().is_some() {
-                        crate::overlay::hide_top();
-                    }
-                    continue;
+            }
+            if !HOLD.load(Ordering::Relaxed) && (hold || waiting == 0) {
+                batch_from = FINISHED.load(Ordering::Relaxed);
+                batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
+                batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
                 }
-            } else {
-                empty_since = None;
+                continue;
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
@@ -5023,6 +5132,159 @@ mod ask_tests {
         };
         let at_bound = watch.look(11, 4, emptied + Duration::from_secs(1) + HOLD_STUCK);
         assert_eq!(at_bound, Some(expected));
+    }
+
+    #[test]
+    fn the_menu_hold_is_bounded_when_nothing_is_made() {
+        // The menu hold's own bound: with pipelines still waiting and none made,
+        // it gives up after HOLD_STUCK exactly as the render-phase hold does.
+        let now = Instant::now();
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(
+            hold.tick(true, 1_000, 5, now + Duration::from_secs(1)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(true, 1_000, 5, now + HOLD_STUCK - Duration::from_millis(1)),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 5,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(true, 1_000, 5, now + HOLD_STUCK),
+            MenuHoldTick::GiveUp(expected)
+        );
+    }
+
+    #[test]
+    fn the_menu_hold_still_ends_when_the_queue_has_been_empty_for_three_seconds() {
+        // The bound does not replace the release: an empty queue still ends the
+        // hold after HOLD_EMPTY, and only once the listed pipelines are queued.
+        let now = Instant::now();
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(hold.tick(false, 1_000, 0, now), MenuHoldTick::Keep);
+        // The hold does not end while the list is still queueing, however long
+        // the queue has been empty.
+        assert_eq!(
+            hold.tick(false, 1_000, 0, now + HOLD_EMPTY),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(true, 1_000, 0, now + HOLD_EMPTY),
+            MenuHoldTick::Release
+        );
+        // A tick a millisecond short of three seconds is still the hold.
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(hold.tick(true, 1_000, 0, now), MenuHoldTick::Keep);
+        assert_eq!(
+            hold.tick(
+                true,
+                1_000,
+                0,
+                now + HOLD_EMPTY - Duration::from_millis(1)
+            ),
+            MenuHoldTick::Keep
+        );
+        // A queue that fills again before the three seconds starts them anew,
+        // and nothing is given up while it is being made.
+        let mut hold = MenuHold::new(1_000, now);
+        assert_eq!(
+            hold.tick(true, 1_000, 0, now + Duration::from_secs(2)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(true, 1_001, 4, now + Duration::from_secs(2)),
+            MenuHoldTick::Keep
+        );
+        assert_eq!(
+            hold.tick(
+                true,
+                1_001,
+                4,
+                now + Duration::from_secs(2) + HOLD_STUCK - Duration::from_millis(1)
+            ),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 4,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(
+                true,
+                1_001,
+                4,
+                now + Duration::from_secs(2) + HOLD_STUCK
+            ),
+            MenuHoldTick::GiveUp(expected)
+        );
+        // The same hold, looked at again: nothing more is said.
+        assert_eq!(
+            hold.tick(
+                true,
+                1_001,
+                4,
+                now + Duration::from_secs(2) + HOLD_STUCK + Duration::from_secs(10)
+            ),
+            MenuHoldTick::Keep
+        );
+    }
+
+    #[test]
+    fn the_menu_hold_gives_up_once_and_a_making_begins_another() {
+        let now = Instant::now();
+        let mut hold = MenuHold::new(10, now);
+        let expected = StuckHold {
+            waiting: 3,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(true, 10, 3, now + HOLD_STUCK),
+            MenuHoldTick::GiveUp(expected)
+        );
+        // Once the hold has given up, looking again says nothing more.
+        assert_eq!(
+            hold.tick(true, 10, 3, now + HOLD_STUCK * 4),
+            MenuHoldTick::Keep
+        );
+        // One made: the hold begins again, from that making.
+        let made_at = now + HOLD_STUCK * 4;
+        assert_eq!(hold.tick(true, 11, 3, made_at), MenuHoldTick::Keep);
+        assert_eq!(
+            hold.tick(true, 11, 3, made_at + HOLD_STUCK - Duration::from_millis(1)),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 3,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(true, 11, 3, made_at + HOLD_STUCK),
+            MenuHoldTick::GiveUp(expected)
+        );
+        // A queue that runs empty and fills again begins another too: 179 s of
+        // waiting does not fire.
+        let emptied = made_at + HOLD_STUCK * 2;
+        assert_eq!(hold.tick(true, 11, 0, emptied), MenuHoldTick::Keep);
+        assert_eq!(
+            hold.tick(true, 11, 4, emptied + Duration::from_secs(1)),
+            MenuHoldTick::Keep
+        );
+        let expected = StuckHold {
+            waiting: 4,
+            waited: HOLD_STUCK,
+        };
+        assert_eq!(
+            hold.tick(
+                true,
+                11,
+                4,
+                emptied + Duration::from_secs(1) + HOLD_STUCK
+            ),
+            MenuHoldTick::GiveUp(expected)
+        );
     }
 
     #[test]
