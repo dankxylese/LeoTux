@@ -978,6 +978,10 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
+        // One info line per distinct raw subobject-14 value settles S26:
+        // the raw value, its host mapping and whether the rectangle
+        // geometry-stage branch below is taken.
+        observe_topology(g.topology.0);
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
@@ -1132,17 +1136,60 @@ impl HostPipeline {
     }
 }
 
+/// The host topology type for a raw PSO topology-type value (subobject 14):
+/// the console's rectangles (19) and quads (32) draw as triangles
+/// (`crate::draw`), and 17 (the IA rectangle-list value, not a PSO type) is
+/// mapped too so no console value reaches the driver's
+/// `PrimitiveTopologyType` unmapped.
+fn topology_type_of(raw: i32) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
+    const IA_RECTANGLES: i32 = crate::draw::RECTANGLES as i32;
+    match raw {
+        RECTANGLES | QUADS | IA_RECTANGLES => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        _ => D3D12_PRIMITIVE_TOPOLOGY_TYPE(raw),
+    }
+}
+
 /// The topology type the host pipeline is made with: the console's
 /// rectangles (PSO type 19) and quads (PSO type 32) draw as triangles
 /// (`crate::draw`), so the pass-name line names the type the pipeline was
-/// made with and not the title's number. 17 is the IA rectangle-list
-/// topology, not a PSO type, but a console value must never reach the
-/// driver's `PrimitiveTopologyType` unmapped, so it maps to triangle too.
+/// made with and not the title's number.
 pub(crate) fn topology_type(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
-    const IA_RECTANGLES: i32 = crate::draw::RECTANGLES as i32;
-    match g.topology.0 {
-        RECTANGLES | QUADS | IA_RECTANGLES => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        _ => g.topology,
+    topology_type_of(g.topology.0)
+}
+
+/// The info line for one raw subobject-14 (PSO topology-type) value: the
+/// raw value, its host topology type, and whether the rectangle
+/// geometry-stage branch is taken (`RECTANGLES = 19`). Register row S26; a
+/// run greps `pipeline topology: raw subobject-14`.
+pub(crate) fn topology_observation(raw: i32) -> String {
+    let host = topology_type_of(raw);
+    let name = larp_core::passname::topology_type_name(host.0 as u32).unwrap_or("unrecognized");
+    let branch = if raw == RECTANGLES { "taken" } else { "not taken" };
+    format!(
+        "pipeline topology: raw subobject-14 value {raw} -> host topology type {} ({name}), rectangle geometry stage branch {branch}",
+        host.0
+    )
+}
+
+/// Whether `raw` is new to `seen`, recording it in order if it is.
+pub(crate) fn first_topology_value(seen: &mut Vec<i32>, raw: i32) -> bool {
+    if seen.contains(&raw) {
+        false
+    } else {
+        seen.push(raw);
+        true
+    }
+}
+
+/// Logs the raw PSO topology-type value once per distinct value seen this
+/// process, with the host type it maps to and whether the rectangle
+/// geometry-stage branch is taken. Unconditional at info: the distinct
+/// values are a handful and a run must settle S26 without another switch.
+fn observe_topology(raw: i32) {
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if first_topology_value(&mut seen, raw) {
+        tracing::info!("{}", topology_observation(raw));
     }
 }
 
