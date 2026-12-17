@@ -12481,7 +12481,8 @@ impl Host {
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
+        // the check's sweep, once a frame. Its own stage (`/ bufobj uses`),
+        // not the send's: it is not texture work.
         // An object a list used under an open write lock: the title wrote
         // the bytes the list reads before it recorded the use, and the
         // close that would send them up has not come or comes later. Its
@@ -12489,6 +12490,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
+        crate::submitzones::to(crate::submitzones::Place::BufObjUses);
         let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's

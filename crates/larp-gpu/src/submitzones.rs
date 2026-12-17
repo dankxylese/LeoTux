@@ -107,6 +107,13 @@ pub(crate) enum Place {
     /// `texture_send`'s end: the slots whose released texture nothing reads,
     /// gathered (`crate::texevents::lingered`) and made null.
     TextureLinger,
+    /// The buffer objects' open uses (`crate::bufobj`): each list's uses
+    /// taken (`HostList::take_open_uses`), each object of the class uploaded
+    /// once a submission ahead of the lists that used it under an open write
+    /// lock (`crate::shadow::object_written`), and the check's sweep once a
+    /// frame (diagnostics). Not texture work and no part of the send: its
+    /// time is this stage's alone.
+    BufObjUses,
     SmallSend,
     /// `small_send`'s gather: what waits to be sent up, taken and split —
     /// the buffer objects' and taken buffers' own (`crate::shadow`'s owned
@@ -209,6 +216,7 @@ impl Place {
         Place::TextureDue,
         Place::TextureFlips,
         Place::TextureLinger,
+        Place::BufObjUses,
         Place::SmallSend,
         Place::SmallTake,
         Place::SmallCopies,
@@ -305,6 +313,7 @@ impl Place {
             Place::TextureDue => "submit: texture_send / due",
             Place::TextureFlips => "submit: texture_send / flips",
             Place::TextureLinger => "submit: texture_send / linger",
+            Place::BufObjUses => "submit: bufobj uses",
             Place::SmallSend => "submit: small_send",
             Place::SmallTake => "submit: small_send / take",
             Place::SmallCopies => "submit: small_send / copies",
@@ -577,6 +586,7 @@ fn of(place: Place) -> Zone {
         Place::TextureDue => at!("submit: texture_send / due"),
         Place::TextureFlips => at!("submit: texture_send / flips"),
         Place::TextureLinger => at!("submit: texture_send / linger"),
+        Place::BufObjUses => at!("submit: bufobj uses"),
         Place::SmallSend => at!("submit: small_send"),
         Place::SmallTake => at!("submit: small_send / take"),
         Place::SmallCopies => at!("submit: small_send / copies"),
