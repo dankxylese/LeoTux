@@ -1285,6 +1285,7 @@ mod tests {
         "LARP_EXPERIMENTAL_VIRTUAL_HUD",
         "LARP_EXPOSURE",
         "LARP_FAST_HEAP_TABLES",
+        "LARP_FED_GPU_UPLOAD",
         "LARP_FEED_CHECK",
         "LARP_FEED_DROP",
         "LARP_FG_BACKEND",
