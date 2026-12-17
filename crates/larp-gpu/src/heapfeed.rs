@@ -3914,6 +3914,152 @@ mod coalesce_tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!((blocks[0].start, blocks[0].end), (0, 128));
     }
+
+    // ---- The small-write ceiling (`LARP_HEAP_SMALL_MAX`) --------------------
+
+    #[test]
+    fn the_default_ceiling_keeps_masters_four_kilobyte_cliff() {
+        // Unset, empty, junk and an out-of-range value all keep master's
+        // ceiling, so the off arm is master's behaviour byte for byte.
+        assert_eq!(SMALL_MAX, 4096);
+        assert_eq!(small_max_from(None), SMALL_MAX);
+        assert_eq!(small_max_from(Some("")), SMALL_MAX);
+        assert_eq!(small_max_from(Some("junk")), SMALL_MAX);
+        assert_eq!(small_max_from(Some("-1")), SMALL_MAX);
+        assert_eq!(small_max_from(Some("4096")), SMALL_MAX);
+        assert_eq!(small_max_from(Some("262145")), SMALL_MAX);
+        // The cliff is at 4,096 B: exactly that goes buffered, one more is direct.
+        let ceiling = small_max_from(None);
+        assert!(buffers_small(SMALL_MAX, true, ceiling));
+        assert!(!buffers_small(SMALL_MAX + 1, true, ceiling));
+        // Coalescing off keeps every range on the direct path at the default.
+        assert!(!buffers_small(16, false, ceiling));
+    }
+
+    #[test]
+    fn the_raised_ceiling_buffers_a_medium_range_that_was_one_direct_cut() {
+        let raised = small_max_from(Some("65536"));
+        assert_eq!(raised, 65_536);
+        // Whitespace is trimmed, and the ceiling is bounded by one span.
+        assert_eq!(small_max_from(Some(" 65536\n")), 65_536);
+        assert_eq!(small_max_from(Some("0")), 0);
+        assert_eq!(small_max_from(Some(&MAX_SPAN_BYTES.to_string())), MAX_SPAN_BYTES as usize);
+        // Master's cliff was 4,096 B: a 16 KiB range was a direct cut, and is
+        // now buffered like a small write.
+        assert!(!buffers_small(16 << 10, true, small_max_from(None)));
+        assert!(buffers_small(16 << 10, true, raised));
+        assert!(buffers_small(4096 + 1, true, raised));
+        assert!(buffers_small(65_536, true, raised));
+        assert!(!buffers_small(65_537, true, raised));
+        // A ceiling of zero buffers nothing (the numeric off arm).
+        assert!(!buffers_small(1, true, 0));
+        assert!(!buffers_small(1, true, small_max_from(Some("0"))));
+    }
+
+    #[test]
+    fn medium_writes_bridge_only_within_the_gap_span_and_cards_own_rules() {
+        let heap_start = 0x9000_0000usize;
+        let len = 8192u32;
+        let make = |at: u64, scratch_off: u32| SmallWrite { at, scratch_off, len };
+        let pair = |gap: u64| vec![make(0, 0), make(u64::from(len) + gap, len)];
+
+        // Two 8 KiB writes COALESCE_GAP apart bridge into one sequential block.
+        let mut writes = pair(COALESCE_GAP);
+        let mut blocks = Vec::new();
+        let at = u64::from(len) + COALESCE_GAP;
+        coalesce_spans_into(&mut writes, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            (blocks[0].start, blocks[0].end, blocks[0].count, blocks[0].has_overlap),
+            (0, at + u64::from(len), 2, false)
+        );
+
+        // One byte past the gap rule keeps the medium writes as two cuts.
+        let mut writes = pair(COALESCE_GAP + 1);
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+
+        // The check's zero gap budget also keeps them apart.
+        let mut writes = pair(COALESCE_GAP);
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap_start, &[], gap_budget(false, true), MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+
+        // A card-owned range inside the gap still splits the two writes.
+        let mut writes = pair(COALESCE_GAP);
+        let cards_own = vec![(heap_start + len as usize, heap_start + at as usize)];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap_start, &cards_own, COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+
+        // Medium writes whose merged span passes 256 KiB split at the span cap.
+        let big = 200usize << 10;
+        let mut writes = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: big as u32 },
+            SmallWrite { at: (big + COALESCE_GAP as usize) as u64, scratch_off: big as u32, len: big as u32 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2, "a span over MAX_SPAN_BYTES must split");
+        assert_eq!((blocks[0].start, blocks[0].end), (0, big as u64));
+        assert_eq!(
+            (blocks[1].start, blocks[1].end),
+            ((big + COALESCE_GAP as usize) as u64, (2 * big + COALESCE_GAP as usize) as u64)
+        );
+    }
+
+    #[test]
+    fn scratch_cap_flushes_medium_writes_in_order() {
+        let heap_start = 0xA000_0000usize;
+        let len = 16usize << 10;
+        assert!(!buffers_small(len, true, small_max_from(None)));
+        assert!(buffers_small(len, true, small_max_from(Some("65536"))));
+        // The cap is exact: reaching it is allowed, one more byte flushes first.
+        assert!(!pending_over_cap(0, SCRATCH_CAP - len, len));
+        assert!(pending_over_cap(0, SCRATCH_CAP - len + 1, len));
+        assert!(!pending_over_cap(MAX_PENDING_WRITES - 1, 0, len));
+        assert!(pending_over_cap(MAX_PENDING_WRITES, 0, len));
+
+        // Fill the scratch with 16 KiB writes separated by more than the gap
+        // rule until the cap forces a flush, as `queue` does: 4 MiB holds 256
+        // of them exactly, and the 257th flushes first.
+        let step = len as u64 + COALESCE_GAP + 1;
+        let mut pending: Vec<SmallWrite> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut blocks = Vec::new();
+        let mut flushes = 0usize;
+        for i in 0..260u64 {
+            if pending_over_cap(pending.len(), scratch.len(), len) {
+                let mut writes = std::mem::take(&mut pending);
+                coalesce_spans_into(
+                    &mut writes,
+                    heap_start,
+                    &[],
+                    COALESCE_GAP,
+                    MAX_SPAN_BYTES,
+                    MAX_BRIDGED_GAP_BYTES,
+                    &mut blocks,
+                );
+                assert_eq!(blocks.len(), writes.len(), "a gap over the rule must not merge");
+                assert!(blocks.windows(2).all(|pair| pair[0].end <= pair[1].start));
+                assert!(blocks.iter().all(|b| b.end - b.start <= MAX_SPAN_BYTES));
+                assert_eq!(blocks.iter().map(|b| b.count).sum::<usize>(), writes.len());
+                scratch.clear();
+                flushes += 1;
+            }
+            let off = scratch.len() as u32;
+            scratch.extend(std::iter::repeat_n(0u8, len));
+            pending.push(SmallWrite { at: i * step, scratch_off: off, len: len as u32 });
+            assert!(scratch.len() <= SCRATCH_CAP);
+        }
+        assert_eq!((flushes, pending.len(), scratch.len()), (1, 4, 4 * len));
+        assert_eq!(
+            pending.iter().map(|w| w.at).collect::<Vec<_>>(),
+            (256..260u64).map(|i| i * step).collect::<Vec<_>>(),
+            "the un-flushed tail keeps its chronological order"
+        );
+    }
 }
 
 #[cfg(test)]
