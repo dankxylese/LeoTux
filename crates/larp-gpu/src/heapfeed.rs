@@ -604,6 +604,33 @@ fn pending_conflicts(
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
 }
 
+/// What [`Feed::put_direct`] does for a heap-relative range given whether
+/// [`direct::may`] allows it in place and whether buffered small writes
+/// conflict with it ([`pending_conflicts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectPlan {
+    /// The stripe holds a pending copy or an in-flight write: queue the range
+    /// and leave the buffered small writes buffered, so they coalesce.
+    NotDirect,
+    /// Allowed and disjoint from the buffered small writes: write in place;
+    /// their later copy does not touch this range.
+    WriteInPlace,
+    /// Allowed but a buffered small write overlaps this range or lies within
+    /// a bridgeable gap of it: flush the buffered writes first, then ask
+    /// `may` again (the flush marks their stripes pending).
+    FlushThenRecheck,
+}
+
+fn direct_plan(may_write: bool, pending_conflict: bool) -> DirectPlan {
+    if !may_write {
+        DirectPlan::NotDirect
+    } else if pending_conflict {
+        DirectPlan::FlushThenRecheck
+    } else {
+        DirectPlan::WriteInPlace
+    }
+}
+
 /// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
 fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize) {
     writes.drain(..first_unflushed);
@@ -1189,11 +1216,33 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
-        // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
-        if !direct::may(from - start, to - start) {
-            return Ok(false);
+        // Ask `may` before touching `pending_small`: when the stripe holds a
+        // pending copy or an in-flight write, this range is queued whatever
+        // the buffered small writes hold, so leaving them buffered lets them
+        // coalesce (flushing here would queue one copy per announcement).
+        // Only a range that may be written in place can need them flushed
+        // first — and only if one overlaps it or lies within a bridgeable gap.
+        let rel_from = (from - start) as u64;
+        let rel_to = (to - start) as u64;
+        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let conflict = !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from,
+                rel_to,
+                pad,
+            );
+        match direct_plan(direct::may(from - start, to - start), conflict) {
+            DirectPlan::NotDirect => return Ok(false),
+            DirectPlan::WriteInPlace => {}
+            DirectPlan::FlushThenRecheck => {
+                self.flush_pending(made)?;
+                if !direct::may(from - start, to - start) {
+                    return Ok(false);
+                }
+            }
         }
         let dst = (self.direct + (from - start)) as *mut u8;
         direct::wrote(from - start, to - start);
@@ -3796,6 +3845,22 @@ mod coalesce_tests {
         assert!(pending_conflicts(&pending, 1000, 5032, 1500, 4000, 512));
         // Direct overlap with [5000, 5032) even with pad == 0 -> conflict
         assert!(pending_conflicts(&pending, 1000, 5032, 5016, 12_000, 0));
+    }
+
+    #[test]
+    fn a_pending_stripe_leaves_buffered_small_writes_buffered() {
+        // `direct::may` false: the stripe holds a pending copy or an in-flight
+        // write, so this range is queued whatever the buffered small writes
+        // hold. They must stay buffered and coalesce even when they overlap
+        // this range: both then go into the one chronological buffer.
+        assert_eq!(direct_plan(false, false), DirectPlan::NotDirect);
+        assert_eq!(direct_plan(false, true), DirectPlan::NotDirect);
+        // Allowed in place: a range disjoint from the buffered small writes is
+        // written without flushing them; one that overlaps or lies within a
+        // bridgeable gap flushes them first and asks `may` again (the flush
+        // itself holds the stripe).
+        assert_eq!(direct_plan(true, false), DirectPlan::WriteInPlace);
+        assert_eq!(direct_plan(true, true), DirectPlan::FlushThenRecheck);
     }
 
     #[test]
