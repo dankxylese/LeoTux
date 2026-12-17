@@ -72,6 +72,16 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
 - A 7900 XTX is stronger than the console GPU; a 109-draw depth pass costing 5–15 ms on it is not raw
   compute — it points at the translated shader's cost, geometry volume/overdraw, a pixel stage the
   depth pass does not need, wave64 vs wave32, or RT work riding in the pass.
+- **After the defaults run the idle is measured** (`2026-12-17-gap-defaults-dig.md`, `dense-default-1`):
+  the frame is 29.49 ms GPU + 5.063 ms idle — unsent 2.13 (≈1.36 worker-side prepare / ≈0.77 title),
+  sent-not-begun 2.37 (1.50 per-submit-boundary latency + 0.84 exposed copy-queue wait), inside 0.57;
+  prepare 4.77 (≈900 tiny fed-heap copies are 0.86 of `emit`; the buffer-object loop sits in
+  `texture_send / other`). Three code levers merged 2026-12-17: fed-heap stripe/coalescing
+  (T30-30, ~0.83 ms of prepare), fold the layer's own ahead lists into the submission's
+  `ExecuteCommandLists` (T30-31, ~0.53–0.65 ms of snb), the buffer-object loop out of `texture_send`
+  (T30-32, ≤0.5 ms). Pending: the dense A/B on the merged tree, a fresh post-bits-3+4 shader dump
+  (`dense-dump-1`), the remaining static shader cuts (~0.3–0.4 ms), and in-place object/taken uploads
+  (≤1 ms, not started).
 
 ## The order to work them
 
