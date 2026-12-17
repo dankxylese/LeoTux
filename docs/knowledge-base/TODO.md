@@ -27,6 +27,13 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   The audit (`2026-12-17-depth-pass-audit.md`) says this is the title's shadow-map caster; the PS is
   alpha-tested and cannot be dropped; the pair includes a 43 KB vertex shader (1,026 calls, 193 raw
   loads). The DXIL is dumped in `run-dirs/leotux-645cc19/shader-dump-dense-profile-1/`.
+- **Inside the pair, the pixel translation is the bloat.** The DXIL profile dig (`2026-12-17-dxil-profile-dig.md`)
+  disassembled the dumped shaders: PS 4,981 translated instructions against 401 native (12.4× inflation),
+  VS 4,858 against 1,678 (2.9×). **91 copies of a 42-instruction f16_bits rounding sequence are 3,822 PS
+  instructions (76.7 %)**; upstream #3825 (f32→f16 nearest-even, 17 ops vs 42, bit-exact) removes 2,275
+  instructions (45.7 % of the PS, 23.1 % of the pair). The VS has 330 `legacy_mul` guards (1,043 instr,
+  21.5 %; the merged #6284 caps that at 10.6 % of the pair). Host-float #484 is ~1.3 % of the pair
+  (bit 0 only), #5515 has zero sites, CFG simplify ≤0.7 %.
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.
