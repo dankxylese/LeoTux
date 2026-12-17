@@ -16094,6 +16094,80 @@ mod f16_narrow_tests {
 }
 
 #[cfg(test)]
+mod f16_widen_tests {
+    use super::f16_to_f32_bits;
+
+    /// The f32 bits of half `h`, written independently: finite values through
+    /// f64 arithmetic, NaNs by the payload rule (sign and mantissa move to
+    /// the top of f32's mantissa, the quiet bit with them).
+    fn model(h: u32) -> u32 {
+        let h = h & 0xFFFF;
+        let sign = (h & 0x8000) << 16;
+        let exp = (h >> 10) & 0x1F;
+        let man = h & 0x3FF;
+        match (exp, man) {
+            (0, 0) => sign,
+            (0, m) => {
+                let v = f64::from(m) * 2f64.powi(-24);
+                let f = if sign != 0 { -v } else { v };
+                (f as f32).to_bits()
+            }
+            (31, 0) => sign | 0x7F80_0000,
+            (31, m) => sign | 0x7F80_0000 | (m << 13),
+            (e, m) => {
+                let v = (1.0 + f64::from(m) / 1024.0) * 2f64.powi(e as i32 - 15);
+                let f = if sign != 0 { -v } else { v };
+                (f as f32).to_bits()
+            }
+        }
+    }
+
+    /// Every one of the 65536 half patterns widens bit-exactly, including
+    /// signed zeros, subnormals, infinities and NaN payloads.
+    #[test]
+    fn every_half_pattern_widens_bit_exactly() {
+        let mut checked = 0u32;
+        for h in 0..=0xFFFFu32 {
+            let got = f16_to_f32_bits(h);
+            let want = model(h);
+            assert_eq!(got, want, "half {h:#06x}");
+            checked += 1;
+        }
+        assert_eq!(checked, 65536);
+    }
+
+    #[test]
+    fn named_half_edge_cases() {
+        let cases = [
+            ("signed zero", 0x0000, 0x0000_0000),
+            ("negative signed zero", 0x8000, 0x8000_0000),
+            ("min subnormal", 0x0001, 0x3380_0000),
+            ("negative min subnormal", 0x8001, 0xB380_0000),
+            ("min normal", 0x0400, 0x3880_0000),
+            ("half", 0x3800, 0x3F00_0000),
+            ("one", 0x3C00, 0x3F80_0000),
+            ("negative one", 0xBC00, 0xBF80_0000),
+            ("two", 0x4000, 0x4000_0000),
+            ("three", 0x4200, 0x4040_0000),
+            ("dense subnormal", 0x068E, 0x38D1_C000),
+            ("max finite", 0x7BFF, 0x477F_E000),
+            ("infinity", 0x7C00, 0x7F80_0000),
+            ("negative infinity", 0xFC00, 0xFF80_0000),
+            ("quiet nan", 0x7E00, 0x7FC0_0000),
+            ("signaling nan payload", 0x7C01, 0x7F80_2000),
+            ("negative signaling nan", 0xFC01, 0xFF80_2000),
+            ("top payload nan", 0x7FFF, 0x7FFF_E000),
+        ];
+        for (label, h, want) in cases {
+            let got = f16_to_f32_bits(h);
+            assert_eq!(got, want, "{label}: {h:#06x} -> {got:#010x}");
+        }
+        // Only the low 16 bits are the half.
+        assert_eq!(f16_to_f32_bits(0x1234_5678), f16_to_f32_bits(0x5678));
+    }
+}
+
+#[cfg(test)]
 mod rne_tests {
     use super::f16_bits_rne_model;
 
