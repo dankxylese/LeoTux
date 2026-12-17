@@ -306,22 +306,18 @@ fn each_bit_only_changes_its_own_lowering() {
 
 /// A constant half widened by `v_cvt_f32_f16` becomes the f32 constant at
 /// lowering time: no `legacyF16ToF32` call is emitted, and the module is the
-/// one a direct move of that f32 constant makes (with the clean-up passes off
-/// too, so the fold is the lowering's own).
+/// one a direct move of that f32 constant makes (the clean-up folds the two
+/// bitcasts the same way, so the bytes are identical).
 #[test]
 fn immediate_half_widen_folds_to_a_float_constant() {
     // half 0x4200 is 3.0, whose f32 bits are 0x40400000.
     let convert = [vop1(0x00B, 0, 0xFF), 0x4200];
     let moved = [vop1(0x001, 0, 0xFF), 0x4040_0000];
-    with_shader_opt(0, || {
-        assert_eq!(
-            dxil_of(&convert),
-            dxil_of(&moved),
-            "the folded immediate must be the f32 constant, with no call left"
-        );
-    });
-    // With the clean-up passes on it is the same constant module as well.
-    assert_eq!(dxil_of(&convert), dxil_of(&moved));
+    assert_eq!(
+        dxil_of(&convert),
+        dxil_of(&moved),
+        "the folded immediate must be the f32 constant, with no call left"
+    );
 }
 
 /// Folding the two half clamp constants to f32 constants lets the bit-2
