@@ -16745,3 +16745,241 @@ mod walked_tests {
         assert!(!walked.first(Value(1), &[(0, false)]));
     }
 }
+
+/// The refused heap write counter (diagnostics builds, `LARP_REFUSED_WRITE_REPORT`).
+///
+/// A heap-picked store or atomic whose slot the host's table does not call a
+/// buffer view is emitted a count through the view heap's counter slot, under
+/// the predicate that says the slot is no buffer view (and that the lane runs).
+/// These tests pin the counter's emission, its predicate and its slot; the
+/// switch off leaves the module as it was.
+#[cfg(test)]
+mod refused_write_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    use super::int_image_load_tests::{dxil_pool, dxil_records};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const NULL: u8 = 125;
+    const FUNCTION_BLOCK: u64 = 12;
+
+    const fn smem(op: u16, sdata: u8, sbase: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | (op as u32) << 18 | (sdata as u32) << 6 | (sbase as u32 >> 1),
+            (offset & 0x1F_FFFF) | (soffset as u32) << 25,
+        ]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | src0 as u32 & 0x1FF
+    }
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn mubuf(op: u16, vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | (op as u32) << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// A compute program over the descriptor it picks from the view heap at the
+    /// byte offset `s2` holds: `s0..s3` root constants, `s4:s5` the view heap,
+    /// `s6:s7` a UAV table, `s[8:11]` the descriptor read from the heap.
+    fn heap_cs(access: &[u32]) -> NativeProgram {
+        let mut words: Vec<u32> = Vec::new();
+        words.push(s_mov_b32(5, 0x80));
+        words.push(s_mov_b32(7, 0x80));
+        words.extend_from_slice(&smem(0x002, 8, 4, 2, 0));
+        words.extend_from_slice(&smem(0x002, 12, 6, NULL, 0));
+        words.extend_from_slice(access);
+        words.extend_from_slice(&mubuf(0x01c, 1, 12, 0));
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// A MUBUF store of one dword through the descriptor picked from the heap.
+    fn heap_store_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)];
+        access.extend_from_slice(&mubuf(0x01c, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    /// A MUBUF atomic add through the descriptor picked from the heap.
+    fn heap_atomic_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)];
+        access.extend_from_slice(&mubuf(0x032, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    /// A narrow byte store through the descriptor picked from the heap (a
+    /// masked pair of atomics).
+    fn heap_narrow_store_cs() -> NativeProgram {
+        let mut access = vec![vop1(0x001, 1, 0x80)];
+        access.extend_from_slice(&mubuf(0x018, 1, 8, 0));
+        heap_cs(&access)
+    }
+
+    fn translate(native: NativeProgram) -> (Vec<u8>, Vec<String>) {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let (l, ops) = super::super::shader::recording(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        });
+        (l.dxil, ops)
+    }
+
+    /// The comparisons of the emitted function one side of which is a constant,
+    /// as `(predicate, constant)`: 32 is `eq`, 33 `ne`.
+    fn comparisons_with_constants(dxil: &[u8]) -> Vec<(u64, i64)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 28 || ops.len() < 3 {
+                return;
+            }
+            for &operand in &ops[..2] {
+                let Some(abs) = inst.checked_sub(operand) else { continue };
+                let Some(idx) = abs.checked_sub(pool_start) else { continue };
+                if let Some(Some(v)) = values.get(idx as usize) {
+                    out.push((ops[2], *v));
+                }
+            }
+        });
+        out.sort_unstable();
+        out
+    }
+
+    fn count_op(ops: &[String], prefix: &str) -> usize {
+        ops.iter().filter(|o| o.starts_with(prefix)).count()
+    }
+
+    /// With the switch on, a heap-picked store is counted through the counter
+    /// slot (one more `atomicBinOp` than without it) and the module's constant
+    /// pool names the counter slot; with it off nothing changes.
+    #[test]
+    fn the_refused_write_counter_is_emitted_for_a_heap_store_and_not_without_the_switch() {
+        let (off, off_ops) = crate::emit::with_refused_write_report(false, || translate(heap_store_cs()));
+        let (on, on_ops) = crate::emit::with_refused_write_report(true, || translate(heap_store_cs()));
+        assert_eq!(count_op(&off_ops, "atomicBinOp"), 0, "off: {off_ops:?}");
+        assert_eq!(count_op(&on_ops, "atomicBinOp"), 1, "on: {on_ops:?}");
+        assert_eq!(count_op(&on_ops, "rawBufferStore"), 1, "the store still runs: {on_ops:?}");
+        let (_, pool) = dxil_pool(&on);
+        let slot = i64::from(super::super::shader::refused_write_slot());
+        assert!(pool.contains(&Some(slot)), "counter slot {slot} not in the pool: {pool:?}");
+        assert!(!pool.contains(&Some(i64::from(super::super::shader::loop_report_slot()))));
+        // (the off translation chose no counter slot of its own)
+        let (_, off_pool) = dxil_pool(&off);
+        assert!(!off_pool.contains(&Some(slot)));
+    }
+
+    /// The same for an atomic and for the narrow read-modify-write store: each
+    /// set of opcodes gains exactly one `atomicBinOp` when the switch is on.
+    #[test]
+    fn the_refused_write_counter_is_emitted_for_a_heap_atomic_and_a_narrow_store() {
+        for (what, native, before) in [
+            ("atomic", heap_atomic_cs(), 1),
+            ("narrow store", heap_narrow_store_cs(), 2),
+        ] {
+            let (_, off_ops) =
+                crate::emit::with_refused_write_report(false, || translate(native));
+            let (_, on_ops) =
+                crate::emit::with_refused_write_report(true, || translate(native));
+            assert_eq!(count_op(&off_ops, "atomicBinOp"), before, "{what} off: {off_ops:?}");
+            assert_eq!(count_op(&on_ops, "atomicBinOp"), before + 1, "{what} on: {on_ops:?}");
+        }
+    }
+
+    /// The counter runs where the slot is **not** a buffer view (the stride's
+    /// dword is 0), not where it is: the switch adds one `eq` compare against
+    /// 0 and never a `ne` against 0. Inverting the refusal predicate fails
+    /// here.
+    #[test]
+    fn the_counter_is_guarded_on_the_slot_being_no_buffer_view() {
+        for native in [heap_store_cs(), heap_atomic_cs(), heap_narrow_store_cs()] {
+            let (off, _) = crate::emit::with_refused_write_report(false, || translate(native));
+            let (on, _) = crate::emit::with_refused_write_report(true, || translate(native));
+            let (before, after) =
+                (comparisons_with_constants(&off), comparisons_with_constants(&on));
+            let mut added = after.clone();
+            for item in &before {
+                if let Some(at) = added.iter().position(|x| x == item) {
+                    added.remove(at);
+                }
+            }
+            assert_eq!(added, vec![(32, 0)], "the new predicate is eq against 0");
+        }
+    }
+
+    /// The counter's view-heap slot is its own, past the loop report's.
+    #[test]
+    fn the_refused_write_slot_is_past_the_loop_reports() {
+        use super::super::shader::{heap_view_slot, loop_report_slot, refused_write_slot};
+        assert_eq!(refused_write_slot(), heap_view_slot() + 2);
+        assert_ne!(refused_write_slot(), loop_report_slot());
+    }
+}
