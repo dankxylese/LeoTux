@@ -775,8 +775,9 @@ pub fn first_sighting(seen: &mut std::collections::HashSet<String>, key: &str) -
 #[cfg(test)]
 mod tests {
     use super::{
-        Blend, Drawn, Formats, Ledger, Pair, Pass, Place, Shape, Target, blend_op_name, counts, format_name,
-        heaviest, pair_text, pipeline_text, place, topology_name, topology_type_name,
+        Blend, DepthState, Drawn, Formats, Ledger, Pair, Pass, Place, Shape, Target, blend_op_name, counts,
+        cull_mode_name, depth_func_name, depth_write_mask_name, format_name, heaviest, pair_text, pipeline_text,
+        place, topology_name, topology_type_name,
     };
 
     /// A draw of `count` indices, one instance, of one topology.
@@ -806,6 +807,7 @@ mod tests {
             }],
             depth: 40,
             samples: 1,
+            state: DepthState::default(),
             key: "9c3d2f1e",
         })
     }
@@ -827,7 +829,7 @@ mod tests {
             text,
             "draws: vertex 1f0c + pixel 4a39 15.523 ms a frame, 22.0 draws a frame, 1568644 indices a frame in \
              22.0 indexed draws (71302 a draw); topology triangle list; targets 1: 0 R8G8B8A8_UNORM blend off mask \
-             0xf; depth D32_FLOAT; type triangle; samples 1; key 9c3d2f1e"
+             0xf; depth D32_FLOAT; type triangle; samples 1; depth on write all func less, cull back; key 9c3d2f1e"
         );
     }
 
@@ -861,6 +863,7 @@ mod tests {
             ],
             depth: 0,
             samples: 4,
+            state: DepthState::default(),
             key: "abc",
         });
         let text = pair_text(
@@ -877,7 +880,7 @@ mod tests {
             "draws: vertex a + pixel b 3.500 ms a frame, 3.0 draws a frame, 6 indices a frame in 2.0 indexed draws (3 \
              a draw) and 3 vertices a frame in 1.0 draws (3 a draw); topology triangle list (and others); targets 2: 0 \
              R16G16B16A16_FLOAT blend off mask 0xf, 1 R11G11B10_FLOAT blend on src 5 dst 1 op add alpha-op add mask \
-             0x7; depth none; type triangle; samples 4; key abc"
+             0x7; depth none; type triangle; samples 4; depth on write all func less, cull back; key abc"
         );
     }
 
@@ -1007,13 +1010,139 @@ mod tests {
             }],
             depth: 999,
             samples: 1,
+            state: DepthState::default(),
             key: "k",
         });
         assert_eq!(
             formats,
             "targets 1: 0 format 999 blend on src 1 dst 2 op 9 alpha-op add mask 0xf; depth format 999; type \
-             triangle; samples 1; key k"
+             triangle; samples 1; depth on write all func less, cull back; key k"
         );
+    }
+
+    /// The depth comparison, write mask and cull names are D3D12's own
+    /// numbers; an unknown one is `None` so that the line prints its number.
+    #[test]
+    fn depth_cull_and_write_mask_names_are_named_by_their_numbers() {
+        for (func, name) in [
+            (1, "never"),
+            (2, "less"),
+            (3, "equal"),
+            (4, "less_equal"),
+            (5, "greater"),
+            (6, "not_equal"),
+            (7, "greater_equal"),
+            (8, "always"),
+        ] {
+            assert_eq!(depth_func_name(func), Some(name), "func {func}");
+        }
+        assert_eq!(depth_func_name(0), None);
+        assert_eq!(depth_func_name(9), None);
+        assert_eq!(depth_write_mask_name(0), Some("zero"));
+        assert_eq!(depth_write_mask_name(1), Some("all"));
+        assert_eq!(depth_write_mask_name(2), None);
+        assert_eq!(cull_mode_name(1), Some("none"));
+        assert_eq!(cull_mode_name(2), Some("front"));
+        assert_eq!(cull_mode_name(3), Some("back"));
+        assert_eq!(cull_mode_name(0), None);
+        assert_eq!(cull_mode_name(4), None);
+    }
+
+    /// The pipeline's depth and rasteriser state as the shadow variants read:
+    /// cull none, depth write all, func less with its bias/slope and clip off,
+    /// and the no-bias variant with less_equal, no bias clause and no clip.
+    #[test]
+    fn the_shadow_state_is_named_cull_none_write_all_bias_and_clip_off() {
+        let depth_formats = |state: DepthState| {
+            pipeline_text(&Formats {
+                topology_type: 3,
+                targets: &[],
+                depth: 55,
+                samples: 1,
+                state,
+                key: "k",
+            })
+        };
+        let shadow = DepthState {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            depth_bounds: false,
+            cull_mode: 1,
+            depth_bias: 0,
+            depth_bias_clamp: 0.001125,
+            slope_scaled_depth_bias: 2.265625,
+            depth_clip: false,
+        };
+        assert_eq!(
+            depth_formats(shadow),
+            "targets none; depth D16_UNORM; type triangle; samples 1; depth on write all func less, cull \
+             none, bias 0 clamp 0.001125 slope 2.265625, clip off; key k"
+        );
+        let plain = DepthState {
+            depth_func: 4,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip: true,
+            ..shadow
+        };
+        assert_eq!(
+            depth_formats(plain),
+            "targets none; depth D16_UNORM; type triangle; samples 1; depth on write all func less_equal, \
+             cull none; key k"
+        );
+    }
+
+    /// Only non-default bias, clip and bounds facts are added: the fixed
+    /// short form is depth on/off, write mask, func and cull; an unknown
+    /// number is printed rather than hidden.
+    #[test]
+    fn a_default_depth_state_adds_no_bias_clip_or_bounds_clause() {
+        let depth_formats = |state: DepthState| {
+            pipeline_text(&Formats {
+                topology_type: 3,
+                targets: &[],
+                depth: 55,
+                samples: 1,
+                state,
+                key: "k",
+            })
+        };
+        assert_eq!(
+            depth_formats(DepthState::default()),
+            "targets none; depth D16_UNORM; type triangle; samples 1; depth on write all func less, cull back; \
+             key k"
+        );
+        let bounds = DepthState {
+            depth_bounds: true,
+            ..DepthState::default()
+        };
+        assert!(depth_formats(bounds).contains("cull back, depth bounds on; key k"));
+        let clip = DepthState {
+            depth_clip: false,
+            ..DepthState::default()
+        };
+        assert!(depth_formats(clip).contains("cull back, clip off; key k"));
+        let off = DepthState {
+            depth_enable: false,
+            depth_write_mask: 0,
+            ..DepthState::default()
+        };
+        assert!(depth_formats(off).contains("depth off write zero func less, cull back; key k"));
+        let unknown = DepthState {
+            depth_write_mask: 2,
+            depth_func: 9,
+            cull_mode: 0,
+            ..DepthState::default()
+        };
+        assert!(depth_formats(unknown).contains("depth on write 2 func 9, cull 0; key k"));
+        let decimal = DepthState {
+            depth_bias: -4,
+            depth_bias_clamp: -0.0,
+            slope_scaled_depth_bias: 1.0,
+            ..DepthState::default()
+        };
+        assert!(depth_formats(decimal).contains(", bias -4 clamp 0 slope 1; key k"));
     }
 
     /// A pass sums its draws by kind, keeps the first topology and notes

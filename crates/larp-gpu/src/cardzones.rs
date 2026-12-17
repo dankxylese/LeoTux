@@ -1570,6 +1570,44 @@ mod passname_tests {
         }
     }
 
+    /// Depth comparison functions, depth write masks and cull modes are
+    /// D3D12's own numbers.
+    #[test]
+    fn the_depth_cull_and_write_mask_names_are_the_windows_ones() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_GREATER,
+            D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_COMPARISON_FUNC_LESS,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_NEVER,
+            D3D12_COMPARISON_FUNC_NOT_EQUAL, D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT,
+            D3D12_CULL_MODE_NONE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DEPTH_WRITE_MASK_ZERO,
+        };
+        for (func, name) in [
+            (D3D12_COMPARISON_FUNC_NEVER, "never"),
+            (D3D12_COMPARISON_FUNC_LESS, "less"),
+            (D3D12_COMPARISON_FUNC_EQUAL, "equal"),
+            (D3D12_COMPARISON_FUNC_LESS_EQUAL, "less_equal"),
+            (D3D12_COMPARISON_FUNC_GREATER, "greater"),
+            (D3D12_COMPARISON_FUNC_NOT_EQUAL, "not_equal"),
+            (D3D12_COMPARISON_FUNC_GREATER_EQUAL, "greater_equal"),
+            (D3D12_COMPARISON_FUNC_ALWAYS, "always"),
+        ] {
+            assert_eq!(passname::depth_func_name(func.0 as u32), Some(name), "func {}", func.0);
+        }
+        for (mask, name) in [
+            (D3D12_DEPTH_WRITE_MASK_ZERO, "zero"),
+            (D3D12_DEPTH_WRITE_MASK_ALL, "all"),
+        ] {
+            assert_eq!(passname::depth_write_mask_name(mask.0 as u32), Some(name), "mask {}", mask.0);
+        }
+        for (cull, name) in [
+            (D3D12_CULL_MODE_NONE, "none"),
+            (D3D12_CULL_MODE_FRONT, "front"),
+            (D3D12_CULL_MODE_BACK, "back"),
+        ] {
+            assert_eq!(passname::cull_mode_name(cull.0 as u32), Some(name), "cull {}", cull.0);
+        }
+    }
+
     /// The console's rectangles and quads are made as triangles, so the line
     /// names the type the pipeline *was made with*: the field is the PSO
     /// topology **type** (pipeline-state subobject 14), whose console values
