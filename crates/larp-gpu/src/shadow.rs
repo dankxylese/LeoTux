@@ -124,6 +124,12 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Of the fed heap: the CPU mapping of `buffer` where the feed writes the
+    /// title's bytes in place (`crate::heapfeed::direct`, `LARP_FED_GPU_UPLOAD`);
+    /// 0 when the heap is not mapped and the feed stages through upload arenas
+    /// and copies up the copy queue as before. Write-combined over a resizable
+    /// BAR: written, never read back.
+    fed_mapped: usize,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2053,6 +2059,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: 0,
             lines: None,
             uploaded: None,
             readback: None,
@@ -2168,7 +2175,23 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // Mapped, in a GPU upload heap where the CPU writes the bytes where the
+        // shaders read them: the feed's copies and the copy queue's fence that
+        // every submission's graphics queue waits on go away whole
+        // (`crate::perf_flags::fed_gpu_upload`). Where GPUUploadHeapSupported
+        // is false `fed_buffer_in_gpu_upload_heap` returns None and this falls
+        // back to the unmapped heap, staged and copied up as before.
+        let mut fed_mapped = 0usize;
+        let (buffer, heap) = if crate::perf_flags::fed_gpu_upload()
+            && let Some((buffer, heap, data)) =
+                host.fed_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            fed_mapped = data as usize;
+            (buffer, heap)
+        } else {
+            host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2176,8 +2199,16 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = fed_mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Of the fed heap: the CPU mapping of its card buffer where the feed
+    /// writes the title's bytes in place (`crate::heapfeed::direct`), if it is
+    /// mapped (`LARP_FED_GPU_UPLOAD` and `GPUUploadHeapSupported`).
+    pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
+        (self.fed_mapped != 0).then_some(self.fed_mapped as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element

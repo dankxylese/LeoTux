@@ -29,6 +29,17 @@ pub(crate) fn fast_heap_tables() -> bool {
     env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
+/// `LARP_FED_GPU_UPLOAD=1` (opt-in, default off): the fed graphics heap's
+/// card buffer is made in CPU-mapped `GPU_UPLOAD` memory and announcements are
+/// written into it in place where safe (`crate::heapfeed::direct`; LarpCity
+/// #5707). Where the device has no GPU upload heaps
+/// (`GPUUploadHeapSupported` false) the switch falls back to the staging path.
+#[inline]
+pub(crate) fn fed_gpu_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FED_GPU_UPLOAD"))
+}
+
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

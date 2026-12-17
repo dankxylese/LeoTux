@@ -119,6 +119,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // committed allocation of its own. The copy's bytes are the same either
     // way, and no description holds an address (`crate::ownedslab`).
     "LARP_COPY_SLAB",
+    // Where the fed graphics heap's card buffer lives and how the CPU fills
+    // it: mapped GPU_UPLOAD memory written in place, or staged through upload
+    // arenas and copied up the copy queue (`crate::heapfeed`). The heap's
+    // bytes are the same either way; no pipeline is described differently.
+    "LARP_FED_GPU_UPLOAD",
     // Presentation: the frame interval, generated frames, the upscaler and its
     // render scale, the output size and the panel. A name holds no size and no
     // interval (viewport and scissor are dynamic state, and the formats are
@@ -770,7 +775,7 @@ mod tests {
             "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
             "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
-            "LARP_COPY_SLAB",
+            "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
             "LARP_DESCRIPTOR_STRIPES", "LARP_COPY_MEMO", "LARP_OPT_SKIP_UNTOUCHED_LISTS",

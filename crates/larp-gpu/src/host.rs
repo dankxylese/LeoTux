@@ -3006,6 +3006,44 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
 }
 
+/// Whether the device advertises GPU upload heaps
+/// (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`), queried once per
+/// process. `false` when the query fails, so callers fall back to the staging
+/// path.
+pub(crate) fn gpu_upload_heaps_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+    })
+}
+
+/// The `LARP_FED_GPU_UPLOAD` start line's verdict, given the switch and the
+/// device's `GPUUploadHeapSupported`: says the switch is off, on in mapped
+/// memory, or on but falling back to the staging path when the capability is
+/// false. Pure, so its words are pinned by a test.
+fn fed_gpu_upload_line(asked: bool, supported: bool) -> &'static str {
+    match (asked, supported) {
+        (false, _) => {
+            "LARP_FED_GPU_UPLOAD is off: the fed graphics heap takes the staging path, staged and copied through the copy queue"
+        }
+        (true, true) => {
+            "LARP_FED_GPU_UPLOAD is on: GPUUploadHeapSupported=true, the fed graphics heap is written in mapped GPU_UPLOAD memory"
+        }
+        (true, false) => {
+            "LARP_FED_GPU_UPLOAD is on but GPUUploadHeapSupported=false: falling back to the staging path, the fed graphics heap is staged and copied through the copy queue"
+        }
+    }
+}
+
 /// Whether the device runs mesh shaders at shader model 6.6
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
@@ -3662,6 +3700,14 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
+        let upload_heaps = gpu_upload_heaps_supported(&device);
+        let fed_upload = crate::perf_flags::fed_gpu_upload();
+        tracing::info!(
+            gpu_upload_heap_supported = upload_heaps,
+            fed_gpu_upload = fed_upload,
+            "host device: D3D12_OPTIONS16 GPUUploadHeapSupported={upload_heaps}; {}",
+            fed_gpu_upload_line(fed_upload, upload_heaps)
+        );
         // The translator's other form for a pixel program's killed lanes past a kill
         // (`LARP_NO_LIVE_QUADS`): the reports behind it are AMD's Windows driver's, and under
         // Wine/Proton the form gave RDNA 4 cards rainbow glass and glow (larpcity 1087), so
@@ -8324,6 +8370,35 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// Covers the post-cut window of `LARP_FED_GPU_UPLOAD` (P0, LarpCity #5707):
+/// fires `heapfeed::executed` for a cut submission once its lists are handed
+/// to the card, on every path past `heapfeed::cut` (else `EXECUTED` would
+/// stick below `CUT` and direct writes would fall back forever). Fire
+/// explicitly after the execute; the drop is only a backstop.
+struct CutExecuted {
+    number: u64,
+    fired: bool,
+}
+
+impl CutExecuted {
+    fn executed(number: u64) -> Self {
+        Self { number, fired: false }
+    }
+
+    fn fire(&mut self) {
+        if !self.fired {
+            self.fired = true;
+            crate::heapfeed::executed(self.number);
+        }
+    }
+}
+
+impl Drop for CutExecuted {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -12182,6 +12257,13 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // `LARP_FED_GPU_UPLOAD`: past the last take of queued heap copies,
+        // cut this submission so writes in place decided before it land
+        // before the GPU sees it.
+        crate::heapfeed::cut(this_submission);
+        // P0: `EXECUTED` must reach this cut on every path past it; fired
+        // after the execute below, with the drop as backstop.
+        let mut cut_executed = CutExecuted::executed(this_submission);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work (`/ signal`).
@@ -12264,6 +12346,7 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            cut_executed.fire();
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
@@ -12350,6 +12433,7 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
+                        cut_executed.fire();
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -19021,6 +19105,13 @@ impl Host {
         }
     }
 
+    /// Whether the device has GPU upload heaps (`GPUUploadHeapSupported`): a
+    /// buffer the CPU maps lives in the card's memory, reached over a
+    /// resizable BAR.
+    pub(crate) fn gpu_upload_heaps(&self) -> bool {
+        gpu_upload_heaps_supported(&self.device)
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
@@ -19047,16 +19138,7 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+            if gpu_upload_heaps_supported(&self.device) {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
@@ -19337,6 +19419,79 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// A buffer as [`Host::uav_buffer_in_heap`]'s of `size` bytes placed at
+    /// byte `lead` (a multiple of 64 KiB) of a `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// heap of its own, the CPU mapping the whole buffer: the fed graphics
+    /// heap (`crate::heapfeed`), whose bytes the CPU then writes where the
+    /// shaders read them rather than staging them and copying them up the copy
+    /// queue. `LARP_FED_GPU_UPLOAD` and the device's `GPUUploadHeapSupported`
+    /// gate it (`crate::heapfeed::mapped_heap_allowed`).
+    ///
+    /// `None` where the switch is off or the device has no GPU upload heaps,
+    /// or the heap cannot be made or mapped: the caller makes the one in the
+    /// card's memory that nothing maps and feeds it through the copy queue.
+    #[track_caller]
+    pub(crate) fn fed_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !crate::perf_flags::fed_gpu_upload() || !crate::heapfeed::mapped_heap_allowed(self.gpu_upload_heaps()) {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        size,
+                        "the fed graphics heap: no GPU upload heap for it; its bytes are staged and copied up (said once)"
+                    );
+                });
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE::default();
+        // SAFETY: a live buffer in a CPU-visible heap; an empty read range (the
+        // CPU only writes through it, and reading write-combined memory over
+        // the bus is what must not happen).
+        let mapped = unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) };
+        if let Err(e) = mapped {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    size,
+                    "the fed graphics heap: its buffer could not be mapped; its bytes are staged and copied up (said once)"
+                );
+            });
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
