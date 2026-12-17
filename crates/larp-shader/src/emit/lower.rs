@@ -16091,6 +16091,39 @@ mod f16_narrow_tests {
         let extra = narrow - mov;
         assert!(extra <= 32, "v_cvt_f16_f32 emits {extra} instructions over a move");
     }
+
+    fn with_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<u32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::set_test_host_float_bits(self.0);
+            }
+        }
+        let _reset = Reset(super::set_test_host_float_bits(Some(bits)));
+        f()
+    }
+
+    /// Bit 4 (`16`) of `LARP_HOST_FLOAT` drops the NaN arm of `f16_bits_rne`:
+    /// the `is_nan` compare, the payload shift, the quiet bit, the K add and
+    /// the select — five fewer emitted instructions per narrowing site.
+    /// Default (off) is unchanged: bits 0..2 do not touch this lowering.
+    #[test]
+    fn bit_four_drops_the_nan_arm_of_the_nearest_even_narrow() {
+        const V1: u16 = 256 + 1;
+        let body = [vop1(0x00A, 0, V1)]; // v_cvt_f16_f32 v0, v1
+        let d0 = with_bits(0, || emit_image_load_cs(&body));
+        let d7 = with_bits(0b111, || emit_image_load_cs(&body));
+        let d16 = with_bits(0b1_0000, || emit_image_load_cs(&body));
+        assert_eq!(d0, d7, "bits 0..2 must leave the nearest-even narrow unchanged");
+        assert_ne!(d0, d16, "bit 4 must change the nearest-even narrow");
+        let base = function_insts(&d0);
+        let no_nan = function_insts(&d16);
+        assert_eq!(
+            base - no_nan,
+            5,
+            "bit 4 must drop the five-op NaN arm: {base} -> {no_nan} instructions"
+        );
+    }
 }
 
 #[cfg(test)]

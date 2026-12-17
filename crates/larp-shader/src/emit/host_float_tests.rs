@@ -200,6 +200,66 @@ fn the_switch_parses_as_upstream_documents_it() {
     );
 }
 
+/// `LARP_HOST_FLOAT`'s new bit 4 (`16`) extends the mask to `0b10111` (23:
+/// bits 0..2 and bit 4, bit 3 unused). The existing words keep their meaning:
+/// `0`/`off` is off, `1`/`on` is the three exact bits `0b111` (bit 4 is
+/// opt-in only, never reached by `on`), and `8`/`15` still mask as before.
+#[test]
+fn bit_four_extends_the_mask_and_keeps_the_existing_words() {
+    for (word, bits) in [
+        ("16", 0b1_0000),
+        ("17", 0b1_0001),
+        ("18", 0b1_0010),
+        ("19", 0b1_0011),
+        ("20", 0b1_0100),
+        ("21", 0b1_0101),
+        ("22", 0b1_0110),
+        ("23", 0b1_0111),
+        (" 16 ", 0b1_0000),
+        ("24", 0b1_0000), // bit 3 is not a bit of this mask
+        ("31", 0b1_0111),
+        ("32", 0),
+    ] {
+        assert_eq!(lower::parse_host_float_bits(Some(word)), bits, "{word:?}");
+    }
+    for (word, bits) in [
+        ("0", 0),
+        ("off", 0),
+        ("1", 0b111),
+        ("on", 0b111),
+        ("7", 0b111),
+        ("8", 0),
+        ("9", 0b001),
+        ("15", 0b111),
+    ] {
+        assert_eq!(lower::parse_host_float_bits(Some(word)), bits, "{word:?}");
+    }
+    assert_eq!(lower::resolve_host_float_bits(0b1_0000), 0b1_0000);
+    assert_eq!(lower::resolve_host_float_bits(0b1_0111), 0b1_0111);
+    assert_eq!(lower::resolve_host_float_bits(0b0_1000), 0);
+    assert_eq!(lower::resolve_host_float_bits(0b1_1000), 0b1_0000);
+    assert_eq!(lower::resolve_host_float_bits(u32::MAX), 0b1_0111);
+}
+
+/// Bit 4 is the only `LARP_HOST_FLOAT` bit that changes the nearest-even f16
+/// narrow; with it off the emitted DXIL is master's, and with it on it is
+/// smaller (the NaN arm is gone).
+#[test]
+fn bit_four_changes_only_the_f16_narrow() {
+    let body = [vop1(0x0A, 0, vgpr(1))]; // v_cvt_f16_f32 v0, v1
+    let base = with_float_bits(0, || dxil_of(&body));
+    for bits in [1, 2, 4, 0b111, 0b1111] {
+        assert_eq!(
+            with_float_bits(bits, || dxil_of(&body)),
+            base,
+            "bits={bits} must leave the nearest-even f16 narrow unchanged"
+        );
+    }
+    let bit4 = with_float_bits(0b1_0000, || dxil_of(&body));
+    assert_ne!(bit4, base, "bit 4 must change the nearest-even f16 narrow");
+    assert!(bit4.len() < base.len(), "bit 4 must shrink the DXIL");
+}
+
 /// With the switch at its default (unset -> 0), the translated output is the
 /// master's for a program exercising all three families. The number is the
 /// FNV-1a of the DXIL at master `ef8c3c30` before this change (2804 bytes).
