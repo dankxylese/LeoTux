@@ -58,10 +58,10 @@ was stopped at startup (13:45:19, never reached the world, not recorded; artefac
 
 ## Pending
 
-- `topology-1` (master `6104703c`, binary `95b25816…`, launcher defaults + `LARP_PASS_NAME=1`):
-  conditions written; **awaiting the owner's green light**. Reads the new line `pipeline topology: raw
-  subobject-14` (expects raw 19 → branch taken, raw 32 or 3 for quads, never 17) and the absence of
-  rectangle fallback warnings.
+- `topology-1` ran on master `6104703c`, binary `95b25816…`, launcher defaults + `LARP_PASS_NAME=1`:
+  34 in-world samples, median 41.2 ms, worst 237.5 ms, zero over 60; the new line read raw 3 (branch
+  not taken) and raw 19 (rectangle geometry stage branch taken); raw 17 never appeared, raw 32 not
+  seen in the route; zero rectangle fallback warnings. Recorded.
 - C-1 (`SMALL_MAX` raise in `heapfeed`) queued; G-1 (the diagnostics refused-write count in a run)
   queued low; G-2 owner's eye on S14's picture.
 - No lane branch is unmerged; no worktree exists; no unit is active.

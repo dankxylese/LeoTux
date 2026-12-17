@@ -35,7 +35,7 @@ Wine gate on the merged tree: `larp-gpu` **823** / 0 / 35, `larp-hle` **413** / 
 
 | # | item | evidence | artefact | status |
 |---|---|---|---|---|
-| T-1 | `topology-1`: the raw PSO topology line | conditions written for master `6104703c`, binary `95b25816…` | conditions file in the session's run directory | **blocked on the owner's green light** |
+| T-1 | `topology-1`: the raw PSO topology line | run `6104703c` / `95b25816…`: raw 3 (branch not taken) and raw 19 (rectangle branch taken); no 17, no 32 in the route, zero fallback warnings; 34 samples, 41.2 ms median, worst 237.5 ms | tracker row | **done 2026-12-17** — 19 confirmed as the rectangle PSO type taking the branch; 32 unobserved |
 | C-1 | `SMALL_MAX` raise in `heapfeed` (row 5's next step) | dig: 1,961.7 copies/frame, 127 blocks, 28 % within 4 KB in `instr-read-1` | `crates/larp-gpu/src/heapfeed.rs:265`, behind a switch, risk gap bytes | **queued** |
 | G-1 | the diagnostic refused-write count in a run | needs a `--features diagnostics` release build (or the `--diag` build arm) | `LARP_REFUSED_WRITE_REPORT` | **queued** (low) |
 | G-2 | s14's picture check by the owner (mouth/face tearing) | `instr-read-1` clean log, default on | — | **blocked on the owner's eye** |
