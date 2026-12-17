@@ -142,7 +142,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_float_bits, host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -232,6 +232,19 @@ pub(crate) fn with_refused_write_report<T>(on: bool, f: impl FnOnce() -> T) -> T
     f()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`shader_opt`] as given, whatever
+    /// `LARP_SHADER_OPT` says (so a test can see the lowering before the
+    /// clean-up passes).
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_shader_opt(passes: Option<u32>) -> Option<u32> {
+    TEST_SHADER_OPT.with(|c| c.replace(passes))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -250,6 +263,10 @@ pub(crate) fn with_refused_write_report<T>(on: bool, f: impl FnOnce() -> T) -> T
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
