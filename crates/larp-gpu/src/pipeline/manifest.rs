@@ -1428,6 +1428,7 @@ mod tests {
         "LARP_STREAMLINE_LOG",
         "LARP_STREAMLINE_VERIFY",
         "LARP_STRETCH",
+        "LARP_SUBMIT_AHEAD",
         "LARP_TEXTURE_AT_CACHE",
         "LARP_TEXTURE_DETAIL",
         "LARP_TEX_DEDUPE",
