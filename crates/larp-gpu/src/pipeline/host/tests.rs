@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
 use super::{
-    Fallback, GraphicsState, QUADS, RECTANGLES, first_topology_value, topology_observation,
+    Fallback, GraphicsState, QUADS, RECTANGLES, depth_state, first_topology_value, topology_observation,
     with_rect_fallback,
 };
 
@@ -176,4 +176,112 @@ fn the_topology_line_prints_once_per_distinct_value() {
     assert!(first_topology_value(&mut seen, 3));
     assert!(!first_topology_value(&mut seen, QUADS), "a value seen again is not printed");
     assert_eq!(seen, [RECTANGLES, QUADS, 3]);
+}
+
+/// The depth and rasteriser state the pass line prints is read from the
+/// state the layer parsed: the defaults, then a shadow caster's state.
+#[test]
+fn depth_state_reads_the_depth_and_rasteriser_fields() {
+    use larp_core::passname::{DepthState, Formats, pipeline_text};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_CULL_MODE_NONE,
+    };
+    let mut graphics = GraphicsState::default();
+    assert_eq!(depth_state(&graphics), DepthState::default(), "the layer's defaults");
+    graphics.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    graphics.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+    graphics.rasterizer.DepthBias = 0;
+    graphics.rasterizer.DepthBiasClamp = 0.001125;
+    graphics.rasterizer.SlopeScaledDepthBias = 0.90625;
+    graphics.rasterizer.DepthClipEnable = false.into();
+    graphics.depth_bounds = true;
+    let state = depth_state(&graphics);
+    assert_eq!(
+        state,
+        DepthState {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: D3D12_COMPARISON_FUNC_LESS_EQUAL.0 as u32,
+            depth_bounds: true,
+            cull_mode: D3D12_CULL_MODE_NONE.0 as u32,
+            depth_bias: 0,
+            depth_bias_clamp: 0.001125,
+            slope_scaled_depth_bias: 0.90625,
+            depth_clip: false,
+        }
+    );
+    let text = pipeline_text(&Formats {
+        topology_type: 3,
+        targets: &[],
+        depth: 55,
+        samples: 1,
+        state,
+        key: "k",
+    });
+    assert_eq!(
+        text,
+        "targets none; depth D16_UNORM; type triangle; samples 1; depth on write all func less_equal, \
+         cull none, bias 0 clamp 0.001125 slope 0.90625, clip off, depth bounds on; key k"
+    );
+}
+
+/// Reads one subobject of the title's stream layout (its kind, then its
+/// data) through [`GraphicsState::read`].
+fn read_subobject<T>(graphics: &mut GraphicsState, kind: u32, value: &T) -> bool {
+    let mut bytes = vec![0u8; 4 + std::mem::size_of::<T>()];
+    bytes[..4].copy_from_slice(&kind.to_le_bytes());
+    // SAFETY: plain bytes of a live value, read unaligned by `read`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (value as *const T).cast::<u8>(),
+            bytes[4..].as_mut_ptr(),
+            std::mem::size_of::<T>(),
+        );
+        graphics.read(kind, bytes.as_ptr())
+    }
+}
+
+/// The state subobjects 10 (rasteriser) and 21 (DepthStencil1) are where the
+/// pass line's depth and raster values come from, depth bounds included.
+#[test]
+fn the_state_subobjects_give_the_pass_line_its_depth_and_raster_fields() {
+    use larp_core::passname::DepthState;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_CULL_MODE_FRONT, D3D12_DEPTH_WRITE_MASK_ALL,
+        D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DEPTH_STENCIL_DESC1, D3D12_RASTERIZER_DESC,
+    };
+    let raster = D3D12_RASTERIZER_DESC {
+        CullMode: D3D12_CULL_MODE_FRONT,
+        DepthBias: 7,
+        DepthBiasClamp: 0.5,
+        SlopeScaledDepthBias: 1.5,
+        DepthClipEnable: false.into(),
+        ..Default::default()
+    };
+    let depth = D3D12_DEPTH_STENCIL_DESC1 {
+        DepthEnable: false.into(),
+        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+        DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        DepthBoundsTestEnable: true.into(),
+        ..Default::default()
+    };
+    let mut graphics = GraphicsState::default();
+    graphics.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    assert!(read_subobject(&mut graphics, 10, &raster));
+    assert!(read_subobject(&mut graphics, 21, &depth));
+    let state = depth_state(&graphics);
+    assert_eq!(
+        state,
+        DepthState {
+            depth_enable: false,
+            depth_write_mask: 0,
+            depth_func: D3D12_COMPARISON_FUNC_LESS_EQUAL.0 as u32,
+            depth_bounds: true,
+            cull_mode: D3D12_CULL_MODE_FRONT.0 as u32,
+            depth_bias: 7,
+            depth_bias_clamp: 0.5,
+            slope_scaled_depth_bias: 1.5,
+            depth_clip: false,
+        }
+    );
 }

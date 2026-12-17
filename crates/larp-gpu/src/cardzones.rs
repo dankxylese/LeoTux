@@ -1428,15 +1428,16 @@ fn note_shader_files(pair: &str, stages: &[(&str, &str)]) {
 /// A pipeline's formats as the pass-name line gives them (`LARP_PASS_NAME`),
 /// made once per pipeline and kept for the run: the text of
 /// [`larp_core::passname::pipeline_text`] over the names it gives the
-/// formats' numbers.
+/// formats' numbers and the parsed depth/rasteriser state.
 pub(crate) fn pipeline_pass(
     topology_type: u32,
     targets: &[larp_core::passname::Target],
     depth: u32,
     samples: u32,
+    state: larp_core::passname::DepthState,
     key: &str,
 ) -> &'static str {
-    let formats = larp_core::passname::Formats { topology_type, targets, depth, samples, key };
+    let formats = larp_core::passname::Formats { topology_type, targets, depth, samples, state, key };
     Box::leak(larp_core::passname::pipeline_text(&formats).into_boxed_str())
 }
 
@@ -1567,6 +1568,44 @@ mod passname_tests {
             (D3D12_BLEND_OP_MAX, "max"),
         ] {
             assert_eq!(passname::blend_op_name(op.0 as u32), Some(name), "op {}", op.0);
+        }
+    }
+
+    /// Depth comparison functions, depth write masks and cull modes are
+    /// D3D12's own numbers.
+    #[test]
+    fn the_depth_cull_and_write_mask_names_are_the_windows_ones() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_GREATER,
+            D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_COMPARISON_FUNC_LESS,
+            D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_NEVER,
+            D3D12_COMPARISON_FUNC_NOT_EQUAL, D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT,
+            D3D12_CULL_MODE_NONE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DEPTH_WRITE_MASK_ZERO,
+        };
+        for (func, name) in [
+            (D3D12_COMPARISON_FUNC_NEVER, "never"),
+            (D3D12_COMPARISON_FUNC_LESS, "less"),
+            (D3D12_COMPARISON_FUNC_EQUAL, "equal"),
+            (D3D12_COMPARISON_FUNC_LESS_EQUAL, "less_equal"),
+            (D3D12_COMPARISON_FUNC_GREATER, "greater"),
+            (D3D12_COMPARISON_FUNC_NOT_EQUAL, "not_equal"),
+            (D3D12_COMPARISON_FUNC_GREATER_EQUAL, "greater_equal"),
+            (D3D12_COMPARISON_FUNC_ALWAYS, "always"),
+        ] {
+            assert_eq!(passname::depth_func_name(func.0 as u32), Some(name), "func {}", func.0);
+        }
+        for (mask, name) in [
+            (D3D12_DEPTH_WRITE_MASK_ZERO, "zero"),
+            (D3D12_DEPTH_WRITE_MASK_ALL, "all"),
+        ] {
+            assert_eq!(passname::depth_write_mask_name(mask.0 as u32), Some(name), "mask {}", mask.0);
+        }
+        for (cull, name) in [
+            (D3D12_CULL_MODE_NONE, "none"),
+            (D3D12_CULL_MODE_FRONT, "front"),
+            (D3D12_CULL_MODE_BACK, "back"),
+        ] {
+            assert_eq!(passname::cull_mode_name(cull.0 as u32), Some(name), "cull {}", cull.0);
         }
     }
 
