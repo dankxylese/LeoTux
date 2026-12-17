@@ -78,11 +78,58 @@ With the switch on (`crate::copywait`, `Host::behind_copies_for_lists`):
 - The layer's own prelude graphics sends (`card_before`'s host-copy copies, sparse unmap tile
   sends) still call master's `behind_copies` and wait unconditionally; a submission with such a
   prelude copy thus behaves as master.
-- Shader writes through views picked from a heap by a computed index are covered only as far as
-  the layer's existing `heap_buffers` pass asks for the picked views' spans (it does ask on the
-  owned shadows); anything the layer does not ask about is not in `owned_reads` — the same limit
-  the layer's own `Touch` documents. If the arm shows torn or stale data, this is the first place
-  to look (add a conservative whole-shadow touch for the owning path).
+- Shader writes through views picked from a heap by a computed index are covered as far as
+  the layer's `heap_buffers` pass asks for the picked views' spans — see §1a, which fixed the
+  first version of this lane recording them only on the frame's first `heap_buffers` list. If the
+  arm shows torn or stale data, the next place to look is any other raw-address read path not
+  going through `owned_use`/`owned_touch`.
+
+## 1a. Verification round — the wrong-skip defect and its fix (commit `49ea7c12`)
+
+Independent verification failed the first version on a concrete wrong-skip path: a frame with
+several lists/submissions running shaders that pick buffer views from the view heap by a computed
+index (SM 6.6 dynamic resources). The layer's `draw::State::heap_buffers` runs its view pass at
+most once per frame (`FRAME` gate) and its span refresh only on the list that ran it; later lists
+returned early before `shadow.refresh -> owned_use -> list.owned_touch` (and inside the admitted
+pass an unwatched owned copy is skipped by `whole_due`). So only the frame's first such list had
+`owned_reads` for the owned fed-heap / buffer-object / taken / piece spans the shader may read,
+and `host.rs` built `copy_current` solely from each run's `owned_reads`: a later submission
+reading one of them had no entry, and `skip_wait` could skip the copy-queue wait — a stale/torn
+read. (Earlier lists' `owned` spans were fixed in the first version; the dynamic pick was not.)
+
+Fix:
+
+- `Picks` (draw.rs) caches the owned subset of its published spans
+  (`published_owned_spans`, filtered by `Shadow::only_held`) alongside `published_spans`, rebuilt
+  when the span set is dirty.
+- Every `heap_buffers` call records the heap's picked owned spans for its list via
+  `record_heap_touch` (`HostList::owned_touch_snapshot`): the admitted pass after it folds the
+  heap's changes, and the early-return paths (frame's pass already taken, once-per-list gate,
+  a second heap bound on the same list) through a single skip-path call; all spans of the
+  snapshot are recorded, including those the `whole_due` refresh gate skips. Snapshots are shared
+  `Arc`s, deduplicated per list and per submission, so the bind path pays no per-span work.
+- **Unknown → wait:** `heap_picked_owned` marks the snapshot untrusted (and `record_heap_touch`
+  sets the list's unknown flag, carried in `copywait::Touched::unknown` through `Touch` for
+  in-flight submissions) when the heap's `Picks` are absent or `passes == 0`, when
+  `HostHeap::buffer_changes_waiting()` (title wrote buffer slots since the pass; new non-taking
+  check), or when `descriptor::stage` changes / ended views moved since `picks.seq`/`picks.ended`.
+  `copywait::skip_wait` keeps the wait if either the current or earlier in-flight touches are
+  unknown.
+- Tests (host probe, `copywait.rs`): `Touched` + `add_range`/`add_picked` pinned by 5 new tests —
+  a second list in the same frame records the picked heap spans into its own touches and forces
+  the wait on a pending copy into them; unknown picks on current or earlier submissions keep the
+  wait; an empty snapshot is known and adds nothing; a zero-length span is not a touch. 18 tests
+  pass; mutations M9–M12 (unknown guards removed, `add_picked` empty or widened) all killed.
+
+**Second verifier note (ClearUnorderedAccessView*) — audited, not a reachable race:** the
+title-facing list's method table (`list.rs` `METHODS`, built from `object::missing_table`) leaves
+slots 53/54 (`ClearUnorderedAccessViewUint` / `ClearUnorderedAccessViewFloat`; 52 is
+`clear_rtv`) at `object::missing::<LIST, slot>`, which returns `E_NOTIMPL` and logs once
+(`object.rs:371-381`). The layer implements no clear of an unordered access view on an owned
+buffer, so no GPU clear can race a pending copy through it. `passes.rs:419-427, 599-600` only
+replaces entries of the *host* list's table (diagnostics `passes::watch`) to count pass endings;
+nothing in the layer issues that call. No code change; if the clear is ever implemented on the
+title list, it must record a touch for the cleared range (or the whole owned buffer).
 
 ## 2. Commits
 
@@ -92,7 +139,9 @@ Counts read from `git show --stat` at the commits themselves.
 |---|---|---|
 | `1dbc0237` | `test(larp-gpu): pin the conditional copy-queue wait's decision matrix (T30-23)` | 2 files, **261 insertions(+)** — `crates/larp-gpu/src/copywait.rs` +259 (types, `join`, stub `skip_wait`, 13 tests), `lib.rs` +2 (`#[cfg(test)] mod copywait;`) |
 | `9f712893` | `feat(larp-gpu): conditional copy-queue wait behind LARP_COPY_WAIT_SMART (T30-23)` | 9 files, **390 insertions(+), 23 deletions(-)** — `host.rs` +291/-11, `heapfeed.rs` +37/-2, `copywait.rs` +36/-1, `pieces.rs` +23/-2, `perf_flags.rs` +12, `shadow.rs` +10, `manifest.rs` +2, `lib.rs` +1/-1, `docs/environment-variables.md` +1 |
-| this file's commit | `docs(knowledge-base): the record for lane s30-copy-wait` | 1 file, this record |
+| `1ba04245` | `docs(knowledge-base): the record for lane s30-copy-wait (T30-23)` | 1 file, **193 insertions(+)** — this record (first version, before the verification fix) |
+| `49ea7c12` | `fix(larp-gpu): record heap-picked owned spans on every list (T30-23 verification)` | 4 files, **342 insertions(+), 54 deletions(-)** — `copywait.rs` +139/-36, `draw.rs` +102/-11, `host.rs` +93/-7, `descriptor/host.rs` +8 (`HostHeap::buffer_changes_waiting` +8, including its doc) |
+| this file's commit | `docs(knowledge-base): the record for lane s30-copy-wait — the verification fix` | 1 file, this record |
 
 ## 3. The RED and the mutations
 
@@ -117,6 +166,14 @@ At `9f712893` (predicate implemented) the same probe:
 test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
+At `49ea7c12` (the verification fix: `Touched`, heap-picked spans and unknown flags; 18 tests):
+
+```
+$ rustc --edition 2021 --test crates/larp-gpu/src/copywait.rs -o probe5
+$ ./probe5 --test-threads=1
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
 ### Mutations run in scratch (one at a time on the extracted file; each test killable)
 
 | mutation | result |
@@ -130,6 +187,10 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 | shadow pointer ignored in `meets` (always `Equal`) | KILLED by `the_same_offsets_in_another_host_copy_do_not_meet`, `earlier_in_flight_submissions_touching_nothing_copied_skip_the_wait` |
 | zero-length destination marks pending untracked | KILLED by `a_copy_of_no_bytes_is_ignored` |
 | zero-length destination pushed into pending | KILLED by `a_copy_of_no_bytes_is_ignored` |
+| current-touch `unknown` ignored | KILLED by `an_unknown_heap_pick_on_the_current_lists_keeps_the_wait` |
+| earlier-touch `unknown` ignored | KILLED by `an_unknown_heap_pick_on_an_earlier_submission_keeps_the_wait` |
+| `Touched::add_picked` adds nothing | KILLED by `a_second_list_in_the_same_frame_records_the_picked_heap_spans` |
+| `Touched::add_picked` widens every range by one | KILLED by `a_second_list_in_the_same_frame_records_the_picked_heap_spans` |
 
 ## 4. Gates
 
@@ -140,21 +201,26 @@ active:
 
 | gate | result |
 |---|---|
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0, `Finished dev profile ... in 2m 01s` (cold), rerun on final tree `4.65s`; 0 warnings |
-| same with `--features diagnostics` | exit 0, `Finished ... in 25.94s` (cold), final `6.03s`; 0 warnings |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0, `Finished ... in 1m 57s` (cold), final `7.07s`; 0 warnings |
-| same with `--features diagnostics` | exit 0, `Finished ... in 38.88s` (cold), final `8.95s`; 0 warnings |
-| host `rustc --test` probe of `crates/larp-gpu/src/copywait.rs` | 13 passed, 0 failed (above) |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0, `Finished dev profile ... in 2m 01s` (cold), rerun on `49ea7c12` `13.96s`; 0 warnings |
+| same with `--features diagnostics` | exit 0, `Finished ... in 25.94s` (cold), rerun on `49ea7c12` `16.57s`; 0 warnings |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0, `Finished ... in 1m 57s` (cold), rerun on `49ea7c12` `22.15s`; 0 warnings |
+| same with `--features diagnostics` | exit 0, `Finished ... in 38.88s` (cold), rerun on `49ea7c12` `28.10s`; 0 warnings |
+| host `rustc --test` probe of `crates/larp-gpu/src/copywait.rs` | 13 passed at `9f712893`, **18 passed, 0 failed** at `49ea7c12` (above) |
 | host `cargo test` of pure crates | none run — no pure crate was touched; `larp-gpu` is not host-buildable |
 | docs: `for t in tests/test_*.py; do python3 -I "$t"; done` | 11 files, all OK (`test_check_no_game_data` 8, `test_docs_cli_flags` 4, `test_docs_design_rows` 4, `test_docs_links` 7, `test_docs_list_items` 3, `test_docs_pr_template` 2, `test_docs_repeated_lines` 2, `test_docs_repo_paths` 3, `test_docs_table_ids` 2, `test_docs_table_rows` 2, `test_run_log` 11) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | manifest classification check (python over `manifest.rs`) | `CODE_READS` 239 names, sorted, repeat-free, contains `LARP_COPY_WAIT_SMART`; `RUNTIME_ONLY` 221 names, contains it, no duplicates |
 
 **Not verified here (owed to the Wine gate):** all of `larp-gpu`'s Windows unit tests under Wine,
-including the new `copywait` tests compiled into that binary and the manifest guard tests
+including the `copywait` tests compiled into that binary and the manifest guard tests
 `every_switch_the_crates_read_is_classified` / `the_code_side_list_names_the_known_reads`; the
 host probe proves the pure logic and the classification was checked by text, not compiled into
-that binary. No game run was possible here, so the dense A/B below is **owed**.
+that binary. The `draw.rs`/`host.rs` wiring of the verification fix (every `heap_buffers` call
+recording the heap's owned snapshot, `heap_picked_owned`'s stale checks, per-list unknown
+propagation through `Touch`) compiles in all four arms but is Windows-only code the host probe
+does not drive: a Windows test that drives two lists' `heap_buffers` in one frame and reads the
+second list's `deferred().owned_reads`/`heap_reads` is owed to the Wine gate. No game run was
+possible here, so the dense A/B below is **owed**.
 
 ## 5. The dense A/B acceptance (owed to the orchestrator)
 
