@@ -34,9 +34,9 @@
 //! its lists on its queue the title's waits recorded again, the state
 //! preludes, the copies back behind the lists, the compare of card copies,
 //! and the present's copy. A send ahead may be folded into the submission's
-//! one ExecuteCommandLists call ahead of its title lists ([`layer_folded`]):
-//! its run is then counted with the submission's [`Sending`] and placed
-//! before its first title list. Their marks are kept on the thread that
+//! ExecuteCommandLists ahead of its title lists ([`layer_folded`]): its run
+//! is then counted with the submission's [`Sending`] and placed before its
+//! first title list. Their marks are kept on the thread that
 //! prepares the submission ([`LAYERS`]) and go with its flight
 //! ([`layers_sent`]), whose landing lands them in the order the queues ran
 //! them ([`layers_landed`]). The time between two lists' zones on a queue
@@ -498,9 +498,9 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
-    /// Folded into the submission's one ExecuteCommandLists call before its
-    /// title lists ([`layer_folded`]); ahead of its lists like `ahead`, but
-    /// sent as the submission's own, its run counted with the submission's
+    /// Folded into the submission's ExecuteCommandLists before its title
+    /// lists ([`layer_folded`]); ahead of its lists like `ahead`, but sent as
+    /// the submission's own, its run counted with the submission's
     /// [`Sending`].
     folded: bool,
     /// Among them: before the submission's title list of this place in
@@ -574,11 +574,11 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
-/// [`layer`] for a list of the layer's own folded into its submission's one
-/// ExecuteCommandLists call before its title lists (`crate::host`'s fold of
-/// the sends ahead): it runs among the submission's lists, its run counted
-/// with the submission's [`Sending`] ([`layers_landed`]), at the place before
-/// the submission's first title list.
+/// [`layer`] for a list of the layer's own folded into its submission's
+/// ExecuteCommandLists before its title lists (`crate::host`'s fold of the
+/// sends ahead): it runs among the submission's lists, its run counted with
+/// the submission's [`Sending`] ([`layers_landed`]), at the place before the
+/// submission's first title list.
 pub(crate) fn layer_folded(list: &ID3D12GraphicsCommandList, name: &'static str) {
     layer(list, false, name);
     if !on() {

@@ -1,5 +1,6 @@
 //! Folding the layer's own lists, recorded ahead of a submission, into the
-//! submission's one `ExecuteCommandLists` call.
+//! submission's `ExecuteCommandLists` call (its first group; the submission's
+//! own lists may still be split at a bottom-of-pipe write).
 //!
 //! Pure `std` (the host measures it too, like `copywait`): the decisions here
 //! are the order the combined lists go in, the places kept in them, and
@@ -64,8 +65,7 @@ pub(crate) enum Publish {
 /// when its ahead lists were folded (`folded`): only [`Publish::MipsSent`];
 /// every descriptor write stays before the call.
 pub(crate) fn after_the_call(folded: bool, publish: Publish) -> bool {
-    let _ = (folded, publish);
-    false
+    folded && publish == Publish::MipsSent
 }
 
 #[cfg(test)]

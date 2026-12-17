@@ -533,8 +533,8 @@ fn keep_copy(number: u64, (lease, list): Small) {
 
 /// One thread's fold of the layer's own ahead lists into the submission it is
 /// preparing: the closed lists, in the order recorded, and the work that used
-/// to follow each list's own `ExecuteCommandLists` (texevents/mips state and
-/// descriptor remakes) to run once the submission's one call has queued them.
+/// to follow each list's own `ExecuteCommandLists` (the send flag
+/// `crate::mips::sent`) to run once the submission's call has queued them.
 struct AheadFoldState {
     lists: Vec<Option<ID3D12CommandList>>,
     after: Vec<Box<dyn FnOnce()>>,
@@ -549,10 +549,11 @@ thread_local! {
 
 /// While this scope lives, the lists of the layer's own recorded ahead of the
 /// submission on this thread ([`Host::small_list`]'s callers) are closed and
-/// kept for the submission's one `ExecuteCommandLists` call, in front of its
-/// title lists, instead of each going to the graphics queue on its own. Their
-/// post-send host work is kept too, and run once that call has been queued.
-/// Dropped without taking: the normal path sends each list as it is closed.
+/// kept for the submission's `ExecuteCommandLists`, in front of its title
+/// lists, instead of each going to the graphics queue on its own. Their
+/// deferred send work is kept too, and run once that call has been queued.
+/// Dropped without taking: the kept lists and closures are dropped silently
+/// (the caller's normal path took them; only an early panic loses them).
 struct AheadFold;
 
 impl AheadFold {
@@ -582,7 +583,7 @@ impl Drop for AheadFold {
 }
 
 /// Whether lists of the layer's own recorded ahead on this thread are folded
-/// into the submission's one `ExecuteCommandLists` call ([`AheadFold`]).
+/// into the submission's `ExecuteCommandLists` ([`AheadFold`]).
 fn folding() -> bool {
     AHEAD_FOLD.with(|fold| fold.borrow().is_some())
 }
@@ -593,9 +594,9 @@ fn folded_count() -> usize {
     AHEAD_FOLD.with(|fold| fold.borrow().as_ref().map_or(0, |state| state.lists.len()))
 }
 
-/// Keeps closed ahead list `list` for the submission's one
-/// `ExecuteCommandLists` call ([`AheadFold`]); false where this thread is not
-/// folding and the caller must execute it now.
+/// Keeps closed ahead list `list` for the submission's `ExecuteCommandLists`
+/// ([`AheadFold`]); false where this thread is not folding and the caller must
+/// execute it now.
 fn fold_ahead(list: Option<ID3D12CommandList>) -> bool {
     AHEAD_FOLD.with(|fold| match fold.borrow_mut().as_mut() {
         Some(state) => {
@@ -606,8 +607,8 @@ fn fold_ahead(list: Option<ID3D12CommandList>) -> bool {
     })
 }
 
-/// Runs `after` now, or keeps it to run once the submission's one
-/// `ExecuteCommandLists` call has queued the folded lists (while `folded`).
+/// Runs `after` now, or keeps it to run once the submission's
+/// `ExecuteCommandLists` has queued the folded lists (while `folded`).
 fn after_ahead_sent(folded: bool, after: impl FnOnce() + 'static) {
     if folded {
         let kept = AHEAD_FOLD.with(|fold| {
@@ -629,7 +630,7 @@ fn after_ahead_sent(folded: bool, after: impl FnOnce() + 'static) {
 }
 
 /// Runs the work kept behind a submission's folded ahead lists, now that its
-/// `ExecuteCommandLists` call has been queued.
+/// `ExecuteCommandLists` has been queued.
 fn run_ahead_after(after: Vec<Box<dyn FnOnce()>>) {
     for f in after {
         f();
@@ -8938,9 +8939,9 @@ impl Host {
     }
 
     /// Closes `list`, a list of the layer's own recorded ahead of the
-    /// submission, and sends it: kept for the submission's one
-    /// `ExecuteCommandLists` call when folding ([`AheadFold`]), else executed
-    /// on the graphics queue here, as before.
+    /// submission, and sends it: kept for the submission's
+    /// `ExecuteCommandLists` when folding ([`AheadFold`]), else executed on the
+    /// graphics queue here, as before.
     fn send_ahead(&self, list: &ID3D12GraphicsCommandList, folded: bool) -> windows::core::Result<()> {
         crate::submitzones::host(|| -> windows::core::Result<()> {
             // SAFETY: an open list of ours, closed once.
@@ -9733,9 +9734,6 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
-        let mirrors_shown = drained.mirrors.len() as u64;
-        let mirrors = drained.mirrors;
-        let mut mirrors_folded = false;
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -9761,11 +9759,11 @@ impl Host {
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
-            let textures: Vec<(&std::sync::Arc<crate::texevents::Hosted>, &ID3D12Resource)> = drained
+            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
                 .uploads
                 .iter()
-                .map(|u| &u.hosted)
-                .filter(|h| seen.insert(std::sync::Arc::as_ptr(h) as usize))
+                .map(|u| &*u.hosted)
+                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
@@ -9811,17 +9809,9 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("the texture events' uploads could not be sent ({e})"));
             }
-            // What says a texture's copy went ahead of this submission's lists
-            // is published behind its call (`folded`), not before it.
-            let sent_hosts: Vec<std::sync::Arc<crate::texevents::Hosted>> =
-                textures.iter().map(|(h, _)| std::sync::Arc::clone(h)).collect();
-            let after = move || {
-                for h in &sent_hosts {
-                    h.set_sent(number);
-                }
-            };
-            after_ahead_sent(folded, after);
-            mirrors_folded = folded;
+            for (h, _) in &textures {
+                h.set_sent(number);
+            }
             keep_small(number, (lease, list), Vec::new());
             if !folded {
                 self.card_sent(crate::queues::GRAPHICS);
@@ -9847,16 +9837,16 @@ impl Host {
             }
             crate::texsend::uploads(distinct.len() as u64, copied, calls, tight);
         }
-        crate::texsend::shown(mirrors_shown);
+        crate::texsend::shown(drained.mirrors.len() as u64);
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        let mirrors_after = move || {
-            for handle in mirrors {
-                crate::descriptor::mirror_now(handle);
-            }
-        };
-        after_ahead_sent(mirrors_folded, mirrors_after);
+        // Descriptor writes stay before the submission's call, even when the
+        // drain's list was folded (`aheadfold::Publish::Descriptor`): the
+        // same submission's title lists can bind these slots.
+        for handle in drained.mirrors {
+            crate::descriptor::mirror_now(handle);
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -10001,6 +9991,16 @@ impl Host {
         if !folded {
             self.card_sent(crate::queues::GRAPHICS);
         }
+        for s in &seen {
+            s.hosted.drained();
+        }
+        for (handle, hosted) in &shows {
+            hosted.set_sent(number);
+            // One exchanged with no drain's copies behind it waited behind
+            // the handle's entry: it is the entry from here on, before the
+            // handle's slots are made again below.
+            crate::texevents::handle_sent(*handle, hosted);
+        }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
@@ -10021,41 +10021,46 @@ impl Host {
             }
             crate::texsend::uploads(distinct.len() as u64, copied, calls, tight);
         }
+        drop(seen);
         drop(ops);
         // The send is over: the slot work below is `mips`' own glue (`/ slots`),
         // not part of what was sent.
         drop(send);
-        // What says the copies went ahead of this submission's lists, the
-        // handles' entries and the slots made again are published behind the
-        // submission's call when folding, and now when it was executed above.
-        let after = move || {
-            for s in &seen {
-                s.hosted.drained();
+        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        // Only `crate::mips::sent` waits for the submission's call when the
+        // list was folded (`aheadfold::Publish::MipsSent`): the level
+        // read-back (`Host::read_now`) queues a copy list directly on the
+        // graphics queue, and must find the upload memory or a copy behind the
+        // folded one. Every descriptor write below stays before the call
+        // (`Publish::Descriptor`): the same submission's title lists can bind
+        // these slots.
+        let sent_after_call = crate::aheadfold::after_the_call(folded, crate::aheadfold::Publish::MipsSent);
+        debug_assert!(!crate::aheadfold::after_the_call(folded, crate::aheadfold::Publish::Descriptor));
+        if !sent_after_call {
+            for &handle in &handles {
+                crate::mips::sent(handle);
             }
-            for (handle, hosted) in &shows {
-                hosted.set_sent(number);
-                // One exchanged with no drain's copies behind it waited behind
-                // the handle's entry: it is the entry from here on, before the
-                // handle's slots are made again below.
-                crate::texevents::handle_sent(*handle, hosted);
-                // A loaded handle's upload is on the queue ahead of anything
-                // sent from here on (`crate::mips::level_image`).
-                crate::mips::sent(*handle);
-            }
-            // Every handle the drain showed, in the order it showed them: their
-            // slots are made again in one pass, and the registry is asked once
-            // for all of them (`crate::texevents::slots_showing_batch`), which
-            // `crate::mips::remade` counts makes for.
-            let _slots = crate::submitzones::part(crate::submitzones::Place::MipsSlots);
-            let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
-            let slots = crate::texevents::slots_showing_batch(&handles);
-            crate::mips::remade(slots.len() as u64);
-            crate::texsend::shown(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
-        };
-        after_ahead_sent(folded, after);
+        }
+        // Every handle the drain showed, in the order it showed them: their
+        // slots are made again in one pass, and the registry is asked once
+        // for all of them (`crate::texevents::slots_showing_batch`), which
+        // `crate::mips::remade` counts makes for.
+        let _slots = crate::submitzones::part(crate::submitzones::Place::MipsSlots);
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        crate::texsend::shown(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        if sent_after_call {
+            after_ahead_sent(true, move || {
+                for handle in handles {
+                    // A loaded handle's upload is on the queue ahead of anything
+                    // sent from here on (`crate::mips::level_image`).
+                    crate::mips::sent(handle);
+                }
+            });
+        }
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -12722,10 +12727,11 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // With ahead lists folded into this submission's one call, the earliest
-        // fence behind those sends is the call's own fence (below), not a
-        // signal queued before it; `sends_signal` would otherwise signal ahead
-        // of the folded sends and let a compute submission overtake them.
+        // With ahead lists folded in front of this submission's lists, the
+        // earliest fence behind those sends is the submission's own fence
+        // (below), not a signal queued before it; `sends_signal` would
+        // otherwise signal ahead of the folded sends and let a compute
+        // submission overtake them.
         let fold_defers_signal =
             crate::aheadfold::sends_signal_after_lists(late, queue, crate::queues::GRAPHICS, folded_count());
         if !fold_defers_signal {
@@ -12819,7 +12825,9 @@ impl Host {
             let (ahead, ahead_after) = fold.as_ref().map(AheadFold::take).unwrap_or_default();
             if !ahead.is_empty() {
                 // The layer's own lists go in front of every list of this
-                // submission, in the one ExecuteCommandLists call.
+                // submission, in its first `ExecuteCommandLists` group
+                // (`send_groups` may still split the submission's own lists at
+                // a bottom-of-pipe write).
                 let combined = crate::aheadfold::prepend(ahead, lists, &firsts, &ends);
                 lists = combined.lists;
                 ends = combined.ends;
@@ -12859,9 +12867,13 @@ impl Host {
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             if fold_defers_signal {
-                // The call's fence is behind the folded ahead lists as well
-                // as the submission's lists: every compute submission from
-                // here on goes behind it (`Host::compute_lists`, `sends_at`).
+                // The earliest fence behind the folded ahead lists is this
+                // submission's own final fence (there is no queue signal inside
+                // one ExecuteCommandLists); every compute submission from here
+                // on goes behind it (`Host::compute_lists`, `sends_at`). This
+                // is a superset of the sends (the submission's own lists too)
+                // and inherently wider than the old pre-list signal; see the
+                // lane record for the compute-queue trade and wait discipline.
                 self.sends_made.store(false, Ordering::Relaxed);
                 self.sends_at.store(fence, Ordering::Release);
             }
