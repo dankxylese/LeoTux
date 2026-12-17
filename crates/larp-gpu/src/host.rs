@@ -21051,3 +21051,25 @@ mod second_report_tests {
         list.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
+
+
+#[cfg(test)]
+mod fed_upload_line_tests {
+    use super::fed_gpu_upload_line;
+
+    #[test]
+    fn the_fed_upload_line_reports_the_switch_and_the_capability() {
+        let off = fed_gpu_upload_line(false, true);
+        assert!(off.contains("LARP_FED_GPU_UPLOAD is off"), "{off}");
+        assert!(off.contains("staging path"), "{off}");
+
+        let on = fed_gpu_upload_line(true, true);
+        assert!(on.contains("GPUUploadHeapSupported=true"), "{on}");
+        assert!(on.contains("mapped GPU_UPLOAD memory"), "{on}");
+
+        let fallback = fed_gpu_upload_line(true, false);
+        assert!(fallback.contains("GPUUploadHeapSupported=false"), "{fallback}");
+        assert!(fallback.contains("falling back to the staging path"), "{fallback}");
+        assert!(!fallback.contains("written in mapped"), "{fallback}");
+    }
+}
