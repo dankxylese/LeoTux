@@ -989,3 +989,204 @@ mod tests {
         assert_eq!((ledger.key(), ledger.taken(), ledger.tallies().len()), (0, 0, 0));
     }
 }
+
+#[cfg(test)]
+mod indirect_tests {
+    use std::collections::HashSet;
+
+    use super::{
+        INDIRECT_DRAW, INDIRECT_INDEXED_DRAW, INDIRECT_MESH_DISPATCH, IndirectCounts, IndirectTotals,
+        first_sighting, indirect_counts, indirect_pair_text, shader_files_line,
+    };
+
+    /// A little-endian D3D12 indexed-draw argument record: index count,
+    /// instance count, start index, base vertex, start instance.
+    fn indexed_record(indices: u32, instances: u32) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&indices.to_le_bytes());
+        out[4..8].copy_from_slice(&instances.to_le_bytes());
+        out
+    }
+
+    /// A little-endian D3D12 draw argument record: vertex count, instance
+    /// count, start vertex, start instance.
+    fn draw_record(vertices: u32, instances: u32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&vertices.to_le_bytes());
+        out[4..8].copy_from_slice(&instances.to_le_bytes());
+        out
+    }
+
+    /// A little-endian D3D12 mesh-dispatch argument record: the three group
+    /// counts.
+    fn mesh_record(x: u32, y: u32, z: u32) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&x.to_le_bytes());
+        out[4..8].copy_from_slice(&y.to_le_bytes());
+        out[8..12].copy_from_slice(&z.to_le_bytes());
+        out
+    }
+
+    /// The indexed arguments are laid out as D3D12 holds them: each record's
+    /// index count and instance count are read at its stride, and a padded
+    /// stride does not add a record's padding to its counts.
+    #[test]
+    fn indexed_indirect_records_are_read_at_their_stride() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&indexed_record(36, 2));
+        bytes.extend_from_slice(&indexed_record(12, 1));
+        let counts = indirect_counts(INDIRECT_INDEXED_DRAW, 20, 2, &bytes);
+        assert_eq!(
+            (counts.records, counts.indexed_records, counts.indices, counts.instances),
+            (2, 2, 48, 3)
+        );
+        // Padded records (stride 24, 20 bytes used and 4 of padding): the
+        // second record starts at byte 24, not at byte 20.
+        let mut padded = Vec::new();
+        padded.extend_from_slice(&indexed_record(36, 2));
+        padded.extend_from_slice(&[0xff; 4]);
+        padded.extend_from_slice(&indexed_record(12, 1));
+        padded.extend_from_slice(&[0xff; 4]);
+        let counts = indirect_counts(INDIRECT_INDEXED_DRAW, 24, 2, &padded);
+        assert_eq!(
+            (counts.records, counts.indexed_records, counts.indices, counts.instances),
+            (2, 2, 48, 3)
+        );
+    }
+
+    /// Draw records give vertices and instances; mesh records give groups
+    /// (the title's mesh programs take the first group count).
+    #[test]
+    fn draw_and_mesh_records_read_their_counts() {
+        let bytes = draw_record(6, 3);
+        let counts = indirect_counts(INDIRECT_DRAW, 16, 1, &bytes);
+        assert_eq!(
+            (counts.records, counts.vertex_records, counts.vertices, counts.instances),
+            (1, 1, 6, 3)
+        );
+        let bytes = mesh_record(4, 1, 1);
+        let counts = indirect_counts(INDIRECT_MESH_DISPATCH, 12, 1, &bytes);
+        assert_eq!((counts.records, counts.mesh_records, counts.groups), (1, 1, 4));
+    }
+
+    /// A record that does not fit in the bytes read, a stride below the
+    /// record's size, and a kind this does not read count nothing; the rest
+    /// that fit are still read.
+    #[test]
+    fn a_short_read_or_a_stride_too_small_counts_no_records() {
+        let mut bytes = indexed_record(36, 2).to_vec();
+        bytes.extend_from_slice(&[0u8; 19]);
+        let counts = indirect_counts(INDIRECT_INDEXED_DRAW, 20, 2, &bytes);
+        assert_eq!((counts.records, counts.indices), (1, 36), "the second record is 19 bytes, not 20");
+        let counts = indirect_counts(INDIRECT_INDEXED_DRAW, 20, 1, &bytes[..19]);
+        assert_eq!(counts.records, 0, "a read shorter than one record");
+        let counts = indirect_counts(INDIRECT_INDEXED_DRAW, 16, 1, &bytes);
+        assert_eq!(counts.records, 0, "a stride smaller than the record");
+        let counts = indirect_counts(2, 12, 1, &[0xff; 12]);
+        assert_eq!(counts.records, 0, "a dispatch record is no draw's count");
+        let counts = indirect_counts(INDIRECT_INDEXED_DRAW, 20, 5, &indexed_record(36, 2));
+        assert_eq!(counts.records, 1, "five asked, one fits");
+    }
+
+    /// Executions of one program pair add their counts; what could not be
+    /// read is counted apart, never as a zero record.
+    #[test]
+    fn totals_add_executions_and_keep_what_could_not_be_read() {
+        let one = IndirectCounts { records: 2, indexed_records: 2, indices: 48, instances: 3, ..Default::default() };
+        let mut totals = IndirectTotals::default();
+        totals.add(3, 2, &one);
+        assert_eq!(
+            (totals.executions, totals.read, totals.unread, totals.named, totals.most_named),
+            (3, 3, 0, 6, 2)
+        );
+        assert_eq!(totals.counts.records, 6);
+        assert_eq!(totals.counts.indices, 144);
+        assert_eq!(totals.counts.instances, 9);
+        totals.unreadable(2, 4);
+        assert_eq!(
+            (totals.executions, totals.read, totals.unread, totals.named, totals.most_named),
+            (5, 3, 2, 14, 4)
+        );
+        assert_eq!(totals.counts.records, 6, "unread executions add no records");
+    }
+
+    /// The pair's line: its executions a frame, the records read and named,
+    /// what the records ask for, and instances only where they are not one a
+    /// record.
+    #[test]
+    fn an_indirect_pair_is_its_executions_records_and_what_they_ask_for() {
+        let counts = IndirectCounts {
+            records: 4,
+            indexed_records: 4,
+            indices: 40,
+            instances: 6,
+            ..Default::default()
+        };
+        let mut totals = IndirectTotals::default();
+        totals.add(2, 2, &counts);
+        assert_eq!(
+            indirect_pair_text("draws: vertex 1f0c + pixel 4a39", &totals, 1.0),
+            "draws: vertex 1f0c + pixel 4a39 2.0 indirect executions a frame, 4.0 argument records a frame (of \
+             4.0 named, up to 2 an execution), 40 indices a frame in 4.0 indexed records (10 a record), 6 \
+             instances a frame"
+        );
+        // One instance a record: nothing to add.
+        let mut one = IndirectTotals::default();
+        one.add(2, 2, &IndirectCounts { records: 4, indexed_records: 4, indices: 40, instances: 4, ..Default::default() });
+        assert!(!indirect_pair_text("d", &one, 1.0).contains("instances"));
+    }
+
+    /// Draw and mesh records, per frame over several frames, and executions
+    /// whose arguments could not be read.
+    #[test]
+    fn a_pairs_line_names_vertices_mesh_groups_and_unreadable_executions() {
+        let mut totals = IndirectTotals::default();
+        totals.add(
+            2,
+            3,
+            &IndirectCounts { records: 3, vertex_records: 3, vertices: 30, instances: 12, ..Default::default() },
+        );
+        totals.add(
+            1,
+            3,
+            &IndirectCounts { records: 3, mesh_records: 3, groups: 30, ..Default::default() },
+        );
+        totals.unreadable(1, 3);
+        let text = indirect_pair_text("d", &totals, 5.0);
+        assert!(text.starts_with(
+            "d 0.8 indirect executions a frame, 1.2 argument records a frame (of 2.4 named, up to 3 an execution), \
+             12 vertices a frame in 1.2 draw records (10 a record), 6 groups a frame in 0.6 mesh records (10 a \
+             record), 5 instances a frame, 0.2 of 0.8 executions a frame not read (their arguments are in no \
+             CPU-readable host copy)"
+        ), "{text}");
+    }
+
+    /// The program pair shown by `LARP_PASS_NAME` maps to the shader files
+    /// `LARP_SHADER_SAVE` writes: the hash in the pair is the hash in the
+    /// file name, and the stage names the file's stage.
+    #[test]
+    fn the_shader_files_line_maps_each_program_to_the_files_larp_shader_save_writes() {
+        let line = shader_files_line(
+            "draws: vertex 5d627391703fcb4c + pixel 4a399c417a239bc8",
+            &[("vertex", "5d627391703fcb4c"), ("pixel", "4a399c417a239bc8")],
+        );
+        assert_eq!(
+            line,
+            "the pass program's shader files (LARP_PASS_NAME): draws: vertex 5d627391703fcb4c + pixel \
+             4a399c417a239bc8 -> vertex 5d627391703fcb4c = 5d627391703fcb4c.vertex.cdxil and \
+             5d627391703fcb4c.vertex.dxil; pixel 4a399c417a239bc8 = 4a399c417a239bc8.pixel.cdxil and \
+             4a399c417a239bc8.pixel.dxil"
+        );
+    }
+
+    /// A program pair is said once: a second pipeline with the same pair is
+    /// no second line, and another pair is.
+    #[test]
+    fn a_program_pair_is_said_once() {
+        let mut seen = HashSet::new();
+        assert!(first_sighting(&mut seen, "draws: vertex a + pixel b"));
+        assert!(!first_sighting(&mut seen, "draws: vertex a + pixel b"));
+        assert!(first_sighting(&mut seen, "draws: vertex a + pixel c"));
+        assert!(!first_sighting(&mut seen, "draws: vertex a + pixel c"));
+    }
+}
