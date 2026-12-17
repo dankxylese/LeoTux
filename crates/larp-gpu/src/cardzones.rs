@@ -1428,15 +1428,16 @@ fn note_shader_files(pair: &str, stages: &[(&str, &str)]) {
 /// A pipeline's formats as the pass-name line gives them (`LARP_PASS_NAME`),
 /// made once per pipeline and kept for the run: the text of
 /// [`larp_core::passname::pipeline_text`] over the names it gives the
-/// formats' numbers.
+/// formats' numbers and the parsed depth/rasteriser state.
 pub(crate) fn pipeline_pass(
     topology_type: u32,
     targets: &[larp_core::passname::Target],
     depth: u32,
     samples: u32,
+    state: larp_core::passname::DepthState,
     key: &str,
 ) -> &'static str {
-    let formats = larp_core::passname::Formats { topology_type, targets, depth, samples, key };
+    let formats = larp_core::passname::Formats { topology_type, targets, depth, samples, state, key };
     Box::leak(larp_core::passname::pipeline_text(&formats).into_boxed_str())
 }
 

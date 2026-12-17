@@ -306,6 +306,49 @@ pub struct Blend {
     pub op_alpha: u32,
 }
 
+/// A pipeline's depth and rasteriser state, as the layer parsed it from the
+/// title's stream: the depth test and write, depth bounds, culling, and the
+/// depth bias and clip (`D3D12_DEPTH_STENCIL_DESC`,
+/// `D3D12_DEPTH_STENCIL_DESC1` and `D3D12_RASTERIZER_DESC` numbers). The
+/// default is the layer's (`GraphicsState::default`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthState {
+    /// `DepthEnable`.
+    pub depth_enable: bool,
+    /// `DepthWriteMask`: 0 zero, 1 all.
+    pub depth_write_mask: u32,
+    /// `DepthFunc`: a `D3D12_COMPARISON_FUNC` number.
+    pub depth_func: u32,
+    /// `DepthBoundsTestEnable`.
+    pub depth_bounds: bool,
+    /// `CullMode`: 1 none, 2 front, 3 back.
+    pub cull_mode: u32,
+    /// `DepthBias`, an integer.
+    pub depth_bias: i32,
+    /// `DepthBiasClamp`.
+    pub depth_bias_clamp: f32,
+    /// `SlopeScaledDepthBias`.
+    pub slope_scaled_depth_bias: f32,
+    /// `DepthClipEnable`.
+    pub depth_clip: bool,
+}
+
+impl Default for DepthState {
+    fn default() -> Self {
+        DepthState {
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            depth_bounds: false,
+            cull_mode: 3,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_depth_bias: 0.0,
+            depth_clip: true,
+        }
+    }
+}
+
 /// What a pipeline writes into and how: the formats half of a pair's line.
 #[derive(Clone, Debug)]
 pub struct Formats<'a> {
@@ -318,6 +361,9 @@ pub struct Formats<'a> {
     pub depth: u32,
     /// The sample count.
     pub samples: u32,
+    /// The depth and rasteriser state (`LARP_PASS_NAME`'s shadow-state
+    /// clause).
+    pub state: DepthState,
     /// The pipeline's key: the name its created state is filed under.
     pub key: &'a str,
 }
@@ -410,6 +456,92 @@ pub fn blend_op_name(op: u32) -> Option<&'static str> {
     })
 }
 
+/// A depth comparison function's name, or `None` for one this does not name.
+pub fn depth_func_name(func: u32) -> Option<&'static str> {
+    Some(match func {
+        1 => "never",
+        2 => "less",
+        3 => "equal",
+        4 => "less_equal",
+        5 => "greater",
+        6 => "not_equal",
+        7 => "greater_equal",
+        8 => "always",
+        _ => return None,
+    })
+}
+
+/// A depth write mask's name, or `None` for one this does not name.
+pub fn depth_write_mask_name(mask: u32) -> Option<&'static str> {
+    Some(match mask {
+        0 => "zero",
+        1 => "all",
+        _ => return None,
+    })
+}
+
+/// A cull mode's name, or `None` for one this does not name.
+pub fn cull_mode_name(cull: u32) -> Option<&'static str> {
+    Some(match cull {
+        1 => "none",
+        2 => "front",
+        3 => "back",
+        _ => return None,
+    })
+}
+
+/// A float as the line gives it: its shortest exact decimal, and zero
+/// without a sign.
+fn decimal(value: f32) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    format!("{value}")
+}
+
+/// A depth comparison function's name, or its number where this does not
+/// name it.
+fn depth_func_named(func: u32) -> String {
+    depth_func_name(func).map_or_else(|| format!("{func}"), str::to_owned)
+}
+
+/// A depth write mask's name, or its number where this does not name it.
+fn depth_write_mask_named(mask: u32) -> String {
+    depth_write_mask_name(mask).map_or_else(|| format!("{mask}"), str::to_owned)
+}
+
+/// A cull mode's name, or its number where this does not name it.
+fn cull_mode_named(cull: u32) -> String {
+    cull_mode_name(cull).map_or_else(|| format!("{cull}"), str::to_owned)
+}
+
+/// A pipeline's depth and rasteriser state as a pair's line gives it: the
+/// fixed short form of depth enable, write mask, comparison function and
+/// cull mode, then — only where they are not the defaults — the depth bias
+/// and slope, depth clip off, and depth bounds on.
+pub fn depth_state_text(state: &DepthState) -> String {
+    let mut text = format!(
+        "depth {} write {} func {}, cull {}",
+        if state.depth_enable { "on" } else { "off" },
+        depth_write_mask_named(state.depth_write_mask),
+        depth_func_named(state.depth_func),
+        cull_mode_named(state.cull_mode)
+    );
+    if state.depth_bias != 0 || state.depth_bias_clamp != 0.0 || state.slope_scaled_depth_bias != 0.0 {
+        text.push_str(&format!(
+            ", bias {} clamp {} slope {}",
+            state.depth_bias,
+            decimal(state.depth_bias_clamp),
+            decimal(state.slope_scaled_depth_bias)
+        ));
+    }
+    if !state.depth_clip {
+        text.push_str(", clip off");
+    }
+    if state.depth_bounds {
+        text.push_str(", depth bounds on");
+    }
+    text
+}
+
 /// A format's name, or its number where this does not name it.
 fn named(format: u32) -> String {
     format_name(format).map_or_else(|| format!("format {format}"), str::to_owned)
@@ -427,7 +559,8 @@ fn topology_named(topology: u32) -> String {
 }
 
 /// A pipeline's formats as a pair's line gives them: every target with its
-/// blend and write mask, the depth format, the sample count, and the key.
+/// blend and write mask, the depth format, the sample count, the depth and
+/// rasteriser state, and the key.
 pub fn pipeline_text(formats: &Formats<'_>) -> String {
     let targets = if formats.targets.is_empty() {
         "targets none".to_owned()
@@ -458,7 +591,12 @@ pub fn pipeline_text(formats: &Formats<'_>) -> String {
     };
     let kind = topology_type_name(formats.topology_type)
         .map_or_else(|| format!("type {}", formats.topology_type), |kind| format!("type {kind}"));
-    format!("{targets}; {depth}; {kind}; samples {}; key {}", formats.samples.max(1), formats.key)
+    format!(
+        "{targets}; {depth}; {kind}; samples {}; {}; key {}",
+        formats.samples.max(1),
+        depth_state_text(&formats.state),
+        formats.key
+    )
 }
 
 /// A count a frame, rounded to a whole number: a draw's indices are whole.

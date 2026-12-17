@@ -590,7 +590,8 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// What it writes into and how, as the pass-name line gives it
     /// (`crate::cardzones::pipeline_pass`, `LARP_PASS_NAME`): its targets
-    /// with their blend, its depth format, its sample count and its key.
+    /// with their blend, its depth format, its sample count, its parsed depth
+    /// and rasteriser state, and its key.
     /// Made once, and `None` when the switch is off or it is no draw's.
     pub(crate) pass: Option<&'static str>,
 }
@@ -1196,7 +1197,8 @@ fn observe_topology(raw: i32) {
 /// The pipeline's formats for the pass-name line (`LARP_PASS_NAME`), or
 /// `None` when the switch is off: what it writes into and how, over the
 /// state the host is made with — every target with its blend and write
-/// mask, the depth format, the sample count, and the key the host filed the
+/// mask, the depth format, the sample count, the parsed depth and
+/// rasteriser state ([`depth_state`]), and the key the host filed the
 /// pipeline under ([`crate::cardzones::pipeline_pass`]).
 fn pass_name(g: &GraphicsState, key: &str) -> Option<&'static str> {
     if !crate::cardzones::pass_names() {
@@ -1223,8 +1225,27 @@ fn pass_name(g: &GraphicsState, key: &str) -> Option<&'static str> {
         &targets,
         g.depth_format.0 as u32,
         g.samples.Count.max(1),
+        depth_state(g),
         key,
     ))
+}
+
+/// The depth and rasteriser state the pass-name line prints
+/// (`LARP_PASS_NAME`), read from the subobjects the layer parsed: depth
+/// enable, write mask and function, depth bounds, cull mode, and depth bias,
+/// slope and clip.
+pub(crate) fn depth_state(g: &GraphicsState) -> larp_core::passname::DepthState {
+    larp_core::passname::DepthState {
+        depth_enable: g.depth.DepthEnable.as_bool(),
+        depth_write_mask: g.depth.DepthWriteMask.0 as u32,
+        depth_func: g.depth.DepthFunc.0 as u32,
+        depth_bounds: g.depth_bounds,
+        cull_mode: g.rasterizer.CullMode.0 as u32,
+        depth_bias: g.rasterizer.DepthBias,
+        depth_bias_clamp: g.rasterizer.DepthBiasClamp,
+        slope_scaled_depth_bias: g.rasterizer.SlopeScaledDepthBias,
+        depth_clip: g.rasterizer.DepthClipEnable.as_bool(),
+    }
 }
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a
