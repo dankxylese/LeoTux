@@ -27,9 +27,13 @@ Counts read from `git show --stat` at the commits themselves:
 Commit `aa5fec9d` added three host-free tests in `crates/larp-core/src/passname.rs` (the D3D12
 name tables for depth funcs/write masks/cull; the shadow-state exact text for both `less` + bias +
 clip-off and `less_equal` + no-bias; the fixed default short form with bounds/clip/unknown-number
-clauses), updated the three existing `pipeline_text` expectations to the new clause, and added two
-`larp-gpu` tests (host-free state mapping and subobject-read extraction in
-`pipeline/host/tests.rs`; D3D12 constant binding in `cardzones.rs`). No implementation came with it:
+clauses), updated the three existing `pipeline_text` expectations to the new clause, and added three
+`larp-gpu` tests (two in `pipeline/host/tests.rs`: host-free state mapping and subobject-read
+extraction; one in `cardzones.rs`: D3D12 constant binding). No implementation came with it:
+
+Correction: commit `aa5fec9d`'s message miscounts these as six in `larp-core` and two in `larp-gpu`;
+the actual addition is three `larp-core` tests and three `larp-gpu` tests, and the commit message
+itself cannot be rewritten.
 
 ```
 $ cargo test --locked -p larp-core --lib
