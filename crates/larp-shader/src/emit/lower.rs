@@ -15857,6 +15857,38 @@ mod rcp_tests {
 }
 
 #[cfg(test)]
+mod f16_narrow_tests {
+    use super::int_image_load_tests::{dxil_records, emit_image_load_cs};
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// Instruction records in the emitted function: every FUNCTION_BLOCK
+    /// record but DECLAREBLOCKS (1).
+    fn function_insts(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _, _| {
+            n += usize::from(blk == Some(12) && code != 1);
+        });
+        n
+    }
+
+    /// `v_cvt_f16_f32` in the default nearest-even mode emits the short
+    /// conversion-free sequence, not the 42-operation bit path: its instruction
+    /// cost over a plain move stays well under the bit path's.
+    #[test]
+    fn the_nearest_even_narrow_emits_the_short_sequence() {
+        const V1: u16 = 256 + 1;
+        // v_cvt_f16_f32 v0, v1 against v_mov_b32 v0, v1.
+        let narrow = function_insts(&emit_image_load_cs(&[vop1(0x00A, 0, V1)]));
+        let mov = function_insts(&emit_image_load_cs(&[vop1(0x001, 0, V1)]));
+        let extra = narrow - mov;
+        assert!(extra <= 32, "v_cvt_f16_f32 emits {extra} instructions over a move");
+    }
+}
+
+#[cfg(test)]
 mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -16021,7 +16053,7 @@ mod int_image_load_tests {
         lowered.dxil
     }
 
-    fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
+    pub(super) fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
