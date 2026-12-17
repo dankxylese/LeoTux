@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 mod texpad;
 mod texsend;
 /// The host calls a submission makes — the allocators a list is opened on, its
