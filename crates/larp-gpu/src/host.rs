@@ -21624,3 +21624,33 @@ mod fed_upload_line_tests {
         assert!(!fallback.contains("written in mapped"), "{fallback}");
     }
 }
+
+#[cfg(test)]
+mod seen_objects_tests {
+    use super::SeenObjects;
+
+    fn obj(start: usize) -> std::sync::Arc<crate::bufobj::Object> {
+        crate::bufobj::Object::new(start, 0x80, 0, 0, crate::bufobj::Heap::Coherent, false, false)
+    }
+
+    /// The open-uses loop's set visits an object once, and holds the object
+    /// it visited until the submission's set goes: the key is the address,
+    /// so the address must not be recyclable by a new object mid-loop.
+    #[test]
+    fn the_seen_objects_set_visits_once_and_holds_the_objects_it_saw() {
+        let mut seen = SeenObjects::new();
+        let a = obj(0x1000);
+        let b = obj(0x2000);
+        let (weak_a, weak_b) = (std::sync::Arc::downgrade(&a), std::sync::Arc::downgrade(&b));
+        assert!(seen.first(&a), "the first use of an object is a visit");
+        assert!(!seen.first(&a), "a second use of the same object is skipped");
+        assert!(seen.first(&b), "another object is a visit of its own");
+        let a_again = weak_a.upgrade().expect("the set holds the object it saw");
+        assert!(!seen.first(&a_again), "the same object's address is still the one seen");
+        drop((a, b, a_again));
+        assert!(weak_a.upgrade().is_some(), "the set still holds the first object: its address cannot be recycled");
+        assert!(weak_b.upgrade().is_some(), "and the second");
+        drop(seen);
+        assert!(weak_a.upgrade().is_none(), "once the submission's set goes, the object is let go");
+    }
+}
