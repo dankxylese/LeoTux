@@ -1,8 +1,8 @@
 # TODO — the plan to 30 fps in the dense scene (2026-12-17)
 
-The tree: larpcity/larp `645cc19` plus our delta, master `a792e161` (30 fps batch 4: f16-imm fold,
-`LARP_HOST_FLOAT` bits 3+4 — combined mask `0b11111` — and `LARP_COPY_WAIT_SMART`), Wine gate
-`larp-gpu` 851 / 0 / 35 and `larp-hle` 413 / 0 / 8, host `larp-shader` 120 / 0 / 4, release `5fcc2e3b…`. The checklist is
+The tree: larpcity/larp `645cc19` plus our delta, master `18af3314` (30 fps batch 5: launcher
+defaults — `LARP_HOST_FLOAT=24`, `LARP_FED_GPU_UPLOAD=1`, `LARP_SUBMIT_AHEAD=1`; `LARP_COPY_WAIT_SMART`
+stays off), Wine gate `larp-gpu` 851 / 0 / 35 and `larp-hle` 413 / 0 / 8, host `larp-shader` 120 / 0 / 4, release `5fcc2e3b…`. The checklist is
 [`work-register-2026-12-17-30fps.md`](work-register-2026-12-17-30fps.md) (T30-1..T30-11, the session's
 task list); this page is the narrative — the measurements the plan rests on and what would falsify
 it. The queue before this rewrite is [`work-register-2026-12-17.md`](work-register-2026-12-17.md) and
@@ -61,7 +61,11 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   0.83) but frame in noise; `LARP_SUBMIT_AHEAD=1` erased the unsent gap with present wait 0.057 ms,
   under noise; `LARP_COPY_WAIT_SMART=1` skipped 0.0 in the dense scene (no change) and one 1,056 ms
   preparing stall appeared with the **mip store at 1,966 of 2,048 MiB** (0.48 dropped) — a separate
-  lead (T30-26). Next: the combined arm `dense-combo-1` (fast bits + submit-ahead + fed upload).
+  lead (T30-26 — the dig cleared the mip store: the 1,056 ms was 1,050 ms in the small_send/copies
+  glue with a 1,017 ms `list.Close` on another thread, `Host::note_copy_dests` of COPY_WAIT_SMART its
+  suspect; the switch stays off). The three other levers are now **the launcher's defaults**
+  (`18af3314`): `LARP_HOST_FLOAT=24`, `LARP_FED_GPU_UPLOAD=1`, `LARP_SUBMIT_AHEAD=1`; the proof run
+  `dense-default-1` is conditioned and awaits the owner's green light.
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.
