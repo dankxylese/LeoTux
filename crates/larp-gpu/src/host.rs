@@ -16187,6 +16187,11 @@ impl Meter {
             // own stage rows, which is the frame it stood in.
             crate::pipeline::maker_line();
             crate::cardzones::report();
+            // With `LARP_CARD_TIMES`, beside it: the merge pass's effect on the
+            // title's global barriers — kept as global barriers before it, and
+            // recorded after it — the figures an `LARP_BARRIER_MERGE` A/B arm
+            // is read from in a release build too (`crate::barriers::merged`).
+            crate::barriers::merged::line(line_frames);
             crate::shadow::memory_line();
             // The sampled check's line: its tally and its budget are the
             // report's, so it is the report's frame count (`line_frames`)

@@ -1262,7 +1262,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // each pass `global_takes()` can union to a pair no texture layout
         // supports, and the merge only offers a combined entry that still
         // passes it (`dedup_globals_with`).
+        let kept_before = read.kept.len();
         dedup_globals(&mut read.kept);
+        let kept = read.kept.len();
+        merged::call(kept_before, kept);
         #[cfg(feature = "diagnostics")]
         stats::add(stats::GLOBAL_ENTRIES, read.kept.len() as u64);
         #[cfg(feature = "diagnostics")]
@@ -1623,6 +1626,129 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
     });
 }
 
+/// The merge pass's figures, printed behind the frame line in every build
+/// (`LARP_CARD_TIMES`): the entries kept as global barriers before
+/// [`dedup_globals`] and the ones recorded after it, with the calls they came
+/// from. Not in the diagnostics-only `stats` module: a release build does not
+/// compile it (the `diagnostics` feature), its lines are `debug` (a
+/// non-diagnostics build's logging caps at `info`), and its report is reached
+/// only in a diagnostics build — so the figures an `LARP_BARRIER_MERGE` A/B
+/// arm is read from would be on no line of a recorded run. One line a report
+/// tick, nothing per barrier, and nothing counted while the switch is off
+/// (one cached test a title call).
+pub(crate) mod merged {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Whether the figures are kept and the line prints: the card's own
+    /// switch (`LARP_CARD_TIMES`), as `crate::clears` and `crate::texsend`
+    /// take it. A test build may force it either way ([`set_on_for_test`]),
+    /// so a test counts its own figures and nobody else's.
+    pub(crate) fn on() -> bool {
+        #[cfg(test)]
+        match ON_TEST.load(Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        crate::cardzones::times()
+    }
+
+    /// 0: the environment's, 1: on, 2: off (tests only).
+    #[cfg(test)]
+    static ON_TEST: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    pub(crate) fn set_on_for_test(on: Option<bool>) {
+        ON_TEST.store(
+            match on {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            },
+            Relaxed,
+        );
+    }
+
+    /// A clean slate for a test of the module's globals — the counters emptied
+    /// and the switch back to the environment's.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test() {
+        for n in [&CALLS, &KEPT, &RECORDED] {
+            n.store(0, Relaxed);
+        }
+        ON_TEST.store(0, Relaxed);
+    }
+
+    /// One report window's figures: the title's barrier calls, the entries
+    /// kept as global barriers before the merge pass, and the ones recorded
+    /// after it.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub(crate) struct Figures {
+        pub(crate) calls: u64,
+        pub(crate) kept: u64,
+        pub(crate) recorded: u64,
+    }
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static RECORDED: AtomicU64 = AtomicU64::new(0);
+
+    /// One title call of `before` entries kept as global barriers and `after`
+    /// recorded once the merge pass has run. With the switch off one cached
+    /// test and nothing else.
+    pub(crate) fn call(before: usize, after: usize) {
+        if !on() {
+            return;
+        }
+        CALLS.fetch_add(1, Relaxed);
+        KEPT.fetch_add(before as u64, Relaxed);
+        RECORDED.fetch_add(after as u64, Relaxed);
+    }
+
+    /// The figures since the last line, zeroed, so each line counts its own.
+    pub(crate) fn take() -> Figures {
+        Figures {
+            calls: CALLS.swap(0, Relaxed),
+            kept: KEPT.swap(0, Relaxed),
+            recorded: RECORDED.swap(0, Relaxed),
+        }
+    }
+
+    /// The line [`line`] prints, or nothing when the title read no barrier
+    /// call in the window. Pure, so the figures can be read without a run.
+    pub(crate) fn text(frames: f64, frame: u64, figures: &Figures) -> String {
+        if figures.calls == 0 {
+            return String::new();
+        }
+        let per = |n: u64| n as f64 / frames;
+        let a_call = |n: u64| n as f64 / figures.calls as f64;
+        let dropped = figures.kept.saturating_sub(figures.recorded);
+        format!(
+            "title barriers merged (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: {:.1} calls; \
+             of the buffer entries {:.1} kept as global barriers, {:.1} of them recorded after the merge pass ({:.1} \
+             dropped), {:.2} kept and {:.2} recorded a call",
+            per(figures.calls),
+            per(figures.kept),
+            per(figures.recorded),
+            per(dropped),
+            a_call(figures.kept),
+            a_call(figures.recorded),
+        )
+    }
+
+    /// With `LARP_CARD_TIMES`, beside the frame line: the merge pass's effect
+    /// on the title's global barriers over the report's frames.
+    pub(crate) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let text = text(frames, crate::frame::current(), &take());
+        if !text.is_empty() {
+            tracing::info!("{text}");
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
@@ -1670,6 +1796,8 @@ pub(crate) mod stats {
     /// Global barriers a title call records after the merge pass
     /// (`super::dedup_globals`): with `LARP_BARRIER_MERGE=0` this equals
     /// [`PASSED`], and the two together are what an A/B arm is read from.
+    /// The same two figures print in a release build too, under
+    /// `LARP_CARD_TIMES` (`super::merged`).
     pub(crate) const GLOBAL_ENTRIES: usize = 36;
     const COUNTERS: usize = 37;
 
