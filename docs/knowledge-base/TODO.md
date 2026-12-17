@@ -9,13 +9,13 @@ the stutter hunt; its open rows are re-cut here, and the rows it closed are not 
 ## Where the tree stands
 
 The runtime is larpcity/larp `645cc19` plus our delta, and the policy is cherry-picks, never a base
-move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `9df63837`: the sixteen
-upstream/fork picks from the 2026-12-13 scouts, merged in four waves, **with s13 reverted** after the
-afternoon it cost ([`logs/2026-12-14-checkpoint-a-and-the-s13-divide.md`](logs/2026-12-14-checkpoint-a-and-the-s13-divide.md),
-[`logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md`](logs/2026-12-14-checkpoint-b-c-d-and-the-s13-revert.md)).
-Wine gate on it: `larp-gpu` 771 passed / 0 failed / 35 ignored and `larp-hle` 408 / 0 / 8. The checkpoint has
-run — A, B (positive) and D (both visual arms) are answered, C is void for a final reason — and the build
-the numbers above it were judged on is `a03ab279`, which `best-run` points at.
+move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `8303a986` (code `4b7b0973` + docs): the sixteen-pick batch with **s13 reverted**, warm-on-create
+merged, and the three 2026-12-15 scout branches merged (`scout/vodka`, `scout/larp`, and `scout/larp-amd` by
+cherry-pick minus its duplicate `LARP_COPY_SLAB`) — and regression-checked by `scouts-regress-1`
+([`logs/2026-12-17-save-scouts-merged-s13-reverted.md`](logs/2026-12-17-save-scouts-merged-s13-reverted.md)).
+Wine gate on it: `larp-gpu` **793** passed / 0 failed / 35 ignored and `larp-hle` **413** / 0 / 8. The checkpoint has
+run — A, B (positive) and D are answered, C is void — and the s13 experiment came back **smeared**: s13 stays
+reverted as a known issue ([`logs/2026-12-15-the-night-s13-experiment-and-three-scouts.md`](logs/2026-12-15-the-night-s13-experiment-and-three-scouts.md)).
 
 The best run on this base is `tenlanes-1` (2026-12-13 02:52, `a03ab279`): 364 in-world samples at
 **31.1 ms / 32.2 fps** median, 4,777 draws a frame, p90 37.8 ms, p99 42.2, **zero samples over 60 ms**,
