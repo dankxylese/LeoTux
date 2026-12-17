@@ -25,6 +25,9 @@ switch is read through `larp_core::switch::on` and is **off when unset** (defaul
 |---|---|---|
 | `62c0429b` | `test(gpu)`: tests only, first — the stripe state machine (`may_write`, `Marks`: pending copy, first viewer in flight, first fill, cut) and the start-line words for switch on/off × capability true/false. | 3 files, +179: `heapfeed.rs` 3, `heapfeed/direct.rs` 154, `host.rs` 22 |
 | `79435a19` | `cherry-pick(gpu)`: the mechanism — capability probe + init line, switch, mapped fed heap, `heapfeed/direct.rs` (532-line upstream module), feed wiring, host cut/executed, manifest classification. | 6 files, +708/-29: `heapfeed.rs` 165 (+/-), `heapfeed/direct.rs` 346 (+/-), `host.rs` 175 (+/-), `perf_flags.rs` 11, `manifest.rs` 7, `shadow.rs` 33 |
+| `a5e31484` | `docs(knowledge-base)`: the lane record (first version). | 1 file, +89 |
+| `1ed7e7a2` | `fix(gpu)`: verifier round two — `execute_own` cuts its submission number and fires `CutExecuted` after `send_lists`; the sync path fires `CutExecuted` after the group loop; the `LARP_FED_GPU_UPLOAD` row in `docs/environment-variables.md`; a host-free `Marks` test for the present-copy cut stamp. Provenance: upstream larp-amd `5414ec2` / vodka `a446760` (LarpCity #5707). | 3 files, +29/-2: `heapfeed/direct.rs` +14, `host.rs` +14/-2, `docs/environment-variables.md` +1 |
+| the commit this table cannot name | `docs(knowledge-base)`: this round-two record update. | — |
 
 Provenance: larp-amd `5414ec2` (the 532-line `heapfeed/direct.rs`, `Shadow::fed_copy` /
 `fed_mapping`, `Host::gpu_upload_heaps` / `fed_buffer_in_gpu_upload_heap`) and vodka `505b2e6`,
@@ -54,7 +57,33 @@ Environment as in the lane brief (`CARGO_BUILD_JOBS=1`, `clang-cl-xwin`, `LIB` f
 | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 files OK: check_no_game_data (8), docs_cli_flags (4), docs_design_rows (4), docs_links (7), docs_list_items (3), docs_pr_template (2), docs_repeated_lines (2), docs_repo_paths (3), docs_table_ids (2), docs_table_rows (2), run_log (11) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 
-## 4. What is in the tree
+### 3.1 Round-two gates (after `1ed7e7a2`)
+
+Same environment, from the worktree root:
+
+| command | result |
+|---|---|
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0, `Finished dev profile ... in 10.29s`, no warnings/errors in the log |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | exit 0, `Finished dev profile ... in 7.79s`, no warnings/errors in the log |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0, `Finished dev profile ... in 9.26s`, no warnings/errors in the log |
+| `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 files OK on the updated tree |
+| `python3 -I scripts/check_no_game_data.py` | exit 0 |
+
+## 4. Verifier round two
+
+1. `Host::execute_own` advances `STARTED`, so it can take the number a stripe's first viewer carries. It now calls
+   `heapfeed::cut(number)` before `send_lists` and fires `CutExecuted` after `send_lists` succeeds, matching upstream
+   (larp-amd `5414ec2` / vodka `a446760` route `execute_own` through `Host::submit`) and keeping the invariant that
+   every submission number that can retire a viewer is a cut.
+2. The sync path fired `CutExecuted` inside the per-group `Ok(())` arm; with diagnostics + `LARP_GPU_TIMING=1` later
+   groups could still be unsent. It now fires after the group loop (matching upstream), before `layers_unread`/`FINISHED`.
+3. `docs/environment-variables.md` now has the `LARP_FED_GPU_UPLOAD` row: default off, the probe and the
+   `GPUUploadHeapSupported` staging fallback.
+
+The new host-free test `a_present_copy_cut_stamps_the_next_submission` pins the stripe stamp after a present-copy cut;
+the `execute_own` call site itself needs a live D3D12 `Host` and stays a review/Wine-gate check.
+
+## 5. What is in the tree
 
 - `crates/larp-gpu/src/host.rs`: `gpu_upload_heaps_supported` (cached `D3D12_OPTIONS16` query, shared
   with `card_mapped_buffer_as`), the `info` device-init line, `Host::gpu_upload_heaps`,
@@ -74,7 +103,7 @@ Environment as in the lane brief (`CARGO_BUILD_JOBS=1`, `clang-cl-xwin`, `LIB` f
 - `crates/larp-gpu/src/pipeline/manifest.rs`: `LARP_FED_GPU_UPLOAD` added to `RUNTIME_ONLY` (and
   its env test list); no pipeline description changes with the arm.
 
-## 5. Scope and what is left
+## 6. Scope and what is left
 
 The full fed-heap direct mechanism is ported behind the default-off switch, with the staging path
 unchanged as fallback. What could not be verified in this lane:
