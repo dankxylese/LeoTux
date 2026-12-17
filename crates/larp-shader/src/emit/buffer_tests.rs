@@ -1151,13 +1151,14 @@ mod gpu {
 
         /// The switch is the whole gate on our hosts (they are AMD/RADV, not
         /// upstream's NVIDIA-only auto-enable): `resolve_host_float_bits` keeps
-        /// the three bits on any host, and a wave32 host with the switch set
+        /// all four bits on any host, and a wave32 host with the switch set
         /// emits the fast form.
         #[test]
         fn host_float_bits_are_not_gated_to_a_vendor() {
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111), 0b111);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101), 0b101);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1111), 0b111);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1000), 0b1000);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1111), 0b1111);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0), 0);
 
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];

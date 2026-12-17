@@ -2315,19 +2315,20 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.with(|c| c.replace(bits))
 }
 
-/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..2, masked.
+/// The bits of `LARP_HOST_FLOAT` that are in force: bits 0..3, masked.
 ///
 /// Upstream gates the forms to one vendor's cards (`resolve_host_float_bits`
 /// takes `is_nvidia` there); our hosts are AMD/RADV, so there is no vendor
 /// gate here — the switch is how this GPU class turns them on.
 pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
-    raw_bits & 0b111
+    raw_bits & 0b1111
 }
 
-/// `LARP_HOST_FLOAT`'s value, as upstream's variable accepts it: trimmed,
-/// case-insensitive `0`/`off` (off), `1`/`on` (all three bits), or a decimal
-/// bitmask masked to bits 0..2; unset, empty or unreadable is `0` (off), so
-/// the default lowering is the master's.
+/// `LARP_HOST_FLOAT`'s value: trimmed, case-insensitive `0`/`off` (off),
+/// `1`/`on` (bits 0..2, the exact forms, `0b111`), or a decimal or `0x`-hex
+/// bitmask masked to bits 0..3 (bit 3, the inexact plain product, is asked for
+/// explicitly); unset, empty or unreadable is `0` (off), so the default
+/// lowering is the master's.
 pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
     value
         .and_then(|v| {
@@ -2337,7 +2338,11 @@ pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
                 Some(0b111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
+                let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => s.parse::<u32>().ok(),
+                };
+                parsed.map(|b| b & 0b1111)
             }
         })
         .unwrap_or(0)
@@ -2345,14 +2350,16 @@ pub(crate) fn parse_host_float_bits(value: Option<&str>) -> u32 {
 
 /// Bitmask of the enabled host float fast-paths: bit 0 native `FMax`/`FMin`,
 /// bit 1 `legacy_mul` with one never-zero factor, bit 2 `med3` clamp for two
-/// non-NaN constants. Default `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on`
-/// (all three) or a bitmask `1..7`. Part of the translation: `crate::SWITCHES`
-/// and `larp-gpu`'s shader cache hash it, so an entry made under one mode is
-/// not served under another.
+/// non-NaN constants, bit 3 plain-product `legacy_mul` (no zero guard; the
+/// fork fast-math form, inexact for `0 * Inf/NaN` and signed zero). Default
+/// `0` (off); opt in with `LARP_HOST_FLOAT=1`/`on` (bits 0..2) or a decimal or
+/// `0x`-hex bitmask `1..15`. Part of the translation: `crate::SWITCHES` and
+/// `larp-gpu`'s shader cache hash it, so an entry made under one mode is not
+/// served under another.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -5656,6 +5663,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        // Host float bit 3: the plain product for every legacy multiply (the
+        // fork fast-math form measured in larp-amd #1386), before the constant
+        // folds and zero guards. Gives up the console rule: a zero factor's
+        // sign is the product's (`-3 * 0` is -0) and `0 * Inf/NaN` is NaN.
+        if host_float_bits() & 8 != 0 {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         // `0 * anything = +0.0` (even for Inf/NaN).
         let is_zero = |x: V| self.s.m.float_k(x).is_some_and(|k| k == 0.0);
