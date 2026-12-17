@@ -884,6 +884,19 @@ def append_store(path: str, line: str) -> None:
         raise HarnessError("cannot write %s: %s" % (path, error)) from error
 
 
+def _relative_source_path(path: str) -> str:
+    """A log inside the session's run directory is named relatively.
+
+    `parse` writes an absolute path; the store carries `../run-dirs/...` so the
+    tracked page names no absolute home directory. Any other path is kept as
+    given.
+    """
+    marker = "/run-dirs/"
+    if os.path.isabs(path) and marker in path:
+        return "../run-dirs/" + path.split(marker, 1)[1]
+    return path
+
+
 def record_command(args) -> dict:
     summary = load_summary(args.summary)
     digest = binary_digest(args.binary, args.binary_sha256)
@@ -973,7 +986,7 @@ def record_command(args) -> dict:
             list(DEFAULT_INVALIDATIONS) + list(args.invalidate or ())
         ),
         "source": {
-            "path": summary["source"]["path"],
+            "path": _relative_source_path(summary["source"]["path"]),
             "sha256": summary["source"]["sha256"],
             "min_draws": scope["min_draws"],
             "slow_ms": scope["slow_ms"],
