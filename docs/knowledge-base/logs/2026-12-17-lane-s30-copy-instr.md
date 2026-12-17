@@ -24,9 +24,10 @@ no game data in any file here or in the diff. `systemctl --user list-units 'leot
   - `Place::CopiesGather`, row `submit: small_send / copies / gather` — around the
     `copies` `Vec` build in `small_and_heap_send` (`Vec::with_capacity(total)` and the
     three push loops: pieces, owned buffer-object/taken sends, fed heap).
-  - `Place::CopiesNote`, row `submit: small_send / copies / note` — around
+  - `Place::CopiesNote`, row `submit: small_send / copies / note` — around the
     `self.note_copy_dests(copies)` in `copy_send_refs`, inside the
-    `if copy_wait_smart()` branch (so it only appears with the switch on).
+    `if copy_wait_smart()` branch (so its time accrues only with the switch on; the row
+    name prints at 0.00 whenever `copies` is named, like every instrumented part).
   - Both are in `Place::ALL` (before `CopiesPlan`, in the order they run), settled by
     `Place::part_of` to `SmallCopies`, named in `Place::name` and `of`, and in
     `COPIES_PARTS` (`[Place; 6]`: gather, note, plan, emit, open, close), so the stage's
@@ -90,7 +91,8 @@ Verification in the tree at master `06520795` + these commits (grep over
   `std::cell::RefCell<[crate::copywait::Pending; 2]>`, touched only by the thread that
   holds `self.submitted` (the `copy_pending` field doc and the existing
   `unsafe impl Send`/`Sync` SAFETY comment say so; no new `unsafe` was introduced).
-  The four access sites now `borrow_mut()`; no borrow is held across a re-entrant
+  The five access sites now `borrow_mut()` (`host.rs` 9420, 9486, 9524, 9529, 9536);
+  no borrow is held across a re-entrant
   access (`note_copy_dests` holds one for its body; `behind_copies` and
   `behind_copies_for_lists` take statement/block-scoped borrows, and the borrow in
   `behind_copies_for_lists` is dropped before its second `clear`). `Pending`'s doc in
@@ -104,8 +106,8 @@ Counts read from `git show --stat` at the commits themselves.
 
 | sha | subject | files and counts |
 |---|---|---|
-| `711bdec3` | `test(larp-gpu): pin the copies note/gather rows and the pending hold figures (T30-26)` | 2 files, **78 insertions(+), 2 deletions(-)** — `copywait.rs` +55/-2 (Holds/HOLD_SLOW_US/note_holds_text stubs and 2 tests), `submitzones.rs` +25/-2 (CopiesGather/CopiesNote names and `the_copies_glue_is_split_into_gather_and_note`) |
-| `63319310` | `feat(larp-gpu): split the copies glue into gather and note rows, and time the pending guard (T30-26)` | 4 files, **126 insertions(+), 53 deletions(-)** — `host.rs` +76/-43 (two `part()` guards, statics + `note_hold`, `note_copy_dests` split timing, `copy_line` clause), `submitzones.rs` +30/-9 (variants, ALL/part_of/name/of, `COPIES_PARTS` 6), `copywait.rs` +19/-1 (`Holds::record`, `note_holds_text`), `docs/environment-variables.md` +1/-1 |
+| `711bdec3` | `test(larp-gpu): pin the copies note/gather rows and the pending hold figures (T30-26)` | 2 files, **78 insertions(+), 2 deletions(-)** — `copywait.rs` +54/-1 (Holds/HOLD_SLOW_US/note_holds_text stubs and 2 tests), `submitzones.rs` +24/-1 (CopiesGather/CopiesNote names and `the_copies_glue_is_split_into_gather_and_note`) |
+| `63319310` | `feat(larp-gpu): split the copies glue into gather and note rows, and time the pending guard (T30-26)` | 4 files, **126 insertions(+), 53 deletions(-)** — `host.rs` +79/-40 (two `part()` guards, statics + `note_hold`, `note_copy_dests` split timing, `copy_line` clause), `submitzones.rs` +30/-9 (variants, ALL/part_of/name/of, `COPIES_PARTS` 6), `copywait.rs` +16/-3 (`Holds::record`, `note_holds_text`), `docs/environment-variables.md` +1/-1 |
 | `8d63258d` | `refactor(larp-gpu): drop the copy_pending Mutex, held only under the submission lock (T30-26)` | 2 files, **25 insertions(+), 12 deletions(-)** — `host.rs` +22/-12 (`RefCell` field/init, SAFETY comment, doc, 5 `borrow_mut()` sites), `copywait.rs` +3 (`Pending` doc) |
 | this file's commit | `docs(knowledge-base): the record for lane s30-copy-instr (T30-26)` | 1 file, this record |
 
@@ -183,3 +185,22 @@ Re-run the same route with `LARP_COPY_WAIT_SMART=1 LARP_CARD_TIMES=1 LARP_STALL_
 - an A/B with `LARP_COPY_WAIT_SMART=0` at equal mip occupancy: if the stall does not
   recur without the switch, the switch's bookkeeping is implicated; if it recurs in a
   different row, it is the host pause the dig predicted.
+
+## 6. Verifier notes (fresh-context pass)
+
+Verdict PASS WITH NOTES; the record's commit-table counts and the access-site count were
+corrected in a follow-up commit. Notes kept for the record:
+
+- The timing gate in `note_copy_dests` is `cardzones::times()`, true for `LARP_CARD_TIMES`
+  or `LARP_PASS_NAME` or `LARP_PASS_COUNTS` (the same shorthand the crate uses elsewhere);
+  with all three off no clock is read and no counter touched.
+- `COPY_NOTE_GUARD`/`COPY_NOTE_PUSH` are swapped inside the smart block after `copy_line`'s
+  early return, so a window with no runs/waits prints no line and carries its max into the
+  next printed window (diagnostics only, default-off path).
+- On the non-default non-batched path (`LARP_OPT_COPY_BATCH=0`), `copy_send_refs` runs under
+  `SmallHeap`/`PiecesSend` without a `SmallCopies` outer, so `CopiesNote` is a stray part
+  there (its time prints on its own row; the line total stays complete). The default batched
+  path is unaffected.
+- The `copy_pending` invariant is held by the call graph (every accessor under
+  `Host::submitted`), not by the type: `RefCell` is `!Sync`, so the existing
+  `unsafe impl Sync for Host` is what makes it sound.
