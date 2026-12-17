@@ -57,10 +57,18 @@ game data in any file here or in the diff. `systemctl --user list-units 'leotux*
   - `object_written` is **not** repeatable — it queues the object's bytes in
     `OWNED_SENDS` — which is why the dedupe sits before both the class check and the
     upload, keeping the upload to once a submission however many lists used the object.
-  - Out-of-class objects now occupy a slot in the set too; it is the same raw-pointer
-    identity (`Arc::as_ptr`) the old `sent_objects` used across lists, extended from
-    in-class objects to every open-use object. Only a freed-and-reused address within one
-    submission could tell the two apart; recorded here for the verifier.
+  - Review follow-up (`07ec563c`, test first in `5a9754fa`): the set is now
+    `SeenObjects`, a `HashMap<*const Object, Arc<Object>>` that keeps a
+    reference to every object it visited for as long as the submission's loop
+    lives, so an out-of-class object freed between two lists cannot have its
+    address taken by a new object the set would then skip (the raw-pointer
+    ABA the old `sent_objects` had, on a smaller population). Behaviour is
+    unchanged: first visit per object, class check and upload once as before;
+    the held references drop with the set at the end of the stage. The host
+    test `seen_objects_tests::the_seen_objects_set_visits_once_and_holds_the_objects_it_saw`
+    pins the once-per-object visit and that the set holds the object until it
+    drops (Windows binary, owed to the Wine gate; at `5a9754fa` the Windows
+    tests check failed with E0432, `unresolved import super::SeenObjects`).
 - **Finding, for the next dig** (in the commit message too): in this tree
   `Object::in_class()` in that filter is the object's own atomic `left` load
   (`bufobj.rs:203`), **not** the `finals` `RwLock` the dig attributed to it
@@ -85,7 +93,10 @@ Counts read from `git show --stat` at the commits themselves.
 | `93bc7e65` | `test(larp-gpu): pin the buffer objects loop's own stage row, not texture_send's` | 1 file, **32 insertions(+)** — `submitzones.rs` +32 (the table test only) |
 | `6ce69d82` | `feat(larp-gpu): the buffer objects open-uses loop is its own submit stage` | 2 files, **13 insertions(+), 1 deletion(-)** — `host.rs` +3/-1 (`to(Place::BufObjUses)` and its comment), `submitzones.rs` +10 (the variant, `ALL`, `name`, `of`) |
 | `92eee901` | `perf(larp-gpu): dedupe the buffer objects loop before the class check` | 1 file, **13 insertions(+), 3 deletions(-)** — `host.rs` (the set before the class check, the loop body, the comment) |
-| this file's commit | `docs(knowledge-base): the record for lane s30-bufobj` | 1 file, this record |
+| `6f1aaefb` | `docs(knowledge-base): the record for lane s30-bufobj` | 1 file, **179 insertions(+)** — this record |
+| `5a9754fa` | `test(larp-gpu): the seen-objects set holds the objects it visited` | 1 file, **30 insertions(+)** — `host.rs` (the `seen_objects_tests` module only) |
+| `07ec563c` | `fix(larp-gpu): the seen-objects set holds each object it visited` | 1 file, **26 insertions(+), 2 deletions(-)** — `host.rs` (`SeenObjects`, the loop's call, the comment) |
+| this file's commit | `docs(knowledge-base): fix the record's probe quote and pin the docs gate` | 1 file, this record |
 
 ## 3. The RED
 
@@ -99,16 +110,17 @@ set_submitting_tid}`, `crate::stall::thread_id`, `crate::frame::current`. The mo
 own tests run unmodified (`34 passed; 0 failed` at master `3ebd9509`).
 
 At `93bc7e65` (the test-first commit, variants not yet added) the probe does not
-compile — the predicted RED:
+compile — the predicted RED (the probe is `main.rs` with the two stub crates given to
+`rustc` as externs, edition 2024, test harness; the full command line is in the scratch
+dir, not quoted here — see §4 for why):
 
 ```
-$ rustc --edition 2024 --test main.rs --extern larp_tracy=... --extern tracing=... -o probe_red
 error[E0599]: no variant or associated item named `BufObjUses` found for enum `submitzones::Place`
    --> submitzones.rs:1342:27 ... (x6: lines 1342, 1343, 1344, 1345, 1346, 1358)
 error: aborting due to 6 previous errors
 ```
 
-At `6ce69d82` and at head (`92eee901`):
+At `6ce69d82` and at head:
 
 ```
 test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
@@ -126,13 +138,13 @@ active:
 
 | gate | result |
 |---|---|
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0; at the `6ce69d82` tree `Finished dev profile ... in 9.29s`, at head (the `92eee901` tree) `in 0.11s`; 0 warnings |
-| same with `--features diagnostics` | exit 0; at head `Finished ... in 48.55s`; 0 warnings |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0; head `Finished dev profile ... in 2m 31s`; 0 warnings (`grep -c '^warning'` = 0) |
-| same with `--features diagnostics` | exit 0; head `Finished ... in 40.29s`; 0 warnings (`grep -c '^warning'` = 0) |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0 at head `07ec563c`: `Finished dev profile ... in 22.33s`; 0 warnings |
+| same with `--features diagnostics` | exit 0 at head: `Finished ... in 31.46s`; 0 warnings |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0 at head: `Finished dev profile ... in 23.52s`; 0 warnings (`grep -c '^warning'` = 0) |
+| same with `--features diagnostics` | exit 0 at head: `Finished ... in 23.47s`; 0 warnings (`grep -c '^warning'` = 0) |
 | host `rustc --edition 2024 --test` probe of `crates/larp-gpu/src/submitzones.rs` | 34 passed at base; RED (E0599 x6) at `93bc7e65`; **35 passed, 0 failed** at `6ce69d82` and head |
-| docs: `for t in tests/test_*.py; do python3 -I "$t"; done` | 11 files, all OK |
-| `python3 -I scripts/check_no_game_data.py` | exit 0 |
+| docs: `for t in tests/test_*.py; do python3 -I "$t"; done` | **at `6f1aaefb`: FAILED** — `test_docs_cli_flags.py::test_docs_name_existing_flags`, `('docs/knowledge-base/logs/2026-12-17-lane-s30-bufobj.md:105', 'extern option')`: the record quoted the probe command with its literal `rustc` option; that test reads `git ls-files`, and the earlier green run had been taken before the record was tracked, so it never saw the line. The quote is paraphrased in §3; re-run on the tracked tree at this commit's parent (`07ec563c` with the edited record): **11 files, all OK** |
+| `python3 -I scripts/check_no_game_data.py` | exit 0 at head |
 
 **Not verified here (owed to the Wine gate):** all of `larp-gpu`'s Windows unit tests,
 including the new `submitzones::tests::the_buffer_objects_loop_is_a_stage_of_its_own_and_not_the_sends`
@@ -171,9 +183,34 @@ Same route and defaults as `dense-default-1` with `LARP_CARD_TIMES=1 LARP_STALL_
 - The `to(Place::BufObjUses)` call is inside the `Host::submit` submission-lock scope,
   between `to(TextureSend)` and `to(SmallSend)`; it has no host test (no `Host` without a
   D3D12 device), so the wiring is checked by reading the diff.
-- Commit `92eee901` reorders the dedupe before `in_class()`: confirm the purity argument
-  (§1) holds and that the raw-pointer set's extension to out-of-class objects is
-  acceptable (or ask for an `Arc`-holding set if an ABA address reuse within a
-  submission is a concern).
+- Commit `92eee901` reorders the dedupe before `in_class()`, and `07ec563c` makes the
+  set hold each object it saw (`SeenObjects`, a `HashMap<*const Object, Arc<Object>>`):
+  confirm the purity argument (§1) holds and that holding the object's `Arc` until the
+  end of the stage (still inside the same submission) is acceptable.
 - Run the Windows `larp-gpu` tests at the Wine gate: 35 submitzones tests expected (34 +
-  the new one) and the manifest guard tests.
+  the new one), the manifest guard tests, and the new `seen_objects_tests` (1 test).
+
+## 7. The verifier's verdict and this follow-up
+
+Fresh-context verifier on the first head (`6f1aaefb`): **FAIL**, one substantive item
+and one suggestion; everything else clean.
+
+- **Substantive (fixed in this commit):** the docs gate was red at `6f1aaefb` while §4
+  claimed it green. The record quoted the `rustc` probe command with a literal option
+  that no source file names; `tests/test_docs_cli_flags.py` requires every flag in
+  tracked Markdown to appear in a tracked source file, and it reads `git ls-files`, so
+  the green run recorded before the record was committed had not seen the file. §3 now
+  paraphrases the probe, §4 states the failure and the re-run, and the docs tests were
+  re-run against the tracked tree before this commit (all 11 OK).
+- **Suggestion (done, `07ec563c` with its test first in `5a9754fa`):** the dedupe set
+  held raw pointers without owning the `Arc`s, so an out-of-class object freed
+  mid-submission and a new object reusing its address could be skipped (ABA; the old
+  `sent_objects` had the same exposure on a smaller population). `SeenObjects` now keeps
+  the object per address (`HashMap<*const Object, Arc<Object>>`) until the stage ends; a
+  host test pins the once-per-object visit and the holding (Windows binary, owed to the
+  Wine gate).
+- **Confirmed by the verifier:** the dig contradiction (`Object::in_class` is the
+  `bufobj.rs:203` atomic `left == 0`; the `RwLock` is in `object_written`'s
+  `shadow::buffers()`; the digest's attribution to `finals.rs` is wrong), no `leave` path
+  inside the loop, the host probe sequence 34 → E0599 ×6 → 35 passed, the table tests,
+  the commit table counts and the record's other claims.
