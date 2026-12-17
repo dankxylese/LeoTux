@@ -58,7 +58,10 @@ Counts read from `git show --stat` at the commits:
 | `6d4fff3a` | `test(shader): pin the shadow pixel probe's interface and its off-by-default selection (T30-14)` | `crates/larp-gpu/src/shader_replace.rs` (+33), `crates/larp-shader/tests/shadow_ps_probe.rs` (new, +70) — 2 files changed, 103 insertions(+) |
 | `ed428174` | `feat(gpu/shader): measurement-only shadow pixel probe behind LARP_SHADOW_PS_PROBE (T30-14)` | `crates/larp-gpu/src/pipeline/manifest.rs` (+5), `crates/larp-gpu/src/shader_replace.rs` (+23), `shaders/replace/4a399c417a239bc8.pixel.hlsl` (new, +69) — 3 files changed, 97 insertions(+) |
 | `6ae73f54` | `docs: document LARP_SHADOW_PS_PROBE and the measurement-only shadow pixel probe (T30-14)` | `docs/environment-variables.md` (+1), `shaders/replace/README.md` (+4) — 2 files changed, 5 insertions(+) |
-| this file's commit | `docs(knowledge-base): the record for lane s30-ps-replace` | `docs/knowledge-base/logs/2026-12-17-lane-s30-ps-replace.md` — 1 file, new |
+| `0682b60c` | `docs(knowledge-base): the record for lane s30-ps-replace (T30-14)` | `docs/knowledge-base/logs/2026-12-17-lane-s30-ps-replace.md` (new, +182) — 1 file changed, 182 insertions(+) |
+| `21e776cb` | `test(shader): pin that every replacement source asks for the wide heap variant (T30-14)` | `crates/larp-shader/tests/shadow_ps_probe.rs` (+32) — 1 file changed, 32 insertions(+) |
+| `edc0ed75` | `fix(shader): include the layout header so the probe builds a wide heap variant (T30-14)` | `shaders/replace/4a399c417a239bc8.pixel.hlsl` (+8) — 1 file changed, 8 insertions(+) |
+| this update's commit | `docs(knowledge-base): record the verifier fix for lane s30-ps-replace (T30-14)` | `docs/knowledge-base/logs/2026-12-17-lane-s30-ps-replace.md` — 1 file changed |
 
 ## 2. Test first — the measured RED
 
@@ -151,21 +154,47 @@ From the worktree root with the brief's environment (`CC_x86_64_pc_windows_msvc`
 `CXX_x86_64_pc_windows_msvc`, `AR_x86_64_pc_windows_msvc`, `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`,
 `LIB` from `~/.cache/cargo-xwin/xwin`, `CARGO_BUILD_JOBS=1`, `nice -n 19`,
 `rustup run 1.98.1-x86_64-unknown-linux-gnu`); the active-unit list was empty before every cargo
-command. All Windows arms ran after the code commit `ed428174`:
+command. The first Windows pass ran at `ed428174`; after the verifier fix `edc0ed75` every gate was
+re-run (incremental warm times shown).
 
 | gate | result |
 |---|---|
-| `cargo test --locked -p larp-shader --test shadow_ps_probe` (host) | exit 0, `3 passed; 0 failed` |
-| `cargo test --locked -p larp-shader` (host, all targets) | exit 0; `102 passed; 0 failed; 4 ignored` lib, probe 3, `sources` 1, all integration targets green |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0, 0 warnings, `Finished dev profile … in 3m 57s` |
-| the same with `--features diagnostics` | exit 0, 0 warnings, `Finished dev profile … in 37.82s` |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0, 0 warnings, `Finished dev profile … in 1m 21s` |
-| the same with `--features diagnostics` | exit 0, 0 warnings, `Finished dev profile … in 42.73s` |
+| `cargo test --locked -p larp-shader --test shadow_ps_probe` (host) | exit 0, `4 passed; 0 failed` |
+| `cargo test --locked -p larp-shader` (host, all targets) | exit 0; `102 passed; 0 failed; 4 ignored` lib, probe 4, `sources` 1, all integration targets green |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0, 0 warnings; `Finished dev profile … in 3m 57s` cold at `ed428174`, re-run exit 0 in 0.94s at `edc0ed75` |
+| the same with `--features diagnostics` | exit 0, 0 warnings; 37.82s at `ed428174`, re-run exit 0 in 0.67s at `edc0ed75` |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0, 0 warnings; 1m 21s at `ed428174`, re-run exit 0 in 0.04s at `edc0ed75` |
+| the same with `--features diagnostics` | exit 0, 0 warnings; 42.73s at `ed428174`, re-run exit 0 in 0.04s at `edc0ed75` |
 | `for t in tests/test_*.py; do python3 -I "$t"; done` | all 11 OK |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 |
 | `git diff --check` | exit 0 |
-| replacement build pickup | `apps/larp/build.rs` compiled the new source through dxc: `target/shader-replace/4a399c417a239bc8.pixel.dxil`, 3,316 bytes (16:37) |
-| interface match | dxc `ps_6_6` output parsed against the dumped translation `4a399c417a239bc8.pixel.dxil`: `ISG1` exact, `OSG1` exact, `PSV0` interpolation modes exact |
+| replacement build pickup | `apps/larp/build.rs` compiled the source through dxc: `target/shader-replace/4a399c417a239bc8.pixel.dxil` 3,316 bytes and `target/shader-replace/heap-2097152/4a399c417a239bc8.pixel.dxil` 3,316 bytes (16:52); 89 base and 89 wide containers, so `missing_wide_variants()` reads **0** |
+| interface match | dxc `ps_6_6` output (both `-DLARP_VIEW_HEAP_SIZE=1000000u` and `2097152u`, byte-identical) parsed against the dumped translation `4a399c417a239bc8.pixel.dxil`: `ISG1` exact, `OSG1` exact, `PSV0` interpolation modes exact |
+
+### Verifier fix — the wide heap variant (`edc0ed75`)
+
+- **Defect found by the independent verifier**: the probe source had no
+  `#include "view_heap_layout.hlsli"`, so `apps/larp/build.rs:193-199` emitted no `heap-2097152`
+  wide variant for it. `shader_replace::read()` loads every file at `open()` (the switch gate is
+  only in `apply()`), so `missing_wide_variants()` counted the probe = 1 on every run, switch on or
+  off; `descriptor/host.rs::probe_view_limit` then chose `PORTABLE_VIEWS` (1,000,000) instead of
+  `UNCAPPED_VIEWS` (1<<21) on a host where the uncapped heap fits (our AMD/RADV host), moving
+  `set_view_heap_limit`, the translator clamp/cache key and the manifest identity — so the off arm
+  was not master's run and the on-arm drop against `dense-profile-1`'s 12.24 ms was confounded. On
+  the wide limit `pick_heap_variant` also returns `wide = None` and the probe would silently be
+  dropped.
+- **RED measured first** (`21e776cb`): the new host test
+  `every_replacement_source_requests_the_wide_heap_variant` walks `shaders/replace/*.hlsl` and
+  requires the exact trimmed include line the build keys the wide variant on; before the fix it
+  failed on the probe: `.../4a399c417a239bc8.pixel.hlsl: no view_heap_layout.hlsli include, so the
+  build emits no heap-2097152 wide variant (missing_wide_variants() counts it and the host view
+  heap drops to 1,000,000 views)`, `test result: FAILED. 3 passed; 1 failed`, exit 101.
+- **Fix** (`edc0ed75`): added the include (and a comment saying why it is there although its
+  constants are unused). The header's unused constants are eliminated: dxc with
+  `-DLARP_VIEW_HEAP_SIZE=1000000u` and `2097152u` both produce the same 3,316 bytes as before the
+  fix, with the translated interface still exactly the translation's. The build now writes both
+  containers, and `missing_wide_variants()` reads **0** with the probe present (both arms run at
+  master's view-heap limit).
 
 ## 6. What could not be verified (owed to the Wine gate / owner)
 
