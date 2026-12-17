@@ -988,6 +988,250 @@ mod tests {
         names
     }
 
+    /// The `LARP_` names the crates read from the environment: an exact
+    /// `"LARP_…"` literal in the non-test code of `crates/*/src` that names a
+    /// variable read — by `std::env::var*`, `larp_core::switch`, a helper
+    /// that reads the named variable, a settings table's `env` or `first`
+    /// (`larp-game`'s `SETTINGS`, `larp-hle`'s `STARTS`), or a module's own
+    /// env-name constant. Derived by grepping `crates/*/src` for `LARP_`
+    /// outside `#[cfg(test)]` and test modules; sorted, without repeats.
+    /// Left out: the prefixes (`RUNTIME_ONLY_PREFIXES`), the launcher's own
+    /// names the crates never read (`LARP_KEEP_GRAPHICS_PIPELINES`,
+    /// `LARP_RUN_NAME`), and the compile-time `option_env!("LARP_BUILD")`.
+    /// One added here is classified like a launcher's export
+    /// (`every_switch_the_crates_read_is_classified`).
+    const CODE_READS: &[&str] = &[
+        "LARP_ADS_SENS",
+        "LARP_AFTERMATH",
+        "LARP_AFTERMATH_PATH",
+        "LARP_ALIAS_POOL_DUMP",
+        "LARP_ALIAS_SHARE",
+        "LARP_ALLOW_NO_RT",
+        "LARP_AMD_GLASS_PREPASS",
+        "LARP_AMD_SPLIT_JOINS",
+        "LARP_ASK_WHY",
+        "LARP_AUDIO_DEADLINE",
+        "LARP_AUDIO_LOCK",
+        "LARP_BARRIER_MERGE",
+        "LARP_BCPACK_OLD_BC7",
+        "LARP_BORDERLESS_COMPOSED",
+        "LARP_BORDERLESS_EXACT",
+        "LARP_BYTE_VIEWS",
+        "LARP_CACHE_DIR",
+        "LARP_CAPTURE",
+        "LARP_CAPTURE_FRAMES",
+        "LARP_CAPTURE_WORLD",
+        "LARP_CAPTURE_WORLD_EVERY",
+        "LARP_CARD_BUFFERS_PLACED",
+        "LARP_CARD_TIMES",
+        "LARP_CONTROLS",
+        "LARP_CONTROLS_INI",
+        "LARP_COPY_MEMO",
+        "LARP_COPY_SLAB",
+        "LARP_CORES",
+        "LARP_CVV",
+        "LARP_D3D12_DEBUG",
+        "LARP_D3D12_DRED",
+        "LARP_D3D12_GBV",
+        "LARP_DARK_TITLE",
+        "LARP_DATA_DIR",
+        "LARP_DESCRIPTOR_STRIPES",
+        "LARP_DISPLAY_MODE",
+        "LARP_DITTOSR_PATH",
+        "LARP_DLSS_JITTER",
+        "LARP_DLSS_LOG",
+        "LARP_DLSS_PATH",
+        "LARP_DLSS_PRESET",
+        "LARP_DSTORAGE_CACHE_CHECK",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_DSTORAGE_COALESCE",
+        "LARP_DSTORAGE_COALESCE_KB",
+        "LARP_DSTORAGE_COALESCE_WAIT_US",
+        "LARP_DSTORAGE_DEVICE",
+        "LARP_DSTORAGE_PRIORITY",
+        "LARP_DSTORAGE_SEEK_PENALTY",
+        "LARP_DSTORAGE_STAGING_MB",
+        "LARP_DSTORAGE_WORKERS",
+        "LARP_DS_HAPTICS",
+        "LARP_DS_LIGHTBAR",
+        "LARP_DS_TOUCHPAD",
+        "LARP_DS_TRIGGERS",
+        "LARP_DS_TRIGGER_RUMBLE",
+        "LARP_DS_TRIGGER_STRENGTH",
+        "LARP_DUALSENSE",
+        "LARP_DUMP_DRAW_BYTES",
+        "LARP_DUMP_TARGETS",
+        "LARP_DXIL",
+        "LARP_EVEN_PACING",
+        "LARP_EXPERIMENTAL_VIRTUAL_HUD",
+        "LARP_EXPOSURE",
+        "LARP_FAST_HEAP_TABLES",
+        "LARP_FEED_CHECK",
+        "LARP_FEED_DROP",
+        "LARP_FG_BACKEND",
+        "LARP_FG_HUDLESS",
+        "LARP_FG_PACE_MADE",
+        "LARP_FIRST_PERSON",
+        "LARP_FLIGHT_MOUSE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_FRAME_RATE",
+        "LARP_FSR_AUTO_EXPOSURE",
+        "LARP_FSR_PATH",
+        "LARP_FSR_PRE_EXPOSURE",
+        "LARP_GAME_DIR",
+        "LARP_GPU_TIMING",
+        "LARP_GUARD_HOT",
+        "LARP_HAPTICS_GAIN_DB",
+        "LARP_HAPTICS_LOG",
+        "LARP_HDR",
+        "LARP_HDR_MAX_NITS",
+        "LARP_HDR_PAPER_WHITE",
+        "LARP_HEAP_CHECK",
+        "LARP_HEAP_COALESCE",
+        "LARP_HOST_RAM_FLOOR_MB",
+        "LARP_HUD_PLACEMENT",
+        "LARP_HUD_SCALE",
+        "LARP_IME_DETACH",
+        "LARP_INFLATE",
+        "LARP_INPUT_SCRIPT",
+        "LARP_KEEP_DRAWN_PIPELINES",
+        "LARP_KEEP_WORLD_LOAD",
+        "LARP_KEPT_CHECK",
+        "LARP_KEPT_MIPS_MB",
+        "LARP_KEYBOARD_DRIVING",
+        "LARP_LANGUAGE",
+        "LARP_LEAVE_OUT",
+        "LARP_LMB_MELEE",
+        "LARP_LOG",
+        "LARP_LOG_FILE",
+        "LARP_LOOP_REPORT",
+        "LARP_MAP_DRAG_INVERT",
+        "LARP_MAP_DRAG_SENS",
+        "LARP_MAP_MOUSE",
+        "LARP_MAP_WHEEL_INVERT",
+        "LARP_MEMORY_CGROUP_DIR",
+        "LARP_MEMORY_LIMIT_MB",
+        "LARP_MEMORY_ORPHANS",
+        "LARP_MEMORY_USED_MB",
+        "LARP_MESH_EDGE_FLAGS",
+        "LARP_MFG_UNLOCKER",
+        "LARP_MOUSE_CAMERA",
+        "LARP_MOUSE_CAMERA_SENS",
+        "LARP_MOUSE_INVERT_Y",
+        "LARP_MOUSE_SENS",
+        "LARP_MVFG_OFF",
+        "LARP_NAME_OBJECTS",
+        "LARP_NATIVE_OUTPUT",
+        "LARP_NATIVE_SIZE",
+        "LARP_NOTE_BUFFERS",
+        "LARP_NO_ADVISOR",
+        "LARP_NO_LIVE_QUADS",
+        "LARP_NO_TEARING",
+        "LARP_NVIDIA_SHADOW_REPLACE",
+        "LARP_ONE_QUEUE",
+        "LARP_OPT_COPY_BATCH",
+        "LARP_OPT_LIST_REUSE",
+        "LARP_OPT_RELEASE_HELD",
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "LARP_OPT_VIEW_MIRROR",
+        "LARP_OWNERLESS_VIEWS",
+        "LARP_PAD_EFFECTS_LOG",
+        "LARP_PANEL_COLOR",
+        "LARP_PANEL_CORNER",
+        "LARP_PANEL_OPACITY",
+        "LARP_PANEL_SCALE",
+        "LARP_PANEL_SMALL_DETAIL",
+        "LARP_PASS_NAME",
+        "LARP_PERF_OVERLAY",
+        "LARP_PIPELINE_BLOBS",
+        "LARP_PIPELINE_BLOBS_MEMORY_MB",
+        "LARP_PIPELINE_HOLD_PRIORITY",
+        "LARP_PIPELINE_WAIT_MS",
+        "LARP_PIX",
+        "LARP_PIX_MARKERS",
+        "LARP_PRELOAD",
+        "LARP_PRELOAD_CPU",
+        "LARP_PRELOAD_FLUSH_S",
+        "LARP_PRELOAD_ON_CREATION",
+        "LARP_PRELOAD_THREADS",
+        "LARP_PROMPTS",
+        "LARP_QUAD_PREWARM",
+        "LARP_QUAD_VARIANT_WAIT",
+        "LARP_READ_COST",
+        "LARP_RECORD",
+        "LARP_RECORD_BACKLOG_MB",
+        "LARP_RECORD_CHUNK_MB",
+        "LARP_RECORD_CONSTANTS",
+        "LARP_RECORD_COPIES",
+        "LARP_RECORD_CROP",
+        "LARP_RECORD_DEPTH",
+        "LARP_RECORD_FIRST",
+        "LARP_RECORD_FLASH",
+        "LARP_RECORD_POOL_MB",
+        "LARP_RECORD_RING_MB",
+        "LARP_RECORD_TOGGLE_GB",
+        "LARP_REFLEX",
+        "LARP_REFLEX_SLEEP",
+        "LARP_RELAUNCHED_FROM",
+        "LARP_RESIDENCY_PRIORITY",
+        "LARP_RESOLUTION",
+        "LARP_RT_POSITIONS_MB",
+        "LARP_RT_WHOLE",
+        "LARP_SAFECOPY_SPLIT",
+        "LARP_SDL_PATH",
+        "LARP_SHADER_LOOP_LIMIT",
+        "LARP_SHADER_NAMES",
+        "LARP_SHADER_OPT",
+        "LARP_SHADER_REPLACE",
+        "LARP_SHADER_SAVE",
+        "LARP_SHARPENING",
+        "LARP_SKIP_BINK",
+        "LARP_SKIP_INTRO",
+        "LARP_SKIP_NULL_CHAIN",
+        "LARP_SKIP_NULL_VTABLE",
+        "LARP_SKIP_PIPELINES",
+        "LARP_SKIP_SMALL_WRITE",
+        "LARP_SL_BUFFERS",
+        "LARP_STACKS",
+        "LARP_STACKS_AT_KILL",
+        "LARP_STALL_S",
+        "LARP_STALL_STACKS",
+        "LARP_STICK_DRAG_RANGE",
+        "LARP_STORE_STATS",
+        "LARP_STREAMED_FINAL_CHECK",
+        "LARP_STREAMLINE_DIR",
+        "LARP_STREAMLINE_LOG",
+        "LARP_STREAMLINE_VERIFY",
+        "LARP_STRETCH",
+        "LARP_TEXTURE_AT_CACHE",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_TEX_DEDUPE",
+        "LARP_TILES_AFTER_COPIES",
+        "LARP_TITLE_MEMORY",
+        "LARP_TRACY_FINE",
+        "LARP_TRACY_WAIT",
+        "LARP_TRAINER",
+        "LARP_UNDECLARED",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_VEHICLE_AUTO_CENTER",
+        "LARP_VOICE_LOG",
+        "LARP_WAIT_SPIN_US",
+        "LARP_WALK_KEY",
+        "LARP_WALK_SCALE",
+        "LARP_WARM_MANIFEST",
+        "LARP_WARP",
+        "LARP_WATCH_PICKS",
+        "LARP_WCHEAP_FINAL_CHECK",
+        "LARP_WHEEL_SCROLL_INVERT",
+        "LARP_WINE_NO_SPARSE",
+        "LARP_WORKER_STACK_MB",
+        "LARP_WRITERS",
+        "LARP_XMA_DUMP",
+        "LARP_XMA_PRIORITY",
+    ];
+
     /// What `Parts::identity` feeds its hasher as the environment's part: the
     /// count, then each name and value with its length.
     fn env_part(env: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
@@ -1045,6 +1289,54 @@ mod tests {
             assert!(!runtime_only(input), "{input} is listed runtime-only and asserted a description input");
             assert!(affects_blobs(OsStr::new(input)), "{input} is asserted a description input, but the identity leaves it out");
         }
+    }
+
+    /// Every switch the crates read from the environment is either
+    /// runtime-only — its value cannot reach what a pipeline is described as —
+    /// or named in [`DESCRIPTION_INPUTS`] with the reason it is an input, as
+    /// every launcher export is. The launcher scans see only what `play.sh`
+    /// and `run.sh` export: `LARP_PASS_NAME` and `LARP_ALIAS_SHARE` were read
+    /// by the crates, set by no launcher, and in the identity with neither
+    /// classification, so an A/B arm of either re-described the manifest
+    /// (register S20, S28). A code-side read that is neither fails here until
+    /// classified, through the same [`unclassified`] net.
+    #[test]
+    fn every_switch_the_crates_read_is_classified() {
+        let left = unclassified(CODE_READS.iter().copied());
+        assert!(
+            left.is_empty(),
+            "read by the crates and neither runtime-only nor asserted a description input — add it to \
+             RUNTIME_ONLY, or to DESCRIPTION_INPUTS with the reason it changes what a pipeline is described as: {left:?}"
+        );
+        // The net itself: a name no one classified is caught, so this test
+        // cannot pass because `DESCRIPTION_INPUTS` is short.
+        assert_eq!(unclassified(["LARP_SHADER_OPT"]), ["LARP_SHADER_OPT"]);
+    }
+
+    /// The code-side list holds the reads the cross-lane review found (register
+    /// S28) and the shape the net needs of it: sorted, without repeats, every
+    /// entry a `LARP_` name, and not emptied — deleting one of the known
+    /// names, or the list, must fail here.
+    #[test]
+    fn the_code_side_list_names_the_known_reads() {
+        for known in [
+            "LARP_PASS_NAME",
+            "LARP_ALIAS_SHARE",
+            "LARP_SHADER_OPT",
+            "LARP_SHADER_REPLACE",
+            "LARP_NVIDIA_SHADOW_REPLACE",
+        ] {
+            assert!(CODE_READS.contains(&known), "CODE_READS does not name {known}, which the crates read");
+        }
+        assert!(CODE_READS.len() >= 200, "CODE_READS has {} names: the tree reads more", CODE_READS.len());
+        assert!(
+            CODE_READS.iter().all(|name| name.starts_with("LARP_") && name.len() > "LARP_".len()),
+            "a CODE_READS entry is not a LARP_ name"
+        );
+        let mut sorted = CODE_READS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, CODE_READS, "CODE_READS is not sorted and without repeats");
     }
 
     /// Two runs of one build whose environments differ only in what the
