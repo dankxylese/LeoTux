@@ -101,6 +101,10 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// With `LARP_COPY_WAIT_SMART`: per host queue, the destinations of the
+    /// copies sent to the copy queue since it last went behind them
+    /// ([`crate::copywait::Pending`], [`Host::note_copy_dests`]).
+    copy_pending: Mutex<[crate::copywait::Pending; 2]>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -538,6 +542,22 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the last frame line: submissions whose lists skipped the copy
+/// queue's wait (`LARP_COPY_WAIT_SMART`, [`Host::behind_copies_for_lists`]).
+static COPY_WAIT_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `LARP_COPY_WAIT_SMART`: per submission sent ahead, the copy queue's
+/// fence value behind every copy it sent — (submission number, value),
+/// oldest first. The submission's retirement (`FINISHED`) waits for that
+/// value ([`Host::copy_safe_finished`]), since its lists did not wait for
+/// the copies on the host queue.
+static COPY_SENT: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// With `LARP_COPY_WAIT_SMART`: the last submission number whose host
+/// queue's fence completed; `FINISHED` follows it once its copies have
+/// ([`Host::copy_safe_finished`]).
+static LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -565,7 +585,8 @@ const COPY_CLASSES: usize = 4;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
-/// card's memory.
+/// card's memory. `dest`: the host copy and title range it writes, where
+/// known ([`crate::copywait::Dest`], for [`Host::note_copy_dests`]).
 pub(crate) struct CopyUp {
     pub(crate) class: CopyClass,
     pub(crate) to: ID3D12Resource,
@@ -573,6 +594,7 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) dest: Option<crate::copywait::Dest>,
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -586,6 +608,9 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// As [`CopyUp`]'s `dest`: `None` where the destination is not known
+    /// (the conditional copy wait then keeps the wait, `crate::copywait`).
+    pub(crate) dest: Option<crate::copywait::Dest>,
 }
 
 #[derive(Default)]
@@ -988,7 +1013,8 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = COPY_WAIT_SKIPS.swap(0, Ordering::Relaxed);
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == 0 {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1018,6 +1044,13 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
     );
+    if crate::perf_flags::copy_wait_smart() {
+        copy_say!(
+            "the copy queue's wait with LARP_COPY_WAIT_SMART, per frame: {:.1} submissions put behind it, {:.1} skipped where their lists touched nothing it copies",
+            n(waits[0]),
+            n(skips),
+        );
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -3708,6 +3741,13 @@ fn create() -> windows::core::Result<Host> {
             "host device: D3D12_OPTIONS16 GPUUploadHeapSupported={upload_heaps}; {}",
             fed_gpu_upload_line(fed_upload, upload_heaps)
         );
+        // The conditional copy-queue wait (`LARP_COPY_WAIT_SMART`): said only
+        // when on; off is master's behaviour and its lines.
+        if crate::perf_flags::copy_wait_smart() {
+            tracing::info!(
+                "LARP_COPY_WAIT_SMART is on: a submission's lists go behind the copy queue's fence only where they touch a pending copy's destination; its retirement still waits for the fence"
+            );
+        }
         // The translator's other form for a pixel program's killed lanes past a kill
         // (`LARP_NO_LIVE_QUADS`): the reports behind it are AMD's Windows driver's, and under
         // Wine/Proton the form gave RDNA 4 cards rainbow glass and glow (larpcity 1087), so
@@ -3753,6 +3793,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_pending: Mutex::new([crate::copywait::Pending::default(), crate::copywait::Pending::default()]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -5498,6 +5539,13 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
+    /// With `LARP_COPY_WAIT_SMART`: the ranges of host copies whose card
+    /// buffer is the layer's (the fed heap, buffer objects, taken buffers,
+    /// pieces) that the list's commands touch, each once, as (copy pointer,
+    /// from, end) ([`HostList::owned_touch`]).
+    owned_reads: Vec<(usize, usize, usize)>,
+    /// The keys of `owned_reads` already in it ([`HostList::owned_touch`]).
+    owned_seen: FastSet<(usize, usize, usize)>,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
     open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
@@ -5553,6 +5601,8 @@ impl Deferred {
             budget_zeroed,
             indirect_used,
             open_uses,
+            owned_reads,
+            owned_seen,
             at_close,
             #[cfg(feature = "diagnostics")]
             heap_constants,
@@ -5579,6 +5629,8 @@ impl Deferred {
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
+        owned_reads.reuse();
+        owned_seen.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
         heap_constants.reuse();
@@ -6203,6 +6255,11 @@ struct Touch {
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
     writes: FastMap<usize, Vec<(usize, usize)>>,
+    /// With `LARP_COPY_WAIT_SMART`: by host copy whose card buffer is the
+    /// layer's (the fed heap, buffer objects, taken buffers, pieces), the
+    /// title address ranges the lists touch (read or write), sorted and
+    /// joined; for the conditional copy-queue wait (`crate::copywait`).
+    owned: FastMap<usize, Vec<(usize, usize)>>,
     /// What the layer's copies on the card read ([`HostList::card_constants`],
     /// the card copies of [`refresh_late`]).
     steps: FastMap<usize, Vec<(usize, usize)>>,
@@ -6251,6 +6308,9 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
+            for &(shadow, from, to) in &list.deferred().owned_reads {
+                add(&mut t.owned, shadow, from, to);
+            }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
             }
@@ -6270,10 +6330,27 @@ impl Touch {
         if let Some(plan) = card {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
-        for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
+        for ranges in t
+            .reads
+            .values_mut()
+            .chain(t.writes.values_mut())
+            .chain(t.steps.values_mut())
+            .chain(t.owned.values_mut())
+        {
             *ranges = crate::shadow::joined(std::mem::take(ranges));
         }
         t
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: the ranges this submission touches of
+    /// host copies whose card buffer is the layer's, as
+    /// [`crate::copywait::Dest`]s.
+    fn owned_dests(&self, out: &mut Vec<crate::copywait::Dest>) {
+        for (&shadow, ranges) in &self.owned {
+            for &(from, to) in ranges {
+                out.push(crate::copywait::Dest { shadow, from: from as u64, to: to as u64 });
+            }
+        }
     }
 
     /// Whether the submission names host copy `shadow` at all.
@@ -8788,7 +8865,7 @@ impl Host {
             };
             (pieces, owned, up, heap)
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |d| d.queued.len());
         if total > 0 {
             if !pieces.is_empty() {
                 // The pieces' chunks mapped first (`/ tiles`): the copy queue
@@ -8811,6 +8888,7 @@ impl Host {
                         offset: c.offset,
                         at: c.at,
                         len: c.len,
+                        dest: c.dest,
                     });
                 }
                 for send in &up {
@@ -8821,9 +8899,14 @@ impl Host {
                         offset: send.offset,
                         at: 0,
                         len: send.len,
+                        dest: Some(crate::copywait::Dest {
+                            shadow: std::sync::Arc::as_ptr(&send.copy) as usize,
+                            from: send.copy.span().0,
+                            to: send.copy.span().0 + send.len,
+                        }),
                     });
                 }
-                if let Some((ref queued, ref buffer)) = heap {
+                if let Some(crate::heapfeed::Drain { ref queued, ref buffer, shadow, start }) = heap {
                     for q in queued {
                         copies.push(CopyRef {
                             class: CopyClass::Heap,
@@ -8832,6 +8915,11 @@ impl Host {
                             offset: q.offset,
                             at: q.at,
                             len: q.len,
+                            dest: Some(crate::copywait::Dest {
+                                shadow,
+                                from: start + q.at,
+                                to: start + q.at + q.len,
+                            }),
                         });
                     }
                 }
@@ -8858,7 +8946,7 @@ impl Host {
                     }
                     retired_shadows.push(send.copy);
                 }
-                if let Some((queued, _buffer)) = heap {
+                if let Some(crate::heapfeed::Drain { queued, .. }) = heap {
                     for q in queued {
                         if q.arena.is_none() {
                             retired_bytes = retired_bytes.saturating_add(q.len as usize);
@@ -8954,6 +9042,11 @@ impl Host {
                         offset: send.offset,
                         at: 0,
                         len: send.len,
+                        dest: Some(crate::copywait::Dest {
+                            shadow: std::sync::Arc::as_ptr(&send.copy) as usize,
+                            from: send.copy.span().0,
+                            to: send.copy.span().0 + send.len,
+                        }),
                     })
                     .collect();
                 self.copy_send(number, &copies);
@@ -9076,6 +9169,7 @@ impl Host {
                 offset: c.offset,
                 at: c.at,
                 len: c.len,
+                dest: c.dest,
             })
             .collect();
         self.copy_send_refs(number, &refs);
@@ -9085,6 +9179,9 @@ impl Host {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
+        }
+        if crate::perf_flags::copy_wait_smart() {
+            self.note_copy_dests(copies);
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
@@ -9228,6 +9325,55 @@ impl Host {
         }
     }
 
+    /// With `LARP_COPY_WAIT_SMART`: records what `copies` write, pending on
+    /// the copy queue for each host queue until it goes behind them
+    /// ([`Host::behind_copies`], [`Host::behind_copies_for_lists`]). A copy
+    /// of no bytes writes nothing; one with no known destination makes the
+    /// proof unavailable for the copies pending on both queues.
+    fn note_copy_dests(&self, copies: &[CopyRef<'_>]) {
+        let mut pending = self.copy_pending.lock().unwrap_or_else(|e| e.into_inner());
+        for c in copies {
+            if c.len == 0 {
+                continue;
+            }
+            for queue in pending.iter_mut() {
+                queue.add(c.dest);
+            }
+        }
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: the copy queue's fence value behind
+    /// every copy submission `number` sent (recorded for every submission
+    /// sent ahead, so [`Host::copy_safe_finished`] can cap `FINISHED` at
+    /// the first submission whose copies have not run).
+    fn note_copy_value(&self, number: u64, value: u64) {
+        let mut sent = COPY_SENT.lock().unwrap_or_else(|e| e.into_inner());
+        match sent.back_mut() {
+            Some(last) if last.0 == number => last.1 = last.1.max(value),
+            _ => sent.push_back((number, value)),
+        }
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: the highest submission number not past
+    /// `landed` whose copies have all completed on the copy queue. A
+    /// submission that skipped the wait (`Host::behind_copies_for_lists`)
+    /// did not put its copies before its lists, so its retirement (its
+    /// upload memory, the copy queue's lists, the copies' destinations) may
+    /// not go when its host queue's fence completes alone: `FINISHED` only
+    /// advances as far as this.
+    fn copy_safe_finished(&self, landed: u64) -> u64 {
+        // SAFETY: a plain query.
+        let done = unsafe { self.copy_fence.GetCompletedValue() };
+        let mut sent = COPY_SENT.lock().unwrap_or_else(|e| e.into_inner());
+        while sent.front().is_some_and(|&(_, v)| v <= done) {
+            sent.pop_front();
+        }
+        match sent.front() {
+            Some(&(number, _)) => landed.min(number.saturating_sub(1)),
+            None => landed,
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -9245,11 +9391,59 @@ impl Host {
             return;
         }
         waited[queue] = value;
+        if crate::perf_flags::copy_wait_smart() {
+            self.copy_pending.lock().unwrap_or_else(|e| e.into_inner())[queue].clear();
+        }
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
             return;
         }
+        // SAFETY: our queue and the copy queue's fence, at a value whose
+        // signal is on the copy queue.
+        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+            fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+        }
+        COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: [`Host::behind_copies`] for a
+    /// submission's lists. The wait is put on `queue` only when the copies
+    /// pending on the copy queue write bytes the lists of this submission
+    /// (`current`) or of an earlier submission on `queue` the card may
+    /// still run (`earlier`) touch of the same host copies
+    /// ([`crate::copywait::skip_wait`]); otherwise the wait is left for a
+    /// later submission (or the copy fence's completion), and
+    /// `waited[queue]` and what is pending stay as they are. The
+    /// submission's retirement still waits for this submission's copies
+    /// through `FINISHED` ([`Host::copy_safe_finished`]). Counted
+    /// ([`COPY_WAIT_SKIPS`]) where the wait was skipped.
+    fn behind_copies_for_lists(&self, queue: usize, current: &mut Vec<crate::copywait::Dest>, earlier: &mut Vec<crate::copywait::Dest>) {
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if value <= waited[queue] {
+            return;
+        }
+        // SAFETY: a plain query.
+        let reached = unsafe { self.copy_fence.GetCompletedValue() } >= value;
+        if reached {
+            waited[queue] = value;
+            self.copy_pending.lock().unwrap_or_else(|e| e.into_inner())[queue].clear();
+            COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        {
+            let mut pending = self.copy_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::copywait::skip_wait(crate::perf_flags::copy_wait_smart(), &mut pending[queue], current, earlier) {
+                COPY_WAIT_SKIPS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        waited[queue] = value;
+        self.copy_pending.lock().unwrap_or_else(|e| e.into_inner())[queue].clear();
+        COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
@@ -10996,7 +11190,15 @@ impl Host {
             }
         }
         if last > 0 {
-            FINISHED.store(last, Ordering::SeqCst);
+            if crate::perf_flags::copy_wait_smart() {
+                // With `LARP_COPY_WAIT_SMART`: `FINISHED` follows the copies
+                // as far as their fence has run ([`Host::copy_safe_finished`]).
+                LANDED.fetch_max(last, Ordering::SeqCst);
+                let safe = self.copy_safe_finished(LANDED.load(Ordering::SeqCst));
+                let _ = FINISHED.fetch_max(safe, Ordering::SeqCst);
+            } else {
+                FINISHED.store(last, Ordering::SeqCst);
+            }
             presents_landed(last);
         }
         self.log_messages();
@@ -11060,7 +11262,11 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            if crate::perf_flags::copy_wait_smart() {
+                bury(FINISHED.load(Ordering::SeqCst));
+            } else {
+                bury(last);
+            }
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -11898,6 +12104,18 @@ impl Host {
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
+        // With `LARP_COPY_WAIT_SMART`: submissions whose copies the copy
+        // queue's fence has now run are released even where the next host
+        // queue's lists have not waited for them (`FINISHED` follows the
+        // copies, [`Host::copy_safe_finished`]).
+        if late && crate::perf_flags::copy_wait_smart() {
+            let landed = LANDED.load(Ordering::Acquire);
+            let safe = self.copy_safe_finished(landed);
+            let was = FINISHED.fetch_max(safe, Ordering::SeqCst);
+            if safe > was {
+                bury(safe);
+            }
+        }
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
@@ -12297,6 +12515,9 @@ impl Host {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
+        if late && crate::perf_flags::copy_wait_smart() {
+            self.note_copy_value(this_submission, self.copy_sent.load(Ordering::Acquire));
+        }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -12339,6 +12560,29 @@ impl Host {
         } else {
             None
         };
+        // With `LARP_COPY_WAIT_SMART`: what this submission's lists and the
+        // in-flight earlier submissions of its host queue the card may
+        // still run touch of host copies whose card buffer is the layer's,
+        // for the copy-queue wait where it may be skipped
+        // ([`Host::behind_copies_for_lists`]). Taken before the queue's
+        // order lock (the line's lock is not taken under it).
+        let smart_copy_wait = late && crate::perf_flags::copy_wait_smart();
+        let mut copy_current: Vec<crate::copywait::Dest> = Vec::new();
+        let mut copy_earlier: Vec<crate::copywait::Dest> = Vec::new();
+        if smart_copy_wait {
+            for list in runs {
+                for &(shadow, from, to) in &list.deferred().owned_reads {
+                    copy_current.push(crate::copywait::Dest { shadow, from: from as u64, to: to as u64 });
+                }
+            }
+            let _ = self.flights(queue, 0, |flights, _| {
+                for (_, t) in flights {
+                    if let Some(t) = t {
+                        t.owned_dests(&mut copy_earlier);
+                    }
+                }
+            });
+        }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -12354,8 +12598,13 @@ impl Host {
                 ends.retain(|&end| end < lists.len());
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
+                // copies. With `LARP_COPY_WAIT_SMART` only where they touch
+                // a pending copy's destination ([`Host::behind_copies_for_lists`]).
+                if smart_copy_wait {
+                    self.behind_copies_for_lists(queue, &mut copy_current, &mut copy_earlier);
+                } else {
+                    self.behind_copies(queue);
+                }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             cut_executed.fire();
@@ -14387,6 +14636,28 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// With `LARP_COPY_WAIT_SMART`: the list's commands touch `len` bytes at
+    /// title address `address` of host copy `shadow` (one whose card buffer
+    /// is the layer's), kept once per range ([`Deferred::owned_reads`]) so
+    /// the submission's copy-queue wait can be skipped where its lists do
+    /// not touch what the copy queue was sent (`crate::copywait`). Nothing
+    /// with the switch off (one load).
+    pub(crate) fn owned_touch(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64) {
+        if len == 0 || !crate::perf_flags::copy_wait_smart() {
+            return;
+        }
+        let shadow = std::sync::Arc::as_ptr(shadow) as usize;
+        let (from, to) = (address as usize, (address.saturating_add(len)) as usize);
+        if from >= to {
+            return;
+        }
+        let key = (shadow, from, to);
+        let mut deferred = self.deferred();
+        if deferred.owned_seen.insert(key) {
+            deferred.owned_reads.push(key);
+        }
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.

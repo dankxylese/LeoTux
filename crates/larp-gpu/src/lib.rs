@@ -74,7 +74,6 @@ mod mvfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
-#[cfg(test)]
 mod copywait;
 #[cfg(feature = "diagnostics")]
 mod constcheck;

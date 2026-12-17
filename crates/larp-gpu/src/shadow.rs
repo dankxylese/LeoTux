@@ -1973,6 +1973,9 @@ impl Shadow {
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        // With `LARP_COPY_WAIT_SMART`: the range is kept for the
+        // submission's conditional copy-queue wait (`crate::copywait`).
+        list.owned_touch(self, address, len);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2346,6 +2349,13 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        // With `LARP_COPY_WAIT_SMART`: the written range is kept for the
+        // submission's conditional copy-queue wait (`crate::copywait`), as
+        // a read of the copy is.
+        if self.owned && crate::perf_flags::copy_wait_smart() {
+            let len = len.min(self.left(address));
+            list.owned_touch(self, address, len);
+        }
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.

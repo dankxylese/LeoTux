@@ -95,6 +95,30 @@ pub(crate) fn join(ranges: &mut Vec<Dest>) {
     ranges.truncate(kept);
 }
 
+/// Whether any range of `a` meets any of `b`; both sorted by
+/// `(shadow, from)` and disjoint per shadow ([`join`]).
+fn meets(a: &[Dest], b: &[Dest]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        match x.shadow.cmp(&y.shadow) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                if x.from < y.to && y.from < x.to {
+                    return true;
+                }
+                if x.to <= y.from {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether the wait on the copy queue's fence may be skipped for a
 /// submission's lists: `smart` is the switch; `pending` what the copy queue
 /// was sent for this host queue since it last went behind it; `current` the
@@ -107,8 +131,16 @@ pub(crate) fn join(ranges: &mut Vec<Dest>) {
 /// where any range touched meets any pending destination — in this
 /// submission's lists or in an earlier submission's.
 pub(crate) fn skip_wait(smart: bool, pending: &mut Pending, current: &mut Vec<Dest>, earlier: &mut Vec<Dest>) -> bool {
-    let _ = (smart, pending, current, earlier);
-    false
+    if !smart || pending.untracked || pending.dests.is_empty() {
+        return false;
+    }
+    join(&mut pending.dests);
+    if pending.dests.is_empty() {
+        return false;
+    }
+    join(current);
+    join(earlier);
+    !meets(&pending.dests, current) && !meets(&pending.dests, earlier)
 }
 
 #[cfg(test)]
