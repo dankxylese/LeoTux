@@ -46,8 +46,15 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   (measurement-only pixel probe) dropped the graphics queue 32.51 → 26.87 ms and removed the pair
   from the card-time list entirely, yet the frame stayed 35.8 ms — the card is now starved by
   **between-lists gaps of 9.4 ms** (submission not yet sent 5.1, sent and not begun 3.7, copy-queue
-  wait 3.1). `dense-verify-1` was GPU-near-saturated (32.5 of 35 ms). So 30 fps needs both: a further
-  PS cut (post-f16 re-profile running) and the CPU/submission pacing (submit-ahead, fed-upload arms).
+  wait 3.1). `dense-verify-1` was GPU-near-saturated (32.5 of 35 ms).
+- **The gap dig splits the 9.4 ms** (`2026-12-17-gap-dig.md`): 5.065 ms "a submission not yet sent" is
+  the title's own cadence plus the layer's inline prepare (~1–1.6 ms of it); 3.744 ms "sent and not
+  begun", of which 3.079 ms is the per-submission copy-queue wait (`behind_copies`, host.rs:9240-9260).
+  Ranked levers: `LARP_FED_GPU_UPLOAD=1` (addressable ≈4 ms: prepare 6.49→4.77, behind-copy-queue
+  3.08→0.7 on the other-route measurements), the conditional copy wait (lane `s30-copy-wait`),
+  `LARP_SUBMIT_AHEAD=1` (erases the unsent gap but adds a 10.15 ms present drain). `LARP_PIPELINE_WAIT_MS`
+  and `LARP_DSTORAGE_*` do nothing for these gaps. So 30 fps needs both: a further PS cut (the T30-20..22
+  lanes) and the CPU/submission pacing (T30-23 code lane + the T30-24 dense arms).
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.

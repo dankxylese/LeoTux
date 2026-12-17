@@ -30,6 +30,8 @@ The checklist for the 30 fps work; the narrative (the measurements and what woul
 | T30-20 | **New `LARP_HOST_FLOAT` bit 3: `legacy_mul` as the plain product** (drops the guard) | post-f16 dig cut 1: VS 330 guards = 1,034 ops (21.3 % VS, 13.0 % pair); #6284 proved 0; #1386 precedent | lane `s30-legacey-mul-fast`; plain product changes `0*Inf`/signed-zero — documented fast-math bit | **running** |
 | T30-21 | **New `LARP_HOST_FLOAT` bit 4: drop the NaN arm of `f16_bits_rne`** | post-f16 dig cut 2: 5 ops × 91 = 455 ops (14.8 % PS, 5.7 % pair); NaN → +inf, documented risk | lane `s30-f16-nonan` | **running** |
 | T30-22 | **Fold `legacyF16ToF32(imm)` to f32 constants** (exact; unlocks med3 bit 2 at 2 sites) | post-f16 dig cut 4: ~30–34 ops (1.0–1.1 % PS) | lane `s30-f16-imm` | **running** |
+| T30-23 | **Conditional `behind_copies` copy-queue wait** behind a default-off switch | gap dig `2026-12-17-gap-dig.md`: 3.079 ms of the 3.744 ms sent-not-begun is the per-submission copy-queue wait (dense-probe-1); `host.rs:9240-9260` | lane `s30-copy-wait` | **running** |
+| T30-24 | **Dense A/B arms for the gap levers**: `LARP_FED_GPU_UPLOAD=1` (addressable ≈4 ms: prepare 6.49→4.77, behind-copy-queue 3.08→0.7) and `LARP_SUBMIT_AHEAD=1` (erases the unsent gap but adds a 10.15 ms present drain) at the dense spot | gap dig §(c); `fed-upload-1`/`submit-ahead-1` measured on other routes | two dense runs (each needs green light) | **queued** |
 
 Carried, not on the 30 fps path: G-1 the refused-write count in a diagnostics build (`LARP_REFUSED_WRITE_REPORT`,
 low); G-2 the owner's eye on S14's picture; s13 stays reverted as a known issue. Parked unchanged:
