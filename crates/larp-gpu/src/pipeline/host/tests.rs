@@ -2,7 +2,10 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{
+    Fallback, GraphicsState, QUADS, RECTANGLES, first_topology_value, topology_observation,
+    with_rect_fallback,
+};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -137,4 +140,40 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     assert_eq!(retries, 0);
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+}
+
+/// The line that settles S26 names the raw subobject-14 value, the host
+/// topology type it maps to, and whether the rectangle geometry-stage
+/// branch is taken (`RECTANGLES = 19`); 17 must never read as a rectangle.
+#[test]
+fn the_topology_line_names_the_raw_value_its_mapping_and_the_stage_branch() {
+    assert_eq!(
+        topology_observation(RECTANGLES),
+        "pipeline topology: raw subobject-14 value 19 -> host topology type 3 (triangle), rectangle geometry stage branch taken"
+    );
+    assert_eq!(
+        topology_observation(QUADS),
+        "pipeline topology: raw subobject-14 value 32 -> host topology type 3 (triangle), rectangle geometry stage branch not taken"
+    );
+    assert_eq!(
+        topology_observation(17),
+        "pipeline topology: raw subobject-14 value 17 -> host topology type 3 (triangle), rectangle geometry stage branch not taken"
+    );
+    assert_eq!(
+        topology_observation(2),
+        "pipeline topology: raw subobject-14 value 2 -> host topology type 2 (line), rectangle geometry stage branch not taken"
+    );
+}
+
+/// One line per distinct raw value: a value seen again is not printed, and
+/// a new value is recorded in order.
+#[test]
+fn the_topology_line_prints_once_per_distinct_value() {
+    let mut seen = Vec::new();
+    assert!(first_topology_value(&mut seen, RECTANGLES));
+    assert!(!first_topology_value(&mut seen, RECTANGLES), "a value seen again is not printed");
+    assert!(first_topology_value(&mut seen, QUADS));
+    assert!(first_topology_value(&mut seen, 3));
+    assert!(!first_topology_value(&mut seen, QUADS), "a value seen again is not printed");
+    assert_eq!(seen, [RECTANGLES, QUADS, 3]);
 }
