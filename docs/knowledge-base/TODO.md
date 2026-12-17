@@ -1,19 +1,22 @@
-# TODO — the queue, true on 2026-12-14
+# TODO — the queue, true on 2026-12-17
 
-The checklist is [`work-register-2026-12-13.md`](work-register-2026-12-13.md): one row an item, each
+The checklist is [`work-register-2026-12-17.md`](work-register-2026-12-17.md): one row an item, each
 with its evidence, its artefact and a status, and the order to run them. This page is the narrative —
-what closed, why the open items sit in the order they do, and what would falsify one. Its
-predecessor, [`work-register-2026-12-11.md`](work-register-2026-12-11.md), stays as the dated record of
-the stutter hunt; its open rows are re-cut here, and the rows it closed are not carried over.
+what closed, why the open items sit in the order they do, and what would falsify one. Its predecessors,
+[`work-register-2026-12-13.md`](work-register-2026-12-13.md) and
+[`work-register-2026-12-11.md`](work-register-2026-12-11.md), stay as the dated records of what was
+believed then.
 
 ## Where the tree stands
 
 The runtime is larpcity/larp `645cc19` plus our delta, and the policy is cherry-picks, never a base
-move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `4e903c1d` (the /save docs commit on code `4b7b0973`), with the drift-fix docs commit above it: the sixteen-pick batch with **s13 reverted**, warm-on-create
+move ([`2026-12-08-upstream-take.md`](2026-12-08-upstream-take.md)). Master is `6104703c`: the sixteen-pick batch with **s13 reverted**, warm-on-create
 merged, and the three 2026-12-15 scout branches merged (`scout/vodka`, `scout/larp`, and `scout/larp-amd` by
 cherry-pick minus its duplicate `LARP_COPY_SLAB`) — and regression-checked by `scouts-regress-1`
-([`logs/2026-12-17-save-scouts-merged-s13-reverted.md`](logs/2026-12-17-save-scouts-merged-s13-reverted.md)).
-Wine gate on it: `larp-gpu` **793** passed / 0 failed / 35 ignored and `larp-hle` **413** / 0 / 8. The checkpoint has
+([`logs/2026-12-17-save-scouts-merged-s13-reverted.md`](logs/2026-12-17-save-scouts-merged-s13-reverted.md)),
+and the 2026-12-17 lane batch (S27, S28, I-S17, I-HEAPLINE, S14, S19, S15, S25, S26 — see
+[`logs/2026-12-17-remaining-items-lanes-and-runs.md`](logs/2026-12-17-remaining-items-lanes-and-runs.md)).
+Wine gate on it: `larp-gpu` **823** passed / 0 failed / 35 ignored and `larp-hle` **413** / 0 / 8. The checkpoint has
 run — A, B (positive) and D are answered, C is void — and the s13 experiment came back **smeared**: s13 stays
 reverted as a known issue ([`logs/2026-12-15-the-night-s13-experiment-and-three-scouts.md`](logs/2026-12-15-the-night-s13-experiment-and-three-scouts.md)).
 
@@ -131,11 +134,16 @@ pre-s13 raw read is the one thing that works and is not understood — then the 
    frame**; the entry work is the title's submission, and the lever left there is `LARP_KEEP_WORLD_LOAD`,
    which measured 145.6 ms against 532.0 ms.
 
-5. **The per-copy floor** — `copies` 1.15 ms a frame in the best run, of which `/emit` 0.85: **4,302
-   `CopyBufferRegion` calls at 1.61 µs each**, the driver's own cost. Halving it means emitting fewer
-   fed-heap pieces, which is a change upstream of us, so the next step is a dig and not a patch: what
-   decides the 4,302, and whether the feed can be merged before it reaches the copy loop. It is also
-   the only CPU of ours large enough to matter for the audio crackle.
+5. **The per-copy floor** — **dug 2026-12-17, and it corrects this page's own figures.** The 4,302
+   `CopyBufferRegion` calls were `ninelanes-2`'s peak window; `tenlanes-1`'s `/emit` 0.85 ms is over
+   ~895 fed-heap copies. Every queued copy is a piece cut in `heapfeed` (≤4,096 B ranges coalesced,
+   larger ones one piece each); at the peak window only 3.6–5.9 % disappear before emission, and 28 %
+   lie within 4 KB of the earlier reach with mean gap ~469 B. The cheapest sound change is raising
+   `SMALL_MAX` (`crates/larp-gpu/src/heapfeed.rs`), with gap bytes, the 4 MiB/8,192 caps and
+   `cards_own` as the risks; S9 (`7b84ad19`) was dropped — the dig says it does not reduce the count
+   and S15 supersedes it (90.78 % of the fed heap's ranges now write in place, `fed-upload-1`). The
+   dig is `../run-dirs/fleet/2026-12-17-per-copy-floor-dig.md`; the item is queued as C-1 in the
+   2026-12-17 register.
 
 6. **`LARP_AUDIO_LOCK=1`** — `audio-lock-1`, switch only. **Done 2026-12-13, ARM VOID, not negative**:
    the switch took and Wine refused the lock on the heap's real block (`VirtualLock … refused
@@ -167,10 +175,10 @@ worker count); both were superseded by the supply and the coalescing work and ne
 
 ## Instruments owed a reading
 
-`LARP_UNDECLARED` has never had a subject (the one scene it ran in made no undeclared write), and it
-is the sweep that would catch a card copy landing outside its declared ranges. `LARP_SAFECOPY_SPLIT`'s
-in-place/kernel split has likewise never printed in a recorded run. Both are default-off, both cost a
-switch and no build, and both ride any profile run that carries the other instruments.
+Both were read in `instr-read-1` on 2026-12-17: `LARP_UNDECLARED` was on with no finding line (nothing
+undeclared in the run), and `LARP_SAFECOPY_SPLIT` printed — in place 18,500 copies, 58.86 MB,
+8.404 ms; by the runtime's views 0; by the guards' rule 0. They ride any profile run; the tracker's
+row carries the figures.
 
 ## Closed by the model change
 
