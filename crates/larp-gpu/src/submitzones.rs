@@ -1331,6 +1331,38 @@ mod tests {
         assert!(parts(Place::PiecesSend).is_empty(), "and this one has none, so nothing asks it");
     }
 
+    /// The buffer objects' open-uses loop is a stage of its own, not the
+    /// send's: `Host::submit` opens it after `texture_send` and before
+    /// `small_send`, so the send's row is its own work and `/ other` its glue,
+    /// while each list's open uses taken and each object's upload once a
+    /// submission have a row of their own. No part of any stage: nothing
+    /// charges the loop's time to the send's row.
+    #[test]
+    fn the_buffer_objects_loop_is_a_stage_of_its_own_and_not_the_sends() {
+        assert_eq!(Place::BufObjUses.name(), "submit: bufobj uses");
+        assert_eq!(Place::BufObjUses.part_of(), None, "no stage owns the loop's time");
+        assert!(parts(Place::BufObjUses).is_empty(), "a stage with no parts names no glue");
+        assert!(!SEND_PARTS.contains(&Place::BufObjUses), "the send does not claim it");
+        assert_eq!(whole_root(Place::BufObjUses), None, "it carries no stage's whole");
+        // In the stage line: the send's glue is its own work less its six
+        // parts, and the loop is a row beside it, counted once in the total.
+        let frames = 1000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::TextureSend.id() as usize] = 350_000; // 0.35 ms a frame
+        spent[Place::TextureMips.id() as usize] = 90_000; // 0.09
+        spent[Place::TextureTake.id() as usize] = 20_000; // 0.02
+        spent[Place::TextureDrain.id() as usize] = 80_000; // 0.08
+        spent[Place::TextureDue.id() as usize] = 20_000; // 0.02
+        spent[Place::TextureFlips.id() as usize] = 10_000; // 0.01
+        spent[Place::TextureLinger.id() as usize] = 10_000; // 0.01
+        spent[Place::BufObjUses.id() as usize] = 500_000; // 0.50, its own
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: texture_send 0.35 ms"), "{text}");
+        assert!(text.contains("submit: texture_send / other 0.12 ms"), "the send's glue is its own: {text}");
+        assert!(text.contains("submit: bufobj uses 0.50 ms"), "the loop is a row of its own: {text}");
+        assert!(text.contains("0.85 ms in all of them"), "the loop counts once beside the send: {text}");
+    }
+
     /// Every part of a stage is in the list that stage's glue is computed from
     /// ([`parts`]), and every entry of a list is that stage's part: a part named
     /// in a row but missing from its parent's list would stay in `/ other` and
