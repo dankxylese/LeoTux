@@ -933,11 +933,34 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// The one replacement that is a measurement probe and not a fix: the dense
+/// shadow-caster pair's alpha-tested pixel program (`shaders/replace/4a399c417a239bc8.pixel.hlsl`,
+/// T30-14). It exists only to time the pair with the pixel stage's shader work
+/// removed, and breaks the shadow picture; it is selected only when
+/// `LARP_SHADOW_PS_PROBE` is on.
+const SHADOW_PS_PROBE: (&str, &str) = ("4a399c417a239bc8", "pixel");
+
+/// Whether the replacement for `hash` of `stage` is selected with the probe
+/// switch at `probe_on`: every replacement but the measurement probe, which is
+/// used only when the switch is on (off by default, the translation is used).
+fn replacement_selected(hash: &str, stage: &str, probe_on: bool) -> bool {
+    (hash, stage) != SHADOW_PS_PROBE || probe_on
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    let probe_on = (hash, stage) == SHADOW_PS_PROBE && larp_core::switch::on("LARP_SHADOW_PS_PROBE");
+    if !replacement_selected(hash, stage, probe_on) {
+        tracing::info!(
+            hash,
+            stage,
+            "shader replacement skipped: measurement-only probe (LARP_SHADOW_PS_PROBE=1 selects it); the translation is used"
+        );
+        return None;
+    }
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
