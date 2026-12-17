@@ -3,16 +3,18 @@
 Running the Xbox Series build of a game on Linux and AMD through **larp**, the Xbox → D3D12
 compatibility layer, on Proton and vkd3d-proton. The tree is larp `645cc19` (GPL-3.0, a fork of
 VIctory by Marvisak) with our delta: the keys and window caption, the `half_sum` translator fix, the
-`0aa793…` replacement shader, this repository's launcher, run harness and docs, and ~25 upstream
-cherry-picks on top of the base — nine of them in the 2026-12-10/11 batch alone. The policy is
+`0aa793…` replacement shader, this repository's launcher, run harness and docs, and ~35 upstream
+cherry-picks on top of the base — the 2026-12-10/11 batch, the 2026-12-13 scouts' picks, and the
+2026-12-17 optimiser and shadow picks (CFG simplification, legacy-multiply folding, the f16
+narrowing, the host-float fast paths, the ray-query TMin clamp, two shadow replacements). The policy is
 cherry-picks, never a base move; the imports are listed in
-[docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md) and the batch's own record is
-[docs/knowledge-base/logs/2026-12-11-stutter-handoff.md](docs/knowledge-base/logs/2026-12-11-stutter-handoff.md).
+[docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md) and each batch's record is in
+[docs/knowledge-base/logs/](docs/knowledge-base/logs/).
 
 No game files are in this repository and none are accepted into it; you need your own copy of the
 game.
 
-## Status (2026-12-13)
+## Status (2026-12-17)
 
 One machine: Ryzen 7 5800X3D, 31 GB, Radeon RX 7800 XT (RADV), Proton Experimental through
 umu-launcher. In-world, `series-x` 3840×2160, the upscaler off, ray tracing auto, frame generation
@@ -22,10 +24,17 @@ look broken).
 The 2026-12-12/13 lane batch is merged on the base: the allocator supply, the opens split by kind, the
 per-voice audio deadline, the pipeline wait budget, the dstorage handle and coalescing work, the
 texture-copy accounting, the run log's naming, the memory-pressure sampler and the cgroup-aware RAM
-gates.
+gates. The 2026-12-17 batches are merged too: the manifest guard over the code-read switches, the
+barrier-merge line and the heap line's release switch and gauge, the pass counts and the
+pass-to-shader map, the depth state on the pass line, the shader optimiser's CFG simplification and
+legacy-multiply folding, the f32→f16 nearest-even narrowing (the dense scene's lever), the host-float
+fast paths, submit-ahead, the fed-heap upload, the ray-query TMin clamp and the local-shadow
+replacement.
 
-The best run on this fork so far — `tenlanes-1`, master `a03ab279`, the build `best-run` points at,
-364 in-world samples, dstorage at four workers at `below` priority. **That run's arms are the
+The best reference-route run on this fork is still `tenlanes-1`, master `a03ab279`, 364 in-world
+samples, dstorage at four workers at `below` priority — the branch `best-run` now points at the
+current master instead (the dense-scene work below); `tenlanes-1`'s own record is its commit.
+**That run's arms are the
 launcher's defaults** (`play.sh`: `workers=4`, `priority=below`, `mips=2048`, `coalesce=1`,
 `dedupe=0` — texture dedupe was on in the run but measured inert, and a mistake in it is a stale level
 on the card rather than a slow frame, so it is off unless asked for (`--set dedupe=1` is the run's arm);
@@ -39,7 +48,7 @@ stay the run harness's:
 | Frame, median | **31.1 ms / 32.2 fps** at 4,777 draws a frame; the unweighted mean is 29.5 ms and the frame-weighted mean 27.4 ms |
 | Frame, tail | p90 **37.8 ms** · p99 **42.2 ms** · max **44.6 ms** (lower-neighbour ranks over 364 samples; the max is one sample) |
 | Frames over 60 ms | **0 of 364 samples**; worst single frame 547.3 ms, once, at world entry |
-| Dense scenes | up to 11,208 draws at ~90 % GPU busy: the floor is draws and pixels, not the layer |
+| Dense scenes (2026-12-17) | `dense-profile-1` 42.15 ms / 23.2 fps at 8–9.5k draws, the heavy shadow-caster pixel pass 12.9 ms across four keys → after the f32→f16 narrowing `dense-verify-1` **35.0 ms / 28.6 fps** at the same draw counts, the pair **6.56 ms**; the probe arm shows the whole 6.56 ms is the pixel stage, and with it probed away the frame holds 35.8 ms while the GPU queue falls 32.5 → 26.9 ms — the card starves behind **9.4 ms between-lists gaps**. 30 fps is the active plan ([docs/knowledge-base/TODO.md](docs/knowledge-base/TODO.md)) |
 | Layer cost | preparing 4.6 ms a frame (median), 11.9 ms at worst; of `small_send`'s copies, 74 % is the driver's per-copy calls |
 | Memory | no swap, PSI ~1 % (peak 1.4 %), no cgroup cap; sampler beside every run |
 | Allocator supply | `may still be on the card` **0.0 in all 1,956 windows** — no open hands the card a pool it may still be reading |
@@ -48,7 +57,7 @@ stay the run harness's:
 The 1–2 s command-pool freeze the 2026-12-10/12 records chased is closed: the supply is sized to the
 lists in flight and a 2.5-hour run never took that path. What remains is first-use work — a pipeline
 at a new effect, a texture at a new area — and it is bounded rather than frozen (below). Instruments:
-`LARP_CARD_TIMES`, `LARP_PASS_NAME` (what the heaviest draws are), `LARP_PASS_COUNTS` (the real counts read back from the indirect draws' arguments), `LARP_STALL_S`, `LARP_STORE_STATS`,
+`LARP_CARD_TIMES`, `LARP_PASS_NAME` (what the heaviest draws are, with their depth and rasteriser state), `LARP_PASS_COUNTS` (the real counts read back from the indirect draws' arguments), `LARP_HEAP_LINE`, `LARP_STALL_S`, `LARP_STORE_STATS`,
 `LARP_AUDIO_DEADLINE`, `LARP_PIPELINE_WAIT_MS`, and `scripts/larp_mem_sample.py` beside a run. Every
 run, with its conditions, statistics and verdict, is in
 [docs/knowledge-base/run-performance-tracker.md](docs/knowledge-base/run-performance-tracker.md).
