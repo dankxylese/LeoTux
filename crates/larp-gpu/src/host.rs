@@ -12491,15 +12491,25 @@ impl Host {
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
         crate::submitzones::to(crate::submitzones::Place::BufObjUses);
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut seen_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+            // One visit per object in the submission, the class check
+            // included: `Object::in_class` is its `left` byte alone (the one
+            // writer of it is `Object::leave`, and nothing here calls it or
+            // anything that does), so a later use of the same object would
+            // get the same answer. `object_written` below is not repeatable —
+            // it queues the object's bytes — so the one visit is what keeps
+            // the upload to once a submission however many lists used it.
+            for object in used.iter() {
+                if !seen_objects.insert(std::sync::Arc::as_ptr(object)) {
+                    continue;
+                }
+                if !object.in_class() {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
