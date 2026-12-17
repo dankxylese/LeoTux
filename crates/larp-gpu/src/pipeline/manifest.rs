@@ -1007,6 +1007,8 @@ mod tests {
         // one mode must not be reused under another.
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
         assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
+        assert_ne!(translation_settings_for(0), translation_settings_for(0b1000));
+        assert_ne!(translation_settings_for(0b111), translation_settings_for(0b1111));
         assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
     }
 

@@ -1,11 +1,14 @@
 //! Host float fast-paths (`LARP_HOST_FLOAT`): bit 0 native `FMax`/`FMin`, bit 1
 //! `legacy_mul` with one never-zero factor, bit 2 `med3` clamp for two non-NaN
-//! constants. Ported from larpcity `6dfc156c`/`236f4d10` (#484, #3059).
+//! constants, bit 3 plain-product `legacy_mul`. Bits 0..2 ported from larpcity
+//! `6dfc156c`/`236f4d10` (#484, #3059); bit 3 is the fork fast-math form
+//! measured in larp-amd #1386.
 //!
 //! These run on the host (no GPU device): they lower a tiny console compute
 //! program and read the emitted DXIL, pinning that each bit is inactive until
 //! `LARP_HOST_FLOAT` enables it, that the default (off) output is the master's,
-//! and that the signed finite legacy-multiply form keeps its zero compares.
+//! that the signed finite legacy-multiply form keeps its zero compares without
+//! bit 3, and that bit 3 drops them for the plain `fmul`.
 //! The bit-exact GPU/WARP cases live in `buffer_tests` (`host_float_tests`).
 
 use crate::native::{
@@ -160,9 +163,10 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
-/// `LARP_HOST_FLOAT`'s words and bitmask, as upstream's variable accepts them:
-/// trimmed, case-insensitive `0`/`off` (off), `1`/`on` (all three bits), or a
-/// decimal bitmask masked to bits 0..2; default off.
+/// `LARP_HOST_FLOAT`'s words and bitmask: trimmed, case-insensitive `0`/`off`
+/// (off), `1`/`on` (bits 0..2, the exact forms), or a decimal or `0x`-hex
+/// bitmask masked to bits 0..3; default off. `on` stays `0b111`: bit 3 is the
+/// inexact plain product and is asked for explicitly (`8`).
 #[test]
 fn the_switch_parses_as_upstream_documents_it() {
     assert_eq!(lower::parse_host_float_bits(None), 0, "unset is off");
@@ -180,20 +184,29 @@ fn the_switch_parses_as_upstream_documents_it() {
         ("6", 0b110),
         ("7", 0b111),
         (" 7\n", 0b111),
-        ("8", 0),
-        ("9", 0b001),
-        ("15", 0b111),
+        ("8", 0b1000),
+        ("9", 0b1001),
+        ("10", 0b1010),
+        ("12", 0b1100),
+        ("14", 0b1110),
+        ("15", 0b1111),
+        ("0x8", 0b1000),
+        ("0x9", 0b1001),
+        ("0Xf", 0b1111),
+        (" 0x8\n", 0b1000),
+        ("0x10", 0),
     ] {
         assert_eq!(lower::parse_host_float_bits(Some(word)), bits, "{word:?}");
     }
-    // Not the crate's switch words, and no hex prefix: upstream's parse is
-    // decimal after `0`/`off` and `1`/`on`, so these are off.
-    for other in ["true", "yes", "0x3", "-1", "garbage"] {
+    // Not the crate's switch words, and no hex prefix without `0x`.
+    for other in ["true", "yes", "-1", "garbage", "3x", "0x"] {
         assert_eq!(lower::parse_host_float_bits(Some(other)), 0, "{other:?}");
     }
     assert_eq!(lower::resolve_host_float_bits(0b111), 0b111);
     assert_eq!(lower::resolve_host_float_bits(0b101), 0b101);
-    assert_eq!(lower::resolve_host_float_bits(0b1000), 0);
+    assert_eq!(lower::resolve_host_float_bits(0b1000), 0b1000);
+    assert_eq!(lower::resolve_host_float_bits(0b1111), 0b1111);
+    assert_eq!(lower::resolve_host_float_bits(0b10000), 0);
     assert!(
         crate::SWITCHES.contains(&"LARP_HOST_FLOAT"),
         "the switch changes translated code and must key the shader cache"
@@ -237,20 +250,49 @@ fn each_bit_only_changes_its_own_lowering() {
         assert_ne!(d0, d1, "op {op:#x}: bit 0 must change its lowering");
         assert_eq!(d0, d2, "op {op:#x}: bit 1 must not affect it");
         assert_eq!(d0, d4, "op {op:#x}: bit 2 must not affect it");
+        let d8 = with_float_bits(8, || dxil_of(&body));
+        assert_eq!(d0, d8, "op {op:#x}: bit 3 must not affect it");
     }
 
-    // Bit 1: legacy_mul. Two dynamic operands stay unchanged even with every bit set.
+    // Bit 1: legacy_mul with one never-zero factor. Two dynamic operands stay
+    // unchanged until bit 3.
     let dynamic_mul = [vop2(0x07, 0, 2, vgpr(1))];
     let m0 = with_float_bits(0, || dxil_of(&dynamic_mul));
     for (bits, what) in [
         (1, "bit 0"),
         (2, "bit 1"),
         (4, "bit 2"),
-        (7, "all bits"),
+        (7, "bits 0..2"),
     ] {
         let got = with_float_bits(bits, || dxil_of(&dynamic_mul));
         assert_eq!(got, m0, "{what} must leave two dynamic legacy_mul operands unchanged");
     }
+
+    // Bit 3: legacy_mul drops the guards and emits the plain product, matching
+    // `v_mul_f32` byte for byte. With the clean-up passes off the lowerer alone
+    // must produce it (including a zero constant factor, where the baseline
+    // folds to +0).
+    let plain_mul = [vop2(0x08, 0, 2, vgpr(1))];
+    let plain0 = with_float_bits(0, || dxil_of(&plain_mul));
+    let d8 = with_float_bits(8, || dxil_of(&dynamic_mul));
+    let d15 = with_float_bits(15, || dxil_of(&dynamic_mul));
+    assert_ne!(d8, m0, "bit 3 must drop the legacy_mul guards");
+    assert_eq!(d8, plain0, "bit 3 must emit the plain fmul");
+    assert_eq!(d15, plain0, "bit 3 with every bit set must emit the plain fmul");
+    with_shader_opt(0, || {
+        let base = with_float_bits(0, || dxil_of(&dynamic_mul));
+        let plain = with_float_bits(0, || dxil_of(&plain_mul));
+        let fast = with_float_bits(8, || dxil_of(&dynamic_mul));
+        assert_eq!(fast, plain, "passes off: bit 3 emits the plain fmul");
+        assert!(fast.len() < base.len(), "bit 3 must not bloat the DXIL");
+        let zero_legacy = [vop2(0x07, 0, 2, 128)]; // legacy_mul(0.0, v2)
+        let zero_plain = [vop2(0x08, 0, 2, 128)]; // 0.0 * v2, plain
+        let z0 = with_float_bits(0, || dxil_of(&zero_legacy));
+        let zp = with_float_bits(0, || dxil_of(&zero_plain));
+        let z8 = with_float_bits(8, || dxil_of(&zero_legacy));
+        assert_ne!(z0, zp, "master folds a zero factor of legacy_mul to +0");
+        assert_eq!(z8, zp, "bit 3 gives the plain product even for a zero factor");
+    });
 
     // Bit 1's own shortcut: with the clean-up passes off, a normal constant
     // factor is seen directly (one compare instead of two), while a subnormal
@@ -285,6 +327,8 @@ fn each_bit_only_changes_its_own_lowering() {
         assert_eq!(d0, d1, "bit 0 must not affect med3");
         assert_eq!(d0, d2, "bit 1 must not affect med3");
         assert_ne!(d0, d4, "bit 2 must change the two-constant med3 clamp");
+        let d8 = with_float_bits(8, || dxil_of(&body));
+        assert_eq!(d0, d8, "bit 3 must not affect med3");
     }
 
     // No clamp when a constant is NaN or all three operands are dynamic.
@@ -327,19 +371,34 @@ fn signed_finite_legacy_mul_keeps_its_zero_compares() {
             "bits={bits}: finite signed factors must keep legacy_mul's compares, not a plain fmul"
         );
     }
+    // Bit 3 is the opt-in exception: the plain product, signed zero included.
+    assert_eq!(
+        with_float_bits(8, || dxil_of(&signed_legacy)),
+        plain,
+        "bits=8: bit 3 must emit the plain fmul for finite signed factors"
+    );
+    assert_eq!(
+        with_float_bits(15, || dxil_of(&signed_legacy)),
+        plain,
+        "bits=15: bit 3 must emit the plain fmul for finite signed factors"
+    );
 
     // With the clean-up passes off, the lowerer itself must not drop a compare
-    // from finite factors of unknown sign, at any bit.
+    // from finite factors of unknown sign, at any bit but 3.
     with_shader_opt(0, || {
         let base = with_float_bits(0, || dxil_of(&signed_legacy));
         for bits in [2, 7] {
             let fast = with_float_bits(bits, || dxil_of(&signed_legacy));
             assert_eq!(fast, base, "bits={bits}: finite signed factors keep both compares");
         }
+        let plain = with_float_bits(0, || dxil_of(&signed_plain));
+        let fast8 = with_float_bits(8, || dxil_of(&signed_legacy));
+        assert_ne!(fast8, base, "bits=8: bit 3 drops both compares");
+        assert_eq!(fast8, plain, "bits=8: bit 3 emits the plain fmul");
 
         // One never-zero constant factor: bit 1 drops only that factor's
         // compare, and the surviving guard still yields +0 for a zero of
-        // either sign.
+        // either sign. Bit 3 drops the surviving guard as well.
         let const_legacy = [vop2(0x07, 0, 1, 245)]; // -2.0 * v1
         let const_plain = [vop2(0x08, 0, 1, 245)]; // -2.0 * v1, plain
         let base = with_float_bits(0, || dxil_of(&const_legacy));
@@ -348,5 +407,10 @@ fn signed_finite_legacy_mul_keeps_its_zero_compares() {
         assert_ne!(fast, base, "bit 1 drops the constant factor's compare");
         assert!(fast.len() < base.len());
         assert_ne!(fast, plain, "bit 1 keeps the other factor's zero compare");
+        assert_eq!(
+            with_float_bits(8, || dxil_of(&const_legacy)),
+            with_float_bits(0, || dxil_of(&const_plain)),
+            "bit 3 emits the plain fmul for a constant factor"
+        );
     });
 }
