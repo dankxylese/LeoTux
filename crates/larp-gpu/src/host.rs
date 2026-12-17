@@ -12491,7 +12491,7 @@ impl Host {
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
         crate::submitzones::to(crate::submitzones::Place::BufObjUses);
-        let mut seen_objects = std::collections::HashSet::new();
+        let mut seen_objects = SeenObjects::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12505,8 +12505,10 @@ impl Host {
             // get the same answer. `object_written` below is not repeatable —
             // it queues the object's bytes — so the one visit is what keeps
             // the upload to once a submission however many lists used it.
+            // `SeenObjects` holds the object for the loop, so a freed
+            // address cannot be taken by a new object between two lists.
             for object in used.iter() {
-                if !seen_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !seen_objects.first(object) {
                     continue;
                 }
                 if !object.in_class() {
@@ -13183,6 +13185,28 @@ impl Host {
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+}
+
+/// The buffer objects' open-uses loop's per-submission set: every object it
+/// has visited, keyed by address, and a reference to it for as long as the
+/// set lives. The loop keys on the address (`Arc::as_ptr`), so a plain set
+/// of raw pointers could skip a new object that got a freed one's address
+/// between two lists; holding the reference makes the address un-recyclable
+/// until the submission's loop is done.
+pub(crate) struct SeenObjects {
+    held: std::collections::HashMap<*const crate::bufobj::Object, std::sync::Arc<crate::bufobj::Object>>,
+}
+
+impl SeenObjects {
+    pub(crate) fn new() -> Self {
+        Self { held: std::collections::HashMap::new() }
+    }
+
+    /// Whether `object` is the first of its address in this set; the
+    /// reference the set keeps holds the object until the set goes.
+    pub(crate) fn first(&mut self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+        self.held.insert(std::sync::Arc::as_ptr(object), object.clone()).is_none()
     }
 }
 
