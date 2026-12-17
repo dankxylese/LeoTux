@@ -1262,7 +1262,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // each pass `global_takes()` can union to a pair no texture layout
         // supports, and the merge only offers a combined entry that still
         // passes it (`dedup_globals_with`).
+        let kept_before = read.kept.len();
         dedup_globals(&mut read.kept);
+        let kept = read.kept.len();
+        merged::call(kept_before, kept);
         #[cfg(feature = "diagnostics")]
         stats::add(stats::GLOBAL_ENTRIES, read.kept.len() as u64);
         #[cfg(feature = "diagnostics")]
@@ -1623,6 +1626,129 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
     });
 }
 
+/// The merge pass's figures, printed behind the frame line in every build
+/// (`LARP_CARD_TIMES`): the entries kept as global barriers before
+/// [`dedup_globals`] and the ones recorded after it, with the calls they came
+/// from. Not in the diagnostics-only `stats` module: a release build does not
+/// compile it (the `diagnostics` feature), its lines are `debug` (a
+/// non-diagnostics build's logging caps at `info`), and its report is reached
+/// only in a diagnostics build — so the figures an `LARP_BARRIER_MERGE` A/B
+/// arm is read from would be on no line of a recorded run. One line a report
+/// tick, nothing per barrier, and nothing counted while the switch is off
+/// (one cached test a title call).
+pub(crate) mod merged {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Whether the figures are kept and the line prints: the card's own
+    /// switch (`LARP_CARD_TIMES`), as `crate::clears` and `crate::texsend`
+    /// take it. A test build may force it either way ([`set_on_for_test`]),
+    /// so a test counts its own figures and nobody else's.
+    pub(crate) fn on() -> bool {
+        #[cfg(test)]
+        match ON_TEST.load(Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        crate::cardzones::times()
+    }
+
+    /// 0: the environment's, 1: on, 2: off (tests only).
+    #[cfg(test)]
+    static ON_TEST: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    pub(crate) fn set_on_for_test(on: Option<bool>) {
+        ON_TEST.store(
+            match on {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            },
+            Relaxed,
+        );
+    }
+
+    /// A clean slate for a test of the module's globals — the counters emptied
+    /// and the switch back to the environment's.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test() {
+        for n in [&CALLS, &KEPT, &RECORDED] {
+            n.store(0, Relaxed);
+        }
+        ON_TEST.store(0, Relaxed);
+    }
+
+    /// One report window's figures: the title's barrier calls, the entries
+    /// kept as global barriers before the merge pass, and the ones recorded
+    /// after it.
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+    pub(crate) struct Figures {
+        pub(crate) calls: u64,
+        pub(crate) kept: u64,
+        pub(crate) recorded: u64,
+    }
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    static RECORDED: AtomicU64 = AtomicU64::new(0);
+
+    /// One title call of `before` entries kept as global barriers and `after`
+    /// recorded once the merge pass has run. With the switch off one cached
+    /// test and nothing else.
+    pub(crate) fn call(before: usize, after: usize) {
+        if !on() {
+            return;
+        }
+        CALLS.fetch_add(1, Relaxed);
+        KEPT.fetch_add(before as u64, Relaxed);
+        RECORDED.fetch_add(after as u64, Relaxed);
+    }
+
+    /// The figures since the last line, zeroed, so each line counts its own.
+    pub(crate) fn take() -> Figures {
+        Figures {
+            calls: CALLS.swap(0, Relaxed),
+            kept: KEPT.swap(0, Relaxed),
+            recorded: RECORDED.swap(0, Relaxed),
+        }
+    }
+
+    /// The line [`line`] prints, or nothing when the title read no barrier
+    /// call in the window. Pure, so the figures can be read without a run.
+    pub(crate) fn text(frames: f64, frame: u64, figures: &Figures) -> String {
+        if figures.calls == 0 {
+            return String::new();
+        }
+        let per = |n: u64| n as f64 / frames;
+        let a_call = |n: u64| n as f64 / figures.calls as f64;
+        let dropped = figures.kept.saturating_sub(figures.recorded);
+        format!(
+            "title barriers merged (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: {:.1} calls; \
+             of the buffer entries {:.1} kept as global barriers, {:.1} of them recorded after the merge pass ({:.1} \
+             dropped), {:.2} kept and {:.2} recorded a call",
+            per(figures.calls),
+            per(figures.kept),
+            per(figures.recorded),
+            per(dropped),
+            a_call(figures.kept),
+            a_call(figures.recorded),
+        )
+    }
+
+    /// With `LARP_CARD_TIMES`, beside the frame line: the merge pass's effect
+    /// on the title's global barriers over the report's frames.
+    pub(crate) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let text = text(frames, crate::frame::current(), &take());
+        if !text.is_empty() {
+            tracing::info!("{text}");
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
@@ -1670,6 +1796,8 @@ pub(crate) mod stats {
     /// Global barriers a title call records after the merge pass
     /// (`super::dedup_globals`): with `LARP_BARRIER_MERGE=0` this equals
     /// [`PASSED`], and the two together are what an A/B arm is read from.
+    /// The same two figures print in a release build too, under
+    /// `LARP_CARD_TIMES` (`super::merged`).
     pub(crate) const GLOBAL_ENTRIES: usize = 36;
     const COUNTERS: usize = 37;
 
@@ -2249,5 +2377,109 @@ mod merge_tests {
         let mut single = vec![a];
         dedup_globals_with(&mut single, true);
         assert_eq!(single, vec![a]);
+    }
+}
+
+/// The merge figures' reporting switch and line (`super::merged`): the line
+/// an `LARP_BARRIER_MERGE` A/B arm is read from in a recorded run, in a
+/// release build too.
+#[cfg(test)]
+mod merged_tests {
+    use super::merged::{self, Figures};
+
+    /// One test at a time: the counters and the test switch are the process's,
+    /// so two tests counting into them would read each other's calls.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Turns the line's switch to the environment's and clears the counters on
+    /// the way in and out, so a test's figures are its own.
+    struct Clean(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Clean {
+        fn take() -> Clean {
+            let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            merged::reset_for_test();
+            Clean(guard)
+        }
+    }
+
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            merged::reset_for_test();
+        }
+    }
+
+    /// The line carries the two figures the A/B is read from, the switch it
+    /// needs, the frames it divides by and the pass's saving as their
+    /// difference.
+    #[test]
+    fn the_line_names_both_figures_the_savings_and_the_switch() {
+        let figures = Figures { calls: 50, kept: 4000, recorded: 3000 };
+        let text = merged::text(100.0, 4887, &figures);
+        assert!(text.contains("(LARP_CARD_TIMES)"), "the line says the switch it needs: {text}");
+        assert!(text.contains("per frame over 100 frames, to frame 4887"), "{text}");
+        assert!(text.contains("0.5 calls"), "{text}");
+        assert!(text.contains("40.0 kept as global barriers"), "{text}");
+        assert!(text.contains("30.0 of them recorded after the merge pass"), "{text}");
+        assert!(text.contains("10.0 dropped"), "the saving is the two figures' difference: {text}");
+        assert!(text.contains("80.00 kept and 60.00 recorded a call"), "{text}");
+    }
+
+    /// With the merge off the pass is the identity, and the line reads that
+    /// way: the two figures equal and nothing dropped.
+    #[test]
+    fn the_switch_off_reads_the_two_figures_equal() {
+        let figures = Figures { calls: 50, kept: 4000, recorded: 4000 };
+        let text = merged::text(100.0, 1, &figures);
+        assert!(
+            text.contains("40.0 kept as global barriers, 40.0 of them recorded after the merge pass"),
+            "{text}"
+        );
+        assert!(text.contains("0.0 dropped"), "{text}");
+    }
+
+    /// A window in which the title read no barrier call is no line at all,
+    /// rather than a line of zeros: nothing prints per barrier, and nothing
+    /// prints for a window without one.
+    #[test]
+    fn a_window_with_no_title_call_is_no_line() {
+        assert_eq!(merged::text(100.0, 1, &Figures::default()), "");
+    }
+
+    /// The line is the card-times family's switch (`crate::cardzones::times`),
+    /// not a switch of its own and not always on: left to the environment it
+    /// answers as that family does.
+    #[test]
+    fn the_reporting_switch_is_the_card_times_family() {
+        let _clean = Clean::take();
+        merged::set_on_for_test(None);
+        assert_eq!(
+            merged::on(),
+            crate::cardzones::times(),
+            "the reporting switch is the card-times family's"
+        );
+    }
+
+    /// Off, a call is not counted and the counters hold nothing; on, each call
+    /// adds its before and after counts; and a line takes the window it
+    /// printed, so the next counts its own.
+    #[test]
+    fn the_line_is_the_switches_and_the_switch_off_counts_nothing() {
+        let _clean = Clean::take();
+        merged::set_on_for_test(Some(false));
+        assert!(!merged::on(), "the test override is off");
+        merged::call(5, 3);
+        assert_eq!(merged::take(), Figures::default(), "no call is counted with the switch off");
+
+        merged::set_on_for_test(Some(true));
+        assert!(merged::on(), "the test override is on");
+        merged::call(5, 3);
+        merged::call(1, 1);
+        assert_eq!(
+            merged::take(),
+            Figures { calls: 2, kept: 6, recorded: 4 },
+            "each call adds its before and after counts"
+        );
+        assert_eq!(merged::take(), Figures::default(), "a line takes the window it printed");
     }
 }
