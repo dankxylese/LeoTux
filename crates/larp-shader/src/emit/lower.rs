@@ -15889,6 +15889,97 @@ mod f16_narrow_tests {
 }
 
 #[cfg(test)]
+mod rne_tests {
+    use super::f16_bits_rne_model;
+
+    /// The bit path of `Lower::f16_bits` to nearest even, op for op.
+    fn bit_path(x: u32) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let lsb = (rebased >> 13) & 1;
+        let normal = rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13;
+        let normal = if normal >= 0x7C00 { 0x7C00 } else { normal };
+        let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
+        let e = a >> 23;
+        let s = 126u32.wrapping_sub(e).min(31);
+        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+        let q = mant >> s;
+        let s1 = s.wrapping_sub(1) & 31;
+        let half = (mant >> s1) & 1;
+        let rest = u32::from(mant & ((1u32 << s1).wrapping_sub(1)) != 0);
+        let den = q.wrapping_add(half & (rest | (q & 1)));
+        let r = if a < 0x3880_0000 { den } else { normal };
+        let r = if a > 0x7F80_0000 { ((a >> 13) & 0x3FF) | 0x7E00 } else { r };
+        r | sign
+    }
+
+    #[test]
+    fn rounding_in_the_binade_of_c_gives_the_bit_paths_halves() {
+        // Every sign, exponent and top 7 mantissa bits, with the low 16 bits at each
+        // multiple of 0x1000 and its neighbours: every f16 tie and its two sides in the
+        // normal range (bit 12), all ties of the denormal range (bits 13 and up), the
+        // overflow edge 0x477FF000, infinity and NaN payloads. (All 2^32 inputs were checked
+        // the same way outside the test, with and without FTZ.)
+        let mut checked = 0u64;
+        for hi in 0u32..1 << 16 {
+            for m in 0u32..16 {
+                for d in [-1i32, 0, 1] {
+                    let x = (hi << 16).wrapping_add((m << 12).wrapping_add_signed(d) & 0xFFFF);
+                    let want = bit_path(x);
+                    for ftz in [false, true] {
+                        let got = f16_bits_rne_model(x, ftz);
+                        assert_eq!(got, want, "{x:#010x} (ftz {ftz}): {got:#06x}, want {want:#06x}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 3 << 20);
+    }
+
+    /// The cases the conversion-free form must get exactly right, by name:
+    /// ties to even and their neighbours, signed zero, denormals, the finite
+    /// ends, overflow, infinities and NaN payloads.
+    #[test]
+    fn edge_cases_are_bit_exact() {
+        // (label, f32 bits, f16 bits)
+        let cases = [
+            ("signed zero", 0x0000_0000, 0x0000),
+            ("negative signed zero", 0x8000_0000, 0x8000),
+            ("f32 min denormal", 0x0000_0001, 0x0000),
+            ("f32 max denormal", 0x007F_FFFF, 0x0000),
+            ("f16 denormal tie to even", 0x3300_0000, 0x0000),
+            ("f16 denormal above tie", 0x3300_0001, 0x0001),
+            ("f16 denormal 1.5 ulp tie", 0x33C0_0000, 0x0002),
+            ("f16 min normal", 0x3880_0000, 0x0400),
+            ("one", 0x3F80_0000, 0x3C00),
+            ("tie 0.5 ulp to even", 0x3F80_1000, 0x3C00),
+            ("just above tie", 0x3F80_1001, 0x3C01),
+            ("tie 1.5 ulp to even", 0x3F80_3000, 0x3C02),
+            ("negative tie 1.5 ulp", 0xBF80_3000, 0xBC02),
+            ("max finite f16", 0x477F_E000, 0x7BFF),
+            ("just below overflow tie", 0x477F_EFFF, 0x7BFF),
+            ("overflow tie 65520", 0x477F_F000, 0x7C00),
+            ("just above overflow tie", 0x477F_F001, 0x7C00),
+            ("infinity", 0x7F80_0000, 0x7C00),
+            ("negative infinity", 0xFF80_0000, 0xFC00),
+            ("quiet nan", 0x7FC0_0000, 0x7E00),
+            ("signaling nan payload", 0x7F80_0001, 0x7E00),
+            ("top payload nan", 0x7FFF_FFFF, 0x7FFF),
+            ("negative nan", 0xFFC0_0000, 0xFE00),
+        ];
+        for (label, x, want) in cases {
+            for ftz in [false, true] {
+                let got = f16_bits_rne_model(x, ftz);
+                assert_eq!(got, want, "{label}: {x:#010x} (ftz {ftz}) -> {got:#06x}, want {want:#06x}");
+            }
+            assert_eq!(bit_path(x), want, "{label}: the reference bit path of {x:#010x}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
