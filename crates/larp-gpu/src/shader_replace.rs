@@ -1337,3 +1337,36 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new("  ")), None);
     }
 }
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{SHADOW_PS_PROBE, replacement_selected};
+
+    #[test]
+    fn the_shadow_ps_probe_is_selected_only_with_its_switch_for_its_own_program() {
+        assert_eq!(SHADOW_PS_PROBE, ("4a399c417a239bc8", "pixel"));
+        assert!(
+            !replacement_selected(SHADOW_PS_PROBE.0, SHADOW_PS_PROBE.1, false),
+            "the probe is off by default: the translation must be used"
+        );
+        assert!(
+            replacement_selected(SHADOW_PS_PROBE.0, SHADOW_PS_PROBE.1, true),
+            "with the switch on the probe is selected"
+        );
+    }
+
+    #[test]
+    fn every_other_replacement_is_selected_with_the_probe_switch_off() {
+        for (hash, stage) in [
+            ("4a399c417a239bc8", "vertex"),
+            ("4a399c417a239bc8", "compute"),
+            ("5d627391703fcb4c", "pixel"),
+            ("5d627391703fcb4c", "vertex"),
+            ("7c649c422f6208e4", "pixel"),
+            ("191ecaed66eea3b1", "compute"),
+        ] {
+            assert!(replacement_selected(hash, stage, false), "{hash} {stage} is not the probe");
+            assert!(replacement_selected(hash, stage, true), "{hash} {stage} is not the probe");
+        }
+    }
+}
