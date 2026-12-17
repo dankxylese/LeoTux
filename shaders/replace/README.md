@@ -7,6 +7,10 @@ container in place of the translator's code for that program. The layer finds th
 place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
 names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
+One file here is not a fix: `4a399c417a239bc8.pixel.hlsl` is a measurement-only probe (T30-14) with no
+sampling, discard or material work. It is selected only when `LARP_SHADOW_PS_PROBE` is on; off by default,
+the translation is used. It breaks the shadow picture while the arm is on; its header says so.
+
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
