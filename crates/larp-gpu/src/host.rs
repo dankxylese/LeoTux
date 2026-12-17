@@ -103,8 +103,11 @@ pub(crate) struct Host {
     copy_waited: Mutex<[u64; 2]>,
     /// With `LARP_COPY_WAIT_SMART`: per host queue, the destinations of the
     /// copies sent to the copy queue since it last went behind them
-    /// ([`crate::copywait::Pending`], [`Host::note_copy_dests`]).
-    copy_pending: Mutex<[crate::copywait::Pending; 2]>,
+    /// ([`crate::copywait::Pending`], [`Host::note_copy_dests`]). Touched
+    /// only while the submission lock (`submitted`) is held: `note_copy_dests`
+    /// from `copy_send_refs`, `behind_copies` and `behind_copies_for_lists`
+    /// from `Host::submit`. No lock of its own sits in the copies glue.
+    copy_pending: std::cell::RefCell<[crate::copywait::Pending; 2]>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -129,7 +132,8 @@ pub(crate) struct Host {
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
-// free-threaded; the event handle is only waited on under `submitted`.
+// free-threaded; the event handle is only waited on under `submitted`, and
+// `copy_pending` is only touched while `submitted` is held.
 unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
@@ -3820,7 +3824,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
-            copy_pending: Mutex::new([crate::copywait::Pending::default(), crate::copywait::Pending::default()]),
+            copy_pending: std::cell::RefCell::new([crate::copywait::Pending::default(), crate::copywait::Pending::default()]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -9401,13 +9405,19 @@ impl Host {
 
     /// With `LARP_COPY_WAIT_SMART`: records what `copies` write, pending on
     /// the copy queue for each host queue until it goes behind them
-    /// ([`Host::behind_copies`], [`Host::behind_copies_for_lists`]). A copy
-    /// of no bytes writes nothing; one with no known destination makes the
-    /// proof unavailable for the copies pending on both queues.
+    /// ([`Host::behind_copies`], [`Host::behind_copies_for_lists`]). Called
+    /// under the submission lock, as [`Host::copy_send`] is, so the pending
+    /// set needs no lock of its own. A copy of no bytes writes nothing; one
+    /// with no known destination makes the proof unavailable for the copies
+    /// pending on both queues.
     fn note_copy_dests(&self, copies: &[CopyRef<'_>]) {
+        // Split at the pending guard and the push loop in cardcalls' SLOW_US
+        // shape: a stall in this row says whether it was getting the pending
+        // set or pushing the Dest's. With LARP_CARD_TIMES off neither clock
+        // is read.
         let timed = crate::cardzones::times();
         let began = timed.then(now_us);
-        let mut pending = self.copy_pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.copy_pending.borrow_mut();
         let taken = timed.then(now_us);
         for c in copies {
             if c.len == 0 {
@@ -9473,7 +9483,7 @@ impl Host {
         }
         waited[queue] = value;
         if crate::perf_flags::copy_wait_smart() {
-            self.copy_pending.lock().unwrap_or_else(|e| e.into_inner())[queue].clear();
+            self.copy_pending.borrow_mut()[queue].clear();
         }
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
@@ -9511,19 +9521,19 @@ impl Host {
         let reached = unsafe { self.copy_fence.GetCompletedValue() } >= value;
         if reached {
             waited[queue] = value;
-            self.copy_pending.lock().unwrap_or_else(|e| e.into_inner())[queue].clear();
+            self.copy_pending.borrow_mut()[queue].clear();
             COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
             return;
         }
         {
-            let mut pending = self.copy_pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.copy_pending.borrow_mut();
             if crate::copywait::skip_wait(crate::perf_flags::copy_wait_smart(), &mut pending[queue], current, earlier) {
                 COPY_WAIT_SKIPS.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
         waited[queue] = value;
-        self.copy_pending.lock().unwrap_or_else(|e| e.into_inner())[queue].clear();
+        self.copy_pending.borrow_mut()[queue].clear();
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.

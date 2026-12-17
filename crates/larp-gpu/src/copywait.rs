@@ -39,6 +39,9 @@ pub(crate) struct Dest {
 
 /// The destinations of the copies the copy queue was sent, for one host
 /// queue, since that queue last went behind the copy queue's fence.
+/// Touched only under the submission lock (`Host::submitted`: `note_copy_dests`
+/// from `copy_send_refs`, `behind_copies` and `behind_copies_for_lists` from
+/// `Host::submit`), so it needs no lock of its own.
 #[derive(Default, Debug)]
 pub(crate) struct Pending {
     /// Joined per host copy ([`join`]) in place once [`skip_wait`] has run.
