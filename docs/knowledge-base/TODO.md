@@ -28,11 +28,16 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   loads). The DXIL is dumped in `run-dirs/leotux-645cc19/shader-dump-dense-profile-1/`.
 - **Inside the pair, the pixel translation is the bloat.** The DXIL profile dig (`2026-12-17-dxil-profile-dig.md`)
   disassembled the dumped shaders: PS 4,981 translated instructions against 401 native (12.4× inflation),
-  VS 4,858 against 1,678 (2.9×). **91 copies of a 42-instruction f16_bits rounding sequence are 3,822 PS
+  VS 4,858 against 1,678 (2.9×). **91 copies of the 42-instruction f16_bits rounding sequence are 3,822 PS
   instructions (76.7 %)**; upstream #3825 (f32→f16 nearest-even, 17 ops vs 42, bit-exact) removes 2,275
   instructions (45.7 % of the PS, 23.1 % of the pair). The VS has 330 `legacy_mul` guards (1,043 instr,
   21.5 %; the merged #6284 caps that at 10.6 % of the pair). Host-float #484 is ~1.3 % of the pair
   (bit 0 only), #5515 has zero sites, CFG simplify ≤0.7 %.
+- **After the f16 landing** the second profile (`2026-12-17-dxil-profile-postf16-dig.md`) reads PS
+  **3,070** instructions (−38.4 %; 91 × 21-op cores + pack/widen = still 76.7 % half-float) and the VS
+  unchanged (4,858; #6284/#3758 folded 0 sites there). Ranked next cuts: VS `legacy_mul` guards as a
+  plain-product bit (1,034 ops, 13.0 % of the pair), dropping the NaN arm of `f16_bits_rne` (455 ops,
+  5.7 % of the pair), `LARP_HOST_FLOAT` bit 0 as an A/B, and folding `legacyF16ToF32(imm)` (≈1 %).
 - **The f16 narrowing landed and moved the dense scene**: `dense-verify-1` (2026-12-17, `38541b78`)
   draw-matched against `dense-profile-1`: the heavy pair 12.91 → **6.56 ms** median (down 49 %), the
   frame 22–24 → **26–28.6 fps** at 6–9.5k draws (35.0 ms median in its 33 in-world samples, p90 39.7,
