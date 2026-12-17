@@ -55,6 +55,13 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   `LARP_SUBMIT_AHEAD=1` (erases the unsent gap but adds a 10.15 ms present drain). `LARP_PIPELINE_WAIT_MS`
   and `LARP_DSTORAGE_*` do nothing for these gaps. So 30 fps needs both: a further PS cut (the T30-20..22
   lanes) and the CPU/submission pacing (T30-23 code lane + the T30-24 dense arms).
+- **The four batch-4 arms at the dense spot** (`a792e161`, draw-matched where possible): `LARP_HOST_FLOAT=24`
+  (bits 3+4) is the frame winner — heavy pair 6.56 → **4.89 ms**, 34.2 ms / **29.3 fps** median
+  (30.1 fps at 6–7k draws, 38.3 at 7–8k); `LARP_FED_GPU_UPLOAD=1` ran (prepare 4.6, behind-copy-queue
+  0.83) but frame in noise; `LARP_SUBMIT_AHEAD=1` erased the unsent gap with present wait 0.057 ms,
+  under noise; `LARP_COPY_WAIT_SMART=1` skipped 0.0 in the dense scene (no change) and one 1,056 ms
+  preparing stall appeared with the **mip store at 1,966 of 2,048 MiB** (0.48 dropped) — a separate
+  lead (T30-26). Next: the combined arm `dense-combo-1` (fast bits + submit-ahead + fed upload).
 - Layer CPU is not the dense scene's limit: preparing ~4.6–5.8 ms, copies 0.2–1.15 ms
   (`/emit` 0.85 over ~895 fed-heap copies, not 4,302 — per-copy dig), GPU column 1.8–4.7 ms, and the
   card is 100 % busy only in the dense area.
