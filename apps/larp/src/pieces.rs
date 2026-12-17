@@ -532,3 +532,25 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     larp_hle::rootsize::hooked();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::bvh_index_count;
+
+    #[test]
+    fn bvh_skips_index_metadata_without_a_buffer() {
+        assert_eq!(bvh_index_count(0, 0, |addr| panic!("unexpected read at {addr:#x}")), 0);
+    }
+
+    #[test]
+    fn bvh_prefers_packed_triangles_to_plain_indices() {
+        let read = |addr| match addr {
+            0x100A => 0x0080_0005,
+            0x2008 => 24,
+            _ => panic!("unexpected read at {addr:#x}"),
+        };
+        assert_eq!(bvh_index_count(0, 0x2000, read), 24);
+        assert_eq!(bvh_index_count(0x1000, 0, read), 15);
+        assert_eq!(bvh_index_count(0x1000, 0x2000, read), 15);
+    }
+}
