@@ -225,6 +225,20 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+/// Whether a compute program's UAV heap handles are marked globally coherent across
+/// `s_barrier` (`shader::Shader::coherent_views`): on unless `LARP_COHERENT_VIEWS` is the
+/// literal `0` (larp-amd `5414ec2`, ported from blueoutpost/CNF-Larp-linux-amd). Part of the
+/// translation: the shader cache keys on it (`crate::SWITCHES`).
+pub(super) fn coherent_views_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_coherent_views(std::env::var("LARP_COHERENT_VIEWS").ok().as_deref()))
+}
+
+/// `LARP_COHERENT_VIEWS`'s value: off only for `0` (trimmed), on otherwise or unset.
+fn parse_coherent_views(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
