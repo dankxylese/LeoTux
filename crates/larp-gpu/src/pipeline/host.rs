@@ -371,8 +371,12 @@ pub(crate) struct Input {
     pub(crate) per_instance: bool,
 }
 
-/// The console's own primitive topology types.
-const RECTANGLES: i32 = 19;
+/// The console's own primitive topology types (PSO topology type,
+/// pipeline-state subobject 14): rectangles 19, quads 32. `draw`'s
+/// `RECTANGLES = 17` / `QUADS = 19` are the IA list topologies, a
+/// different enum that collides on 19 (register row S26).
+pub(crate) const RECTANGLES: i32 = 19;
+pub(crate) const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
@@ -1129,24 +1133,15 @@ impl HostPipeline {
 }
 
 /// The topology type the host pipeline is made with: the console's
-/// rectangles and quads draw as triangles (`crate::draw`), so the pass-name
-/// line names the type the pipeline was made with and not the title's number.
+/// rectangles (PSO type 19) and quads (PSO type 32) draw as triangles
+/// (`crate::draw`), so the pass-name line names the type the pipeline was
+/// made with and not the title's number. 17 is the IA rectangle-list
+/// topology, not a PSO type, but a console value must never reach the
+/// driver's `PrimitiveTopologyType` unmapped, so it maps to triangle too.
 pub(crate) fn topology_type(g: &GraphicsState) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
-    // The console's own topology values, as `draw` reads them for the same
-    // decision (`RECTANGLES` is 17, `QUADS` 19) — the module-level constants
-    // above are a *different* pair (19 and 32), and comparing against those
-    // left a rectangle pipeline printed as `type 17`, which the gate's test
-    // caught. Which pair a console PSO description actually carries is open;
-    // the layer's drawing paths use these two.
-    const CONSOLE_RECTANGLES: i32 = crate::draw::RECTANGLES as i32;
-    const CONSOLE_QUADS: i32 = crate::draw::QUADS as i32;
-    // The module-level constants above also name a quad value (32); whichever reading
-    // of this field is right, a console value must never reach the driver's
-    // `PrimitiveTopologyType` unmapped (register row S26 carries the question). Their
-    // rectangle value (19) is `draw::QUADS` here, so the set is 17 | 19 | 32.
-    const LEGACY_QUADS: i32 = 32;
+    const IA_RECTANGLES: i32 = crate::draw::RECTANGLES as i32;
     match g.topology.0 {
-        CONSOLE_RECTANGLES | CONSOLE_QUADS | LEGACY_QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        RECTANGLES | QUADS | IA_RECTANGLES => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         _ => g.topology,
     }
 }
