@@ -17,9 +17,10 @@
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
 //!
 //! Of the environment's switches, the ones a blob's name provably cannot
-//! follow from are [`RUNTIME_ONLY`] and its prefixes — the list our launchers'
-//! own knobs are curated into, so that an A/B arm of one of them does not
-//! start over. Everything else named `LARP_` or `VKD3D_` is in the identity.
+//! follow from are [`RUNTIME_ONLY`] and its prefixes — the list the switches
+//! our launchers export and the switches the crates read are curated into, so
+//! that an A/B arm of one of them does not start over. Everything else named
+//! `LARP_` or `VKD3D_` is in the identity.
 //!
 //! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
@@ -56,13 +57,16 @@ const RECORD: usize = 32;
 /// code and the state's text ([`super::blobs`]'s `name`), and none of these is
 /// in any of the four.
 ///
-/// The list is curated against what our launchers export
-/// (`every_switch_our_launchers_export_is_classified`): a switch `play.sh` or
-/// `linux/run.sh` sets and this list omits makes every A/B arm of it start
-/// over — measured, 62,335 pipelines described again and the entry frame
-/// 506 ms -> 4,594 ms between two runs differing only in runtime knobs
-/// (register S20). A name that can reach one of the four stays out; the
-/// launcher's own such names are in [`DESCRIPTION_INPUTS`].
+/// The list is curated against both what our launchers export
+/// (`every_switch_our_launchers_export_is_classified`) and the switches the
+/// crates read (`CODE_READS`, `every_switch_the_crates_read_is_classified`): a
+/// switch `play.sh` or `linux/run.sh` sets, or a crate reads and no launcher
+/// sets, and this list omits makes every A/B arm of it start over — measured,
+/// 62,335 pipelines described again and the entry frame 506 ms -> 4,594 ms
+/// between two runs differing only in runtime knobs (register S20); the
+/// launcher-less `LARP_PASS_NAME` and `LARP_ALIAS_SHARE` were found the same
+/// way (S28). A name that can reach one of the four stays out; the names that
+/// do are in [`DESCRIPTION_INPUTS`].
 const RUNTIME_ONLY: &[&str] = &[
     // The pipeline cache's own behaviour — what is waited for, held resident
     // and kept, and this manifest's own switch.
@@ -198,20 +202,220 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
     "LARP_RUN_NAME",
+    // Diagnostics, capture, recording and the checks: crash and Aftermath
+    // dumps, the frame and target captures, the pass recorder, the oracle
+    // checks, thread stacks, the audio logs, PIX and the debug layer's
+    // switches. Every one prints, counts, dumps or names; none describes a
+    // pipeline.
+    "LARP_AFTERMATH",
+    "LARP_AFTERMATH_PATH",
+    "LARP_ALIAS_POOL_DUMP",
+    "LARP_ASK_WHY",
+    "LARP_CAPTURE",
+    "LARP_CAPTURE_FRAMES",
+    "LARP_CAPTURE_WORLD",
+    "LARP_CAPTURE_WORLD_EVERY",
+    "LARP_D3D12_DEBUG",
+    "LARP_D3D12_DRED",
+    "LARP_D3D12_GBV",
+    "LARP_DSTORAGE_CACHE_CHECK",
+    "LARP_DUMP_DRAW_BYTES",
+    "LARP_DUMP_TARGETS",
+    "LARP_DXIL",
+    "LARP_FEED_DROP",
+    "LARP_GPU_TIMING",
+    "LARP_GUARD_HOT",
+    "LARP_HEAP_CHECK",
+    "LARP_KEPT_CHECK",
+    "LARP_NAME_OBJECTS",
+    "LARP_NOTE_BUFFERS",
+    "LARP_PIX",
+    "LARP_PIX_MARKERS",
+    "LARP_RECORD",
+    "LARP_RECORD_BACKLOG_MB",
+    "LARP_RECORD_CHUNK_MB",
+    "LARP_RECORD_CONSTANTS",
+    "LARP_RECORD_COPIES",
+    "LARP_RECORD_CROP",
+    "LARP_RECORD_DEPTH",
+    "LARP_RECORD_FIRST",
+    "LARP_RECORD_FLASH",
+    "LARP_RECORD_POOL_MB",
+    "LARP_RECORD_RING_MB",
+    "LARP_RECORD_TOGGLE_GB",
+    "LARP_SHADER_NAMES",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_STREAMED_FINAL_CHECK",
+    "LARP_VOICE_LOG",
+    "LARP_WARP",
+    "LARP_WATCH_PICKS",
+    "LARP_WCHEAP_FINAL_CHECK",
+    "LARP_WRITERS",
+    "LARP_XMA_DUMP",
+    "LARP_XMA_PRIORITY",
+    // Host-runtime knobs of the allocator, descriptor tables, queues, view
+    // creation, ray tracing's buffers, texture decode and the device's
+    // capability refusal: they choose where bytes and handles live, how they
+    // are decoded or whether a path runs, never what a pipeline is described
+    // as.
+    "LARP_ALLOW_NO_RT",
+    "LARP_BCPACK_OLD_BC7",
+    "LARP_BYTE_VIEWS",
+    "LARP_CARD_BUFFERS_PLACED",
+    "LARP_EVEN_PACING",
+    "LARP_FAST_HEAP_TABLES",
+    "LARP_HEAP_COALESCE",
+    "LARP_MEMORY_ORPHANS",
+    "LARP_ONE_QUEUE",
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OWNERLESS_VIEWS",
+    "LARP_REFLEX_SLEEP",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_RT_POSITIONS_MB",
+    "LARP_RT_WHOLE",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_TILES_AFTER_COPIES",
+    "LARP_WINE_NO_SPARSE",
+    // Presentation's other names: HDR10 output, the window's borderless and
+    // tearing modes, the theme and the overlay's parts, the upscalers' and
+    // frame generation's own settings (the launcher's A/B arms, like
+    // `LARP_UPSCALER`), and the settings menu's picture rows (`larp-game`'s
+    // `SETTINGS`, `larp-hle`'s settings).
+    "LARP_BORDERLESS_COMPOSED",
+    "LARP_BORDERLESS_EXACT",
+    "LARP_CVV",
+    "LARP_DARK_TITLE",
+    "LARP_DLSS_JITTER",
+    "LARP_DLSS_LOG",
+    "LARP_DLSS_PRESET",
+    "LARP_EXPERIMENTAL_VIRTUAL_HUD",
+    "LARP_EXPOSURE",
+    "LARP_FG_HUDLESS",
+    "LARP_FG_PACE_MADE",
+    "LARP_FIRST_PERSON",
+    "LARP_FSR_AUTO_EXPOSURE",
+    "LARP_FSR_PRE_EXPOSURE",
+    "LARP_HDR",
+    "LARP_HDR_MAX_NITS",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_HUD_PLACEMENT",
+    "LARP_HUD_SCALE",
+    "LARP_LANGUAGE",
+    "LARP_MVFG_OFF",
+    "LARP_NATIVE_OUTPUT",
+    "LARP_NATIVE_SIZE",
+    "LARP_NO_TEARING",
+    "LARP_SHARPENING",
+    "LARP_SL_BUFFERS",
+    "LARP_STREAMLINE_LOG",
+    "LARP_STREAMLINE_VERIFY",
+    "LARP_TEXTURE_DETAIL",
+    // The layer's emulation of the console's software: input (`controls.ini`'s
+    // rows, the DualSense options, mouse and camera modes), movie skipping,
+    // audio priority, the relaunch handle, thread placement, waits, the
+    // trainer's page and what the title is told its own memory is.
+    "LARP_ADS_SENS",
+    "LARP_CORES",
+    "LARP_DS_TOUCHPAD",
+    "LARP_DS_TRIGGER_RUMBLE",
+    "LARP_DUALSENSE",
+    "LARP_FLIGHT_MOUSE",
+    "LARP_IME_DETACH",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_LMB_MELEE",
+    "LARP_MAP_DRAG_INVERT",
+    "LARP_MAP_DRAG_SENS",
+    "LARP_MAP_MOUSE",
+    "LARP_MAP_WHEEL_INVERT",
+    "LARP_MOUSE_CAMERA",
+    "LARP_MOUSE_CAMERA_SENS",
+    "LARP_RELAUNCHED_FROM",
+    "LARP_SKIP_BINK",
+    "LARP_SKIP_INTRO",
+    "LARP_SKIP_NULL_CHAIN",
+    "LARP_SKIP_NULL_VTABLE",
+    "LARP_SKIP_SMALL_WRITE",
+    "LARP_STICK_DRAG_RANGE",
+    "LARP_TITLE_MEMORY",
+    "LARP_TRAINER",
+    "LARP_WAIT_SPIN_US",
+    "LARP_WALK_KEY",
+    "LARP_WALK_SCALE",
+    // Paths: the title's dump, the upscalers' and Streamline's folders, the
+    // input library and script, and the controls' file.
+    "LARP_CONTROLS_INI",
+    "LARP_DITTOSR_PATH",
+    "LARP_FSR_PATH",
+    "LARP_GAME_DIR",
+    "LARP_INPUT_SCRIPT",
+    "LARP_SDL_PATH",
+    "LARP_STREAMLINE_DIR",
+    // Which creations are passed over, not how a creation is described: the
+    // AMD glass prepass workaround, the leave-out list and the skip list.
+    "LARP_AMD_GLASS_PREPASS",
+    "LARP_LEAVE_OUT",
+    "LARP_SKIP_PIPELINES",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
 /// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
 /// `linux/run.sh` before the layer starts and never reaches it.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &["LARP_PRELOAD_", "LARP_LOG_", "LARP_LINUX_"];
 
-/// The names our launchers export that DO change what a pipeline is described
-/// as, each with the reason it does: they stay in the identity, and this is
-/// the only way a launcher's export may
-/// (`every_switch_our_launchers_export_is_classified`).
-const DESCRIPTION_INPUTS: &[(&str, &str)] = &[(
-    "LARP_SHADER_REPLACE",
-    "the folder of replacement shaders a translation takes; a replacement's bytes are a name's `code` part",
-)];
+/// The names our launchers export or the crates read that DO change what a
+/// pipeline is described as, each with the reason it does: they stay in the
+/// identity, and this is the only way one may
+/// (`every_switch_our_launchers_export_is_classified`,
+/// `every_switch_the_crates_read_is_classified`).
+const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
+    (
+        "LARP_SHADER_REPLACE",
+        "the folder of replacement shaders a translation takes; a replacement's bytes are a name's `code` part",
+    ),
+    (
+        "LARP_NVIDIA_SHADOW_REPLACE",
+        "which replacement variant a shadow shader takes (`1`/`o3`/`od`/`skip`); the replacement is a name's `code` part",
+    ),
+    (
+        "LARP_PIPELINE_BLOBS",
+        "the blobs' own switch: off, no pipeline is read by or written to its blob, so a run with it off cannot share a manifest made with it on",
+    ),
+    (
+        "LARP_AMD_SPLIT_JOINS",
+        "the translator's form for a join after a per-lane skip on a Windows AMD host; in `larp_shader::SWITCHES`, and the two forms are different code",
+    ),
+    (
+        "LARP_LOOP_REPORT",
+        "the translator's store of a loop stopped by the limit; it changes the translation and is in `larp_shader::SWITCHES`",
+    ),
+    (
+        "LARP_MESH_EDGE_FLAGS",
+        "how the translator reads a mesh primitive's corner index (with its edge flag or not); in `larp_shader::SWITCHES`, and the code differs",
+    ),
+    (
+        "LARP_NO_LIVE_QUADS",
+        "whether the translator lets a killed lane leave at the kill; in `larp_shader::SWITCHES`, and the code differs",
+    ),
+    (
+        "LARP_SHADER_LOOP_LIMIT",
+        "the translated loop's iteration limit, part of the translation; hashed by the translation settings (`larp_shader::SWITCHES`)",
+    ),
+    (
+        "LARP_SHADER_OPT",
+        "the clean-up passes over a translated program, part of the translation; hashed by the translation settings (`larp_shader::SWITCHES`)",
+    ),
+    (
+        "LARP_FG_BACKEND",
+        "which frame-generation backend's pipelines are made: a settings-menu start option a pipeline of the layer's depends on (`larp-hle`'s `STARTS` and its `IN_THE_IDENTITY`)",
+    ),
+    (
+        "LARP_MFG_UNLOCKER",
+        "whether the frame-generation unlocker's pipelines are made: a settings-menu start option a pipeline of the layer's depends on (`larp-hle`'s `STARTS` and its `IN_THE_IDENTITY`)",
+    ),
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1283,7 +1487,7 @@ mod tests {
         );
         // The net itself: a switch no one classified is caught, so this test
         // cannot pass because `DESCRIPTION_INPUTS` is short.
-        assert_eq!(unclassified(["LARP_SHADER_OPT"]), ["LARP_SHADER_OPT"]);
+        assert_eq!(unclassified(["LARP_NOT_CLASSIFIED"]), ["LARP_NOT_CLASSIFIED"]);
         for &(input, reason) in DESCRIPTION_INPUTS {
             assert!(!reason.is_empty(), "{input} is asserted an input with no reason");
             assert!(!runtime_only(input), "{input} is listed runtime-only and asserted a description input");
@@ -1310,7 +1514,7 @@ mod tests {
         );
         // The net itself: a name no one classified is caught, so this test
         // cannot pass because `DESCRIPTION_INPUTS` is short.
-        assert_eq!(unclassified(["LARP_SHADER_OPT"]), ["LARP_SHADER_OPT"]);
+        assert_eq!(unclassified(["LARP_NOT_CLASSIFIED"]), ["LARP_NOT_CLASSIFIED"]);
     }
 
     /// The code-side list holds the reads the cross-lane review found (register
