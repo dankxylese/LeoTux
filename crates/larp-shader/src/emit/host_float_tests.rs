@@ -304,6 +304,51 @@ fn each_bit_only_changes_its_own_lowering() {
     );
 }
 
+/// A constant half widened by `v_cvt_f32_f16` becomes the f32 constant at
+/// lowering time: no `legacyF16ToF32` call is emitted, and the module is the
+/// one a direct move of that f32 constant makes (with the clean-up passes off
+/// too, so the fold is the lowering's own).
+#[test]
+fn immediate_half_widen_folds_to_a_float_constant() {
+    // half 0x4200 is 3.0, whose f32 bits are 0x40400000.
+    let convert = [vop1(0x00B, 0, 0xFF), 0x4200];
+    let moved = [vop1(0x001, 0, 0xFF), 0x4040_0000];
+    with_shader_opt(0, || {
+        assert_eq!(
+            dxil_of(&convert),
+            dxil_of(&moved),
+            "the folded immediate must be the f32 constant, with no call left"
+        );
+    });
+    // With the clean-up passes on it is the same constant module as well.
+    assert_eq!(dxil_of(&convert), dxil_of(&moved));
+}
+
+/// Folding the two half clamp constants to f32 constants lets the bit-2
+/// `med3` clamp fire at a site whose constants arrived through
+/// `legacyF16ToF32` of immediates.
+#[test]
+fn folded_half_immediates_unlock_the_med3_clamp() {
+    let body = [
+        vop1(0x00B, 1, 0xFF),
+        0xBC00, // v1 = -1.0 (half)
+        vop1(0x00B, 2, 0xFF),
+        0x3C00, // v2 = +1.0 (half)
+        vop3_med3(0, vgpr(4), vgpr(1), vgpr(2))[0], // v0 = med3(v4, v1, v2)
+        vop3_med3(0, vgpr(4), vgpr(1), vgpr(2))[1],
+    ];
+    let off = with_float_bits(0, || dxil_of(&body));
+    let clamp = with_float_bits(4, || dxil_of(&body));
+    assert_ne!(
+        clamp, off,
+        "bit 2 must clamp med3 with two folded half constants"
+    );
+    assert!(
+        clamp.len() < off.len(),
+        "the clamp must be shorter than the NaN-safe med3"
+    );
+}
+
 /// The legacy multiply's `0 * anything = +0` rule, signed zero included
 /// (upstream `236f4d10`): a plain `fmul` turns `-3 * 0` and `5 * -0` into -0,
 /// which a later reciprocal, sign or `< 0` tells apart from +0.
