@@ -39,7 +39,14 @@ launcher's defaults** (`play.sh`: `workers=4`, `priority=below`, `mips=2048`, `c
 `dedupe=0` — texture dedupe was on in the run but measured inert, and a mistake in it is a stale level
 on the card rather than a slow frame, so it is off unless asked for (`--set dedupe=1` is the run's arm);
 each is a `--set` away, and `auto` on the first three exports nothing so
-`run.sh` and its environment file choose), so a run started from the launcher
+`run.sh` and its environment file choose), and the 2026-12-17 dense-scene batch's three switches are
+on by default as well — `LARP_HOST_FLOAT=24` (bits 3+4: the plain `legacy_mul` product and the f16 NaN
+arm dropped, a documented fast-math divergence from the console), `LARP_FED_GPU_UPLOAD=1` (the fed heap
+written in place, staging when the device reports `GPUUploadHeapSupported=false`) and
+`LARP_SUBMIT_AHEAD=1` (title queue calls on their own thread); `play.sh` and `linux/run.sh` both default
+them, and `LARP_HOST_FLOAT=0`, `LARP_FED_GPU_UPLOAD=0` and `LARP_SUBMIT_AHEAD=0` in the environment or
+`linux.env` turn each back off (`LARP_COPY_WAIT_SMART` stays off: 0 skips in the dense scene, and its
+failure mode is a race) — so a run started from the launcher
 carries this row's configuration apart from texture dedupe — the uncapped scope and the instruments
 stay the run harness's:
 
