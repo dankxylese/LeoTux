@@ -5,6 +5,7 @@ use std::time::Duration;
 #[derive(Debug, PartialEq)]
 enum Step {
     Slept { spins: u32, duration: Duration },
+    Yielded { spins: u32 },
     Copied,
 }
 
@@ -30,6 +31,11 @@ pub(super) fn spin_loop() {
     SPINS.set(SPINS.get().saturating_add(1));
 }
 
+pub(super) fn yield_now() {
+    std::thread::yield_now();
+    pause_at(Step::Yielded { spins: SPINS.get() });
+}
+
 pub(super) fn sleep(duration: Duration) {
     std::thread::sleep(duration);
     pause_at(Step::Slept {
@@ -42,6 +48,13 @@ pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     let words = super::read_words(handle);
     pause_at(Step::Copied);
     words
+}
+
+#[test]
+fn read_record_spin_policy_spins_yields_then_sleeps() {
+    assert_eq!(super::READ_RECORD_YIELD, 64);
+    assert_eq!(super::READ_RECORD_SPINS, 128);
+    assert!(super::READ_RECORD_YIELD < super::READ_RECORD_SPINS);
 }
 
 #[test]
@@ -69,11 +82,16 @@ fn contended_reader_retries_until_the_record_is_published() {
             super::read_record::<8>(handle)
         });
 
+        // The policy: `READ_RECORD_YIELD` spins (~64) then one yield, then
+        // `READ_RECORD_SPINS - 1` spins in total before the 1 ms sleep.
+        let (step, resume) = next();
+        assert_eq!(step, Step::Yielded { spins: super::READ_RECORD_YIELD });
+        drop(resume);
         let (step, resume) = next();
         assert_eq!(
             step,
             Step::Slept {
-                spins: super::READ_SPINS,
+                spins: super::READ_RECORD_SPINS - 1,
                 duration: Duration::from_millis(1)
             }
         );

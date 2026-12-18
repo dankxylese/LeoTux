@@ -1334,26 +1334,30 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
+/// Spin iterations in [`read_record`] before yielding, and total retries
+/// before sleeping 1 ms.
 ///
 /// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
 /// on ordinary, unpreempted writes to other slots in the same stripe, producing
 /// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
-/// still backing off to 1 ms when a writer is genuinely preempted.
-const READ_SPINS: u32 = 2048;
+/// The budget stays above 32 so normal writers finish without sleeping; past
+/// `READ_RECORD_YIELD` retries the reader yields once instead of spinning, and
+/// `READ_RECORD_SPINS` retries sleep 1 ms, keeping an SMT sibling free when a
+/// writer is genuinely preempted on <=16T CPUs (upstream 4d323f0, #1419 intent).
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, sleep, spin_loop, yield_now};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::{hint::spin_loop, thread::sleep, thread::yield_now};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = READ_SPINS;
+    let mut spins = 0u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1376,9 +1380,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         }
         // A preempted lower-priority writer needs a runnable CPU to finish.
         // Yielding only to other runnable peers can keep all cores busy.
-        if spins_left > 0 {
-            spins_left -= 1;
-            spin_loop();
+        if spins < READ_RECORD_SPINS {
+            if spins == READ_RECORD_YIELD {
+                yield_now();
+            } else {
+                spin_loop();
+            }
+            spins += 1;
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
