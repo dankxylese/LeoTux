@@ -3708,6 +3708,7 @@ mod legacy_tests {
         // (64 bytes); the upstream test filled the older 48-byte desc.
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
             Width: 32,
             Height: 32,
             DepthOrArraySize: 1,
