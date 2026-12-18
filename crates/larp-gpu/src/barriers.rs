@@ -120,6 +120,7 @@ pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_RENDER_TARGET: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
@@ -723,7 +724,7 @@ const SYNC_NAMES: [(u32, &str); 19] = [
     (0x8, "VERTEX_SHADING"),
     (0x10, "PIXEL_SHADING"),
     (0x20, "DEPTH_STENCIL"),
-    (0x40, "RENDER_TARGET"),
+    (ACCESS_RENDER_TARGET, "RENDER_TARGET"),
     (0x80, "COMPUTE_SHADING"),
     (0x100, "RAYTRACING"),
     (0x200, "COPY"),
@@ -2417,15 +2418,14 @@ mod tests {
         Group { kind: GROUP_BUFFER, count: entries.len() as u32, records: entries.as_ptr().cast() }
     }
 
-    fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> TextureRecord {
-        TextureRecord {
+    fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
             sync: [0, 0],
             access: [0, 0],
             layout: [from, to],
-            resource,
+            resource: resource as *mut core::ffi::c_void,
             sub: [sub, 0, 0, 0, 0, 0],
             flags,
-            _pad: 0,
         }
     }
 

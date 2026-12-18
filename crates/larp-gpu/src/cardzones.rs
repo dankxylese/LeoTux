@@ -1958,7 +1958,7 @@ mod owner_landed_tests {
 #[cfg(test)]
 mod copy_wait_tests {
     use super::{
-        COPY_WAIT_SETS, QueueWaitWord, WAIT_COPY, WAIT_OTHER, clear_queue_waits, copy_wait_set_index,
+        COPY_WAIT_SETS, WAIT_COPY, WAIT_OTHER, clear_queue_waits, copy_wait_set_index,
         record_copy_wait, record_queue_wait, take_queue_waits,
     };
     use std::sync::atomic::AtomicU16;

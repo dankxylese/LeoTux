@@ -918,7 +918,7 @@ mod clamp_shader_tests {
     use windows::core::{Interface, PCSTR, s};
 
     use super::{
-        IN_PARTS, OVER, PART, PART_BYTES, SOURCE, SplitMode, make_for, record_clamp_at, split_plan,
+        IN_PARTS, OVER, PART, PART_BYTES, SOURCE, SplitMode, make_for, record_clamp_at,
         split_records, validate_layout,
     };
 
