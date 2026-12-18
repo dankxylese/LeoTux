@@ -20350,6 +20350,12 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // 64 to 512 KiB: placed in a zeroed heap, where committed it would
+        // take 256 or 512 KiB of the card's memory (`crate::heaps::zeroed_buffer`).
+        if let Some(b) = crate::heaps::zeroed_buffer(&self.device, pool, size) {
+            note_buffer("unordered access, placed zeroed", &b, size);
+            return Some(b);
+        }
         // A piece of a heap of ours (`crate::heaps::buffer`), where the switch
         // asks for it: it takes no allocation of its own, so vkd3d queues no
         // clear for it, and its bytes are counted as placed (`crate::clears`).

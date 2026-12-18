@@ -289,6 +289,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BCPACK_OLD_BC7",
     "LARP_BYTE_VIEWS",
     "LARP_CARD_BUFFERS_PLACED",
+    "LARP_CARD_SPLIT",
     "LARP_COPY_WAIT_SMART",
     "LARP_EVEN_PACING",
     "LARP_FAST_HEAP_TABLES",
@@ -309,6 +310,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXTURE_AT_CACHE",
     "LARP_TILES_AFTER_COPIES",
     "LARP_WINE_NO_SPARSE",
+    "LARP_ZEROED_HEAPS",
+    "LARP_ZEROED_HEAP_MB",
     // Presentation's other names: HDR10 output, the window's borderless and
     // tearing modes, the theme and the overlay's parts, the upscalers' and
     // frame generation's own settings (the launcher's A/B arms, like
@@ -1408,6 +1411,7 @@ mod tests {
         "LARP_CAPTURE_WORLD",
         "LARP_CAPTURE_WORLD_EVERY",
         "LARP_CARD_BUFFERS_PLACED",
+        "LARP_CARD_SPLIT",
         "LARP_CARD_TIMES",
         "LARP_COHERENT_VIEWS",
         "LARP_CONTROLS",
@@ -1633,6 +1637,8 @@ mod tests {
         "LARP_WRITERS",
         "LARP_XMA_DUMP",
         "LARP_XMA_PRIORITY",
+        "LARP_ZEROED_HEAPS",
+        "LARP_ZEROED_HEAP_MB",
     ];
 
     /// What `Parts::identity` feeds its hasher as the environment's part: the
