@@ -296,6 +296,10 @@ struct Plan {
     target: Duration,
     /// How long the wait is planned to block.
     planned: Duration,
+    /// How far past its tick a wait that ends without blocking already is:
+    /// the tick it ends on has passed (the clamp below), so the wait is
+    /// `past` late for it. Zero for every wait that blocks.
+    past: Duration,
 }
 
 /// Plans a wait `elapsed` after the clock's start (`first` is the tick number
@@ -327,12 +331,27 @@ fn plan(
         .max(after);
     let at = u128::from(next - first).checked_mul(period)?;
     let remaining = at.saturating_sub(elapsed.as_nanos());
-    let (tick, hr, planned) = if next > after {
-        (next - 1, S_OK, Duration::ZERO)
+    let (tick, hr, planned, past) = if next > after {
+        // The tick that passed: `next` came from the grid (a bumped `next`
+        // is `after`, which does not pass this branch), so `tick >= first`.
+        let tick = next - 1;
+        let at_tick = u128::from(tick.saturating_sub(first)).saturating_mul(period);
+        let past = elapsed.as_nanos().saturating_sub(at_tick);
+        (
+            tick,
+            S_OK,
+            Duration::ZERO,
+            Duration::from_nanos(u64::try_from(past).unwrap_or(u64::MAX)),
+        )
     } else if remaining > limit.as_nanos() {
-        (next, TIMEOUT, limit)
+        (next, TIMEOUT, limit, Duration::ZERO)
     } else {
-        (next, S_OK, Duration::from_nanos(u64::try_from(remaining).ok()?))
+        (
+            next,
+            S_OK,
+            Duration::from_nanos(u64::try_from(remaining).ok()?),
+            Duration::ZERO,
+        )
     };
     Some(Plan {
         tick,
@@ -340,6 +359,7 @@ fn plan(
         hr,
         target: elapsed.checked_add(planned)?,
         planned,
+        past,
     })
 }
 
@@ -364,7 +384,8 @@ fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
 
 /// The spin margin a wait gets: `margin` only for a blocking wait that
 /// reaches its tick (S_OK); a poll, a time-out, nothing to wait or the
-/// switch unset keeps plain sleep (including the yield of a zero sleep).
+/// switch unset gets none and sleeps plainly (a zero wait takes
+/// [`block_plan`]'s zero-duration sleep, the yield).
 fn spin_for(hr: HRESULT, poll: bool, planned: Duration, margin: Duration) -> Duration {
     if margin.is_zero() || planned.is_zero() || poll || hr != S_OK {
         Duration::ZERO
@@ -401,6 +422,27 @@ fn wait_until(
         end.saturating_duration_since(began),
         end.saturating_duration_since(deadline),
     )
+}
+
+/// Blocks as the plan says and returns what blocked and how late the wake
+/// was: a planned wait to `deadline` through [`wait_until`] (with the spin
+/// margin [`spin_for`] gave it), and a zero planned wait — a tick already
+/// passed, a zero time-out, a poll that answers at once — one zero-duration
+/// sleep: the yield `larp b5360b09` keeps on Windows (`Sleep(0)`, "including
+/// the Windows yield on zero-duration waits"), which `vodka 0e53bc9` drops.
+/// A title polling in a loop must still give up the core.
+fn block_plan(
+    planned: Duration,
+    deadline: Instant,
+    margin: Duration,
+    now: impl FnMut() -> Instant,
+    sleep: impl FnOnce(Duration),
+) -> (Duration, Duration) {
+    if planned.is_zero() {
+        sleep(Duration::ZERO);
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    wait_until(deadline, margin, now, sleep)
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -440,12 +482,14 @@ pub(crate) extern "system" fn wait(
         mut hr,
         mut target,
         mut planned,
+        mut past,
     } = plan(elapsed, interval, first, previous, limit).unwrap_or(Plan {
         tick: previous,
         poll: limit < interval,
         hr: TIMEOUT,
         target: elapsed,
         planned: Duration::ZERO,
+        past: Duration::ZERO,
     });
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if poll {
@@ -477,17 +521,28 @@ pub(crate) extern "system" fn wait(
         let wait = next_begin(even, now, last_begin, pace, planned);
         planned = wait.min(limit);
         hr = if wait > limit { TIMEOUT } else { S_OK };
-        target = elapsed.saturating_add(planned);
+        // The grid tick's lateness is not the even schedule's: clear it.
+        past = Duration::ZERO;
+        match elapsed.checked_add(planned) {
+            Some(at) => target = at,
+            None => {
+                hr = TIMEOUT;
+                planned = Duration::ZERO;
+                target = elapsed;
+            }
+        }
     }
-    let (blocked, _late) = if planned.is_zero() {
-        (Duration::ZERO, Duration::ZERO)
-    } else if let Some(deadline) = start.checked_add(target) {
+    let (blocked, wake_late) = if let Some(deadline) = start.checked_add(target) {
         let margin = spin_for(hr, poll, planned, spin_margin());
-        wait_until(deadline, margin, Instant::now, std::thread::sleep)
+        block_plan(planned, deadline, margin, Instant::now, std::thread::sleep)
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)
     };
+    // A wait that ended at once on a tick already passed (the clamp above)
+    // did not block, and the trace's late_us is how long ago that tick was;
+    // a blocked wait's lateness is what wait_until measured past its deadline.
+    let _late = wake_late.max(past);
     if hr == S_OK {
         last(kind).fetch_max(tick, Ordering::Relaxed);
     }
@@ -571,8 +626,8 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::{
-        ORIGIN, S_OK, SIXTIETH, TIMEOUT, TOKEN_ON_TIMEOUT, even, issues_token, next_begin,
-        parse_spin_margin, plan, sleep_spin_split, spin_for, wait_until,
+        ORIGIN, S_OK, SIXTIETH, TIMEOUT, TOKEN_ON_TIMEOUT, block_plan, even, issues_token,
+        next_begin, parse_spin_margin, plan, sleep_spin_split, spin_for, wait_until,
     };
     use std::time::{Duration, Instant};
 
@@ -701,16 +756,17 @@ mod tests {
         let ms = Duration::from_millis;
         let check = |t, last, limit| {
             let p = plan(ms(t), ms(10), 0, last, ms(limit)).unwrap();
-            (p.tick, p.hr, p.poll, p.planned)
+            (p.tick, p.hr, p.poll, p.planned, p.past)
         };
         // A poll that finds a tick passed ends at once on that tick (issue
-        // #4056), whatever its time-out: 19 ms in, tick 1 (10 ms) has passed.
-        assert_eq!(check(19, 0, 0), (1, S_OK, true, ms(0)));
-        assert_eq!(check(19, 0, 1), (1, S_OK, true, ms(0)));
-        assert_eq!(check(97, 0, 10), (9, S_OK, false, ms(0)));
+        // #4056), whatever its time-out: 19 ms in, tick 1 (10 ms) has passed,
+        // 9 ms ago — `past` is the wait's lateness for the tick it ends on.
+        assert_eq!(check(19, 0, 0), (1, S_OK, true, ms(0), ms(9)));
+        assert_eq!(check(19, 0, 1), (1, S_OK, true, ms(0), ms(9)));
+        assert_eq!(check(97, 0, 10), (9, S_OK, false, ms(0), ms(7)));
         // A tick not yet passed: the poll times out, a longer time-out waits.
-        assert_eq!(check(1, 2, 10), (3, TIMEOUT, false, ms(10)));
-        assert_eq!(check(1, 2, 29), (3, S_OK, false, ms(29)));
+        assert_eq!(check(1, 2, 10), (3, TIMEOUT, false, ms(10), ms(0)));
+        assert_eq!(check(1, 2, 29), (3, S_OK, false, ms(29), ms(0)));
         assert!(issues_token(ORIGIN, S_OK, 0));
         assert!(!issues_token(ORIGIN, TIMEOUT, 0));
         assert!(issues_token(ORIGIN, TIMEOUT, TOKEN_ON_TIMEOUT));
@@ -752,9 +808,69 @@ mod tests {
         assert!(p.poll);
         assert_eq!((p.hr, p.tick, p.planned), (S_OK, 1, Duration::ZERO));
         assert_eq!(p.target, elapsed);
+        // The trace's late_us on this path: how long ago tick 1 was.
+        assert_eq!(p.past, Duration::from_millis(1));
         // Tick 1 has not passed yet: the poll waits out its time-out.
         let p = plan(Duration::from_millis(5), interval, 0, 0, limit).unwrap();
-        assert_eq!((p.hr, p.tick, p.planned), (TIMEOUT, 1, limit));
+        assert_eq!((p.hr, p.tick, p.planned, p.past), (TIMEOUT, 1, limit, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_zero_planned_wait_takes_the_zero_duration_sleep_yield() {
+        // larp b5360b09 keeps the Windows yield on a zero-duration wait
+        // (`Sleep(0)`, "including the Windows yield on zero-duration waits"):
+        // a poll that ends at once on a passed tick, a zero time-out, must
+        // still take a zero-duration sleep, not skip blocking entirely.
+        let epoch = Instant::now();
+        let slept = std::cell::Cell::new(None);
+        let (blocked, late) = block_plan(Duration::ZERO, epoch, Duration::ZERO, || epoch, |d| {
+            slept.set(Some(d));
+        });
+        assert_eq!(slept.get(), Some(Duration::ZERO));
+        assert_eq!((blocked, late), (Duration::ZERO, Duration::ZERO));
+
+        // A planned wait is slept, not yielded: wait_until sleeps its coarse
+        // part and measures the wake.
+        let time = std::cell::Cell::new(epoch);
+        let slept = std::cell::Cell::new(None);
+        let (blocked, late) = block_plan(
+            Duration::from_millis(8),
+            epoch + Duration::from_millis(8),
+            Duration::ZERO,
+            || time.get(),
+            |d| {
+                slept.set(Some(d));
+                time.set(time.get() + d);
+            },
+        );
+        assert_eq!(slept.get(), Some(Duration::from_millis(8)));
+        assert_eq!((blocked, late), (Duration::from_millis(8), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_wake_early_of_the_deadline_spins_the_rest() {
+        // The spin loop inside wait_until: a sleep that wakes early leaves
+        // the rest to spin (the clock advances a microsecond a read).
+        let epoch = Instant::now();
+        let us = Duration::from_micros;
+        let time = std::cell::Cell::new(epoch);
+        let reads = std::cell::Cell::new(0u32);
+        let (blocked, late) = wait_until(
+            epoch + us(8_000),
+            MARGIN,
+            || {
+                let t = time.get();
+                reads.set(reads.get() + 1);
+                time.set(t + us(1));
+                t
+            },
+            // The coarse part is 8 ms - 1.5 ms = 6.5 ms; waking at half of
+            // it leaves 3.25 ms to spin.
+            |d| time.set(time.get() + d / 2),
+        );
+        assert_eq!(blocked, us(8_000));
+        assert_eq!(late, Duration::ZERO);
+        assert!(reads.get() > 1_000, "the spin loop read the clock {} times", reads.get());
     }
 
     #[test]
