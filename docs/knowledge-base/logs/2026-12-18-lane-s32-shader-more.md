@@ -132,12 +132,15 @@ Picks 3 (FG correctness, three commits) and 5 (s31 leftovers) are blocked — se
 Blocked: the three commits sit on a frame-generation stack several thousand lines
 ahead of this branch. Upstream pre-images vs this tree: `dlssfg.rs` 5599–6916 lines
 vs 2763; `slfg.rs` 1860–2454 vs 1159; `ffx.rs` 702–1720 vs 438; `fsr.rs` 613–1300
-vs 555; `fsrfg.rs` 1022 vs 380. None of the structures they edit exist here: no
-`dlssfg::Presenting`/`Proxy`/`Midframe`, no `slfg::PresentSync`/`drain_present_queue`/
-`retire_presenter`/`LARP_SL_PRESENT_QUEUE`, no FFX-proxy swapchain (`fsrfg` uses the
-direct `ffx::Library` shim here), no `ffx::resource_usage`/`History`/`sanitize_*`/
-provider-fallback helpers (local `ffx.rs` is the 438-line provider loader). A hand
-port would be a rewrite of the FG stack, not a pick. Prerequisite: port the newer FG
+vs 555; `fsrfg.rs` 1022 vs 380. They edit structures that do not exist here: no
+`dlssfg::Proxy`/`Midframe`, no `Drained`/`take_drained`/`wait_for_lists`, no
+`slfg::PresentSync`/`drain_present_queue`/`retire_presenter`/`LARP_SL_PRESENT_QUEUE`,
+no FFX-proxy swapchain (`fsrfg` uses the direct `ffx::Library` shim here), no
+`ffx::resource_usage`/`History`/`sanitize_*`/provider-fallback helpers (local
+`ffx.rs` is the 438-line provider loader). This tree's `dlssfg::Presenting`
+(`dlssfg.rs:1234`) and its `COPIES`/`SUBMITTED`/`input_copies` (`dlssfg.rs:775-863`)
+are the older single-slot copy form, before upstream's newer presenting/queue
+rework. A hand port would be a rewrite of the FG stack, not a pick. Prerequisite: port the newer FG
 stack (FDX12 proxy swapchain 13c76577 and the DLSS-FG presenting rework) first, then
 re-apply these three. Nothing in this commit touches non-FG behaviour (no FG files
 changed).
@@ -146,8 +149,10 @@ changed).
 
 The s31 lane record's only unported shader behaviour is pick 6's raw-SRV widening
 half (upstream d77e3a67), blocked on the `coalesce_raw_loads` pass
-(`FixedFuncs`/`CoalesceHandle`/`coalesce_handle_kind`/`decompose_raw_offset`/
-`known_align`) and its tests, none of which exist in this tree's `bitcode/opt.rs`.
+(`coalesce_raw_loads`, `CoalesceHandle`, `coalesce_handle_kind`,
+`decompose_raw_offset`, `known_align` — verified absent from this tree's
+`bitcode/opt.rs`; its `struct FixedFuncs` at `opt.rs:370` is the unrelated
+FIXED-pass flag struct) and its tests.
 Its 7e525d66 leftover is the FG stack blocked in pick 3 above. No new work.
 
 ## 4. Gates and results
@@ -156,20 +161,25 @@ Toolchain and env exactly as the brief (cargo-xwin cache, `clang-cl-xwin`,
 `lld-link`, `CARGO_BUILD_JOBS=1 nice -n 19`, `rustup run 1.98.1-x86_64-unknown-linux-gnu`),
 all in the worktree. Every log has 0 `^error` and 0 `^warning` lines:
 
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` → rc 0.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` → rc 0.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare lib) → rc 0.
-- `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` → rc 0.
-- `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` → rc 0.
-- Extra (the new tests live in these crates' test modules):
-  `cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc --tests` → rc 0,
-  and with `--features diagnostics` → rc 0;
-  `cargo check --locked -p larp-shader --target x86_64-pc-windows-msvc --tests` → rc 0.
-- Host tests: `cargo test --locked -p larp-shader --lib` → 147 passed / 0 failed /
-  4 ignored (base 141; +5 pick 1, +1 pick 2).
-  `cargo test --locked -p larp-core --lib` → 108 passed / 0 failed.
-- `for t in tests/test_docs_*.py`: all exit 0.
-  `python3 -I scripts/check_no_game_data.py` → exit 0.
+```sh
+cargo check --locked -p larp     --target x86_64-pc-windows-msvc --tests                          # rc 0
+cargo check --locked -p larp     --target x86_64-pc-windows-msvc --tests --features diagnostics   # rc 0
+cargo check --locked -p larp     --target x86_64-pc-windows-msvc                                   # bare lib, rc 0
+cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests                          # rc 0
+cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics   # rc 0
+```
+
+Extra (the new tests live in these crates' test modules):
+`cargo check --locked -p larp-hle --target x86_64-pc-windows-msvc --tests` → rc 0,
+and with `--features diagnostics` → rc 0;
+`cargo check --locked -p larp-shader --target x86_64-pc-windows-msvc --tests` → rc 0.
+
+Host tests: `cargo test --locked -p larp-shader --lib` → 147 passed / 0 failed /
+4 ignored (base 141; +5 pick 1, +1 pick 2). `cargo test --locked -p larp-core --lib`
+→ 115 passed / 0 failed (round-1 state; 108 was the count before pick 4b's tests).
+
+`for t in tests/test_docs_*.py`: all exit 0. `python3 -I scripts/check_no_game_data.py`
+→ exit 0. `git diff --check`: clean.
 - NOT run (owed to the orchestrator): the Wine test binaries — the new
   `larp-hle` tests (`modules::placement::ftz_daz_tests` child-process probes,
   `modules::kernel::tests`, `modules::placement::tests::denormals_*`), the
@@ -191,3 +201,32 @@ all in the worktree. Every log has 0 `^error` and 0 `^warning` lines:
 - The lane's `larp-hle` test binary runs the two child-process probes in one test
   (`title_threads_flush_and_keep_denormals_in_isolated_processes`); they need the
   test exe path to work under the Wine gate.
+
+## 6. Round-1 verification fixes (verify-1.md)
+
+Fresh-context verification round 1 returned PASS WITH NOTES; fixes on top of
+`a5ed0495`:
+
+| SHA | What |
+|---|---|
+| `b783288e` | fix(core,hle,shader,docs): round-1 verification fixes (F1, F4, F6, F7) — `said()` unquotes (F1), `LARP_DENORMALS` doc row (F4), EOF blank lines (F6), `match_word` test + OR join tied to places (F7) |
+
+- F5 (documented deviation, left as a note): this tree's `CreateThread` calls
+  `ResumeThread` and discards its result, returning the handle even if the
+  suspended thread was not resumed; upstream's `2aae93b7` wraps this in
+  `resume_created_thread` (terminate + close + return null, propagate LastError,
+  terminate-on-resume-failure), which this tree does not have. The new
+  `need_float` path inherits the existing silent failure; no regression on the
+  bind path.
+- F8 (operational, noted/owed): `apps/larp/build.rs` compiles replacement sources
+  into `target/shader-replace` but does not delete outputs whose source was
+  removed, and `shader_replace.rs` loads every file there; a stale build tree can
+  keep the retired `136986812880cead`/`7c1419b5888b6d38` `.dxil` files and still
+  install them. This worktree's `target/shader-replace` holds neither; the
+  orchestrator should clear that folder before an A/B or a build over an old tree
+  (or prune deleted sources in `build.rs`). Upstream has the same build behaviour.
+- Re-run gates after the round-1 fixes: the five `cargo check` arms as §4, plus
+  `larp-hle` and `larp-shader` `--tests`; host `cargo test -p larp-shader --lib`
+  (147 passed / 0 failed / 4 ignored) and `-p larp-core --lib` (115 passed / 0
+  failed); every `tests/test_docs_*.py` and `scripts/check_no_game_data.py` exit 0;
+  `git diff --check` clean.
