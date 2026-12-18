@@ -115,6 +115,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_COALESCE_WAIT_US",
     "LARP_KEPT_MIPS_MB",
     "LARP_TEX_DEDUPE",
+    "LARP_TEXEVENT_THREADS",
     "LARP_INFLATE",
     // The memory gates: the cgroup's ceiling and used figure, which the
     // launcher exports and which move between runs, and the RAM floor. They
@@ -1494,6 +1495,7 @@ mod tests {
         "LARP_STREAMLINE_VERIFY",
         "LARP_STRETCH",
         "LARP_SUBMIT_AHEAD",
+        "LARP_TEXEVENT_THREADS",
         "LARP_TEXTURE_AT_CACHE",
         "LARP_TEXTURE_DETAIL",
         "LARP_TEX_DEDUPE",
