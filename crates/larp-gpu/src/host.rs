@@ -9940,7 +9940,10 @@ impl Host {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let texture = {
+                let _make = crate::submitzones::part(crate::submitzones::Place::MipsMake);
+                hosted.texture(crate::texevents::Maker::Drain)?.clone()
+            };
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
@@ -9975,6 +9978,7 @@ impl Host {
                         Op::Upload { into, buffer, copies, .. } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
+                            let _copies = crate::submitzones::part(crate::submitzones::Place::MipsCopies);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -9997,6 +10001,7 @@ impl Host {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
+                            let _copies = crate::submitzones::part(crate::submitzones::Place::MipsCopies);
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
