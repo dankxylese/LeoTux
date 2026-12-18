@@ -10,6 +10,14 @@ plan: the world-entry mip burst has `mips::take` draining every landed op and
 lane adds that split first, then route (b) of lever 1 — cap whole changes per
 submission behind a new switch — default off until measured.
 
+> **2026-12-18: the cap was removed after its first real run (`dense-mipcap-1`).**
+> §8 below diagnoses the visible regressions that run produced, records the
+> removal commits (`2aa62ff5`, `ead58fe7`) that delete `LARP_MIP_SEND_MAX`,
+> `mipcap.rs` and `miphold.rs` (and their manifest/docs rows), and keeps the
+> `/ make` and `/ copies` split rows and the unsent-entry waits in `texevents`.
+> §§1–7 are the lane's earlier history; wherever they describe
+> `LARP_MIP_SEND_MAX` as a shipped or A/B-able switch, §8 supersedes them.
+
 Nothing was launched: no game run, no Wine, no Windows test binary. `TODO.md`, the work
 register, the tracker and `performance.jsonl` are untouched; nothing merged or pushed;
 no game data in any file here or in the diff; no title or publisher name in any changed
@@ -392,3 +400,186 @@ waiting-only addresses; `Op::Shows::loaded` is set only by `hand_out_loaded` and
 `take_len` takes the whole queue (so `object_asked` cannot be exposed); the two
 corrected §1 bullets; and the parse rejection of `+5`. Windows test binaries and
 timings remain owed to the Wine gate, as above.
+
+## 8. The first real run (`dense-mipcap-1`): the cap is visibly wrong and removed
+
+### What the run read
+
+`dense-mipcap-1` (attempt-1 kept, not recorded; binary `ed522057…` = master
+`17c4edf2`, launcher defaults with `LARP_MIP_SEND_MAX=2 LARP_PASS_NAME=1
+LARP_CARD_TIMES=1`) was stopped and voided at ~03:53 after the owner reported,
+within minutes at the world entry/room-exit route and then the dense spot,
+regressions absent with the switch off on the same binary/route
+(`dense-inplace-1`, moments earlier, clean at 30–31 fps):
+
+- all cars dirt everywhere;
+- some roofs and flashing textures;
+- every car headlight and front fender texture missing;
+- the road rendered its texture in front of the owner while driving fast
+  (the texture update lagging the geometry).
+
+The cap engaged (`mip handles: at most this many whole changes sent a
+submission ... max_changes=2` at log line ~40). The split rows worked: the
+max stage line in that log (the per-frame window over 26 frames, to frame
+5082) reads `submit: texture_send / mips / send 3.60 ms` = `/ make 0.99 ms` +
+`/ copies 2.11 ms` + `/ other 0.70 ms` (vs the 6.71 ms send peak in the
+room-exit dig with the switch off), and the mip store sat at 2,044 of
+2,048 MiB. The make share is under a third of the send, the copies nearly
+three fifths.
+
+### Diagnosis: what the code does with a deferred `Op::Shows`
+
+At the merged head the cap lived in `mips::take` (`mips.rs:550-588` there):
+it drained only a prefix of `OPS` ending at the Nth `Op::Shows`, leaving the
+rest in `OPS` for later submissions. Each change ends at exactly one
+`Op::Shows` (`mips::exchange`, `mips.rs:1545-1551`: `handle_shows` and the
+ops queued under `OPS`' lock). A deferred change has its uploads and copies
+(`Op::Upload`/`Op::Copy`) in `OPS` too, so they are not in the submission's
+card list: `Host::mips_send` takes only the drained `ops` (`host.rs:9950`,
+`9998` loop, barriers `10052-10060`), and only `shows` it took get `set_sent`
+and `handle_sent` (`host.rs:10073-10078`) and have their slots remade
+(`host.rs:10125-10130`).
+
+Meanwhile the change completed on the storage worker and the title's poll
+sees its reads done (module doc, `mips.rs:66-68`; `reads_pending` is only
+`changes.iter().any(|c| c.open > 0)`, `mips.rs:821-825`). What the title's
+views resolve to while the `Shows` waits:
+
+- **No prior entry (first change, or after an entry left).**
+  `handle_shows` waits because `sent == 0` (`texevents.rs:2525-2544`), so no
+  entry exists at the handle. `find` returns `Miss::Creation` with the
+  creation-null record (`texevents.rs:1613`), and `make_event_found` makes
+  the slot a null view (`descriptor/host.rs:3782-3798`, returning `None`; the
+  null is counted as `CREATION` under diagnostics). `hold` sees
+  `SHOWED_NOTHING`, its `exposure(&new)` is `Some` while `sent == 0`
+  (`texevents.rs:1822-1824`, `662-664`), and `keep` holds the slot on nothing
+  (`texevents.rs:2049-2050`, held insert `2086-2110`).
+- **An earlier entry exists (later change, the usual streaming case).**
+  `handle_shows` puts the new entry in `waiting` (`texevents.rs:2544`); the
+  old entry stays in `entries`. `find` returns the old `Hosted`
+  (`texevents.rs:1610-1611`) and clamps the view's level range to what the
+  old texture holds (`from_level`, `texevents.rs:1616-1623`). `hold` judges
+  the slot against the old entry: `SHOWED_IN_PLACE`/`SHOWED_MOVED` (or
+  `SHOWED_NOTHING`) with `exposure` true is kept on the old texture until
+  `copied_before_any_reader` (`texevents.rs:653-664`, `2049-2050`, held
+  state `2086-2110`). The old texture's copies were ahead of earlier lists,
+  but they are the **old content**; the new change's copies and barrier
+  exist nowhere on the GPU until a later drain takes its ops.
+
+So the cap does not merely add CPU time: it makes the title's already-visible
+content wrong for the deferral window (tens of submissions at the world
+entry, and potentially growing when arrival exceeds `n × submissions/s`).
+The verifier's loaded-handle force-drain existed only for loaded hand-outs;
+these artifacts are mip-handle streaming changes, where the cap deferred
+every change.
+
+### Symptom to path
+
+1. **All cars have dirt everywhere.** Later changes on vehicle material
+   handles are deferred: `handle_shows` waits (`texevents.rs:2529-2544`),
+   `find` keeps returning the previous entry (`1610-1611`) with its levels
+   clamped (`1616-1623`), and `hold` keeps the slot on that old texture
+   (`2049-2050`, `2086-2110`) until a drain sends the change. The store was
+   full (2,044/2,048 MiB), so the old entry is the previous/coarse content
+   for the handle (the dirt/old level set) while the title's new draw state
+   already names the new change; every car shows the held old texture.
+2. **Some roofs and flashing textures.** A handle with several queued
+   changes has several entries in `waiting` (`texevents.rs:2544`); each drain
+   `handle_sent` promotes one entry (`2571-2597`) and `Host::mips_send` calls
+   `set_sent`, `handle_sent` and remakes the slots (`host.rs:10073-10078`,
+   `10125-10130`) while `hold` keeps the slot on the old texture until
+   `copied_before_any_reader` (`texevents.rs:662-664`, `2049-2050`) and then
+   releases it for the next change to hold again. The slot alternates
+   between held-old and promoted-new content across drains/frames, and
+   `find`/`from_level` shifts the mip range between the old and new entries
+   (`1616-1623`), so roofs and other multi-change handles flash.
+3. **Every car headlight and front fender texture missing.** Those are first
+   changes (new handles whose `Shows` is deferred): `handle_shows` waits with
+   no entry (`texevents.rs:2529-2544`), `find` returns `Miss::Creation`
+   (`1613`), and `make_event_found` writes a null view (`descriptor/host.rs:
+   3789-3798`) while `hold` holds a `SHOWED_NOTHING` slot on nothing
+   (`texevents.rs:2049-2050`, `2086-2110`). Until the drain that takes the
+   `Shows` inserts the entry in `handle_sent` (`texevents.rs:2586-2595`) and
+   remakes the slot, the title samples no texture at those slots: the
+   headlight and fender textures are missing.
+4. **Road texture in front of the owner while driving fast (update lagging
+   geometry).** A road texture's later change is deferred; its
+   `CopyTextureRegion` copies and barriers are not recorded in any submission
+   list until its `Op::Upload`/`/Copy`/`/Shows` are drained
+   (`host.rs:9998-10060`), and while it waits the draw resolves the old
+   entry and old levels (`texevents.rs:1610-1611`, `1616-1623`) held on the
+   old texture (`2049-2050`). The title does not wait (`reads_pending` is
+   false, `mips.rs:821-825`; completion precedes its poll, module doc
+   `mips.rs:66-68`), so geometry and UVs advance with the new road chunks
+   while the sampled texture is still the old one from the previous
+   submission(s), several frames behind at driving speed.
+
+### Decision: remove the cap, keep the instrumentation
+
+There is no safe form of the whole-change cap at this layer: the title
+treats a completed change as the texture its views name, and the drain's
+copy/barrier is what makes it true on the card. Deferring the `Shows` plus
+its copies across submissions means either a creation-null slot (missing
+texture) or a held old texture (stale/wrong content, flashing, streaming
+lag) for every deferred change.
+
+Route (a) (create the host texture off the submission thread at completion)
+does not have that defect, but the failed run's own split weighs it: `/ make`
+is 0.99 ms of the 3.60 ms send window (under a third) while `/ copies` is
+2.11 ms (nearly three fifths): moving creation alone off the submitting
+thread would leave the copies and the whole deferral problem untouched, and
+costs worker-side lock/accounting work (see §1's route (a) notes). Not worth
+a switch here; the honest deliverable is the verified `/ make` and `/ copies`
+split rows, and this run is the negative finding against deferring visible
+changes.
+
+Removed in `ead58fe7`: `mipcap.rs` and `miphold.rs` and their `lib.rs`
+modules; `mips::send_max` and the capped `mips::take` (`mips::take` is again
+`mem::take` of `OPS`, `mips.rs:548-551`); `Op::Shows::loaded` (no cap
+force-drain needed); `LARP_MIP_SEND_MAX` from `pipeline/manifest.rs`
+`RUNTIME_ONLY`, `CODE_READS` and `the_environment_leaves_out_runtime_knobs`;
+its row from `docs/environment-variables.md`. Kept: the `/ make` and
+`/ copies` split rows and their `submitzones`/`host` tests, and the
+verifier's unsent-entry handling in `texevents` (`handle_shows` waits for
+`sent == 0` with or without an entry, inline at `texevents.rs:2529`;
+`handle_sent` inserts the first entry at `2586-2595`; `release` drops
+waiting-only addresses at `2668-2670`), which is safe and was the default
+path of the clean `dense-inplace-1` run.
+
+### Commits added for the removal
+
+| sha | subject | files and counts (from `git show --stat`) |
+|---|---|---|
+| `2aa62ff5` | `test(larp-gpu)`: pin the removed LARP_MIP_SEND_MAX off the switch lists (T30-35) | 1 file, **10 insertions(+)** — `pipeline/manifest.rs` (the `the_removed_mip_send_cap_is_not_classified` test) |
+| `ead58fe7` | `fix(larp-gpu)`: remove the LARP_MIP_SEND_MAX cap, keep the mips/send split rows (T30-35) | 8 files, **16 insertions(+), 208 deletions(-)** — `host.rs` +1/-1 (`Op::Shows` pattern), `lib.rs` -2 (modules), `mipcap.rs` -113 (deleted), `miphold.rs` -37 (deleted), `mips.rs` +7/-44 (`take` restored, `Op::Shows` field), `pipeline/manifest.rs` +1/-3 (three list entries), `texevents.rs` +7/-7 (inline wait, comment), `docs/environment-variables.md` -1 (row) |
+| this file's commit | `docs(knowledge-base)`: the record for the removed cap and the negative run (T30-35) | 1 file, this record |
+
+Test-first RED: `the_removed_mip_send_cap_is_not_classified` asserts
+`!RUNTIME_ONLY.contains("LARP_MIP_SEND_MAX")` and the same for `CODE_READS`;
+at `2aa62ff5`'s parent both assertions fail because both lists carry the
+name (confirmed by a text read of the lists: present true/true; at
+`ead58fe7`: absent, `RUNTIME_ONLY` 222 names / `CODE_READS` 240 names sorted
+and repeat-free). The test is in the Windows test binary, so its run is owed
+to the Wine gate.
+
+Gates at the removal head (`ead58fe7` + this record):
+
+| gate | result |
+|---|---|
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0 at removal head `ead58fe7`: cold `Finished dev profile ... in 3m 16s`; 0 warnings (`grep -c '^warning'` = 0) |
+| same with `--features diagnostics` | exit 0: `in 25.80s`; 0 warnings |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0: `in 51.14s`; 0 warnings |
+| same with `--features diagnostics` | exit 0: `in 29.93s`; 0 warnings |
+| host `submitzones.rs` probe | 37 passed, 0 failed at `ead58fe7` (the `mipcap`/`miphold` probes are gone with their modules) |
+| docs: `for t in tests/test_*.py; do python3 -I "$t"; done` | 11 files, all OK (`test_check_no_game_data` 8, `test_docs_cli_flags` 4, `test_docs_design_rows` 4, `test_docs_links` 7, `test_docs_list_items` 3, `test_docs_pr_template` 2, `test_docs_repeated_lines` 2, `test_docs_repo_paths` 3, `test_docs_table_ids` 2, `test_docs_table_rows` 2, `test_run_log` 14) |
+| `python3 -I scripts/check_no_game_data.py` | exit 0 |
+| manifest classification check (python over `pipeline/manifest.rs`) | `RUNTIME_ONLY` 222 names, `CODE_READS` 240 names sorted and repeat-free; `LARP_MIP_SEND_MAX` absent from both; its `docs/environment-variables.md` row absent |
+
+`systemctl --user list-units 'leotux*' --state=active --no-legend` was empty
+before each cargo command. The nightly run `play-best-1` started at 04:08:48
+while the first (cold, 3m 16s) check was still running after its 04:07:26
+empty check; the other three arms ran in the empty window 04:17:30–04:19:35.
+
+**Owed:** Windows test binaries (including the new manifest test, the split
+tests and the verifier's pure tests were removed with their modules) and any
+run validation of the default path; the switch is gone, so there is no arm.
