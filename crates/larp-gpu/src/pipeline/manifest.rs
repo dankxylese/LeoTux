@@ -136,6 +136,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // arenas and copied up the copy queue (`crate::heapfeed`). The heap's
     // bytes are the same either way; no pipeline is described differently.
     "LARP_FED_GPU_UPLOAD",
+    // Submission splitting (`crate::host::sendprep`): plans cuts of a large
+    // immediate title submission and, upstream, sends each group as it is
+    // prepared. Here report mode only: no pipeline is described differently.
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_SEND_AS_PREPARED_PARTS",
     // Where buffer objects' and taken buffers' copies live and how the CPU
     // fills them: mapped GPU_UPLOAD memory written in place, or staged
     // through upload memory and copied up the copy queue (`crate::inplace`).
@@ -1588,6 +1594,9 @@ mod tests {
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
         "LARP_SDL_PATH",
+        "LARP_SEND_AS_PREPARED",
+        "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+        "LARP_SEND_AS_PREPARED_PARTS",
         "LARP_SHADER_D2",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_NAMES",

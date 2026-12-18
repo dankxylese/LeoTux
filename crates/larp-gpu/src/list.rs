@@ -684,6 +684,16 @@ fn waits_in(list: &List) -> bool {
     !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty())
 }
 
+/// Whether list `this` recorded a wait for earlier work (its pipeline setup
+/// syncs, `crate::host::Repeat::syncs`): `LARP_SEND_AS_PREPARED` keeps such a
+/// list in the first group, since its wait orders the whole submission behind
+/// earlier work on the other queue (upstream larp-amd `5414ec2`).
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    // SAFETY: the submitter passes a closed title list or null.
+    !this.is_null()
+        && unsafe { &*this.cast::<List>() }.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 pub(crate) fn cut_list(this: This) -> bool {
