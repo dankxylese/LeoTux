@@ -82,6 +82,16 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   (T30-32, ≤0.5 ms). Pending: the dense A/B on the merged tree, a fresh post-bits-3+4 shader dump
   (`dense-dump-1`), the remaining static shader cuts (~0.3–0.4 ms), and in-place object/taken uploads
   (≤1 ms, not started).
+- **The room exit after a cut scene** (`2026-12-18-room-exit-dig.md`, `dense-levers-2`): two transient
+  ≥40 ms samples (48.1 ms at 01:35:19, 44.1 at 01:36:35) before the spot settles at 34.5 ms. Budget
+  48.05 = queue 32.66 + between lists 15.39 (unsent 11.73 = worker prepare — `mips_send` drains all
+  landed ops in one submission: 123 textures, 566 copies, 56.74 MB, `mips/send` 6.71 ms — plus one
+  title-side 337 ms stall; snb 2.85, 93–95 % copy-queue wait); a different GPU profile (1,767–1,901
+  kinds, RT builds 1.3–1.5 ms, depth twins 0.67, compute 7.4; no shadow pair, no pipeline creation).
+  Plan: (1) smooth/offload the mip-send burst (`s30-mipsend-smooth`), (2) in-place uploads for buffer
+  objects and taken buffers (−1.5..−2.5 ms entry, −0.8 ms steady; `s30-inplace-objects`), (3) RT
+  builds (diagnostics first), (4) depth twins (+0.4 entry), (5) kept-mip ceiling 3,072 arm, (6) the
+  337 ms stall (`LARP_STORE_STATS`).
 
 ## The order to work them
 
