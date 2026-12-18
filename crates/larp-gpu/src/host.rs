@@ -21905,6 +21905,25 @@ mod fed_upload_line_tests {
 }
 
 #[cfg(test)]
+mod inplace_objects_line_tests {
+    use super::inplace_objects_line;
+
+    #[test]
+    fn the_inplace_objects_line_reports_the_switch_and_the_capability() {
+        let off = inplace_objects_line(false, true);
+        assert!(off.contains("LARP_INPLACE_OBJECTS is off"), "{off}");
+
+        let on = inplace_objects_line(true, true);
+        assert!(on.contains("GPUUploadHeapSupported=true"), "{on}");
+        assert!(on.contains("mapped GPU_UPLOAD memory"), "{on}");
+
+        let fallback = inplace_objects_line(true, false);
+        assert!(fallback.contains("GPUUploadHeapSupported=false"), "{fallback}");
+        assert!(fallback.contains("falling back"), "{fallback}");
+    }
+}
+
+#[cfg(test)]
 mod seen_objects_tests {
     use super::SeenObjects;
 

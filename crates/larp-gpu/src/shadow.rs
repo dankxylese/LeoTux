@@ -6004,6 +6004,56 @@ mod relay_tests {
 }
 
 #[cfg(test)]
+mod inplace_tests {
+    use crate::inplace::{Copy, Decision, Queued, decide};
+
+    /// The decision a buffer object's or taken buffer's copy makes for an
+    /// upload: in place only when the copy is mapped and its marks say the
+    /// bytes cannot be read by a submission in flight or overwritten by a
+    /// copy still pending (`crate::inplace`, modelled on `heapfeed::direct`).
+    #[test]
+    fn a_mapped_copy_is_written_in_place_only_when_its_marks_allow() {
+        // Not mapped (switch off, no GPU upload heap, or not a class copy).
+        assert_eq!(decide(false, u64::MAX, 0, 10, 10, false), Decision::Queued(Queued::Unmapped));
+        // A new copy's first upload is queued until a submission's cut takes it.
+        assert_eq!(decide(true, u64::MAX, 0, 10, 10, false), Decision::Queued(Queued::CopyPending));
+        // Queued copy cut by submission 10, with 9 finished: not run yet.
+        assert_eq!(decide(true, 10, 0, 9, 12, false), Decision::Queued(Queued::CopyPending));
+        // 10 finished: the queued copy landed.
+        assert_eq!(decide(true, 10, 0, 10, 12, false), Decision::InPlace);
+        // Written in place with submissions cut up to 7: submission 8 sees it first.
+        assert_eq!(decide(true, 0, 8, 7, 7, false), Decision::InPlace, "not cut yet: still in place");
+        assert_eq!(decide(true, 0, 8, 7, 8, false), Decision::Queued(Queued::InFlight), "cut and not finished");
+        assert_eq!(decide(true, 0, 8, 8, 9, false), Decision::InPlace, "its first viewer finished");
+        // The post-cut window: a cut submission not yet handed to the card.
+        assert_eq!(decide(true, 0, 0, 5, 6, true), Decision::Queued(Queued::PostCut));
+        // A copy not cut yet holds past any finished count.
+        assert_eq!(decide(true, u64::MAX, 0, u64::MAX - 1, u64::MAX - 1, false), Decision::Queued(Queued::CopyPending));
+    }
+
+    /// The marks a copy carries across its queueing, its send and its
+    /// in-place write: `sent` pins the copy to the submission whose cut took
+    /// it, `wrote` pins the first submission that can see the write, and
+    /// `queued` puts the copy back to pending.
+    #[test]
+    fn a_copys_marks_move_with_its_cut_and_its_queue() {
+        let un = Copy::unmapped();
+        assert!(!un.is_mapped());
+        assert_eq!(un.decide(5, 5, false), Decision::Queued(Queued::Unmapped));
+        let c = Copy::mapped(std::ptr::null_mut::<u8>().wrapping_add(0x1000));
+        assert!(c.is_mapped());
+        assert_eq!(c.decide(0, 0, false), Decision::Queued(Queued::CopyPending), "the first upload is queued");
+        c.sent(4);
+        assert_eq!(c.decide(3, 4, false), Decision::Queued(Queued::CopyPending));
+        assert_eq!(c.decide(4, 4, false), Decision::InPlace);
+        c.wrote(4);
+        assert_eq!(c.decide(4, 5, false), Decision::Queued(Queued::InFlight));
+        c.queued();
+        assert_eq!(c.decide(5, 5, false), Decision::Queued(Queued::CopyPending));
+    }
+}
+
+#[cfg(test)]
 mod whole_gate_tests {
     use super::test_copies::{asked, copy};
 
