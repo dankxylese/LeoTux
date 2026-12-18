@@ -6101,8 +6101,23 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// A removed device reports MAX, which proves no flight is safe to recycle.
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_budget_rejects_removed_fences_before_landing() {
+    let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
+    assert_eq!(landable(&line, [1, 5]), Some(0));
+    assert_eq!(landable(&line, [2, 4]), Some(2));
+    assert_eq!(landable(&line, [2, 5]), Some(4));
+    assert_eq!(landable(&line, [u64::MAX, 5]), None);
+    assert_eq!(landable(&line, [2, u64::MAX]), None);
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -8163,7 +8178,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    drop(line);
+                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
