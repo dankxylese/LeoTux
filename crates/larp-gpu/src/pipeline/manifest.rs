@@ -186,7 +186,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // What is recorded for the title's barriers: an entry merged is a barrier
     // recorded differently, not a pipeline described differently
     // (`crates/larp-gpu/src/barriers.rs`, `LARP_BARRIER_MERGE`).
-    "LARP_BARRIER_MERGE",    // Host-runtime knobs, none reaching a pipeline's description or a
+    "LARP_BARRIER_MERGE",
+    // A UAV barrier after each dispatch of the title's window cull is a
+    // barrier recorded, not a pipeline described differently (`barriers.rs`).
+    "LARP_EXP_WINDOW_CULL_ORDER",
+    // Host-runtime knobs, none reaching a pipeline's description or a
     // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
     // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
     // shadow lookups (`descriptor::host`),
@@ -1335,7 +1339,9 @@ mod tests {
         "LARP_DXIL",
         "LARP_EVEN_PACING",
         "LARP_EXPERIMENTAL_VIRTUAL_HUD",
-        "LARP_EXPOSURE",        "LARP_FAST_HEAP_TABLES",
+        "LARP_EXPOSURE",
+        "LARP_EXP_WINDOW_CULL_ORDER",
+        "LARP_FAST_HEAP_TABLES",
         "LARP_FED_GPU_UPLOAD",
         "LARP_FEED_CHECK",
         "LARP_FEED_DROP",

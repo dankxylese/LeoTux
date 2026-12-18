@@ -1122,6 +1122,10 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
+    /// After a dispatch of the title's distant-window emissive cull
+    /// ([`WINDOW_CULL`]), before anything later on the queue reads what it
+    /// wrote ([`Wait::after_dispatch`]).
+    WindowCull,
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
@@ -1142,9 +1146,39 @@ pub(crate) enum Wait {
     Dump,
 }
 
+/// `CS_DistanceWindowEmissivesCulling`, by the hash it is known by: the
+/// title's cull of the lit windows of distant buildings, whose output the
+/// draws of the windows (interior-mapped rooms at night) read.
+pub(crate) const WINDOW_CULL: &str = "a1f6cdf8874960a9";
+
+/// Whether the window cull's writes are ordered before later work
+/// (`LARP_EXP_WINDOW_CULL_ORDER`, on unless `0` or `off`).
+pub(crate) fn window_cull_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EXP_WINDOW_CULL_ORDER")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        tracing::info!(on, "window cull: its writes ordered before later work (LARP_EXP_WINDOW_CULL_ORDER)");
+        on
+    })
+}
+
 impl Wait {
+    /// The wait after a dispatch of the program known by `hash`, if it has
+    /// one: the window cull's ([`WINDOW_CULL`]), with
+    /// [`window_cull_order`]. Building windows at night flickered on and
+    /// off, a whole building at once and changing tint with it, at a rate
+    /// that went with the camera's place: what the cull wrote was read
+    /// before it was all there (larpcity/larp pull request 5243, issue
+    /// 3622; larp-amd pull request 1127).
+    pub(crate) fn after_dispatch(hash: &str) -> Option<Self> {
+        (hash == WINDOW_CULL && window_cull_order()).then_some(Wait::WindowCull)
+    }
+
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
+    /// - After the window cull: its compute writes before; any access after
+    ///   (its list and counts are read by shaders and as indirect arguments).
     /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
@@ -1166,6 +1200,10 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
+            Wait::WindowCull => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1189,6 +1227,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
+            Wait::WindowCull => "after the window cull",
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
@@ -1202,6 +1241,7 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
+            Wait::WindowCull => stats::SITE_WINDOW_CULL,
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
@@ -1935,7 +1975,8 @@ pub(crate) mod stats {
     /// The same two figures print in a release build too, under
     /// `LARP_CARD_TIMES` (`super::merged`).
     pub(crate) const GLOBAL_ENTRIES: usize = 36;
-    const COUNTERS: usize = 37;
+    pub(crate) const SITE_WINDOW_CULL: usize = 37;
+    const COUNTERS: usize = 38;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2105,9 +2146,9 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
-             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp; {:.1} of these between \
-             two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
-             syncs seen: {:.1} 0x420, {:.1} 0x418",
+             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} after the window cull; \
+             {:.1} of these between two draws of one target set in a host list (an upper bound on the render \
+             passes they end); pipeline syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
             c[SITE_COPY_BEFORE],
             c[SITE_COPY_BETWEEN],
@@ -2117,6 +2158,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_CULL],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2127,6 +2169,19 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_cull_alone_orders_its_writes_for_everything_after() {
+        // LARP_EXP_WINDOW_CULL_ORDER is not set in the tests: on.
+        let wait = Wait::after_dispatch(WINDOW_CULL).expect("the window cull waits");
+        assert!(wait == Wait::WindowCull);
+        let g = wait.global();
+        assert!(g.global_takes() && g.orders_indirect());
+        assert_eq!(g.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(Wait::after_dispatch("577248728544d74b").is_none());
+        assert!(Wait::after_dispatch("").is_none());
+    }
 
     #[test]
     fn structure_copy_waits_name_the_copy_stage() {
