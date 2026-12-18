@@ -18,12 +18,38 @@ shader contents; `crates/larp-shader` and `shader_cache.rs` untouched (no cache-
 | `be3a9da8` | `feat(gpu/diag): kept-mips store state on the 5 s frame line (every build)` | this tree (`mipstore`/`mips`) |
 | `0f930aa0` | `feat(gpu/diag): log effective LARP_TEXEVENT_THREADS readers at startup` | this tree (`texevents`) |
 | `954c4e5d` | `feat(gpu/diag): port vodka PR #1530 long-frame submission detail (LARP_LOG_HITCH_DETAIL)` | vodka `079e5cd1` (PR #1530) + base `360e65a` |
-| this record's commit | `docs(knowledge-base): lane record for s33-instruments` | — |
+| `822e0fc9` | `docs(knowledge-base): lane record for s33-instruments` | — |
+| `937c3af3` | `fix(gpu/diag): s33-instruments round-1 verification fixes` | verifier findings 1–6 |
 
 Delta over base (code, excluding this record): 7 files, +687 / -95
 (`host.rs` +253/-49, `host/hitch_detail.rs` +133 new, `texevents.rs` +171/-40,
 `mipstore.rs` +96/-3, `mips.rs` +25, `manifest.rs` +5/-1,
 `docs/environment-variables.md` +4/-2).
+
+### Round-1 verification fixes
+
+Verifier round 1 (`run-dirs/fleet/s33/s33-instruments-verify-1.md`) returned FAIL on two
+substantive points plus four cosmetic ones; all six are fixed in the fix commit:
+
+1. `host::meter_tests::the_drain_line_says_what_the_drains_did_and_nothing_while_idle`:
+   the `ahead` fixture is `..busy` (`made: 2`) plus `made_handles: 5`, so `drain_line`
+   sums `made = 7`; the expected string now says `7 host textures made by them (5 of
+   them for mip handles)` (matches upstream main's equivalent case).
+2. `pre_prep_ms` is now measured whenever `LARP_HITCH_MS != 0` in release builds, not
+   only with `LARP_LOG_HITCH_DETAIL=1`: non-diagnostics `submit()` takes the lock clock
+   when `hitch_threshold_us() != 0` (default 65; 0 keeps the clock off), so the ordinary
+   hitch warn's `pre_prep_ms` is real and matches `docs/environment-variables.md`.
+3. `mipstore.rs` module docs updated: both lines (unconditional 5 s `release_line` and
+   `LARP_CARD_TIMES` `line`), two drop counters, and the always-on two relaxed adds a
+   drop.
+4. `mips.rs` `AHEAD_NO_PLACE` doc no longer references removed `texevents::ahead_totals`
+   (now `texevents::drain_totals` / the drain line).
+5. Lane record test-module paths corrected to `texevents::make_ahead_tests::
+   drain_stats_since_an_earlier_snapshot_is_what_came_between` (including the Wine-gate
+   filter).
+6. `mipstore` release-line test no longer hardcodes `to frame 0` against the global
+   `frame::current()`; it asserts the stable prefix/suffix with the figures. Test-module
+   names in the record tightened (`mipstore::tests::…`).
 
 ## 2. Pick 1 — larp `971cea52` (#6456), the drain line — done (hand port, folded with ahead)
 
@@ -36,7 +62,7 @@ Enumerated hunks:
   `elapsed_ns` / `record_drain_ns` / `record_drain_submission`;
   `DrainCounts`/`DRAIN`/`drain_totals`; `DrainStats` + `DrainStats::since`;
   diagnostics report `three(&MADE_BY)` → `kinds(&MADE_BY)` (already `kinds`, five makers
-  here); `drain_stats_tests::drain_stats_since_an_earlier_snapshot_is_what_came_between`.
+  here); `texevents::make_ahead_tests::drain_stats_since_an_earlier_snapshot_is_what_came_between`.
   Taken: all have a target; the timing counters and `record_drain_ns` are compiled only
   under `diagnostics` (the final state of `971cea52`), while `DrainStats` and
   `record_drain_submission` stay in every build with the counters at 0 in release.
@@ -53,7 +79,7 @@ Enumerated hunks:
   The existing `submitzones` `mips / send / make` and `/ copies` rows are untouched.
 
 Tests adapted: the s32 ahead snapshot test became
-`texevents::drain_stats_since_an_earlier_snapshot_is_what_came_between` (upstream's
+`texevents::make_ahead_tests::drain_stats_since_an_earlier_snapshot_is_what_came_between` (upstream's
 seven fields), and the old ahead-line test's cases are folded into upstream's
 `the_drain_line_says_what_the_drains_did_and_nothing_while_idle`. Both arms compile.
 
@@ -80,7 +106,7 @@ No upstream commit; extended this tree's `crates/larp-gpu/src/mipstore.rs` and
 - `mips::store_release_line` uses `existing_mips` (does not start the ahead worker pool
   just to read figures); called from `host`'s 5 s meter block with `line_frames`.
 - Existing `store_line` (LARP_CARD_TIMES, per second) is unchanged.
-- Test: `mipstore::the_release_line_reports_the_store_in_every_build_and_only_once_touched`
+- Test: `mipstore::tests::the_release_line_reports_the_store_in_every_build_and_only_once_touched`
   (switch off: drops counted for the 5 s line while `take_dropped()` stays `(0,0)`;
   exact text with 16,972 kept / 1,938 of 2,048 MiB / 0.04 dropped a frame; quiet cases;
   no ceiling yet vs ceiling).
@@ -128,8 +154,10 @@ Read the saved patch `/home/manse/A.Projects/GTA6-Emulation/run-dirs/fleet/s33/p
   Vodka's other slots (present, DLSS-FG, thin wait, reflex, frame wait, heapfeed, PSO
   wait) and `holding_input()` are not in this tree and are not logged. In a test binary
   with `LARP_HITCH_MS` unset the threshold reads 0 so the meter's synthetic 100 ms
-  frames stay quiet; `parse_hitch_ms` is tested. `hitch_detail::enabled()` is unchanged
-  (`LARP_HITCH_MS != 0 && LARP_LOG_HITCH_DETAIL == "1"`).
+  frames stay quiet; `parse_hitch_ms` is tested. `pre_prep_ms` is taken whenever
+  `LARP_HITCH_MS != 0` in release (round-1 fix), not only under the detail switch.
+  `hitch_detail::enabled()` is unchanged (`LARP_HITCH_MS != 0 &&
+  LARP_LOG_HITCH_DETAIL == "1"`).
 - **Not taken, and why**:
   - `CopyOrder` struct + its two tests, `signal_copies`' load fast path, the
     `behind_copies` per-queue rewrite, and the `host/wait_test_support.rs` updates:
@@ -157,15 +185,15 @@ Env from AGENTS.md (`PATH`, `CC_x86_64_pc_windows_msvc`, `CXX_x86_64_pc_windows_
 `LIB` from `~/.cache/cargo-xwin/xwin`), `CARGO_BUILD_JOBS=2 nice -n 19 rustup run
 1.98.1-x86_64-unknown-linux-gnu`, `--locked`.
 
-Final tree (after all four commits):
+Final tree (after round-1 fixes):
 
 | command | rc | result |
 |---|---|---|
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | Finished 37.58s, no warnings |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | Finished 27.48s, no warnings |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare) | 0 | Finished 1.44s, no warnings |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | Finished 0.04s cached (7.93s after last code change), no warnings |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | Finished 0.03s cached (10.27s after last code change), no warnings |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | Finished 5.77s, no warnings |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | Finished 5.51s, no warnings |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare) | 0 | Finished 0.44s, no warnings |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | Finished 10.05s, no warnings |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | Finished 11.41s, no warnings |
 | `cargo test --locked -p larp-core --lib` (host) | 0 | 115 passed; 0 failed |
 
 Per-pick `larp-gpu --tests` both arms were also run after each commit and returned 0
@@ -180,9 +208,9 @@ Nothing was run under Wine; the platform tests and a run are owed to the orchest
 ## 8. Platform tests / work owed
 
 - Wine `larp-gpu` gate (`--test-threads=1` with `DISPLAY`), especially:
-  `host::hitch_detail::tests::*` (pure), `texevents::drain_stats...` (pure),
-  `mipstore::the_release_line...` (pure), `host::meter_tests::the_drain_line...` and
-  `the_hitch_threshold...` (pure), `texevents::texture_reader_sizing_and_routing` (pure).
+  `host::hitch_detail::tests::*` (pure), `texevents::make_ahead_tests::drain_stats_since_an_earlier_snapshot_is_what_came_between` (pure),
+  `mipstore::tests::the_release_line_reports_the_store_in_every_build_and_only_once_touched` (pure), `host::meter_tests::the_drain_line_says_what_the_drains_did_and_nothing_while_idle` and
+  `the_hitch_threshold_reads_larp_hitch_ms_and_keeps_the_default` (pure), `texevents::texture_reader_sizing_and_routing` (pure).
   Also the existing `Meter` tests: the hitch threshold is 0 in a test binary with
   `LARP_HITCH_MS` unset, so no synthetic hitch warns.
 - **Run checks**: the start log must show `texture event readers: 2 requested on 16
