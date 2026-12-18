@@ -25,6 +25,7 @@ mod texsend;
 mod cardcalls;
 mod mipstore;
 mod mipcap;
+mod miphold;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

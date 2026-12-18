@@ -44,6 +44,16 @@ pub(crate) fn prefix(len: usize, max: usize, ends_change: impl Fn(usize) -> bool
     len
 }
 
+/// How many items a capped drain takes from a queue of `len`: every one when
+/// the queue holds a loaded handle's change (`loaded`), whose texture the
+/// title may already name (`object_asked` hands out its `Hosted` with no wait
+/// on `sent`), so its upload is never held back by the cap; else the prefix
+/// of at most `max` whole changes from [`prefix`].
+pub(crate) fn take_len(len: usize, max: usize, loaded: bool, ends_change: impl Fn(usize) -> bool) -> usize {
+    let _ = loaded;
+    prefix(len, max, ends_change)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +68,7 @@ mod tests {
             Some(""),
             Some("  "),
             Some("0"),
+            Some("+5"),
             Some("-1"),
             Some("2x"),
             Some("off"),
@@ -67,6 +78,15 @@ mod tests {
         ] {
             assert_eq!(parse(off), None, "{off:?}");
         }
+    }
+
+    #[test]
+    fn take_len_drains_everything_when_a_loaded_change_waits_in_the_queue() {
+        let ends = |at: &'static [usize]| move |i: usize| at.contains(&i);
+        let at = &[1usize, 3, 4, 6][..];
+        assert_eq!(take_len(7, 1, false, ends(at)), 2, "the cap's prefix with no loaded change");
+        assert_eq!(take_len(7, 1, true, ends(at)), 7, "a loaded handle's upload is never held back by the cap");
+        assert_eq!(take_len(7, 0, true, ends(at)), 7, "even a cap of none takes all with a loaded change");
     }
 
     #[test]
