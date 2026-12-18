@@ -363,13 +363,15 @@ const RUNTIME_ONLY: &[&str] = &[
     // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
     // shadow lookups (`descriptor::host`),
     // `LARP_OPT_SKIP_UNTOUCHED_LISTS` skips submitting a title list given
-    // back with nothing recorded (`host`), and `LARP_SUBMIT_AHEAD` moves the
-    // title's queue calls to a layer thread (`submitahead`). An A/B of any of
-    // them keeps the warm manifest.
+    // back with nothing recorded (`host`), `LARP_SUBMIT_AHEAD` moves the
+    // title's queue calls to a layer thread (`submitahead`), and
+    // `LARP_ASYNC_CLOSE` hands a title list's native `Close` to a closer
+    // thread (`host::closing`). An A/B of any of them keeps the warm manifest.
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_COPY_MEMO",
     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
     "LARP_SUBMIT_AHEAD",
+    "LARP_ASYNC_CLOSE",
     // Audio: the APU heap's lock and the titles' own audio counters and haptics
     // routing. Nothing here is described.
     "LARP_AUDIO_LOCK",
@@ -1617,6 +1619,7 @@ mod tests {
         "LARP_AMD_GLASS_PREPASS",
         "LARP_AMD_SPLIT_JOINS",
         "LARP_ASK_WHY",
+        "LARP_ASYNC_CLOSE",
         "LARP_AUDIO_DEADLINE",
         "LARP_AUDIO_LOCK",
         "LARP_BARRIER_MERGE",
@@ -2063,6 +2066,28 @@ mod tests {
             let entries = decode(&file, &tuned.identity())
                 .expect("scheduler/denormal switch invalidated the manifest");
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    /// `LARP_ASYNC_CLOSE` chooses which thread makes a title list's native
+    /// `Close` call and no pipeline's description: a run with it set reads the
+    /// warm manifest written without it, entries and all.
+    #[test]
+    fn async_close_switch_preserves_the_warm_manifest() {
+        let base: &[(&str, &str)] = &[("LARP_SHADER_OPT", "31"), ("LARP_FRAME_RATE", "60")];
+        let mut one = parts();
+        one.env = env_of(base);
+        let file = encode(&one.identity(), vec![(name(1), name(2))]);
+        for value in ["0", "1"] {
+            let mut tuned = parts();
+            tuned.env = env_of(&[
+                ("LARP_SHADER_OPT", "31"),
+                ("LARP_FRAME_RATE", "60"),
+                ("LARP_ASYNC_CLOSE", value),
+            ]);
+            let entries = decode(&file, &tuned.identity())
+                .unwrap_or_else(|| panic!("LARP_ASYNC_CLOSE={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)), "{value} lost the entry");
         }
     }
 
