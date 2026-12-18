@@ -5461,20 +5461,31 @@ mod texture_shard_tests {
     }
 
     #[test]
-    fn texture_queue_without_shards_still_queues_for_the_drain() {
+    fn texture_queue_keeps_drain_fallback_for_empty_and_partial_pools() {
         let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
         let shape = Arc::new(make_shape(&key, 0, true).unwrap());
-        let hosted = Hosted::for_test();
-        let mut queue = Queue::default();
-        for i in 0..16u64 {
-            let late = Late::new(hosted.clone(), shape.clone(), 0x1000_0000 + i * 0x1_0000, ReadBy::Either);
-            queue.enqueue(late, 0, &[]);
-        }
-        assert_eq!(hosted.queued.load(Relaxed), 16);
-        assert_eq!(queue.uploads.len(), 16);
-        for pending in queue.uploads {
-            pending.late.read_with(true, || Bytes::Read(None, 0));
-            assert!(matches!(*pending.late.state(), Bytes::Read(..)));
+        for count in [0, 3] {
+            let shards: Vec<_> = (0..count).map(|_| Arc::new(Shard::default())).collect();
+            let mut queue = Queue::default();
+            let hosted = Hosted::for_test();
+            for i in 0..16u64 {
+                let address = 0x1000_0000 + i * 0x1_0000;
+                let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
+                queue.enqueue(late, 0, &shards);
+            }
+            assert_eq!(hosted.queued.load(Relaxed), 16);
+            assert_eq!(queue.uploads.len(), 16);
+            for pending in queue.uploads {
+                let late = pending.late;
+                if count != 0 {
+                    let shard = &shards[shard_index(late.address, count)];
+                    assert!(!lock(&shard.waiting).is_empty());
+                    assert!(Arc::ptr_eq(&shard.pop(), &late));
+                }
+                late.read_with(true, || Bytes::Read(None, 0));
+                assert!(matches!(*late.state(), Bytes::Read(..)));
+            }
+            assert!(shards.iter().all(|s| lock(&s.waiting).is_empty()));
         }
     }
 
