@@ -284,6 +284,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // capability refusal: they choose where bytes and handles live, how they
     // are decoded or whether a path runs, never what a pipeline is described
     // as.
+    "LARP_ALIAS_DIRECT",
     "LARP_ALLOW_NO_RT",
     "LARP_BCPACK_OLD_BC7",
     "LARP_BYTE_VIEWS",
@@ -1382,6 +1383,7 @@ mod tests {
         "LARP_ADS_SENS",
         "LARP_AFTERMATH",
         "LARP_AFTERMATH_PATH",
+        "LARP_ALIAS_DIRECT",
         "LARP_ALIAS_POOL_DUMP",
         "LARP_ALIAS_SHARE",
         "LARP_ALLOCATOR_RESETS",
