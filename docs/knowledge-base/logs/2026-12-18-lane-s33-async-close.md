@@ -15,10 +15,14 @@ were not edited; nothing merged, pushed or rewritten. No game data, no shader co
 | SHA | Subject | Upstream |
 |---|---|---|
 | `a41dcc39` | `cherry-pick(gpu): opt-in async title-list close worker (LARP_ASYNC_CLOSE)` | `f226c2b` (vodka; the `LARP_ASYNC_CLOSE` part only) |
-| this record's commit | `docs(knowledge-base): lane record for s33-async-close` | — |
+| `a2896398` | `fix(larp-gpu): join the pending async close on drop; pin open_side's join (s33-async-close verify-1)` | — (verification round 1) |
+| this record's commit | `docs(knowledge-base): lane record corrections (s33-async-close verify-1)` | — |
 
-Delta over base (code, excluding this record): 4 files, +511 / -5 (`host.rs` +479/-4,
-`list.rs` +4/-1, `manifest.rs` +29/-2, `docs/environment-variables.md` +1).
+Delta over base (code, excluding this record): 4 files, +591 / -5 (`host.rs` +558/-1,
+`list.rs` +4/-1, `manifest.rs` +28/-3, `docs/environment-variables.md` +1). The pick commit
+alone was `host.rs` +478/-1, `list.rs` +4/-1, `manifest.rs` +28/-3, docs +1 (+511/-5); the
+fix commit is `host.rs` +100/-20 and the docs row one line changed (insertion and deletion
+counts from git's numstat, not changed-line totals).
 
 ## 2. Upstream accounting
 
@@ -27,7 +31,7 @@ full. `f226c2b` bundles six unrelated changes (6 files, +1507/-206):
 
 | part | files | taken? |
 |---|---|---|
-| **`LARP_ASYNC_CLOSE`** — closer worker (`mod closing`, `close_state`, `close_parked_async`/join, line) | `host.rs` | **taken**, adapted (hand port; see below) |
+| **`LARP_ASYNC_CLOSE`** — closer worker (`mod closing`, `close_state`, `close_parked_async`/join, `Drop` join, line) | `host.rs` | **taken**, adapted (hand port; see below) |
 | `LARP_CBV_SCRATCH_REUSE` (`CachedCbv`/`CbvFill`, `prepare_cbv_cache`/`cached_cbv`/`cbv_fill_range`) | `draw.rs`, `manifest.rs` | no — not this lane's pick |
 | burst promotion (`pending.len() >= 16` block of `promote_pending`) | `list/thin.rs` | no |
 | fixed-size `Front::put<const N>` command encoding | `list/thin.rs` | no |
@@ -37,6 +41,19 @@ full. `f226c2b` bundles six unrelated changes (6 files, +1507/-206):
 The upstream `manifest.rs` hunk only adds `LARP_CBV_SCRATCH_REUSE`; `LARP_ASYNC_CLOSE` was
 already in upstream's `RUNTIME_ONLY`/test list before `f226c2b` (an earlier upstream commit,
 not in this tree), so the manifest rows here are written fresh for this switch.
+
+Upstream's added tests in `f226c2b` are 25 (7 in `mod closing` — taken/adapted here; 18 in
+the parts not taken, none taken, each part with its reason):
+
+| part (not taken here) | upstream tests not taken |
+|---|---|
+| `LARP_CBV_SCRATCH_REUSE` (`draw.rs`, 4) | `deferred_cbvs_revalidate_independently_and_raw_slots_expire`, `disabled_cbv_revalidation_always_misses_stale_epoch_entries`, `cbv_scope_and_epoch_reuse_invalidate_all_entries`, `cbv_revalidation_rejects_ambiguous_sources_and_uses_exact_bytes` |
+| idle bind/indirect trims (`host.rs`, 3; `list.rs`, 1) | `spare_trim_preserves_lifo_hot_end_skips_pc_chunks_and_keeps_alive_exact`, `spare_demand_requires_two_cold_windows_after_burst_reuse`, `card_const_spare_trim_drops_cold_front_off_lock_down_to_floor`, `idle_list_sheds_oversized_indirect_off_lock_and_retains_64kib_hot` |
+| burst promotion + fixed encoding (`list/thin.rs`, 4) | `burst_promotion_matches_scalar_order_and_wake_count`, `racing_promotions_and_worker_claim_each_entry_once`, `fixed_writer_matches_slice_encoding_for_mixed_commands`, `fixed_commands_cross_the_chunk_boundary_as_a_unit` |
+| `DIRTY_WROTE`/`FillDisposition`/`Batch`/`CopyRuns`/`card_flights` (`host.rs`, 5) | `for_each_wrote_empty_after_clear`, `card_flights_exclude_waited_work_and_preserve_unknown_dependencies`, `take_pending_repairs_first_middle_and_last_and_allows_readding`, `replay_preserves_wait_only_and_mixed_plans`, `copy_runs_accumulate_bytes_and_exclude_gaps` |
+| runtime GPU driver logging (`host.rs`, 1) | `selected_driver_labels_preserve_raw_umd_and_adapter_identity` |
+
+(`copyback/buffers.rs` and `manifest.rs` add no tests in `f226c2b`.)
 
 ### Why it is a hand port
 
@@ -62,14 +79,16 @@ synchronous close:
   ran it, `Waited` on the condvar)/`worker` (sets `alive` false on exit via `Exit` drop);
   `native` (wraps `crate::cardcalls::close(list, || unsafe { list.Close() })`, returning the
   `HRESULT` — adapted: upstream calls `list.Close()` bare, this tree keeps `list.Close`
-  counted and timed in `cardcalls`, now on the `larp-close` thread); `closer()` (`OnceLock`,
-  `std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1")`, start line
-  `perf: async command-list close worker (LARP_ASYNC_CLOSE)` with `on`, thread `larp-close`;
-  a failed spawn yields the cached `None` → inline close); `STATS`/`enqueue`/`join` (counts
-  the join, the steal and the wait, `join` ns; a negative `hr` calls `fail` with the
-  close-failure text and the `HRESULT` in hex — upstream's `last_notes(&[owner])` clause
-  dropped, no such helper here)/`line(frames)` (`closes a frame: async N, stolen N, waited
-  N, join N us`, only when a close joined).
+  counted and timed in `cardcalls`, now on the `larp-close` thread); `enabled()` (the
+  `LARP_ASYNC_CLOSE` trimmed-`"1"` read, overridable in tests by `force_for_test`/`ON_TEST`,
+  `#[cfg(test)]` only); `closer()` (`OnceLock`, start line `perf: async command-list close
+  worker (LARP_ASYNC_CLOSE)` with `on`, thread `larp-close`; a failed spawn yields the
+  cached `None` → inline close); `STATS`/`enqueue`/`join` (counts the join, the steal and
+  the wait, `join` ns; a negative `hr` calls `fail` with `close_inline`'s exact text:
+  `windows::core::Error::from_hresult(HRESULT(hr))` formatted as `{e}`, so one log phrase
+  matches both paths — upstream's `last_notes(&[owner])` clause dropped, no such helper
+  here)/`line(frames)` (`closes a frame: async N, stolen N, waited N, join N us`, only when
+  a close joined; `async` counts every join, `stolen`/`waited` its two subsets).
 - **`HostList.close_state: Mutex<closing::State>`** (new field): `make_list` sets `Open`
   when made open else `Closed`; the test mock `mock_host_list` is `Open` (it records PIX
   events onto `list`).
@@ -82,16 +101,27 @@ synchronous close:
   parts) are unchanged.
 - **`HostList::close_async()`** — what `list.rs`'s `ID3D12GraphicsCommandList::Close` now
   calls (`list.rs:1025`): `assert_recording` in debug; bookkeeping here; with
-  `LARP_ASYNC_CLOSE=1` `closing::enqueue(&self.list)` and `state = Closing(ticket)`;
-  otherwise (switch off, queue full, no worker) `close_inline` and `Closed`.
+  `LARP_ASYNC_CLOSE=1` **and a title-owned list** (`self.title`; the test mocks close
+  inline) `closing::enqueue(&self.list)` and `state = Closing(ticket)`; otherwise (switch
+  off, queue full, no worker, non-title list) `close_inline` and `Closed`.
 - **`HostList::finish_pending_close()`** — `close_state().finish(closing::join,
   || self.closed_side(LEASE_LIST))`: joins the ticket, then tells the lease the recording
   closed and sets `Closed`; repeated calls do nothing. Called from **`open_side`**
   (`side == LEASE_LIST`, before `leases` is locked), **`release`** (before `clear`),
-  **`Host::submit`** (top of the per-run loop, before `run_deferred` and before
+  **`reset`** (before `clear`, upstream's order), **`Drop`** (below), **`Host::submit`**
+  (in the per-run loop, after the fill-late waits and before `run_deferred` and before
   `lists.push(list.list.cast().ok())` — the "ticket join before ECL", on the
-  `larp-submit-ahead` worker for detached lists) and **`Host::execute_own`** (before the
-  list is pushed).
+  `larp-submit-ahead` worker for detached lists; upstream's order) and
+  **`Host::execute_own`** (before the list is pushed). `Host::submit` also carries
+  upstream's guard as a `debug_assert!(!matches!(*list.close_state(), Closing(_)))` right
+  before `lists.push(...)`.
+- **`impl Drop for HostList`** — upstream's drop-join (`f226c2b:13155`, pre-existing at
+  `f5377c8:12551`): `drop` calls `finish_pending_close()`, so a title list closed through
+  the closer and then dropped without a submission or reset (the title's `Release`) joins
+  before its `leases` field drops — the lease cannot clear the allocator's `recording`
+  while the closer thread is inside the native `Close`, and a failed `Close` still reaches
+  `fail`. Upstream's `return_card_constants(&self.card_constants)` has no counterpart: this
+  tree's list owns its constants buffer and drops it with the field.
 - **`open_side`** sets `close_state = Open` after the allocator open succeeds.
 - **`closing::line(frames)`** called beside `late_line(frames)` in the frame metre.
 
@@ -99,26 +129,37 @@ Not taken from upstream's async-close part, with reasons:
 - `State::Parked`, `PENDING_CLOSES` increment/decrement, `pending_close()`,
   `close_parked_async()` — no parked-list base in this tree; the 209-229 title closes a
   frame are the measured hot set and go through `list.rs::close` → `close_async`.
-- `recording_list()`/`mark_recording()` and their debug assert at `mark_recording`/
-  `record_prelude`: this tree reads `HostList.list` directly in many modules (no single
-  seam); `State::assert_recording` is kept and asserted in `close_async` (debug) instead, so
-  the "recording after enqueue" invariant still trips in a debug build.
+- `recording_list()`/`mark_recording()` and their debug assert: this tree reads
+  `HostList.list` directly in many modules (no single seam on the recording path).
+  `State::assert_recording` is kept and called at `close_async`'s entry (debug) instead,
+  which pins only a **second `Close`** on a list already closing or closed — **not**
+  recording after enqueue. Nothing in this layer (debug included) checks that a title does
+  not record into a list after `Close` returned with `LARP_ASYNC_CLOSE=1`; see §6.
+- `last_notes(&[owner])` in the join failure (no such helper; the bare text is
+  `close_inline`'s).
 - the post-ECL "steal from the back while the closer drains the front" loop
   (`for list in runs.iter().rev() { list.finish_pending_close(); }`): not needed here — the
-  join sits at the top of the submit loop before any list is cast for ECL.
-- `#[cfg(windows)] #[ignore]` `open_side_joins_outstanding_close` is adapted (below).
+  join sits in the submit loop before any list is cast for ECL.
+- upstream's `#[cfg(windows)] #[ignore]` `open_side_joins_outstanding_close` shape
+  (real-device, no explicit finish) is adapted to a non-ignored mock test (below).
 
 ### Upstream tests brought (all in `host::closing::tests`)
 
 `pipelined_close_done_steal_and_wait`, `close_ticket_panic_marks_done_and_thread_survives`,
 `close_failure_reported_by_joiner`, `close_join_runs_bookkeeping_once` (adapted to
 `State::{Closing, Open, Closed}` — the `Parked` case replaced by `Open`/`Closed` no-ops),
-`recording_after_enqueue_asserts` (`#[cfg(debug_assertions)]`, `#[should_panic]` on
-`State::Closing(..).assert_recording()`), `bounded_queue_and_concurrent_steals_run_each_
-close_once` (10,000 closes, 8 submitters + worker, each once), and
-`open_side_joins_outstanding_close` (`#[cfg(windows)] #[ignore = "requires an isolated D3D12
-device"]`, adapted to `close_async()` → `finish_pending_close()` → `open_side(LEASE_LIST,
-Opened::Title, …)` → asserts `Open`).
+`a_second_close_while_closing_asserts` (upstream's `recording_after_enqueue_asserts`,
+renamed: `#[cfg(debug_assertions)]`, `#[should_panic]` on
+`State::Closing(..).assert_recording()`, which is what `close_async`'s entry assert pins),
+`bounded_queue_and_concurrent_steals_run_each_close_once` (10,000 closes, 8 submitters +
+worker, each once), and `open_side_joins_outstanding_close`: adapted to a mock list and
+**no longer ignored** — the closer is forced on by the `cfg(test)` hook, the list is put in
+`Closing` with a ticket made by hand that is in no closer queue, `open_side(LEASE_LIST,
+Opened::Title, …)` is called with no explicit `finish_pending_close()`, and the test asserts
+the ticket is `DONE`, `hr == 0` and the mock recorded exactly one `Close`. Only
+`open_side`'s own join can finish that ticket, so deleting that join leaves it `QUEUED` and
+the test fails (it also handles `open_side`'s open failing without a host device, or
+resetting the mock when a host exists).
 
 ### Guard / manifest / docs
 
@@ -141,13 +182,18 @@ Opened::Title, …)` → asserts `Open`).
 - **Allocator leases**: `closed_side(LEASE_LIST)` now runs after the join (or after the
   inline close) instead of right after `self.list.Close()`; the `Lease` itself stays in
   `HostList.leases` until `open_side`/`release` as before, so `Pooled.leases` still blocks
-  an allocator reset while the list holds it, and `Lease::drop` still clears `recording`.
+  an allocator reset while the list holds it. `Lease::drop` clears `recording`, so a list
+  dropped with a ticket in flight would make its allocator reset-eligible while the closer
+  thread is in `Close` — `impl Drop for HostList` joins before the `leases` field drops
+  (upstream's drop-join), so the lease only goes after the close finished; `reset` joins
+  before `clear`, and `release`/`open_side` join before dropping leases.
   `open_side` joins before locking `leases` (so the join's `closed_side` cannot recurse on
   the lock `open_side` is about to take); `open_side` drops `leases` before locking
   `close_state`. Lock order everywhere: `close_state` → `leases`, never the reverse.
 - **T30-35 `mips/send` rows**: untouched (`texture_send`/`mips`/`send` code not changed).
-  The join sits under the per-run loop's `steps` `submitzones` row, so a real wait would
-  show there and in `closes a frame … waited … join`.
+  The join sits under the per-run loop's `steps` `submitzones` row (after the fill-late
+  waits, upstream's order), so a real wait would show there and in `closes a frame …
+  waited … join`.
 - **`LARP_SUBMIT_AHEAD`**: independent switch; with it on the local `Close` returns after
   the bookkeeping + enqueue, the title detaches the list at `ExecuteCommandLists`, and the
   `larp-submit-ahead` worker joins the ticket inside `Host::submit` before its
@@ -171,14 +217,18 @@ cold; logs in `/home/manse/.hermes/cache/scratch/s33ac/`):
 
 | command | rc | result |
 |---|---|---|
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | 0 errors / 0 warnings; `Finished` 19.94s after the cold dep build (~4 min) |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | 0 errors / 0 warnings; `Finished` 48.74s |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | 0 errors / 0 warnings; `Finished` 1m 14s (re-check 7.55s) |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | 0 errors / 0 warnings; `Finished` 26.48s (re-check 6.99s) |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare) | 0 | 0 errors / 0 warnings; `Finished` 1.46s (re-check 0.66s) |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | 0 errors / 0 warnings; `Finished` 20.87s after the fix, re-check 0.12s |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | 0 errors / 0 warnings; `Finished` 26.19s |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | 0 errors / 0 warnings; `Finished` 12.76s |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | 0 errors / 0 warnings; `Finished` 13.68s |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare) | 0 | 0 errors / 0 warnings; `Finished` 1.15s |
 
-`larp-gpu --tests` both arms were re-run after the last test edit (8.74s / 10.26s, rc 0);
-the `-p larp` rows above are the final tree.
+All five rows above are the final tree (after the verification-round-1 fix commit). The pick
+commit's own run of the same five was rc 0 too (0 errors / 0 warnings; cold dep build ~4 min,
+then `larp-gpu --tests` 19.94s, diagnostics 48.74s, `-p larp --tests` 1m 14s, diagnostics
+26.48s, bare 1.46s). Logs: `f_gpu_tests.log`, `f_gpu_diag.log`, `f_larp_tests.log`,
+`f_larp_diag.log`, `f_larp_bare.log` (final), `fix_gpu.log` (the 20.87s compile), and the
+pick-round logs beside them.
 
 Docs / no-game-data:
 
@@ -192,12 +242,15 @@ No Wine / no host test binary was run: `larp-gpu` compiles only for
 
 ## 5. Platform tests / work owed to the orchestrator
 
-- **Wine `larp-gpu` gate** (`--test-threads=1`, `DISPLAY`): `host::closing::tests::*` (6
-  runnable: the concurrent one spawns 8 submitters + 1 worker for 10,000 closes; one
-  `#[ignore]` device test `open_side_joins_outstanding_close`), `pipeline::manifest::tests::
+- **Wine `larp-gpu` gate** (`--test-threads=1`, `DISPLAY`): `host::closing::tests::*` (7
+  runnable: the concurrent one spawns 8 submitters + 1 worker for 10,000 closes; the
+  `#[cfg(debug_assertions)]` `#[should_panic]` one; `open_side_joins_outstanding_close` is
+  now a mock test, not ignored — it forces the closer on for the process and zeroes its
+  stats at the end), `pipeline::manifest::tests::
   async_close_switch_preserves_the_warm_manifest`, and the existing host list tests that
   now walk `close_state`: `host::pix_tests` / mock-list `close` tests and `list.rs`'s
-  `close(this)` mock-list tests (the mock HostList is `Open` for them).
+  `close(this)` mock-list tests (the mock HostList is `Open` for them and closes inline,
+  non-title).
 - **A/B arm (owed)**: launcher defaults with `LARP_ASYNC_CLOSE=1` vs unset (both with
   `LARP_SUBMIT_AHEAD=1`, and one arm with `LARP_SUBMIT_AHEAD=0`), same conditions. Read:
   the start line `perf: async command-list close worker (LARP_ASYNC_CLOSE) on=true`, the
@@ -208,8 +261,25 @@ No Wine / no host test binary was run: `larp-gpu` compiles only for
 
 ## 6. Blockers / open questions
 
-- No blocker; the pick is complete as a port. `cargo check` both arms + bare, the manifest
-  guard test and the adapted unit tests compile clean.
+- No blocker; the pick is complete as a port, and the verification round-1 findings are
+  fixed in `a2896398` (`Drop` join, the `open_side` test really exercising `open_side`'s
+  join, the `assert_recording` wording, the join/reset order and the guard, the failure
+  text, the doc and record counts). `cargo check` both arms + bare, the manifest guard test
+  and the adapted unit tests compile clean.
+- **Residual race with no layer check (open question).** With `LARP_ASYNC_CLOSE=1` the
+  native `Close` can still be in flight when the title's `Close` returns; a title that
+  records into that list before its next `ExecuteCommandLists`/`Reset` is a data race with
+  the closer thread's native `Close` (base had no such window: the close completed before
+  `Close` returned). This tree has no seam on the recording path that reads `close_state`
+  (its `record_*` entries, `note*` and `pix_*` write `self.list` directly), so nothing —
+  debug builds included — flags it. Upstream has the same window after `Close` returns
+  until the submitter's join; its `recording_list()`/`mark_recording()` assert covers only
+  the few record paths that go through them. A `debug_assert!(matches!(*list.close_state(),
+  Open))` on the main recording dispatchers (`crate::list::with_state` and the `host_list`
+  callers) would catch most of it in a debug build, but that has not been tried in the Wine
+  gate and was left out rather than risk a debug panic from a host list that is legitimately
+  read while closed; a title that follows D3D12 (no recording on a closed list) never hits
+  it. Worth adding if an arm ever shows a close-order fault.
 - **Where the gain lands (honest note).** The brief places the 1.5-1.9 ms/frame
   `list.Close` "in the submit-ahead worker". In this tree the ~208 title list `Close` calls
   a frame run on the **title** thread (`list.rs:1025` → `close_async`), not on the worker
