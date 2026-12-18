@@ -108,3 +108,22 @@ pair shows no gain from spin+even pacing on this route. Three defects are open f
 D2, and KEEP_COMPUTE selective retention. Tooling: `scripts/larp_run.py` gained an EXCUSED entry for the
 `host::sendprep` line (`1fda1af4`); `play.sh`'s `LARP_FRAME_RATE` comes from `play.conf` `cap` (a capped arm must
 set it there).
+
+
+## Follow-up fleet s33 — fixes and leads from the runs (master `388a0cc4`)
+
+After the run session: `s33-widejoins` fixed the missing-wide-joins root cause (upstream `5abd782a`
+barrier guard absent from the base); `s33-d2` and `s33-keepcompute` made their switches fail safe
+(D2 proved inert — byte-identical shaders — then warns and acts off; KEEP_COMPUTE=dispatched warns
+once and acts as all-kept because upstream leaves first-dispatch rebuilds synchronous/unbudgeted);
+`s33-async-close` (vodka `f226c2b`), `s33-scoped-barrier` (larp #771) and `s33-meshexact` (larp-amd
+`5414ec2` exact lowering) were ported behind their opt-in switches; `s33-instruments` added the
+release-visible drain line (`971cea52`), kept-mips line, reader-count log and vodka PR #1530
+`LARP_LOG_HITCH_DETAIL`. Each lane had a fresh-context verifier (three needed a fix round then a
+bounded round 2); the merged tree's Wine gate is `larp-gpu` 1087 / 0 / 41 and `larp-hle` 418 / 0 /
+10, host `larp-shader` 154 / 0 / 4, `larp-core` 116; one merged-tree test-pollution failure (the new
+closing test leaving the mock unexpected-call counter at 1) was fixed. Digs
+`run-dirs/fleet/s33/s33-dig-{dips,stages,backlog}-report.md` say the 24–25 fps dips are
+submission-gap seconds (card ~27–32 ms + gap 6–11 ms: unsent worker prepare, mip/texture send bursts,
+fed-heap copy-queue wait ~2.5 ms; kept-mip store pinned at 2,048 MiB dropping 5–150/frame; card work
+not regressed by the fleet). Next run queue is in the register.

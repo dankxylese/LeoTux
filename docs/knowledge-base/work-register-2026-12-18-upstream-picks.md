@@ -92,3 +92,34 @@ line (`fleet-6-kc-a2` stopped on report, attempt-1 kept). Capped route: `fleet-7
 measurable gain on this route; framewait planned/blocked/late fields are diagnostics-only (release absent).
 `LARP_WIDE_JOINS_ANY_GROUP`, `LARP_SHADER_D2` and `LARP_KEEP_COMPUTE=dispatched` stay OFF (default off / all-kept)
 pending lane fixes.
+
+
+## s33 — the follow-up fleet after the 2026-12-18 runs (master `388a0cc4`)
+
+Seven lanes from the run findings and the dig reports, each fresh-verified (fix round + bounded round 2
+where needed), merged and Wine-gated on the merged tree (`larp-gpu` 1087 / 0 / 41, `larp-hle` 418 / 0 / 10,
+host `larp-shader` 154 / 0 / 4, `larp-core` 116; all check arms clean). Records:
+`logs/2026-12-18-lane-s33-*.md`; briefs/verify reports in `run-dirs/fleet/s33/`; digs
+`s33-dig-{dips,stages,backlog}-report.md`.
+
+| lane | outcome |
+|---|---|
+| `s33-widejoins` | **fixed**: the missing upstream `5abd782a` (#5980) group-barrier guard was absent from the base, so widened joins crossed `s_barrier` (the missing textures); guard ported hunk-for-hunk + 3 host tests. `LARP_WIDE_JOINS_ANY_GROUP=1` is opt-in; re-run A/B owed |
+| `s33-d2` | **fail safe**: proved D2 changed zero translated shaders (byte-identical cache, mode-9 mesh barriers never prunable here); `LARP_SHADER_D2=1` now warns at host start and acts as off; no re-key beyond the source edit |
+| `s33-keepcompute` | **fail safe**: upstream `28722094` leaves a first-dispatched unseen compute key rebuilt synchronously/unbudgeted on the title thread (the fleet-5 symptoms); `LARP_KEEP_COMPUTE=dispatched` now warns once and acts as `all` (selective wiring removed) |
+| `s33-async-close` | **ported** vodka `f226c2b` `LARP_ASYNC_CLOSE` (opt-in): async title-list Close worker (`larp-close`), `Drop for HostList` joins, title-only enqueue; 7 adapted upstream tests; A/B owed |
+| `s33-scoped-barrier` | **ported** larp #771 `LARP_SCOPED_COPY_BARRIER` (opt-in): scoped buffer-only copy barriers, tier-only copy scope, `larp_core::switch::asked_in`; tests; A/B owed |
+| `s33-meshexact` | **ported** `LARP_MESH_EXACT` exact lowering from larp-amd `5414ec2` (off default; report/verify/1/on accepted): meshcounts.rs + lower/shader hooks + reserved report slot; host `meshreport` binder absent upstream (owed); A/B owed |
+| `s33-instruments` | **ported**: larp `971cea52` drain line on the 5 s meter, kept-mips store line (MiB vs ceiling, dropped/frame), effective `LARP_TEXEVENT_THREADS` readers logged at start, vodka PR #1530 `LARP_LOG_HITCH_DETAIL` + `LARP_HITCH_MS` |
+
+### Next run window queue (no run since `8b4d3fe2`; first launch on `388a0cc4` re-translates: shader sources edited)
+
+1. Warm + baseline on `388a0cc4` (new host lines print: texture event readers, drain line, kept-mips line).
+2. `LARP_KEPT_MIPS_MB=3072` (set `mips=3072` in play.conf or `./play.sh --set mips=3072`; restore 2048 after) —
+   the digs' top lead (store pinned at 2,048 MiB, 5–150 drops/frame at the dips).
+3. `LARP_ASYNC_CLOSE=1` (~1–1.5 ms off the gap); `LARP_SCOPED_COPY_BARRIER=1` (~1.5–2.5 ms copy-wait).
+4. `LARP_MESH_EXACT=1` (exact lowering; visual + GPU work); `LARP_WIDE_JOINS_ANY_GROUP=1` re-test (fixed).
+5. `LARP_LOG_HITCH_DETAIL=1 LARP_HITCH_MS=30` on the dip route to name long-frame waits.
+6. Split the `fleet-2` bundle: `LARP_TEXEVENT_THREADS=1`, `LARP_ALLOCATOR_RESETS=0`, `LARP_DEPTH_ONLY_WAIT=0`
+   (dig: 5 vs 9 dips, −0.6..−1.1 ms); confirm `LARP_SHADER_OPT=6271`.
+7. Diagnostics-build capped pair if the framewait `planned_us/blocked_us/late_us` fields are wanted.
