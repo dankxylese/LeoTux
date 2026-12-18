@@ -5373,6 +5373,19 @@ mod slots_showing_batch_tests {
 mod texture_shard_tests {
     use super::*;
 
+    const NEVER_READ_VALUE: u32 = u32::MAX;
+
+    /// The "present" value a copy read notes, and its previous value. Our
+    /// `read_for_copy` is diagnostics-only and returns nothing, so these
+    /// tests keep the same swap themselves and call it for coverage under
+    /// diagnostics.
+    fn publish(late: &Late, present: &std::sync::atomic::AtomicU32) -> u32 {
+        let previous = present.swap(late.shape.held, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let _ = late.hosted.read_for_copy(late.address, &late.shape, 0);
+        previous
+    }
+
     #[test]
     fn texture_reader_sizing_and_routing() {
         // <=16 logical threads keep two readers (3ab56a9's pool sizing).
@@ -5529,5 +5542,202 @@ mod texture_shard_tests {
         done_flag.store(true, std::sync::atomic::Ordering::Release);
         shard.wake_deferred();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn texture_worker_panic_hands_back_to_drain_and_cancelled_read_is_discarded() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        for cancel in [false, true] {
+            let hosted = Hosted::for_test();
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let event = late.clone();
+            let (started, reading) = sync_channel(1);
+            let (resume, go) = sync_channel(1);
+            let (done, finished) = sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                event.read_with(false, || {
+                    started.send(()).unwrap();
+                    go.recv_timeout(LIMIT).unwrap();
+                    if !cancel {
+                        panic!("simulated reader failure");
+                    }
+                    Bytes::Read(None, 0)
+                });
+                done.send(()).unwrap();
+            });
+            reading.recv_timeout(LIMIT).unwrap();
+            assert!(matches!(*late.state(), Bytes::Reading));
+            if cancel {
+                *late.state() = Bytes::Cancelled;
+            }
+            resume.send(()).unwrap();
+            if !cancel {
+                let (state, _) = late
+                    .settled
+                    .wait_timeout_while(late.state(), LIMIT, |s| matches!(s, Bytes::Reading))
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(matches!(*state, Bytes::Waiting));
+                drop(state);
+                late.read_with(true, || Bytes::Read(None, 0));
+            }
+            finished.recv_timeout(LIMIT).unwrap();
+            worker.join().unwrap();
+            assert!(matches!(
+                (cancel, &*late.state()),
+                (true, Bytes::Dropped) | (false, Bytes::Read(..))
+            ));
+        }
+    }
+
+    #[test]
+    fn texture_shard_panic_hands_back_to_drain_and_cancelled_read_is_discarded() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        for cancel in [false, true] {
+            let hosted = Hosted::for_test();
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let event = late.clone();
+            let settled = event.try_read_background(|| {
+                if cancel {
+                    *event.state() = Bytes::Cancelled;
+                    Bytes::Read(None, 0)
+                } else {
+                    panic!("simulated shard reader failure");
+                }
+            });
+            if cancel {
+                assert!(settled);
+                assert!(matches!(*late.state(), Bytes::Dropped));
+            } else {
+                assert!(!settled);
+                assert!(matches!(*late.state(), Bytes::Waiting));
+                // The shard left the event for the drain, which reads it.
+                late.read_with(true, || Bytes::Read(None, 0));
+                assert!(matches!(*late.state(), Bytes::Read(..)));
+            }
+        }
+    }
+
+    #[test]
+    fn ours_blocks_same_address_placed_until_the_drain_publishes() {
+        use std::sync::atomic::AtomicU32;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let hosted = Hosted::for_test();
+        let event = |level, read_by| {
+            Late::new(hosted.clone(), Arc::new(make_shape(&key, level, true).unwrap()), 0x1000, read_by)
+        };
+        let mut queue = Queue::default();
+        let shards = [Arc::new(Shard::default())];
+        queue.enqueue(event(2, ReadBy::DrainOnly), 0, &shards); // ours
+        queue.enqueue(event(1, ReadBy::Either), 0, &shards); // placed
+        let ours = &queue.uploads[0].late;
+        let placed = &queue.uploads[1].late;
+        assert_eq!(lock(&shards[0].waiting).len(), 2);
+
+        let present = Arc::new(AtomicU32::new(NEVER_READ_VALUE));
+        let worker_present = Arc::clone(&present);
+        let (arrived, started) = mpsc::sync_channel(0);
+        let (published, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for i in 0..2 {
+                let late = shards[0].pop();
+                if i == 0 {
+                    arrived.send(()).unwrap();
+                }
+                late.read_with(false, || {
+                    published.send(publish(&late, &worker_present)).unwrap();
+                    Bytes::Read(None, 0)
+                });
+            }
+        });
+        started.recv_timeout(LIMIT).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+        assert!(matches!(*ours.state(), Bytes::Waiting));
+        ours.read_with(true, || {
+            assert!(matches!(*placed.state(), Bytes::Waiting));
+            assert_eq!(publish(ours, &present), NEVER_READ_VALUE);
+            Bytes::Read(None, 0)
+        });
+        assert_eq!(result.recv_timeout(LIMIT).unwrap(), 2);
+        worker.join().unwrap();
+        assert_eq!(present.load(Relaxed), 1);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(hosted.present.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn drain_and_shard_publish_same_address_reads_in_fifo_order() {
+        use std::sync::atomic::AtomicU32;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        for deferred in [false, true] {
+            let hosted = Hosted::for_test();
+            let event = |level| {
+                Late::new(hosted.clone(), Arc::new(make_shape(&key, level, true).unwrap()), 0x1000, ReadBy::Either)
+            };
+            let (first, second) = (event(2), event(1));
+            let shard = Shard::default();
+            shard.push(first.clone());
+            shard.push(second.clone());
+            let present = Arc::new(AtomicU32::new(NEVER_READ_VALUE));
+            let worker_present = Arc::clone(&present);
+            let (go, ready) = mpsc::channel();
+            let (arrived, started) = mpsc::sync_channel(0);
+            let (published, result) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let older = shard.pop();
+                if deferred {
+                    older.read_with(false, || {
+                        arrived.send(()).unwrap();
+                        Bytes::Waiting
+                    });
+                } else {
+                    ready.recv_timeout(LIMIT).unwrap();
+                    arrived.send(()).unwrap();
+                    read_late(&older, false);
+                }
+                let newer = shard.pop();
+                let mut before = None;
+                newer.read_with(false, || {
+                    before = Some(publish(&newer, &worker_present));
+                    Bytes::Read(None, 0)
+                });
+                published.send(before).unwrap();
+            });
+            // Either the drain claimed the read first, or the worker had
+            // to hand it back because the upload bound was reached.
+            if deferred {
+                started.recv_timeout(LIMIT).unwrap();
+            }
+            first.read_with(true, || {
+                if !deferred {
+                    go.send(()).unwrap();
+                    started.recv_timeout(LIMIT).unwrap();
+                }
+                assert_eq!(result.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+                assert!(matches!(*first.state(), Bytes::Reading));
+                assert_eq!(publish(&first, &present), NEVER_READ_VALUE);
+                Bytes::Read(None, 0)
+            });
+            assert_eq!(result.recv_timeout(LIMIT).unwrap(), Some(2));
+            assert!(matches!(*first.state(), Bytes::Read(..)));
+            assert!(matches!(*second.state(), Bytes::Read(..)));
+            assert_eq!(present.load(Relaxed), 1);
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(hosted.present.load(Relaxed), 1);
+            worker.join().unwrap();
+        }
     }
 }
