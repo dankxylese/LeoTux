@@ -97,7 +97,7 @@ the prerequisite state the `41ad4993` hunks' context expects.
   last line" text anywhere in the tree — so those 5 make.rs hunks + 2 host.rs hunks have no anchor.
   The brief asked only for the startup overlap line from this commit.
 
-### Pick 5 — `41ad4993` (#6458), taken 7/7 hunks and 5/5 tests (adapted)
+### Pick 5 — `41ad4993` (#6458), taken 7/7 hunks and 4/4 tests (adapted)
 
 - `LARP_KEEP_WORLD_LOAD` on unless an off word. Upstream reads it through
   `larp_core::switch::asked` (tri-state); `crates/larp-core/src/switch.rs` here has `on`/`word` only,
@@ -188,8 +188,9 @@ or disappeared in any arm.
 ## 4. Owed to the orchestrator (Wine)
 
 - `larp-gpu --lib` test binary under the vkd3d-proton prefix, measuring the count as master plus this
-  lane's tests: +1 make (commit guard), +3 descriptor::stage (release), +1 descriptor::host (held
-  buffer slot) = +5 runnable, plus 1 `#[ignore]`d diagnostics test in `descriptor::stage` and the 3
+  lane's tests: +4 make (commit guard + the three world-load cap/switch tests), +2
+  descriptor::stage (release), +1 descriptor::host (held buffer slot) = +7 runnable, plus 1
+  `#[ignore]`d diagnostics test in `descriptor::stage` and the 3
   existing ignored sets; `descriptor::stage::forget_retires_a_changed_view_outside_views_lock_after_last_live_list`
   spawns a child of the test exe (upstream's isolation), so it needs a Wine `WINEPREFIX` where the
   exe can be re-run by itself.

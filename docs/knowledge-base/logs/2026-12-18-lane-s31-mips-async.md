@@ -22,7 +22,7 @@ cache-key move, `crates/larp-shader` and `shader_cache.rs` untouched.
 | this record's commit | `docs(knowledge-base): lane record for s31-mips-async` | — |
 
 Base delta: `crates/larp-gpu/src/host.rs` 19 lines, `crates/larp-gpu/src/mips.rs` 1032 lines
-(956 insertions, 95 deletions) across the six picks.
+(`mips.rs` 938 insertions / 94 deletions; 956 / 95 combined with `host.rs`) across the six picks.
 
 ## 2. Upstream accounting
 
@@ -103,8 +103,8 @@ remains as in `9f1018d3`/`f44a8dad`.
     inline hand-out path and `loaded_ops` (the deferred path's construction site).
   - `upload_footprints` added after `plan`.
 - Test included: `upload_image_tests::unsent_image_uses_upload_footprints_in_level_order`.
-- Ours mips.rs +55/-23 vs upstream +54/-22; the one-line difference is the loop adaptation
-  in `level_image`.
+- Ours mips.rs +55/-23 vs upstream +54/-22 (net numstat ±1 line); the difference is the loop
+  adaptation in `level_image` (9 hunks against upstream's 7).
 
 ### Pick 3 — `fad4e5d2` (#6555), taken, 3/3 hunks
 

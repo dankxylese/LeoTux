@@ -8300,7 +8300,7 @@ void comp_main()
                             }
                             // The title's stop (console 0x79a4-0x79ac): the count reaching 0xffffffff ends the walk
                             // with the cap flag all ones. The host bounds the loop at 4096 passes instead
-                            // (Host PR #1071): the console's own bound is never reached.
+                            // (larp-amd #1071): the console's own bound is never reached.
                             site7_count = site7_count + 1u;
                             if (site7_count >= 4096u)
                             {

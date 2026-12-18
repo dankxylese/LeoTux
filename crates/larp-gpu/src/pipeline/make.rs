@@ -348,7 +348,12 @@ impl Pending {
 /// pipeline as a dispatch does ([`Pending::lasting`]).
 fn depth_only_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_DEPTH_ONLY_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEPTH_ONLY_WAIT")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "depth-only draws wait for their pipeline as dispatches do (LARP_DEPTH_ONLY_WAIT)");
+        on
+    })
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
