@@ -21748,6 +21748,28 @@ mod submitting_line_tests {
         );
     }
 
+    /// A part of `mips / send` (the creation row `/ make`, the copy loop
+    /// `/ copies`) names its whole path too, and still carries the send's
+    /// whole: the split of a 6.71 ms send names which of the two it was in.
+    #[test]
+    fn submitting_line_names_the_part_of_mips_send() {
+        assert_eq!(
+            submitting_line(
+                1,
+                1,
+                958.3,
+                Some((crate::submitzones::Place::MipsMake.name(), 0.4)),
+                Some(("texture_send", 958.3))
+            ),
+            "the submitting thread is preparing a submission (of 1 lists) for 958.3 ms, \
+             in 'submit: texture_send / mips / send / make' for 0.4 ms, texture_send 958.3 ms in all of it"
+        );
+        assert_eq!(
+            crate::submitzones::Place::MipsCopies.name(),
+            "submit: texture_send / mips / send / copies"
+        );
+    }
+
     /// The whole send is carried with the parent's row as well as a part's:
     /// between parts the parent's own `for` has just restarted, so its figure
     /// alone would read as innocent too.
