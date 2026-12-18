@@ -83,8 +83,11 @@ fn build() -> &'static [u8; 32] {
         // device probe's answer (`LARP_HOST_NATIVE16`) is no environment
         // variable of the translation's, so it is hashed as the state itself.
         hash.update(&[u8::from(larp_shader::emit::native_f16())]);
-        // And whether the opt-in D2 mesh fence pruning is in use: its raw
-        // switch follows the same rule as the manifest's settings.
+        // And whether the opt-in D2 mesh fence pruning is in use. `shader_d2()`
+        // is constant false in this tree (the ported half cannot fire on the
+        // title's mesh barriers and the widening half is not ported): the byte
+        // is kept so the key is the off state's key, and `LARP_SHADER_D2` does
+        // not re-key the cache.
         hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
         // And whether the mesh count report is on (`LARP_MESH_EXACT=report`):
         // hashed as the effective mode, so a value this tree does not accept
@@ -547,8 +550,9 @@ mod tests {
             .to_owned()
     }
 
-    /// `native_f16()` and `shader_d2()` enter the build key as typed state; deleting
-    /// either hash must fail this test.
+    /// `native_f16()` and `mesh_exact()` enter the build key as typed state; deleting
+    /// either hash must fail this test. `shader_d2()` is constant false here (inert
+    /// switch), so `LARP_SHADER_D2` must leave the key unchanged: no re-key.
     #[test]
     fn typed_settings_change_the_build_key() {
         let native16_off = build_digest(&[("LARP_SHADER_OPT", "1151")], false);
@@ -559,7 +563,10 @@ mod tests {
         );
         let d2_off = build_digest(&[("LARP_SHADER_OPT", "127")], false);
         let d2_on = build_digest(&[("LARP_SHADER_OPT", "127"), ("LARP_SHADER_D2", "1")], false);
-        assert_ne!(d2_off, d2_on, "shader_d2() must enter the shader-cache build key");
+        assert_eq!(
+            d2_off, d2_on,
+            "LARP_SHADER_D2 is inert here and must not re-key the shader-cache build key"
+        );
         let no_loads_off = build_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = build_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the build key");

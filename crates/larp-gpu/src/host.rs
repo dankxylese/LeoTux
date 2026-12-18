@@ -3442,6 +3442,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            note_shader_d2();
             if let Err(text) = note_native_16bit(&host) {
                 tracing::error!("{text}");
                 if !cfg!(test) {
@@ -3575,6 +3576,20 @@ pub(crate) fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
         )
     };
     asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
+}
+
+/// Says once, at host start, that `LARP_SHADER_D2` is read and not applied:
+/// the ported mesh fence pruning half cannot fire on this tree's mesh
+/// programs (their barriers are mode 9, which `pass_barrier` never rewrites)
+/// and the raw-SRV widening half of upstream d77e3a67 is not ported
+/// (`larp_shader::emit::shader_d2` is constant false), so the switch is
+/// treated as off and does not key the shader cache or warm manifest.
+fn note_shader_d2() {
+    if larp_shader::emit::shader_d2_requested() && !larp_shader::emit::shader_d2() {
+        tracing::warn!(
+            "shader D2: LARP_SHADER_D2 is set but ignored: mesh fence pruning cannot fire on this tree's mesh barriers (mode 9) and the raw SRV widening half is not ported; treated as off (no shader cache or warm manifest re-key)"
+        );
+    }
 }
 
 /// [`native_16bit_supported`] of the host device, read once when it is made.
