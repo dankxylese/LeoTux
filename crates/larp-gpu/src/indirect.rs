@@ -69,7 +69,6 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -347,7 +346,7 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_from(device, &split_mode().source())
 }
 
 /// The clamp compiled from `source`.
@@ -442,29 +441,77 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
-/// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
-pub(crate) const PART: u32 = 65_535;
-pub(crate) const PART_BYTES: u64 = 12;
+/// The most groups in one dispatch dimension.
+pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+/// The stride of the clamped dispatch records.
+pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitMode {
+    Wine,
+    Native,
+    Extended,
+}
+
+// Four records cover the offered grids. Six are opt-in for testing
+// larger workloads until a supported grid actually needs them.
+const PARTS_SETTING: &str = "LARP_INDIRECT_PARTS";
+
+// The clamp is compiled once. Its limit, the scratch range and the
+// ExecuteIndirect loop must use the same choice for the entire process.
+fn split_mode() -> SplitMode {
+    static MODE: std::sync::OnceLock<SplitMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        SplitMode::select(crate::host::on_wine(), std::env::var_os(PARTS_SETTING).as_deref())
+    })
+}
+
+impl SplitMode {
+    fn select(on_wine: bool, value: Option<&std::ffi::OsStr>) -> Self {
+        if on_wine {
+            Self::Wine
+        } else if larp_core::switch::word_in(PARTS_SETTING, value, &["4", "6"]) == Some("6") {
+            Self::Extended
+        } else {
+            Self::Native
+        }
+    }
+
+    fn capacity(self) -> u32 {
+        match self {
+            Self::Wine | Self::Native => 4,
+            Self::Extended => 6,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        u64::from(self.capacity()) * PART_BYTES
+    }
+
+    fn source(self) -> String {
+        format!("static const uint SPLIT = {};\n{SOURCE}", self.capacity())
+    }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
-/// records follow each
+/// device-local scratch buffer ([`record_clamp_at`]). The records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
 /// console runs 115,200 groups in one dispatch (the title's final
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
-    let spec = (2, 12, 1);
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    plan: SplitPlan,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
-    let (dst, at) = list.indirect_slot(bytes)?;
+    let (dst, at) = list.indirect_slot(plan.mode.bytes())?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
@@ -475,10 +522,10 @@ const IN_PARTS: u32 = 4;
 const CHECK: u32 = 8;
 
 /// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]): what keeps its record at
-/// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
+/// the title made it, not in parts ([`bound_split`]): what keeps its record at
+/// or below [`PART`] groups in x, or that nothing read
 /// says it can pass them.
+#[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
     /// The CPU writes the count and caps it: the batch cull's blocks
@@ -488,7 +535,7 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile of the screen.
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -496,26 +543,106 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+#[derive(Clone, Copy)]
+enum Grid {
+    Tile8,
+    FinalGather,
+    Content,
+}
+
+/// Programs that can exceed [`PART`] groups in x, sorted by hash.
+const OVER: &[(&str, Grid)] = &[
+    ("0ea6fac38d096770", Grid::Content),     // DenoiseShadowMaskLDSPacked
+    ("1f1fbd86759b3da2", Grid::Tile8),       // ProjDecalReduceClassification_Scalarized
+    ("2dc364df5d3278b8", Grid::FinalGather), // FinalGather_0_1_1_0
+    ("34992f2b65a789a5", Grid::Tile8),       // TemporalResolve1_Alpha
+    ("559d9f0184e15fe3", Grid::Content),     // TraceShadowRays_Checkerboard
+    ("71883e40620a567a", Grid::Tile8),       // TemporalResolve2_Opaque_FrameStatistics
+    ("940c2635dc1312f4", Grid::FinalGather), // FinalGather_1_1_1_0
+    ("b96880482a17f632", Grid::Tile8),       // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", Grid::Tile8),       // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", Grid::Tile8),       // Transmission
+    ("e4a9f58e3acfcf7b", Grid::Tile8),       // ProjDecalResolve_Scalarized
 ];
+
+/// The clamp's capacity and the prefix executed without a count buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitPlan {
+    mode: SplitMode,
+    unconditional: u32,
+}
+
+/// None for a program executed as made. Even a one-record prefix keeps
+/// the clamp. Output can be smaller than the scene (see `output_mode::resolve`),
+/// so the GPU decides the tail.
+pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
+    split_mode().plan(hash, output)
+}
+
+impl SplitMode {
+    fn plan(self, hash: &str, (width, height): (u32, u32)) -> Option<SplitPlan> {
+        let i = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
+        let mut plan = SplitPlan { mode: self, unconditional: self.capacity() };
+        // vkd3d-proton has to emulate count-buffered dispatches. Keep the
+        // plain dispatches there and for grids we cannot estimate.
+        if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
+            return Some(plan);
+        }
+        let groups = match OVER[i].1 {
+            Grid::Content => return Some(plan),
+            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
+            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
+        };
+        plan.unconditional = groups.div_ceil(PART).min(self.capacity());
+        Some(plan)
+    }
+}
+
+/// One dispatch in the scratch buffer and its first group in the original grid.
+struct SplitRecord {
+    base: u32,
+    at: u64,
+    count_at: Option<u64>,
+}
+
+/// Beyond the expected grid, use the clamped X word itself as the command
+/// count. ExecuteIndirect runs min(1, X) commands, so even a resize between
+/// recording and execution can never suppress a nonempty part.
+fn split_records(at: u64, plan: SplitPlan) -> impl Iterator<Item = SplitRecord> {
+    (0..plan.mode.capacity()).map(move |part| {
+        let at = at + u64::from(part) * PART_BYTES;
+        SplitRecord { base: part * PART, at, count_at: (part >= plan.unconditional).then_some(at) }
+    })
+}
+
+/// Dispatches the clamped parts and restores the group base to zero.
+///
+/// # Safety
+/// The list must be open with a compute pipeline whose group base is at
+/// `(param, dword)`. The dispatch signature and the records from `bound_split`
+/// with the same plan must outlive execution.
+pub(crate) unsafe fn execute_split(
+    list: &HostList,
+    signature: &ID3D12CommandSignature,
+    (buffer, at): (&ID3D12Resource, u64),
+    (param, dword): (u32, u32),
+    plan: SplitPlan,
+) {
+    // SAFETY: the caller supplies the live pipeline and scratch range. Each
+    // count, when present, is the first word of the same dispatch record.
+    unsafe {
+        for part in split_records(at, plan) {
+            list.list.SetComputeRoot32BitConstant(param, part.base, dword);
+            let count = part.count_at.map(|_| buffer);
+            list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
+        }
+        list.list.SetComputeRoot32BitConstant(param, 0, dword);
+    }
+}
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
+#[cfg(feature = "diagnostics")]
 const BOUNDED: &[(&str, Bound)] = &[
     ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
     ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
@@ -602,13 +729,10 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
-pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
-    }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+/// Why a program outside [`OVER`] is executed as made.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bounded(hash: &str) -> Bound {
+    BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1)
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -793,7 +917,10 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{
+        IN_PARTS, OVER, PART, PART_BYTES, SOURCE, SplitMode, make_for, record_clamp_at,
+        split_records, validate_layout,
+    };
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -803,13 +930,19 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
+        for mode in [SplitMode::Native, SplitMode::Extended] {
+            compile_clamp(&mode.source());
+        }
+    }
+
+    fn compile_clamp(source: &str) {
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
+        // SAFETY: the source and entry/target literals live for the call.
         let res = unsafe {
             D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 PCSTR::null(),
                 None,
                 None,
@@ -825,6 +958,169 @@ mod clamp_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    /// The groups in x of the records the clamp writes in parts for a
+    /// dispatch of `given` groups (one in y and z), as `SOURCE` makes
+    /// them: the request whole while the parts hold it, its first
+    /// [`PART`] groups over that.
+    fn parts(mode: SplitMode, given: u32) -> Vec<u32> {
+        let x = if given <= mode.capacity() * PART { given } else { PART };
+        (0..mode.capacity()).map(|part| x.saturating_sub(part * PART).min(PART)).collect()
+    }
+
+    #[test]
+    fn default_dispatches_record_four_calls() {
+        for on_wine in [false, true] {
+            let mode = SplitMode::select(on_wine, None);
+            assert_eq!(mode.bytes(), 48);
+            for &(hash, _) in OVER {
+                for size in [(1920, 1080), (3840, 2160), (4096, 2160), (5120, 1440), (5120, 2160), (0, 0)] {
+                    let plan = mode.plan(hash, size).unwrap();
+                    assert_eq!(split_records(48, plan).count(), 4, "{hash} {size:?} wine={on_wine}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_parts_hold_the_final_gather_at_supported_sizes() {
+        let mode = SplitMode::select(false, None);
+        for (width, height) in [(2560u32, 1440u32), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
+            assert!(groups <= mode.capacity() * PART, "{width}x{height}: {groups} groups");
+        }
+        assert_eq!(mode.capacity() * PART, 262_140);
+        assert_eq!(parts(mode, 262_141), [65_535, 0, 0, 0]);
+    }
+
+    #[test]
+    fn only_a_native_opt_in_records_six_calls() {
+        for value in ["", "4", "1", "on", "5", "6x"] {
+            assert_eq!(SplitMode::select(false, Some(value.as_ref())), SplitMode::Native);
+        }
+        let mode = SplitMode::select(false, Some(" 6 ".as_ref()));
+        let plan = mode.plan("940c2635dc1312f4", (1920, 1080)).unwrap();
+        assert_eq!(mode.bytes(), 72);
+        assert_eq!(split_records(0, plan).count(), 6);
+        assert_eq!(plan.unconditional, 1);
+        assert_eq!(mode.capacity() * PART, 393_210);
+        assert_eq!(parts(mode, 345_600), [65_535, 65_535, 65_535, 65_535, 65_535, 17_925]);
+    }
+
+    #[test]
+    fn screen_dispatches_count_only_the_tail() {
+        let mode = SplitMode::Native;
+        for (size, tiles, gather) in [
+            ((1920, 1080), 1, 1),
+            ((2560, 1440), 1, 2),
+            ((3840, 2160), 2, 4),
+            ((5120, 1440), 2, 4),
+            ((4096, 2160), 3, 4),
+            ((7680, 4320), 4, 4),
+            ((5121, 1080), 4, 4),
+            ((1920, 2161), 4, 4),
+            ((0, 0), 4, 4),
+            ((0, 1080), 4, 4),
+            ((1920, 0), 4, 4),
+            ((u32::MAX, u32::MAX), 4, 4),
+            ((u32::MAX, 1), 4, 4),
+            ((1, u32::MAX), 4, 4),
+        ] {
+            for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
+                assert_eq!(mode.plan(hash, size).unwrap().unconditional, gather, "{hash} {size:?}");
+            }
+            for hash in [
+                "1f1fbd86759b3da2", "34992f2b65a789a5", "71883e40620a567a", "b96880482a17f632",
+                "c4183d3cbee28e8e", "cad2edef5ecea3ba", "e4a9f58e3acfcf7b",
+            ] {
+                assert_eq!(mode.plan(hash, size).unwrap().unconditional, tiles, "{hash} {size:?}");
+            }
+        }
+        // The partial last column brings each grid up to 65,536 groups.
+        assert_eq!(mode.plan("34992f2b65a789a5", (2041, 2048)).unwrap().unconditional, 2);
+        assert_eq!(mode.plan("2dc364df5d3278b8", (2033, 1024)).unwrap().unconditional, 2);
+    }
+
+    #[test]
+    fn content_keeps_the_full_clamp_and_exempt_programs_stay_exempt() {
+        assert!(OVER.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for mode in [SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+            for hash in ["0ea6fac38d096770", "559d9f0184e15fe3"] {
+                let plan = mode.plan(hash, (1920, 1080)).unwrap();
+                assert!(split_records(0, plan).all(|r| r.count_at.is_none()));
+            }
+            assert!(mode.plan("3b471c122be79b3e", (1920, 1080)).is_none());
+            assert!(mode.plan("unknown", (1920, 1080)).is_none());
+        }
+    }
+
+    #[test]
+    fn wine_runs_four_parts_without_a_count_buffer_even_with_opt_in() {
+        for value in [None, Some("6".as_ref())] {
+            let mode = SplitMode::select(true, value);
+            let plan = mode.plan("940c2635dc1312f4", (1920, 1080)).unwrap();
+            let mut records = split_records(48, plan);
+            for _ in 0..4 {
+                assert_eq!(records.next().unwrap().count_at, None);
+            }
+            assert!(records.next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_smaller_output_never_suppresses_nonempty_parts() {
+        for (mode, given, expected_commands) in [
+            (SplitMode::Native, 65_280, 1),
+            (SplitMode::Native, 65_536, 2),
+            (SplitMode::Native, 259_200, 4),
+            (SplitMode::Native, 262_140, 4),
+            (SplitMode::Extended, 262_140, 4),
+            (SplitMode::Extended, 262_141, 5),
+            (SplitMode::Extended, 345_600, 6),
+        ] {
+            let plan = mode.plan("940c2635dc1312f4", (1920, 1080)).unwrap();
+            let mut commands = 0;
+            let mut groups = 0;
+            for (record, x) in split_records(72, plan).zip(parts(mode, given)) {
+                assert_eq!(record.at, 72 + u64::from(record.base / 65_535) * 12);
+                assert_eq!(record.count_at, (record.base != 0).then_some(record.at));
+                let count = if record.count_at.is_some() { x.min(1) } else { 1 };
+                if count != 0 {
+                    assert_eq!(record.base, groups);
+                    commands += count;
+                    groups += x;
+                }
+            }
+            assert_eq!((commands, groups), (expected_commands, given));
+        }
+    }
+
+    #[test]
+    fn shader_splits_as_the_host_executes() {
+        for (mode, capacity) in [(SplitMode::Wine, 4), (SplitMode::Native, 4), (SplitMode::Extended, 6)] {
+            let source = mode.source();
+            assert!(source.contains(&format!("static const uint SPLIT = {capacity};")));
+            assert!(source.contains(&format!("given.x <= SPLIT * {PART}u")));
+            assert!(source.contains(&format!("min(groups.x - before, {PART}u)")));
+            assert_eq!(validate_layout((2, PART_BYTES as u32, capacity), 0, None), Some(mode.bytes()));
+        }
+    }
+
+    #[test]
+    fn every_group_runs_once_while_the_parts_hold_the_dispatch() {
+        for mode in [SplitMode::Native, SplitMode::Extended] {
+            let limit = mode.capacity() * PART;
+            for given in [0, 1, PART, PART + 1, 131_070, 131_071, 153_920, 259_200, limit] {
+                let parts = parts(mode, given);
+                assert_eq!(parts.iter().sum::<u32>(), given);
+                assert!(parts.iter().all(|&x| x <= PART));
+                assert!(parts.windows(2).all(|pair| pair[1] == 0 || pair[0] == PART), "{given}: {parts:?}");
+            }
+            // Over what the parts hold, the first runs alone.
+            let parts = parts(mode, limit + 1);
+            assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
+        }
     }
 
     #[test]

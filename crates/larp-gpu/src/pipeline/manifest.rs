@@ -71,6 +71,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // The pipeline cache's own behaviour — what is waited for, held resident
     // and kept, and this manifest's own switch.
     "LARP_PRELOAD",
+    // Only sizes the host's own indirect clamp and command sequence.
+    "LARP_INDIRECT_PARTS",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -1138,7 +1140,7 @@ mod tests {
             "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD", "LARP_INPLACE_OBJECTS",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
-            "LARP_DESCRIPTOR_STRIPES", "LARP_COPY_MEMO", "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+            "LARP_DESCRIPTOR_STRIPES", "LARP_COPY_MEMO", "LARP_OPT_SKIP_UNTOUCHED_LISTS", "LARP_INDIRECT_PARTS",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
@@ -1162,6 +1164,8 @@ mod tests {
             ("LARP_COPY_MEMO", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
+            ("LARP_INDIRECT_PARTS", "4"),
+            ("LARP_INDIRECT_PARTS", "6"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
