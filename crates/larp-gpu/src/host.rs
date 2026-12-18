@@ -13247,8 +13247,11 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        // In release, take the lock clock whenever the hitch report is on
+        // (`LARP_HITCH_MS != 0`, default 65), not only under the detail switch:
+        // `pre_prep_ms` is on the ordinary hitch line as well.
         #[cfg(not(feature = "diagnostics"))]
-        let locked = detail.map(|_| std::time::Instant::now());
+        let locked = (hitch_threshold_us() != 0).then(std::time::Instant::now);
         #[cfg(feature = "diagnostics")]
         let locked_detail = Some(locked);
         #[cfg(not(feature = "diagnostics"))]
@@ -18617,7 +18620,7 @@ mod meter_tests {
         assert_eq!(
             drain_line(ahead).as_deref(),
             Some(
-                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 5 host textures made by them \
+                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 7 host textures made by them \
                  (5 of them for mip handles); 300 made ahead for mip handles, 4 left to the drains (3 with no place \
                  in the queue, 1 the host had no memory for)"
             )

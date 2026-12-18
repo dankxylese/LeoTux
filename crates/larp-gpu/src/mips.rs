@@ -632,8 +632,8 @@ fn ahead_thread() -> Option<&'static AheadQueue> {
 
 /// Textures left to the drain because the queue of the worker pool that makes
 /// them ahead had no place ([`ahead`]). Written under the queue's lock
-/// ([`OPS`]), so by one thread at a time; in every build, for the ahead
-/// line (`crate::texevents::ahead_totals`).
+/// ([`OPS`]), so by one thread at a time; in every build, for the drain line
+/// (`crate::texevents::drain_totals`).
 static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
 
 /// [`AHEAD_NO_PLACE`] since the start.
