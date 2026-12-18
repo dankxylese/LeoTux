@@ -403,6 +403,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Effective state (`shader_d2()`) is hashed by the translation settings;
     // the raw value alone changes nothing.
     "LARP_SHADER_D2",
+    // Effective state (`mesh_exact()`): `report` is its own translation key;
+    // an unsupported value (`1`, `on`, `live`, `verify`) keys as off, so the
+    // raw value changes nothing.
+    "LARP_MESH_EXACT",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
 /// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
@@ -426,10 +430,6 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
     (
         "LARP_SHADOW_PS_PROBE",
         "whether the measurement-only replacement for pixel `4a399c417a239bc8` is selected; the replacement is a name's `code` part",
-    ),
-    (
-        "LARP_MESH_EXACT",
-        "the translator's mesh count mode (`report` here): in `larp_shader::SWITCHES`, hashed by the translation settings",
     ),
     (
         "LARP_RETIRED_RAY_WALKS",
@@ -921,15 +921,22 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // Whether the opt-in D2 mesh fence pruning is in use (LOADS and
     // `LARP_SHADER_D2`), hashed as the effective state.
     hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
+    // Whether the mesh count report is on (`LARP_MESH_EXACT=report`), hashed
+    // as the effective mode: an unsupported value keys as off.
+    hash.update(&[u8::from(larp_shader::emit::mesh_exact() != larp_shader::emit::MeshExact::Off)]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16") {
+        if matches!(
+            *name,
+            "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16" | "LARP_MESH_EXACT"
+        ) {
             // Scoped per program by the translated code and the rules digest
             // (`emit::rules_for`), or hashed above as the effective state
-            // (`native_f16()`, `shader_d2()`): the raw value is left out here.
+            // (`native_f16()`, `shader_d2()`, `mesh_exact()`): the raw value
+            // is left out here.
             hash.update(&[0]);
             continue;
         }
@@ -1130,6 +1137,16 @@ mod tests {
         let no_loads_off = identity_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = identity_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the identity");
+        // `LARP_MESH_EXACT`: `report` enters the identity as the effective state;
+        // an unsupported value keys as off (as unset), and the raw value is not
+        // in the environment part either (RUNTIME_ONLY).
+        let mesh_off = identity_digest(&[], false);
+        let mesh_report = identity_digest(&[("LARP_MESH_EXACT", "report")], false);
+        assert_ne!(mesh_off, mesh_report, "mesh_exact() `report` must enter the translation settings digest");
+        for unsupported in ["1", "on", "live", "verify", "yes"] {
+            let value = identity_digest(&[("LARP_MESH_EXACT", unsupported)], false);
+            assert_eq!(value, mesh_off, "LARP_MESH_EXACT={unsupported} keys as off in the identity");
+        }
     }
 
     #[test]

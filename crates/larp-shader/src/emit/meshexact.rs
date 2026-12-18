@@ -11,14 +11,17 @@
 //! the culls it needs; this tree keeps the declared maxima (lower.rs's
 //! `mesh_prologue`) and only reports.
 //!
-//! Modes (unset, `0`, `off`: off; `report`: on, report only; `1`/`on`,
-//! `live`, `verify`: not supported here yet, off with a warning):
+//! Modes (unset, `0`, `off`: off; `report`: on, report only; any other value
+//! — upstream's `1`/`on`/`live` and `verify` — is not supported here: off,
+//! named once on standard error by [`mesh_exact_setting`], and it keys as off
+//! because the cache key hashes the effective mode, not the raw value):
 //! - `report`: the maxima stay live and no emitted code changes. Each mesh
-//!   program lowered says, at INFO, the declared maxima it was lowered with
-//!   and whether its own counts hold a plan (`exact`, with the block the
-//!   count call would go at and the two IR values) or why not ([`plan`]'s
-//!   reason, the class the fallbacks are tallied by). A translation served
-//!   from the shader cache is not lowered and not counted.
+//!   program lowered writes one `MESH-COUNTS <hash>: ...` line to standard
+//!   error (this crate has no tracing) with the declared maxima it was
+//!   lowered with and whether its own counts hold a plan (`exact`, with the
+//!   block the count call would go at and the two IR values) or why not
+//!   ([`plan`]'s reason, the class the fallbacks are tallied by). A
+//!   translation served from the shader cache is not lowered and not counted.
 //!
 //! The plan's conditions are conservative: a program whose counts it cannot
 //! prove must keep the maxima, since a wrong count is missing geometry.
@@ -64,18 +67,26 @@ fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
 }
 
 /// The switch as set (`LARP_MESH_EXACT`), and the value it was set to when
-/// that is none of the known ones (then off).
+/// that is none of the known ones (then off). An unsupported value is said
+/// once on standard error when the switch is first read (`LARP_MESH_EXACT=1`
+/// is upstream's exact form, which this tree does not lower).
 pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
     static SET: std::sync::OnceLock<(MeshExact, Option<&'static str>)> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
         let v = std::env::var_os("LARP_MESH_EXACT");
         let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
+        if let Some(ref u) = unknown {
+            eprintln!(
+                "MESH-COUNTS: LARP_MESH_EXACT={u} is not supported in this tree (only `report`; unset, 0, off is off); off"
+            );
+        }
         (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
     })
 }
 
 /// The mode translations run in: `LARP_MESH_EXACT` (part of the shader
-/// cache's key, `crate::SWITCHES`).
+/// cache's key, `crate::SWITCHES`, as the effective mode this returns: the
+/// raw value does not key).
 pub fn mesh_exact() -> MeshExact {
     mesh_exact_setting().0
 }
@@ -238,6 +249,9 @@ pub(super) fn reported(hash: u64, class: &'static str, max: (u32, u32), plan: Op
 /// The translation-time tally as one line (`None` with the switch off): mesh
 /// programs lowered this run (a translation served from the shader cache is
 /// not lowered and not counted) by class, the declared maxima form either way.
+/// Upstream's export as well; **no caller in this tree prints it** (no caller
+/// there either): the log carries the per-program `MESH-COUNTS` lines, and a
+/// caller of this helper gets the tally.
 pub fn summary() -> Option<String> {
     let mode = mesh_exact_setting().0;
     if mode == MeshExact::Off {
