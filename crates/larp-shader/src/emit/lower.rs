@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, FxHashMap, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -33,6 +33,9 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Native 16-bit float (`half`) lowering, a child module likewise.
+#[path = "lower/fp16.rs"]
+mod fp16;
 
 type Why = &'static str;
 
@@ -497,6 +500,9 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Phis of `half` beside phis of dwords, by dword phi, half (`true`: high), and
+    /// whether guarded NaN payloads are kept (`keep_nan_payload`): see [`Module::packed_half`].
+    half_phis: FxHashMap<(V, bool, bool), V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -2405,6 +2411,46 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// See [`set_host_native16`].
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether shaders may compute 16-bit floats in SM 6.2 `half`: the host device has native 16-bit
+/// operations and rounds them as the console does, which its feature bit alone does not say
+/// ([`super::fp16_probe`] asks the device). Off until a host is known.
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The answer of [`set_host_native16`].
+pub fn host_native16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE16.with(std::cell::Cell::get) {
+        return on;
+    }
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` as on a host whose native 16-bit operations may (`on`) or may not be used, with the
+/// opt-in pass bit set when on.
+#[cfg(test)]
+pub(super) fn with_host_native16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NATIVE16.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_NATIVE16.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    let bit = if on { super::bitcode::opt::NATIVE_F16 } else { 0 };
+    super::with_shader_opt(super::shader_opt() | bit, f)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3127,6 +3173,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            half_phis: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -3464,8 +3511,7 @@ impl<'a> Lower<'a> {
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, w)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -3476,15 +3522,95 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Only the two tests of a minimum waterfall may read the result. The
+    /// header exits on the identity and the back edge advances the lanes
+    /// whose offered item equals the minimum. A value used as data (even
+    /// through a phi) must keep its wave result for quad reads and derivatives.
+    fn waterfall_minimum(&self, total: Value, item: Value) -> bool {
+        const ZERO: Operand = Operand::Const(128);
+        const IDENTITY: Operand = Operand::Const(193); // inline -1
+
+        let b = self.cur_ir;
+        let header = &self.x.p.blocks[b];
+        let Exit::Branch { taken, not_taken: next } = header.exit else {
+            return false;
+        };
+        let body = &self.x.p.blocks[next];
+        if taken == b || taken == next || body.preds != [b] || body.exit != Exit::Jump(b)
+            || self.readers.phis.contains_key(&total)
+            || self.readers.insts.get(&total).is_none_or(|uses| uses.len() != 2)
+        {
+            return false;
+        }
+        let [.., done, branch] = &header.insts[..] else { return false };
+        let [matches, step, advance, back] = &body.insts[..] else { return false };
+        if done.name() != "s_cmp_eq_u32" || branch.name() != "s_cbranch_scc1"
+            || matches.name() != "v_cmp_eq_u32" || step.name() != "v_cndmask_b32"
+            || advance.name() != "v_add_nc_u32" || back.name() != "s_branch"
+        {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &done.fields else { return false };
+        let [Operand::Scalar { code, .. }, IDENTITY] = src[..] else { return false };
+        let plain = |inst: &Inst| match &inst.fields {
+            Fields::Valu(v) if v.dpp.is_none() && v.sdwa.is_none() && v.abs == 0
+                && v.neg == 0 && !v.clamp && v.omod == 0 => Some(v.src.clone()),
+            _ => None,
+        };
+        let (Some(eq), Some(delta), Some(add)) = (plain(matches), plain(step), plain(advance)) else {
+            return false;
+        };
+        let [Operand::Scalar { code: min, .. }, Operand::Vector { reg, .. }] = eq[..] else {
+            return false;
+        };
+        let [ZERO, Operand::Vector { reg: one, .. }, Operand::Scalar { code: mask, .. }] = delta[..] else {
+            return false;
+        };
+        let [Operand::Vector { reg: cursor, .. }, Operand::Vector { reg: inc, .. }] = add[..] else {
+            return false;
+        };
+        // The two readers must compare this very reduction, and the item
+        // comparison must select the increment, with no lane permutation.
+        if done.read(Reg::S(code)) != Some(total)
+            || matches.read(Reg::S(min)) != Some(total)
+            || matches.read(Reg::V(reg)) != Some(item)
+            || matches.writes.first().map(|w| w.0) != Some(Reg::S(mask))
+            || step.write(Reg::V(inc)).is_none()
+        {
+            return false;
+        }
+        let Some(Val::I32(unit)) = step.read(Reg::V(one)).and_then(|v| self.vals.get(&v)) else {
+            return false;
+        };
+        if self.s.m.int_value(*unit) != Some(1) {
+            return false;
+        }
+
+        // Close the cycle: cursor += (minimum == item), and the same
+        // cursor (or the identity when exhausted) is offered next time.
+        let Some(counter) = advance.read(Reg::V(cursor)) else { return false };
+        let Some(&(block, i)) = self.phi_at.get(&counter) else { return false };
+        let Some(edge) = header.preds.iter().position(|&pred| pred == next) else { return false };
+        if block != b || advance.write(Reg::V(cursor)) != Some(header.phis[i].args[edge]) {
+            return false;
+        }
+        header.insts.iter().rev().any(|inst| {
+            inst.write(Reg::V(reg)) == Some(item)
+                && inst.name() == "v_cndmask_b32"
+                && plain(inst).is_some_and(|args| matches!(args[..],
+                    [IDENTITY, Operand::Vector { reg, .. }, _]
+                        if inst.read(Reg::V(reg)) == Some(counter)))
+        })
+    }
+
     /// A value a whole-wave section leaves, as DXIL wave operations over the
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
     /// expanded gives on that wave.
     ///
-    /// `own`: a wave OR that only steers a loop over each lane's own bits
-    /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
-    /// this host wave's.
-    fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
+    /// `result` identifies reductions used only to steer a loop: a wave OR
+    /// over each lane's own bits ([`super::own_bits`]) or a waterfall minimum.
+    fn shape(&mut self, shape: super::wave::Shape, result: Value) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
@@ -3600,7 +3726,9 @@ impl<'a> Lower<'a> {
             // 32 threads or fewer, which one host wave holds whole (combining with the 0 a
             // missing half "gives" broke AND, MIN and signed MAX)
             r
-        } else if own && prefix.is_none() && op == Op::Or && !self.all_lanes(self.cur_ir) {
+        } else if prefix.is_none() && op == Op::Or && self.own_bits.totals.contains(&result)
+            && !self.all_lanes(self.cur_ir)
+        {
             // each thread walks the bits of this value and works only at its own, which the
             // host wave's OR holds: the same run as with the console wave's OR
             r
@@ -3655,7 +3783,18 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        // Whole-quad mode gives helpers the console's reduction result, but SM 6.6
+        // leaves it undefined. A helper left alone in a minimum waterfall may then
+        // neither match the next item nor see the identity. Its own masked operand
+        // lets it advance or leave while live lanes keep the wave result.
+        Ok(if self.s.pixel && prefix.is_none() && op == Op::MinU
+            && self.waterfall_minimum(result, src)
+        {
+            self.helper_reads_own(x, r)
+        } else {
+            r
+        })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -3734,7 +3873,7 @@ impl<'a> Lower<'a> {
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
             let h = l.s.m.bin(c, Bin::And, x, low);
-            l.f16_to_f32(c, h)
+            l.f16_to_f32(h)
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
@@ -5051,17 +5190,6 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
-    /// `h`'s low 16 bits as an f32 by `dx.op.legacyF16ToF32`: a constant is
-    /// widened here, bit-exact ([`f16_to_f32_bits`]), and any other value
-    /// goes to the operation.
-    fn f16_to_f32(&mut self, block: usize, h: V) -> V {
-        if let Some(k) = self.s.m.int_value(h) {
-            return self.s.m.f32(f16_to_f32_bits(k as u32));
-        }
-        self.s
-            .op(block, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
-    }
-
     /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
     /// modifiers (sign-bit moves that preserve denormals and NaN payloads).
     fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
@@ -5381,8 +5509,12 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
-        let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        match self.mode16 {
+            Some(0) => self.f16_bits(f, false),
+            Some(3) => self.f16_bits(f, true),
+            // Not known to be to nearest: no native operation either ([`Self::native_rne`]).
+            _ => self.f16_bits_rne(f),
+        }
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -5393,6 +5525,9 @@ impl<'a> Lower<'a> {
     /// of `LARP_HOST_FLOAT` drops that arm (`f16_bits_rne`), where it narrows to infinity.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if !rtz {
+            if let Some(h) = self.f16_bits_native(f) {
+                return h;
+            }
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
             return self.f16_bits_rne(f);
@@ -9385,7 +9520,7 @@ impl<'a> Lower<'a> {
                             self.s.m.bin(c, Bin::Shl, field, sh)
                         }
                     };
-                    let f = self.f16_to_f32(c, h);
+                    let f = self.f16_to_f32(h);
                     float(self, f)
                 }
             };
@@ -9781,10 +9916,10 @@ impl<'a> Lower<'a> {
     /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
     /// the whole wave there. In a compute program [`super::widen`] can make them so: the
     /// lowering names the joins' predecessors in such regions and stops with [`LANE_MASK`],
-    /// the retry takes those branches wave-wide, and the joins are then alike. That is done
-    /// only in a thread group of one console wave, where that wave is one host wave and the
-    /// program is lowered in its plain form. Elsewhere (another stage; a group of several
-    /// console waves; a wave64 program on a host of 32-lane waves, whose
+    /// the retry takes those branches wave-wide, and the joins are then alike. By default this
+    /// requires a group of one console wave. [`super::by_hash::wide_joins_any_group`] also
+    /// admits larger groups in plain wave form. Elsewhere (another stage; a wave64 program on a
+    /// host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
     /// known; an AMD host under Windows, below), or where the retry failed
@@ -9806,12 +9941,13 @@ impl<'a> Lower<'a> {
         if self.joined_alike(src) {
             return Ok(false);
         }
-        // (a group of one console wave: in a group of several the waves would decide the
-        // branch each on its own, and a group barrier in its region would wait for waves that
-        // never enter it, as [`super::widen`] says)
+        // Waves decide independently in a larger group. The retry still rejects a group
+        // barrier inside a widened region, where other waves might never reach it.
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
-        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() <= wave
+                || super::by_hash::wide_joins_any_group(super::by_hash::current_hash()))
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
@@ -11396,7 +11532,7 @@ impl<'a> Lower<'a> {
                         } else {
                             x
                         };
-                        self.f16_to_f32(c, h)
+                        self.f16_to_f32(h)
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -11488,7 +11624,7 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
                 let a = s(self, 0)?;
-                let r = self.f16_to_f32(c, a);
+                let r = self.f16_to_f32(a);
                 float(self, r)
             }
             "v_cndmask_b32" => {
@@ -12003,7 +12139,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let h = self.half_src(inst, k)?;
-        let mut f = self.f16_to_f32(self.cur, h);
+        let mut f = self.f16_to_f32(h);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -12043,7 +12179,11 @@ impl<'a> Lower<'a> {
             _ => self.s.m.i32(0),
         };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-        let x = self.s.m.bin(c, Bin::And, x, low);
+        let x = if self.native_f16() && self.s.m.is_low_half(x) {
+            x
+        } else {
+            self.s.m.bin(c, Bin::And, x, low)
+        };
         let r = if high {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -12137,7 +12277,13 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
-            let f = self.half_fsrc(inst, 0)?;
+            let f = if self.native_f16() && (v.abs | v.neg) & 1 != 0 {
+                // (the sign moved on the bits: no f32 negation of a zero for a host to fold)
+                let h = self.half_f16_src(inst, 0)?;
+                self.s.m.cast(c, Cast::FpExt, h, f32t)
+            } else {
+                self.half_fsrc(inst, 0)?
+            };
             return self.write_f(inst, f, guard);
         }
         let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
@@ -12159,6 +12305,10 @@ impl<'a> Lower<'a> {
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if let Some(h) = self.half_result(inst, name)? {
+            let x = self.half_dword(h);
+            return self.write_half(inst, x, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12188,7 +12338,7 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.f16_to_f32(c, x)
+                self.f16_to_f32(x)
             } else {
                 self.half_fsrc(inst, 2)?
             };
@@ -12452,11 +12602,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let mut halves = Vec::new();
         for high in [false, true] {
+            if float && let Some(h) = self.packed_half_result(inst, op, high)? {
+                halves.push(h);
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
                 if float {
-                    let mut f = self.f16_to_f32(c, h);
+                    let mut f = self.f16_to_f32(h);
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
@@ -12956,7 +13110,9 @@ impl<'a> Lower<'a> {
                     self.lane(inst, Some(op == "tru"));
                     return Ok(());
                 }
-                let (a, b) = if ty == "f16" {
+                let (a, b) = if ty == "f16" && self.native_f16() {
+                    (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?)
+                } else if ty == "f16" {
                     (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
@@ -13573,7 +13729,7 @@ impl<'a> Lower<'a> {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
-                    self.f16_to_f32(self.cur, x)
+                    self.f16_to_f32(x)
                 } else {
                     self.float_of(v)?
                 });
@@ -13708,7 +13864,7 @@ impl<'a> Lower<'a> {
             // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
-                    l.f16_to_f32(l.cur, x)
+                    l.f16_to_f32(x)
                 } else {
                     l.as_float(x)
                 }
@@ -14707,7 +14863,7 @@ impl<'a> Lower<'a> {
                         wide.push(self.s.m.bin(c, Bin::And, x, low));
                         continue;
                     }
-                    let f = self.f16_to_f32(c, x);
+                    let f = self.f16_to_f32(x);
                     let mut w = self.as_int(f);
                     if let Some((int, signed)) = integer {
                         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
@@ -15095,7 +15251,7 @@ impl<'a> Lower<'a> {
                     let k16 = self.s.m.i32(16);
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                let f = self.f16_to_f32(c, x);
+                let f = self.f16_to_f32(x);
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
@@ -16016,7 +16172,6 @@ pub(crate) fn f16_to_f32_bits(h: u32) -> u32 {
 }
 
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
-#[cfg(test)]
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     f16_bits_rne_model_form(x, ftz, true)
 }
@@ -16029,7 +16184,6 @@ pub(crate) fn f16_bits_rne_model_nonan(x: u32, ftz: bool) -> u32 {
 }
 
 /// [`f16_bits_rne_model`]'s shared form; `nan_arm` false is the bit-4 lowering.
-#[cfg(test)]
 fn f16_bits_rne_model_form(x: u32, ftz: bool, nan_arm: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
     let a = x & 0x7FFF_FFFF;
@@ -16771,6 +16925,7 @@ mod int_image_load_tests {
         // number for every value an instruction makes.
         let (mut globals, mut funcs, mut consts) = (0u64, 0u64, 0u64);
         let mut void: Vec<bool> = Vec::new();
+        let mut func_ret: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         let mut inst_id = 0u64;
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
@@ -16805,7 +16960,12 @@ mod int_image_load_tests {
                         (Some(MODULE_BLOCK), 8) => funcs += 1,
                         // A type: `void` or not (`STRUCT_NAME`, 19, makes none).
                         (Some(TYPE_BLOCK), 2) => void.push(true),
-                        (Some(TYPE_BLOCK), 3 | 4 | 7 | 8 | 11 | 18 | 20 | 21) => void.push(false),
+                        (Some(TYPE_BLOCK), 3 | 4 | 7 | 8 | 10 | 11 | 18 | 20) => void.push(false),
+                        (Some(TYPE_BLOCK), 21) => {
+                            let tid = void.len() as u64;
+                            void.push(false);
+                            func_ret.insert(tid, ops.get(1).copied().unwrap_or(u64::MAX));
+                        }
                         // A constant of the pool: undef, integer, float, aggregate.
                         (Some(CONSTANTS_BLOCK), 3 | 4 | 6 | 7) => consts += 1,
                         _ => {}
@@ -16814,7 +16974,11 @@ mod int_image_load_tests {
                         let id = inst_id;
                         let makes_one = match code {
                             10 | 11 | 44 => false,
-                            34 => !void.get(ops.get(2).copied().unwrap_or(u64::MAX) as usize).copied().unwrap_or(false),
+                            // A call makes a value unless its function type returns void.
+                            34 => {
+                                let ret = func_ret.get(&ops[2]).copied().unwrap_or(u64::MAX);
+                                !void.get(ret as usize).copied().unwrap_or(false)
+                            }
                             _ => true,
                         };
                         if makes_one {
@@ -17329,6 +17493,286 @@ mod int_image_load_tests {
              not an undef: {queries:?}"
         );
     }
+
+    /// A wave64 clustered-light waterfall. Each lane offers its next item (v6) until it
+    /// reaches its count (v1). Only live lanes contribute to the minimum. Matching lanes
+    /// advance, and the loop ends when the minimum is the identity.
+    fn waterfall_min() -> Vec<u32> {
+        let mut words = vec![
+            0xBEAC_047E,          // s_mov_b64 s[44:45], exec  (the live lanes)
+            0xBEFE_0A7E,          // s_wqm_b64 exec, exec      (helpers join)
+            vop1(0x001, 6, 128),  // v_mov_b32 v6, 0           (this lane's next item)
+            vop1(0x001, 10, 129), // v_mov_b32 v10, 1
+        ];
+        let head = words.len();
+        words.extend([
+            0x7C00_0000 | 0xC4 << 17 | 6 << 9 | 257, // v_cmp_gt_u32 vcc, v1, v6: items left
+            vop2(0x01, 7, 6, 0xC1),                  // v_cndmask_b32 v7, -1, v6, vcc
+        ]);
+        wave_min(&mut words);
+        words.push(s_cmp_eq_u32(2, 0xC1)); // s_cmp_eq_u32 s2, -1
+        let exit_branch = words.len();
+        words.extend([
+            0xBF85_0000,                           // s_cbranch_scc1 out (patched below)
+            0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 2, // v_cmp_eq_u32 vcc, s2, v7: this lane's item
+            vop2(0x01, 9, 10, 128),                // v_cndmask_b32 v9, 0, v10, vcc
+            vop2(0x25, 6, 9, 256 + 6),             // v_add_nc_u32 v6, v6, v9
+        ]);
+        let back = head as i32 - (words.len() as i32 + 1);
+        words.push(0xBF82_0000 | (back as u16) as u32); // s_branch head
+        words[exit_branch] |= (words.len() - exit_branch - 1) as u32;
+        words.push(vop1(0x001, 0, 256 + 6)); // v_mov_b32 v0, v6 (stored)
+        words
+    }
+
+    /// Reduce v7 to s2, with -1 for lanes outside the saved live mask.
+    fn wave_min(words: &mut Vec<u32>) {
+        words.extend([
+            0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+            0x8782_002C, // s_and_b64 s[2:3], s[44:45], s[0:1]
+        ]);
+        words.extend(vop3(0x101, 5, 0xC1, 256 + 7, 2)); // v_cndmask_b32 v5, -1, v7, s[2:3]
+        // v_min_u32 v5, v5, v5 dpp8:[1,0,3,2,5,4,7,6] / [2,2,0,0,6,6,4,4] / [4,4,4,4,0,0,0,0]
+        for sel in [
+            [1, 0, 3, 2, 5, 4, 7, 6],
+            [2, 2, 0, 0, 6, 6, 4, 4],
+            [4, 4, 4, 4, 0, 0, 0, 0],
+        ] {
+            let sel = sel
+                .iter()
+                .enumerate()
+                .fold(0u32, |a, (i, &l)| a | l << (3 * i));
+            words.extend([vop2(0x13, 5, 5, 0xE9), sel << 8 | 5]);
+        }
+        // v_min_u32 v5, v5, v5 row_mirror bound_ctrl:1
+        words.extend([
+            vop2(0x13, 5, 5, 0xFA),
+            0xF << 28 | 0xF << 24 | 1 << 19 | 0x140 << 8 | 5,
+        ]);
+        words.extend(vop3(0x378, 8, 256 + 5, 128, 128)); // v_permlanex16_b32 v8, v5, 0, 0
+        words.push(vop2(0x13, 5, 5, 256 + 8)); // v_min_u32 v5, v8, v5
+        words.extend(vop3(0x360, 2, 256 + 5, 128 + 32, 0)); // v_readlane_b32 s2, v5, 32
+        words.push(vop2(0x13, 5, 5, 2)); // v_min_u32 v5, s2, v5
+        words.extend(vop3(0x360, 2, 256 + 5, 128, 0)); // v_readlane_b32 s2, v5, 0
+        words.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
+    }
+
+    fn waterfall_program(body: &[u32]) -> NativeProgram {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn lower_native_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+        let st = structure::structure(p).expect("structure");
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(p, native).expect("io::raise");
+        super::lower(&super::Parts {
+            native,
+            p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    fn minimum_dxil(stage: HwStage, words: &[u32]) -> Vec<u8> {
+        let mut native = waterfall_program(words);
+        native.vgprs = 16;
+        native.wave64 = true;
+        native.stage = stage;
+        if stage == HwStage::Ps {
+            native.io = StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            };
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let dxil = lower_native_program(&native, &p).dxil;
+        #[cfg(windows)]
+        let dxil = {
+            let mut dxil = dxil;
+            use crate::emit::validator::Validator;
+            if let Some(path) = Validator::default_path() {
+                Validator::load(Some(&path))
+                    .expect("load DXIL validator")
+                    .validate(&mut dxil)
+                    .expect("wave minimum DXIL");
+            }
+            dxil
+        };
+        dxil
+    }
+
+    #[derive(Default)]
+    struct MinimumFlow {
+        // Absolute SSA ids of the operands in the emitted function.
+        wave: u64,
+        input: u64,
+        helper: Option<u64>,
+        selects: Vec<(u64, [u64; 3])>,
+        equalities: Vec<[u64; 2]>,
+        quad_input: Option<u64>,
+    }
+
+    fn minimum_flow(stage: HwStage, words: &[u32]) -> MinimumFlow {
+        let dxil = minimum_dxil(stage, words);
+        let mut flow = MinimumFlow::default();
+        let names: std::collections::HashMap<u64, String> = dxil_symbols(&dxil).into_iter().collect();
+        let (pool_start, values) = dxil_pool(&dxil);
+        let integers: std::collections::HashMap<u64, i64> = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.map(|v| (pool_start + i as u64, v)))
+            .collect();
+        dxil_records(&dxil, |block, code, ops, id| {
+            match (block, code) {
+                (Some(12), 1 | 10 | 11) => {} // block count, return, branch
+                (Some(12), _) => {
+                    match code {
+                        34 => match names.get(&(id - ops[3])).map(String::as_str) {
+                            Some("dx.op.waveActiveOp.i32") => {
+                                assert_eq!(flow.wave, 0, "expected one wave minimum");
+                                // dxil_pool decodes the sign-rotated integer constant.
+                                assert_eq!(integers[&(id - ops[6])], 2, "minimum");
+                                assert_eq!(integers[&(id - ops[7])], 1, "unsigned");
+                                flow.wave = id;
+                                flow.input = id - ops[5];
+                            }
+                            Some("dx.op.isHelperLane.i1") => flow.helper = Some(id),
+                            Some("dx.op.quadOp.i32") => flow.quad_input = Some(id - ops[5]),
+                            Some("dx.op.rawBufferStore.i32") | Some("dx.op.discard") => return,
+                            _ => {}
+                        },
+                        29 => flow.selects.push((id, [id - ops[0], id - ops[1], id - ops[2]])),
+                        28 if ops[2] == 32 => flow.equalities.push([id - ops[0], id - ops[1]]),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        });
+        assert_ne!(flow.wave, 0, "missing wave minimum");
+        flow
+    }
+
+    #[test]
+    fn a_pixel_helper_lane_leaves_a_wave_minimum_waterfall() {
+        let words = waterfall_min();
+        let ps = minimum_flow(HwStage::Ps, &words);
+        let helper = ps.helper.expect("pixel helper predicate");
+        let &(selected, [own, live, _]) = ps.selects.iter()
+            .find(|(_, [_, _, cond])| *cond == helper)
+            .expect("helper predicate selects the waterfall minimum");
+        // A lane offering 9 while the wave minimum is 2 must match 9 only
+        // when it is a helper. Both the exit and item tests use this select.
+        let values = std::collections::HashMap::from([(ps.input, 9), (ps.wave, 2)]);
+        assert_eq!((values[&own], values[&live]), (9, 2));
+        assert_eq!(ps.equalities.iter().filter(|args| args.contains(&selected)).count(), 2);
+
+        let cs = minimum_flow(HwStage::Cs, &words);
+        assert_eq!(cs.helper, None);
+        assert_eq!(cs.equalities.iter().filter(|args| args.contains(&cs.wave)).count(), 2);
+    }
+
+    fn check_quad_minimum(mut words: Vec<u32>) {
+        words.extend([
+            vop1(0x001, 5, 2),    // v_mov_b32 v5, s2
+            vop1(0x001, 0, 0xFA), // v_mov_b32 v0, v5 quad_perm:[1,0,3,2]
+            0xF << 28 | 0xF << 24 | 0xB1 << 8 | 5,
+        ]);
+        let ps = minimum_flow(HwStage::Ps, &words);
+        assert_eq!(ps.quad_input, Some(ps.wave), "quad read must use the wave result");
+        assert_eq!(ps.helper, None);
+    }
+
+    #[test]
+    fn a_quad_read_observes_the_unmodified_wave_minimum() {
+        let mut words = vec![
+            0xBEAC_047E,         // s_mov_b64 s[44:45], exec
+            0xBEFE_0A7E,         // s_wqm_b64 exec, exec
+            vop1(0x001, 7, 257), // v_mov_b32 v7, v1
+        ];
+        wave_min(&mut words);
+        check_quad_minimum(words);
+    }
+
+    #[test]
+    fn a_wave_minimum_used_as_data_after_the_waterfall_keeps_its_wave_result() {
+        check_quad_minimum(waterfall_min());
+    }
 }
 
 #[cfg(test)]
@@ -17714,6 +18158,115 @@ mod refused_write_tests {
                 guarded += 1;
             }
             assert_eq!(guarded, 1, "one eq-0 guarded counter block");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod mad_mac_f16_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{Fixed, Lower, Parts, with_host_native16};
+    use crate::emit::bitcode::Term;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    #[test]
+    fn mad_and_mac_f16_use_single_f32_fmad_even_when_native16_on() {
+        let fma_w0 = 0x35u32 << 26 | 0x34b << 16 | 0; // v_fma_f16 v0, v1, v2, v3
+        let fma_w1 = 257 | (258 << 9) | (259 << 18);
+        let fmac_w = 0x36u32 << 25 | 0 << 17 | 2 << 9 | 257; // v_fmac_f16 v0, v1, v2
+        let words = [
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            fma_w0,
+            fma_w1,
+            fmac_w,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [1, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 4).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+
+        for (native16, op_idx, op_name) in [
+            (true, 4usize, "v_mad_f16"),
+            (true, 5usize, "v_mac_f16"),
+            (false, 4usize, "v_mad_f16"),
+            (false, 5usize, "v_mac_f16"),
+        ] {
+            with_host_native16(native16, || {
+                let mut l = Lower::new(&parts, &fixed, &bad, &empty, &empty, &empty);
+                l.cur = l.s.entry;
+                l.block[0] = Some(l.s.entry);
+                let zero = l.s.m.i32(0);
+                for &(_, val) in &p.inputs {
+                    l.vals.insert(val, super::Val::I32(zero));
+                }
+                for i in 0..4 {
+                    let inst = &p.blocks[0].insts[i];
+                    for &(_, w) in &inst.writes {
+                        l.vals.insert(w, super::Val::I32(zero));
+                    }
+                }
+                let inst = &p.blocks[0].insts[op_idx];
+                for &(_, r) in &inst.reads {
+                    l.vals.entry(r).or_insert(super::Val::I32(zero));
+                }
+                l.valu16(inst, op_name, None)
+                    .expect("handled")
+                    .expect("lowers");
+                l.s.m.terminate(l.cur, Term::Ret);
+                let listing = l.s.m.listing();
+                let fop_lines: Vec<&str> = listing
+                    .lines()
+                    .take_while(|line| !line.contains("Cast(Bitcast,"))
+                    .collect();
+                let has_fmad = fop_lines
+                    .iter()
+                    .any(|line| line.contains("Call(") && line.contains("[Int(46),"));
+                let has_mul_or_add = fop_lines
+                    .iter()
+                    .any(|line| line.contains("Bin(Mul,") || line.contains("Bin(Add,"));
+                assert!(
+                    has_fmad,
+                    "native16={native16} {op_name} must emit f32 FMad:\n{listing}"
+                );
+                assert!(
+                    !has_mul_or_add,
+                    "native16={native16} {op_name} must not split into f32 Mul+Add:\n{listing}"
+                );
+            });
         }
     }
 }

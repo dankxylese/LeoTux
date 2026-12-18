@@ -452,6 +452,80 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+/// Multi-wave descriptor joins and their cache tag must apply to the same programs.
+/// Adapted from cuddlyblanket/larp-frontier (61211a18, 9140499a), GPL-3.0-or-later.
+pub(super) fn wide_joins_any_group(hash: u64) -> bool {
+    const PROGRAMS: [u64; 3] = [
+        0x5451_38fd_b1d9_4e1b,
+        0x8cb2_7ccf_2d50_c606,
+        0xc309_eb1b_2234_e63c,
+    ];
+    if !PROGRAMS.contains(&hash) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_JOINS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wide_joins_word(std::env::var("LARP_WIDE_JOINS_ANY_GROUP").ok().as_deref()))
+}
+
+/// `LARP_WIDE_JOINS_ANY_GROUP`'s words: only the trimmed, case-insensitive `1` enables it.
+fn wide_joins_word(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`wide_joins_any_group`]'s switch answer, whatever the environment says.
+    static TEST_WIDE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`wide_joins_any_group`]'s switch answering `on` on this thread (tests).
+#[cfg(test)]
+pub(super) fn with_wide_joins_any_group<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WIDE_JOINS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_WIDE_JOINS.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+#[test]
+fn wide_joins_any_group_names_only_the_three_programs_and_only_when_on() {
+    const PROGRAMS: [u64; 3] = [
+        0x5451_38fd_b1d9_4e1b,
+        0x8cb2_7ccf_2d50_c606,
+        0xc309_eb1b_2234_e63c,
+    ];
+    const OTHER: u64 = 0x1111_2222_3333_4444;
+    for h in PROGRAMS {
+        with_wide_joins_any_group(true, || assert!(wide_joins_any_group(h), "{h:016x} with the switch on"));
+        with_wide_joins_any_group(false, || assert!(!wide_joins_any_group(h), "{h:016x} with the switch off"));
+    }
+    with_wide_joins_any_group(true, || assert!(!wide_joins_any_group(OTHER), "an unnamed program"));
+    assert!(!wide_joins_any_group(PROGRAMS[0]), "the switch is off by default");
+}
+
+#[cfg(test)]
+#[test]
+fn wide_joins_word_trims_case_and_rejects_other_words() {
+    assert!(wide_joins_word(Some("1")));
+    assert!(wide_joins_word(Some(" 1 ")));
+    assert!(!wide_joins_word(Some("0")));
+    assert!(!wide_joins_word(Some("2")));
+    assert!(!wide_joins_word(Some("")));
+    assert!(!wide_joins_word(None));
+    // Only "1" enables it: other switch words stay off.
+    assert!(!wide_joins_word(Some("on")));
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -552,6 +626,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // programs in the other form, and this key holds no bit of the host's answer.
     if leaves_at_kills_of(h) {
         f.u64(8);
+        any = true;
+    }
+    if wide_joins_any_group(h) {
+        f.u64(40);
         any = true;
     }
     any |= super::sites::feed(h, &mut f);

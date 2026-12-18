@@ -125,6 +125,13 @@ impl Host {
         }
     }
 
+    /// The software (WARP) adapter, for a device that runs where no card does.
+    #[cfg(test)]
+    pub(crate) fn warp_adapter(factory: &IDXGIFactory4) -> Result<IDXGIAdapter, String> {
+        // SAFETY: plain DXGI call with live interface pointers.
+        unsafe { factory.EnumWarpAdapter().map_err(err) }
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.

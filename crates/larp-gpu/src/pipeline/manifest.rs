@@ -387,6 +387,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AMD_GLASS_PREPASS",
     "LARP_LEAVE_OUT",
     "LARP_SKIP_PIPELINES",
+    // Scoped per program by the translated code and the rules digest
+    // (`larp_shader::emit::rules_for`), not a description input of every pipeline.
+    "LARP_WIDE_JOINS_ANY_GROUP",
+    // Effective state (`shader_d2()`) is hashed by the translation settings;
+    // the raw value alone changes nothing.
+    "LARP_SHADER_D2",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
 /// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
@@ -446,6 +452,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
     (
         "LARP_HOST_FLOAT",
         "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul with one never-zero factor, bit 2 med3 clamp, bit 3 plain-product legacy_mul, bit 4 drops the f16 NaN arm), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
+    ),
+    (
+        "LARP_HOST_NATIVE16",
+        "whether native SM 6.2 16-bit float lowering is in use (`larp_shader::emit::native_f16()`: `LARP_SHADER_OPT` bit 1024 and the host device passed the startup check); in `larp_shader::SWITCHES`, and the resolved state is hashed by the translation settings and the shader cache",
     ),
     (
         "LARP_REFUSED_WRITE_REPORT",
@@ -883,11 +893,24 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // `LARP_HOST_FLOAT`: the shader cache hashes it too, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
+    // Whether native SM 6.2 16-bit float code is in use: the device probe's
+    // answer is no environment variable, so it is named here.
+    hash.update(&[u8::from(larp_shader::emit::native_f16())]);
+    // Whether the opt-in D2 mesh fence pruning is in use (LOADS and
+    // `LARP_SHADER_D2`), hashed as the effective state.
+    hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
+        if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16") {
+            // Scoped per program by the translated code and the rules digest
+            // (`emit::rules_for`), or hashed above as the effective state
+            // (`native_f16()`, `shader_d2()`): the raw value is left out here.
+            hash.update(&[0]);
+            continue;
+        }
         match std::env::var_os(name) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
@@ -1017,6 +1040,74 @@ mod tests {
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
         }
+    }
+
+    const IDENTITY_PROBE: &str = "TEST_LARP_IDENTITY_PROBE";
+
+    /// Child process probe for [`typed_identity_inputs_change_the_digest`]: prints
+    /// the translation settings' digest for the environment it was started with.
+    #[test]
+    #[ignore = "started by typed_identity_inputs_change_the_digest in a fresh process"]
+    fn translation_identity_probe() {
+        if std::env::var_os(IDENTITY_PROBE).is_none() {
+            return;
+        }
+        // No device in the probe: the view limits take their defaults in every run.
+        assert!(crate::host::host_cell().set(None).is_ok());
+        let native16 = std::env::var("TEST_LARP_PROBE_NATIVE16").unwrap_or_default() == "1";
+        larp_shader::emit::set_host_native16(native16);
+        let digest = translation_settings();
+        println!("DIGEST:{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+
+    fn identity_digest(switches: &[(&str, &str)], native16: bool) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        cmd.args([
+            "--exact",
+            "pipeline::manifest::tests::translation_identity_probe",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(IDENTITY_PROBE, "1")
+        .env("TEST_LARP_PROBE_NATIVE16", if native16 { "1" } else { "0" });
+        for name in larp_shader::SWITCHES {
+            cmd.env_remove(name);
+        }
+        for (name, value) in switches {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().expect("run the identity probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "identity probe failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("DIGEST:"))
+            .unwrap_or_else(|| panic!("no digest in the probe's output: {stdout}"))
+            .to_owned()
+    }
+
+    /// The typed cache states (`native_f16()`, `shader_d2()`) and the opt mask enter
+    /// the translation identity; deleting any of those inputs must fail this test.
+    #[test]
+    fn typed_identity_inputs_change_the_digest() {
+        let native16_off = identity_digest(&[("LARP_SHADER_OPT", "1151")], false);
+        let native16_on = identity_digest(&[("LARP_SHADER_OPT", "1151")], true);
+        assert_ne!(
+            native16_off, native16_on,
+            "native_f16() must enter the translation settings digest"
+        );
+        let default_mask = identity_digest(&[], false);
+        assert_ne!(default_mask, native16_off, "LARP_SHADER_OPT is part of the digest");
+        let d2_off = identity_digest(&[("LARP_SHADER_OPT", "127")], false);
+        let d2_on = identity_digest(&[("LARP_SHADER_OPT", "127"), ("LARP_SHADER_D2", "1")], false);
+        assert_ne!(d2_off, d2_on, "shader_d2() must enter the translation settings digest");
+        let no_loads_off = identity_digest(&[("LARP_SHADER_OPT", "0")], false);
+        let no_loads_on = identity_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
+        assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the identity");
     }
 
     #[test]
@@ -1153,7 +1244,14 @@ mod tests {
     /// switches that feed it: the four parts are the kind, the root signature,
     /// the translated code and the state's text.
     fn description_inputs() -> Vec<&'static str> {
-        let mut inputs = larp_shader::SWITCHES.to_vec();
+        // A translator switch listed as runtime-only is described by its typed
+        // state in `translation_settings` or keyed per program by the rules
+        // digest, never by its raw value in the identity.
+        let mut inputs: Vec<&'static str> = larp_shader::SWITCHES
+            .iter()
+            .copied()
+            .filter(|&name| !runtime_only(name))
+            .collect();
         inputs.extend(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS", "LARP_NVIDIA_SHADOW_REPLACE"]);
         inputs.extend(DESCRIPTION_INPUTS.iter().map(|(input, _)| *input));
         inputs.sort_unstable();
@@ -1374,6 +1472,7 @@ mod tests {
         "LARP_HEAP_LINE",
         "LARP_HEAP_SMALL_MAX",
         "LARP_HOST_FLOAT",
+        "LARP_HOST_NATIVE16",
         "LARP_HOST_RAM_FLOOR_MB",
         "LARP_HUD_PLACEMENT",
         "LARP_HUD_SCALE",
@@ -1468,6 +1567,7 @@ mod tests {
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
         "LARP_SDL_PATH",
+        "LARP_SHADER_D2",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_NAMES",
         "LARP_SHADER_OPT",
@@ -1515,6 +1615,7 @@ mod tests {
         "LARP_WATCH_PICKS",
         "LARP_WCHEAP_FINAL_CHECK",
         "LARP_WHEEL_SCROLL_INVERT",
+        "LARP_WIDE_JOINS_ANY_GROUP",
         "LARP_WINE_NO_SPARSE",
         "LARP_WORKER_STACK_MB",
         "LARP_WRITERS",
