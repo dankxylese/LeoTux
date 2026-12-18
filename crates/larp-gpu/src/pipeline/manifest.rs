@@ -2137,10 +2137,14 @@ mod tests {
     #[test]
     fn per_identity_manifests_survive_config_toggle_round_trip() {
         let dir = temp_manifest_dir("toggle");
+        // A description input, not a runtime-only switch: `blob_env` filters
+        // runtime-only names out of the identity (LARP_RESOLUTION, upstream's
+        // example, is runtime-only in this tree and would give one identity).
         let mut parts_a = parts();
-        parts_a.env = blob_env([(OsString::from("LARP_RESOLUTION"), OsString::from("2560x1440"))].into_iter());
+        parts_a.env = blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("C:/replace-a"))].into_iter());
         let mut parts_b = parts();
-        parts_b.env = blob_env([(OsString::from("LARP_RESOLUTION"), OsString::from("3840x2160"))].into_iter());
+        parts_b.env = blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("C:/replace-b"))].into_iter());
+        assert_ne!(parts_a.env, parts_b.env, "the toggle must reach the identity");
         let id_a = parts_a.identity();
         let id_b = parts_b.identity();
         assert_ne!(id_a, id_b);
