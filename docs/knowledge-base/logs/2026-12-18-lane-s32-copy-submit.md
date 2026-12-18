@@ -8,7 +8,7 @@ Brief: `../run-dirs/fleet/s31/s32-copy-submit-brief.md`. Files: `crates/larp-gpu
 `crates/larp-gpu/src/bvh.rs`, `crates/larp-gpu/src/rt.rs`.
 
 Nothing was launched: no game run, no Wine, no Windows test binary, no play.sh/run.sh, no cargo build.
-Only `cargo check` (five arms listed in §4), the docs tests and `check_no_game_data.py`. `TODO.md`, the
+Only `cargo check` (five arms listed in §3), the docs tests and `check_no_game_data.py`. `TODO.md`, the
 work register and the tracker untouched; nothing merged or pushed; no game data; `crates/larp-shader`
 and `shader_cache.rs` untouched.
 
@@ -105,7 +105,7 @@ Read in full. **Production hunks taken; tests 9/9 pure taken; new ignored hardwa
   `split_signature()`. Dropped upstream's `list.leave_mesh()` call (our `HostList` has no such method).
 - `host.rs`: our base had no `OUTPUT_SIZE`; added `OUTPUT_SIZE` + `output_size()` + `record_output_size`
   called at swap chain creation and successful `ResizeBuffers` (upstream's helper came from an
-  earlier upstream commit; upstream's `switch_borderless` use does not exist here). Used only for the
+  earlier upstream commit; upstream's `is_oversized(output_size(), ..)` call is absent here (`switch_borderless` itself exists at host.rs:21133)). Used only for the
   unconditional prefix estimate; tail correctness uses count buffers.
 - `manifest.rs`: `LARP_INDIRECT_PARTS` in `RUNTIME_ONLY` + the two manifest guard cases (also added
   to the runtime-knobs list).
