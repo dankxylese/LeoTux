@@ -62,9 +62,9 @@ fn mode() -> u8 {
             "" | "0" | "off" => OFF,
             "report" => REPORT,
             _ => {
-                tracing::info!(
+                tracing::warn!(
                     value = %raw.trim(),
-                    "send as prepared: only `report` is ported in this tree (the live split is a later lane); off"
+                    "send as prepared: only `report` is accepted in this tree (unset, `0`, `off` is off; the live split is a later lane); off"
                 );
                 OFF
             }
@@ -456,6 +456,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    // Report mode plans before the submission lock is taken (`submit` takes it
+    // inside): upstream holds `host.submitted` from before `plan_with` and
+    // passes the guard into `execute_late_group`. Here the plan's read of
+    // `line()` can be a snapshot racing another queue's late flight, which at
+    // most moves the reported counters; the submission itself is the old path
+    // byte for byte. A live split must take the lock before planning, as
+    // upstream does.
     let planning = Instant::now();
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
