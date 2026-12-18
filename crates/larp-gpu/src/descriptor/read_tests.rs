@@ -82,10 +82,11 @@ fn contended_reader_retries_until_the_record_is_published() {
             super::read_record::<8>(handle)
         });
 
-        // The policy: `READ_RECORD_YIELD` spins (~64) then one yield, then
-        // `READ_RECORD_SPINS - 1` spins in total before the 1 ms sleep.
+        // The policy: the 64th backoff (after `READ_RECORD_YIELD - 1` spins)
+        // yields once, then spins up to `READ_RECORD_SPINS - 1` spins in
+        // total before the 1 ms sleep.
         let (step, resume) = next();
-        assert_eq!(step, Step::Yielded { spins: super::READ_RECORD_YIELD });
+        assert_eq!(step, Step::Yielded { spins: super::READ_RECORD_YIELD - 1 });
         drop(resume);
         let (step, resume) = next();
         assert_eq!(

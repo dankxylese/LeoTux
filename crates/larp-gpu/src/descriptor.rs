@@ -1340,9 +1340,9 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
 /// on ordinary, unpreempted writes to other slots in the same stripe, producing
 /// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// The budget stays above 32 so normal writers finish without sleeping; past
-/// `READ_RECORD_YIELD` retries the reader yields once instead of spinning, and
-/// `READ_RECORD_SPINS` retries sleep 1 ms, keeping an SMT sibling free when a
+/// The budget stays above 32 so normal writers finish without sleeping; on
+/// the `READ_RECORD_YIELD`-th retry the reader yields once instead of
+/// spinning, and `READ_RECORD_SPINS` retries sleep 1 ms, keeping an SMT sibling free when a
 /// writer is genuinely preempted on <=16T CPUs (upstream 4d323f0, #1419 intent).
 const READ_RECORD_YIELD: u32 = 64;
 const READ_RECORD_SPINS: u32 = 128;
@@ -1380,13 +1380,17 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         }
         // A preempted lower-priority writer needs a runnable CPU to finish.
         // Yielding only to other runnable peers can keep all cores busy.
+        // Count the retry before comparing, as upstream 4d323f0 does: the
+        // 64th backoff yields once, retries 65..=128 spin, and the 129th
+        // and later sleeps 1 ms (this tree has no WaitOnAddress park to
+        // wake it, so spins is not reset after the sleep).
         if spins < READ_RECORD_SPINS {
+            spins += 1;
             if spins == READ_RECORD_YIELD {
                 yield_now();
             } else {
                 spin_loop();
             }
-            spins += 1;
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
