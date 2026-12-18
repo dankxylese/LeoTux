@@ -1165,7 +1165,14 @@ mod tests {
     /// switches that feed it: the four parts are the kind, the root signature,
     /// the translated code and the state's text.
     fn description_inputs() -> Vec<&'static str> {
-        let mut inputs = larp_shader::SWITCHES.to_vec();
+        // A translator switch listed as runtime-only is described by its typed
+        // state in `translation_settings` or keyed per program by the rules
+        // digest, never by its raw value in the identity.
+        let mut inputs: Vec<&'static str> = larp_shader::SWITCHES
+            .iter()
+            .copied()
+            .filter(|&name| !runtime_only(name))
+            .collect();
         inputs.extend(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS", "LARP_NVIDIA_SHADOW_REPLACE"]);
         inputs.extend(DESCRIPTION_INPUTS.iter().map(|(input, _)| *input));
         inputs.sort_unstable();
