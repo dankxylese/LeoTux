@@ -3151,6 +3151,13 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            if let Err(text) = note_native_16bit(&host) {
+                tracing::error!("{text}");
+                if !cfg!(test) {
+                    std::process::exit(EXIT_UNSUPPORTED_GPU);
+                }
+                return None;
+            }
             Some(host)
         }
         Err(e) => {
@@ -3261,6 +3268,111 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
         )
     };
     asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+}
+
+/// Whether the device runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), `None` if the query
+/// fails.
+pub(crate) fn native_16bit_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok().then_some(options.Native16BitShaderOpsSupported.as_bool())
+}
+
+/// [`native_16bit_supported`] of the host device, read once when it is made.
+static NATIVE_16BIT: OnceLock<Option<bool>> = OnceLock::new();
+
+/// Whether the host device runs native 16-bit shader operations: `None`
+/// before the host device is made, or when the query failed.
+#[allow(dead_code)]
+pub(crate) fn native_16bit_ops() -> Option<bool> {
+    NATIVE_16BIT.get().copied().flatten()
+}
+
+/// Reads the host device's native 16-bit shader operations once: records
+/// [`NATIVE_16BIT`], warns when the replacements that need them cannot run, and
+/// tells the translator whether it may use them ([`probe_device_native16`]).
+/// No startup gate: without them a replacement is refused at its program's
+/// first use, and translations keep their integer code. Called before anything
+/// else is sent to the queues of `host`.
+fn note_native_16bit(host: &Host) -> Result<(), String> {
+    let supported = native_16bit_supported(&host.device);
+    let _ = NATIVE_16BIT.set(supported);
+    if supported == Some(false) {
+        tracing::warn!("{}", native_16bit_missing(on_wine()));
+    }
+    let asked = native16_env_override();
+    let queue = &host.queues[crate::queues::COMPUTE];
+    let passed = probe_device_native16(&host.device, Some(queue), asked);
+    if !passed && larp_shader::emit::native_f16_asked() {
+        // SAFETY: `host.device` is a live D3D12 device created by `create()`.
+        if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return Err(format!(
+                "host device: the D3D12 device was made, but the native 16-bit shader check failed ({} , HRESULT {:#010x}), so larp stops here. This is no missing GPU feature: update the GPU driver and close other programs using the GPU heavily; if it keeps happening, attach play.log to an issue.",
+                reason.to_string(),
+                reason.code().0
+            ));
+        }
+    }
+    apply_host_native16(Some(passed), asked);
+    Ok(())
+}
+
+/// The warning a run on a device without native 16-bit shader operations
+/// goes on with.
+fn native_16bit_missing(wine: bool) -> String {
+    format!(
+        "host device: no native 16-bit shader operations (D3D12_OPTIONS4.Native16BitShaderOpsSupported): \
+         the shader replacements that use 16-bit floats are not used, and their programs run as translated, \
+         which can be slower.{}",
+        if wine { WINE_SHADER_CAPS } else { "" }
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn the_missing_native_16bit_warning_says_what_runs_instead() {
+    let native = native_16bit_missing(false);
+    for part in ["Native16BitShaderOpsSupported", "shader replacements", "run as translated"] {
+        assert!(native.contains(part), "{part:?} in {native}");
+    }
+    assert!(!native.contains("vkd3d"), "{native}");
+    assert!(native_16bit_missing(true).contains("vkd3d-proton"));
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_passed_check_or_an_offline_request_turns_native16_on() {
+    for (checked, asked, on) in [
+        (Some(true), None, true),
+        (Some(true), Some(true), true),
+        (Some(true), Some(false), false),
+        (Some(false), None, false),
+        (Some(false), Some(true), false),
+        (Some(false), Some(false), false),
+        (None, None, false),
+        (None, Some(true), true),
+        (None, Some(false), false),
+    ] {
+        assert_eq!(resolve_host_native16(checked, asked), on, "{checked:?} {asked:?}");
+    }
+    for (asked, opt_asked, run) in [
+        (None, false, false),
+        (Some(true), false, false),
+        (Some(false), false, false),
+        (Some(false), true, false),
+        (None, true, true),
+        (Some(true), true, true),
+    ] {
+        assert_eq!(should_probe_native16(asked, opt_asked), run, "{asked:?} {opt_asked}");
+    }
 }
 
 /// What a host device's non-optional D3D12 shader capabilities
@@ -3750,6 +3862,82 @@ fn headless_adapters_are_named_by_their_description() {
     let (other_name, _) = adapter_identity_name(&other, None);
     let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
     assert_ne!(identity.adapter, other_identity.adapter);
+}
+
+/// What `LARP_HOST_NATIVE16` asks for: `None` when it is unset or not a word
+/// the switches know.
+pub fn native16_env_override() -> Option<bool> {
+    let word = larp_core::switch::word(
+        "LARP_HOST_NATIVE16",
+        &["0", "1", "on", "off", "true", "false", "yes", "no"],
+    )?;
+    Some(matches!(word, "1" | "on" | "true" | "yes"))
+}
+
+/// Whether translated programs may use native 16-bit operations. `checked` is
+/// what [`probe_device_native16`] found, `None` where there is no device (the
+/// offline translator), and only there does asking for them turn them on: a
+/// device that rounds otherwise than the console would draw wrong.
+fn resolve_host_native16(checked: Option<bool>, asked: Option<bool>) -> bool {
+    match (checked, asked) {
+        (_, Some(false)) => false,
+        (Some(passed), _) => passed,
+        (None, asked) => asked == Some(true),
+    }
+}
+
+/// Whether the startup native 16-bit device probe should run for these switches.
+fn should_probe_native16(asked: Option<bool>, opt_asked: bool) -> bool {
+    opt_asked && asked != Some(false)
+}
+
+/// Gives the translator the answer of [`resolve_host_native16`] and returns it.
+pub fn apply_host_native16(checked: Option<bool>, asked: Option<bool>) -> bool {
+    let on = resolve_host_native16(checked, asked);
+    if asked == Some(true) && !on && larp_shader::emit::native_f16_asked() {
+        tracing::warn!(
+            "native 16-bit translation: LARP_HOST_NATIVE16=1 ignored, the host device did not pass the check"
+        );
+    }
+    larp_shader::emit::set_host_native16(on);
+    on
+}
+
+/// Whether `device` has native 16-bit shader operations and they give the
+/// console's results. The capability bit alone promises neither a rounding nor
+/// a fused multiply-add, so a small compute dispatch checks both
+/// (`larp_shader::emit::fp16_probe`), on `queue` if there is an idle one. Not
+/// run where `LARP_HOST_NATIVE16` is off or `LARP_SHADER_OPT` lacks bit 1024.
+pub fn probe_device_native16(
+    device: &ID3D12Device,
+    queue: Option<&ID3D12CommandQueue>,
+    asked: Option<bool>,
+) -> bool {
+    if asked == Some(false) {
+        tracing::info!("native 16-bit translation: off (LARP_HOST_NATIVE16), check not run");
+        return false;
+    }
+    if !should_probe_native16(asked, larp_shader::emit::native_f16_asked()) {
+        tracing::info!("native 16-bit translation: off (LARP_SHADER_OPT lacks 1024), check not run");
+        return false;
+    }
+    if native_16bit_supported(device) != Some(true) {
+        tracing::info!("native 16-bit translation: off, the host device does not report 16-bit operations");
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let checked = larp_shader::emit::fp16_probe::check(device, queue);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    match checked {
+        Ok(()) => {
+            tracing::info!("native 16-bit translation: on, the host device passed the check ({ms:.1} ms)");
+            true
+        }
+        Err(why) => {
+            tracing::info!("native 16-bit translation: off, the host device failed the check ({ms:.1} ms): {why}");
+            false
+        }
+    }
 }
 
 fn create() -> windows::core::Result<Host> {

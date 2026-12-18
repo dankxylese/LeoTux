@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -223,6 +226,7 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -230,6 +234,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -466,6 +471,26 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
+    /// `%dx.types.ResRet.i32`.
+    #[cfg(any(feature = "host", all(test, windows)))]
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        _proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let t = self.t.i32;
+        let ret = self.m.named_struct("dx.types.ResRet.i32", vec![t, t, t, t, t]);
+        self.op(block, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[handle, byte_offset, iu, m, a])
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -841,6 +866,7 @@ impl Shader {
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -850,7 +876,16 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1195,6 +1230,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

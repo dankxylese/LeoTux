@@ -43,8 +43,8 @@
 use std::hash::{Hash, Hasher};
 
 use super::{
-    Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
-    V, for_each_operand, pred, successors,
+    Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,
+    Term, Ty, TypeDef, V, for_each_operand, pred, successors,
 };
 use crate::emit::lower::f16_to_f32_bits;
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
@@ -67,10 +67,15 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Native SM 6.2 16-bit float (`half`) lowering, where the host device's rounding was
+/// found to be the console's (opt-in; no pass over the module, so not in [`MODULE`]).
+pub const NATIVE_F16: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+/// The passes enabled by default (the established passes; [`NATIVE_F16`] is opt-in).
+pub const DEFAULT: u32 = MODULE | FIRST;
+/// Every recognized bit, including opt-in [`NATIVE_F16`].
+pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -125,6 +130,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// Native SM 6.2 16-bit integer or half-float values (`half` or `i16`).
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -431,6 +438,28 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Decodes IEEE-754 binary16 bits into `f32` (preserving Inf/NaN classification).
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << (shift + 13)) & 0x7F_FFFF;
+            sign | (e << 23) | m
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13) | u32::from(mant != 0)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -501,20 +530,403 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    /// instructions when folding/constant-propagation turns an operand into `±0.0h`
+    /// after lowering.
+    fn guard_folded_half_zeros(&mut self) -> bool {
+        if !self.types.iter().any(|t| matches!(t, TypeDef::Half)) {
+            return false;
+        }
+        enum HalfZeroCand {
+            Bin {
+                op: Bin,
+                zero_bits: u16,
+                other: V,
+                expect_neg_other: u16,
+            },
+            Fma {
+                a: V,
+                b: V,
+                c: V,
+            },
+        }
+        let const_half = |m: &Self, v: V| -> Option<u16> {
+            let V::Const(c) = v else { return None };
+            match m.consts[c as usize].1 {
+                Const::Half(bits) => Some(bits),
+                _ => None,
+            }
+        };
+        let half_zero_op = |m: &Self, id: u32| -> Option<HalfZeroCand> {
+            let inst = &m.insts[id as usize];
+            if !matches!(m.types[inst.ty.0 as usize], TypeDef::Half) {
+                return None;
+            }
+            match &inst.op {
+                Op::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul), a, b) => {
+                    let (op, a, b) = (*op, *a, *b);
+                    let ka = const_half(m, a).filter(|k| (k & 0x7FFF) == 0);
+                    let kb = const_half(m, b).filter(|k| (k & 0x7FFF) == 0);
+                    match (op, ka, kb) {
+                        (Bin::Mul, Some(k), _) => Some(HalfZeroCand::Bin { op, zero_bits: k, other: b, expect_neg_other: 0 }),
+                        (Bin::Mul, None, Some(k)) => Some(HalfZeroCand::Bin { op, zero_bits: k, other: a, expect_neg_other: 0 }),
+                        (Bin::Add, Some(k), _) => Some(HalfZeroCand::Bin { op, zero_bits: k, other: b, expect_neg_other: 0x8000 }),
+                        (Bin::Add, None, Some(k)) => Some(HalfZeroCand::Bin { op, zero_bits: k, other: a, expect_neg_other: 0x8000 }),
+                        (Bin::Sub, Some(k), _) => Some(HalfZeroCand::Bin { op, zero_bits: k, other: b, expect_neg_other: 0x0000 }),
+                        (Bin::Sub, None, Some(k)) => Some(HalfZeroCand::Bin {
+                            op,
+                            zero_bits: k ^ 0x8000,
+                            other: a,
+                            expect_neg_other: 0x8000,
+                        }),
+                        _ => None,
+                    }
+                }
+                Op::Call(f, args)
+                    if m.funcs[*f as usize].name == "dx.op.tertiary.f16"
+                        && args.len() == 4
+                        && m.int_value(args[0]) == Some(46) =>
+                {
+                    let (a, b, c) = (args[1], args[2], args[3]);
+                    let has_zero = [a, b, c]
+                        .into_iter()
+                        .any(|v| const_half(m, v).is_some_and(|k| (k & 0x7FFF) == 0));
+                    has_zero.then_some(HalfZeroCand::Fma { a, b, c })
+                }
+                _ => None,
+            }
+        };
+
+        let mut candidates: FxHashMap<u32, HalfZeroCand> = FxHashMap::default();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Some(info) = half_zero_op(self, id) {
+                    candidates.insert(id, info);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let strip_bitcast = |m: &Self, mut v: V| -> V {
+            while let V::Inst(i) = v {
+                if let Op::Cast(Cast::Bitcast, inner) = m.insts[i as usize].op {
+                    v = inner;
+                } else {
+                    break;
+                }
+            }
+            v
+        };
+        let is_half_zero_select = |m: &Self, user_id: u32, raw_id: u32, other: V| -> bool {
+            let Op::Select(cond, _, f) = m.insts[user_id as usize].op else {
+                return false;
+            };
+            if f != V::Inst(raw_id) {
+                return false;
+            }
+            let V::Inst(ci) = cond else {
+                return false;
+            };
+            let Op::Cmp(pred::EQ, x, y) = m.insts[ci as usize].op else {
+                return false;
+            };
+            let tested = if m.int_k(y) == Some((16, 0)) {
+                x
+            } else if m.int_k(x) == Some((16, 0)) {
+                y
+            } else {
+                return false;
+            };
+            let target = strip_bitcast(m, other);
+            if strip_bitcast(m, tested) == target {
+                return true;
+            }
+            if let V::Inst(ai) = tested
+                && let Op::Bin(Bin::And, a0, a1) = m.insts[ai as usize].op
+            {
+                let unwrapped = if m.int_k(a1) == Some((16, 0x7FFF)) {
+                    Some(a0)
+                } else if m.int_k(a0) == Some((16, 0x7FFF)) {
+                    Some(a1)
+                } else {
+                    None
+                };
+                if let Some(u) = unwrapped {
+                    return strip_bitcast(m, u) == target;
+                }
+            }
+            false
+        };
+
+        let mut unguarded_use: FxHashMap<u32, bool> = FxHashMap::default();
+        let mut guard_selects: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for blk in &self.blocks {
+            for &user_id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[user_id as usize].op, |v| {
+                    if let V::Inst(target) = v
+                        && let Some(cand) = candidates.get(&target)
+                    {
+                        match *cand {
+                            HalfZeroCand::Bin { other, .. } => {
+                                if is_half_zero_select(self, user_id, target, other) {
+                                    guard_selects.insert(user_id);
+                                } else {
+                                    unguarded_use.insert(target, true);
+                                }
+                            }
+                            HalfZeroCand::Fma { .. } => {
+                                unguarded_use.insert(target, true);
+                            }
+                        }
+                    }
+                });
+            }
+            if let Some(term) = blk.term {
+                let mut check = |v: V| {
+                    if let V::Inst(target) = v
+                        && candidates.contains_key(&target)
+                    {
+                        unguarded_use.insert(target, true);
+                    }
+                };
+                match term {
+                    Term::CondBr(c, _, _) => check(c),
+                    Term::Ret | Term::Br(_) => {}
+                }
+            }
+        }
+
+        let mut repl: FxHashMap<u32, V> = FxHashMap::default();
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            for id in body {
+                self.blocks[b].body.push(id);
+                let Some(cand) = candidates.get(&id) else {
+                    continue;
+                };
+                if !unguarded_use.get(&id).copied().unwrap_or(false) {
+                    continue;
+                }
+                let replacement = match *cand {
+                    HalfZeroCand::Bin {
+                        op,
+                        zero_bits,
+                        other,
+                        expect_neg_other,
+                    } => {
+                        if op == Bin::Mul {
+                            if let Some(ob) = const_half(self, other) {
+                                self.f16(Self::fold_half_mul_zero(zero_bits, ob))
+                            } else {
+                                self.emit_half_mul_guard(b, zero_bits, other)
+                            }
+                        } else if let Some(ob) = const_half(self, other) {
+                            if (ob & 0x7FFF) == 0 {
+                                let bits = if zero_bits == 0x8000 && ob == expect_neg_other {
+                                    0x8000
+                                } else {
+                                    0x0000
+                                };
+                                self.f16(bits)
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            let g = self.emit_half_zero_sum_guard(
+                                b,
+                                zero_bits,
+                                other,
+                                expect_neg_other,
+                                V::Inst(id),
+                            );
+                            if let V::Inst(gid) = g {
+                                guard_selects.insert(gid);
+                            }
+                            g
+                        }
+                    }
+                    HalfZeroCand::Fma { a, b: fb_in, c } => {
+                        let za = const_half(self, a).filter(|k| (k & 0x7FFF) == 0);
+                        let zb = const_half(self, fb_in).filter(|k| (k & 0x7FFF) == 0);
+                        let zc = const_half(self, c).filter(|k| (k & 0x7FFF) == 0);
+                        if let (Some(ka), Some(kb), Some(kc)) =
+                            (const_half(self, a), const_half(self, fb_in), const_half(self, c))
+                        {
+                            // One operand is ±0.0h, so either the product is ±0 or the addend is ±0
+                            // and the 22-bit product fits exactly in f32; f32 mul_add + RNE rounds once.
+                            let r = f16_to_f32(ka).mul_add(f16_to_f32(kb), f16_to_f32(kc));
+                            let bits = if r.is_nan() {
+                                0x7E00
+                            } else {
+                                crate::emit::lower::f16_bits_rne_model(r.to_bits(), false) as u16
+                            };
+                            self.f16(bits)
+                        } else if let Some((zero_bits, other)) = za.map(|k| (k, fb_in)).or_else(|| zb.map(|k| (k, a)))
+                        {
+                            // Compute (±0.0h) * other without a literal zero multiply (drivers fold
+                            // 0 * Inf + c to c, dropping NaN), then add c; if c is also ±0.0h, guard
+                            // the zero sum so signed zero is preserved.
+                            let prod = if let Some(ob) = const_half(self, other) {
+                                self.f16(Self::fold_half_mul_zero(zero_bits, ob))
+                            } else {
+                                self.emit_half_mul_guard(b, zero_bits, other)
+                            };
+                            if let Some(cz) = zc {
+                                let raw = self.bin(b, Bin::Add, prod, c);
+                                let g = self.emit_half_zero_sum_guard(b, cz, prod, 0x8000, raw);
+                                if let V::Inst(gid) = g {
+                                    guard_selects.insert(gid);
+                                }
+                                g
+                            } else {
+                                self.bin(b, Bin::Add, prod, c)
+                            }
+                        } else {
+                            // c is ±0.0h and neither a nor b is a literal zero. The product of two
+                            // halves has at most 22 mantissa bits and exponent in [-48, 30], so it is
+                            // exact in f32 without underflow or rounding; fptrunc rounds once.
+                            let cz = zc.expect("Fma candidate has a zero operand");
+                            let f32t = self.float();
+                            let f16t = self.half();
+                            let widen = |m: &mut Self, v: V| -> V {
+                                if let Some(k) = const_half(m, v)
+                                    && (k & 0x7FFF) <= 0x7C00
+                                {
+                                    m.f32(f16_to_f32(k).to_bits())
+                                } else {
+                                    m.cast(b, Cast::FpExt, v, f32t)
+                                }
+                            };
+                            let (fa, fb) = (widen(self, a), widen(self, fb_in));
+                            let prod32 = self.bin(b, Bin::Mul, fa, fb);
+                            let h = self.cast(b, Cast::FpTrunc, prod32, f16t);
+                            if cz == 0x8000 {
+                                // p + (-0.0) has the exact sign of p for every value including ±0.0.
+                                h
+                            } else {
+                                // p + (+0.0) flips -0.0 to +0.0 while keeping tiny negative products
+                                // (whose f32 value is strictly negative, not -0.0f) as -0.0h.
+                                let i32t = self.int(32);
+                                let bits = self.cast(b, Cast::Bitcast, prod32, i32t);
+                                let neg0 = self.i32(0x8000_0000);
+                                let is_neg0 = self.cmp(b, pred::EQ, bits, neg0);
+                                let pos0 = self.f16(0x0000);
+                                self.select(b, is_neg0, pos0, h)
+                            }
+                        }
+                    }
+                };
+                repl.insert(id, replacement);
+            }
+        }
+        if repl.is_empty() {
+            return false;
+        }
+        let remap = |v: V| -> V {
+            let mut cur = v;
+            while let V::Inst(i) = cur {
+                match repl.get(&i) {
+                    Some(&next) => cur = next,
+                    None => break,
+                }
+            }
+            cur
+        };
+        for (idx, inst) in self.insts.iter_mut().enumerate() {
+            if guard_selects.contains(&(idx as u32)) {
+                continue;
+            }
+            map_operands(&mut inst.op, remap);
+        }
+        for blk in &mut self.blocks {
+            if let Some(term) = &mut blk.term {
+                match term {
+                    Term::CondBr(c, _, _) => *c = remap(*c),
+                    Term::Ret | Term::Br(_) => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Reads a `half` packed into a dword from where it was computed. The lowering does this
+    /// too ([`Module::packed_half`]), but a register write under a lane mask only turns out to
+    /// be unconditional here, once the mask is known.
+    fn unpack_halves(&mut self) -> bool {
+        if !self.types.iter().any(|t| matches!(t, TypeDef::Half)) {
+            return false;
+        }
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let users: Vec<(u32, V, Cast)> = self.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match self.insts[id as usize].op {
+                    Op::Cast(Cast::Trunc, x)
+                        if self.int_bits(self.insts[id as usize].ty) == Some(16)
+                            && self.int_bits(self.type_of(x)) == Some(32) =>
+                    {
+                        Some((id, x, Cast::Bitcast))
+                    }
+                    Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.legacyF16ToF32" => {
+                        Some((id, args[1], Cast::FpExt))
+                    }
+                    _ => None,
+                })
+                // (a constant is for the folds of constants)
+                .filter(|&(_, x, _)| matches!(x, V::Inst(_)))
+                .collect();
+            for (id, x, read) in users {
+                // What the search adds goes to the end of the block: move it before its reader.
+                let end = self.blocks[b].body.len();
+                let half = self.packed_half_within(
+                    b,
+                    x,
+                    false,
+                    read == Cast::FpExt,
+                    None,
+                    &mut { PACKED_HALF_STEPS },
+                );
+                let added = self.blocks[b].body.split_off(end);
+                let Some(h @ V::Inst(_)) = half else { continue };
+                let body = &mut self.blocks[b].body;
+                if let Some(at) = body.iter().position(|&i| i == id) {
+                    body.splice(at..at, added);
+                    self.insts[id as usize].op = Op::Cast(read, h);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-            let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
+                let eff = effects.as_deref().expect("effects computed");
+                let mut changed = self.merge(passes, eff);
                 let mut reached = None;
                 if passes & FOLD != 0 {
+                    if self.guard_folded_half_zeros() {
+                        changed = true;
+                        dead_clean = false;
+                        if effects.as_ref().is_some_and(|e| e.len() != self.funcs.len()) {
+                            effects = Some(self.effects());
+                        }
+                    }
+                    changed |= self.unpack_halves();
+                    if changed {
+                        dead_clean = false;
+                    }
                     let pruned = self.prune();
                     changed |= pruned;
                     if changed {
@@ -523,7 +935,8 @@ impl Module {
                     if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
-                        reached = Some(self.drop_dead_insts(effects));
+                        let eff = effects.as_deref().expect("effects computed");
+                        reached = Some(self.drop_dead_insts(eff));
                         dead_clean = true;
                     }
                     let simplified = self.simplify_cfg(reached);
@@ -1710,7 +2123,7 @@ impl Module {
     fn stable_square_input(&self, v: V, memo: &mut ProofMemo<bool, 32>) -> bool {
         if let V::Const(c) = v {
             return match &self.consts[c as usize].1 {
-                Const::Int(_) | Const::Float(_) => true,
+                Const::Int(_) | Const::Half(_) | Const::Float(_) => true,
                 Const::Aggregate(fields) => {
                     fields.iter().all(|&x| self.int_k(V::Const(x)).is_some())
                 }
@@ -2119,11 +2532,16 @@ impl Module {
             && (pb.bound.is_some() || single_guard == Some(b) || self.is_pos_normal_f32_const(a))
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
             TypeDef::Int(bits) => Some(bits),
             _ => None,
         }
+    }
+
+    /// Whether `bits` is an IEEE 754 binary16 signaling NaN (`0x7c01..=0x7dff` or `0xfc01..=0xfdff`).
+    pub(super) fn is_f16_snan(bits: u16) -> bool {
+        (bits & 0x7e00) == 0x7c00 && (bits & 0x01ff) != 0
     }
 
     /// An integer constant's width and value (the bits of that width).
@@ -2208,12 +2626,13 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
+                let Some((x, y)) = (match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => Some((f32::from_bits(*x), f32::from_bits(*y))),
+                    (Const::Half(x), Const::Half(y)) => Some((f16_to_f32(*x), f16_to_f32(*y))),
+                    _ => None,
+                }) else {
                     return None;
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -2375,13 +2794,22 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                let b16 = bits as u16;
+                                if Self::is_f16_snan(b16) {
+                                    return None;
+                                }
+                                Some(self.f16(b16))
+                            }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
                             }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => Some(self.i16(bits)),
                             _ => None,
                         }
                     }
@@ -2403,6 +2831,11 @@ impl Module {
                             return Some(z);
                         }
                         None
+                    }
+                    Cast::FpTrunc if self.types[ty.0 as usize] == TypeDef::Half => {
+                        let f = self.float_k(x)?;
+                        let bits = crate::emit::lower::f16_bits_rne_model(f.to_bits(), false) as u16;
+                        Some(self.f16(bits))
                     }
                     _ => None,
                 }
@@ -3270,6 +3703,7 @@ impl Module {
             };
             call_kind.push(kind);
         }
+        let native16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -3299,7 +3733,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ot = self.type_of(v);
+                    u.int64 |= wide(ot);
+                    u.native_16bit |= native16(ot);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -4593,6 +5032,187 @@ mod tests {
             assert!(count(|op| matches!(op, Op::Cmp(..))) >= 2, "bits={bits}: compares of a and b must stay");
             k.m.write();
         }
+    }
+
+    #[test]
+    fn folds_half_i16_bitcasts_and_half_compares() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, i16t, i1t, i1t, i1t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let one_i16 = m.i16(0x3C00);
+        let two_h = m.f16(0x4000);
+        let nan_h = m.f16(0x7E00);
+        let one_h = m.f16(0x3C00);
+        let sub_h = m.f16(0x0001);
+        let zero_h = m.f16(0x0000);
+        let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
+        let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
+        let lt = m.cmp(b, pred::OLT, one_h, two_h);
+        let nan_ord = m.cmp(b, pred::ORD, nan_h, two_h);
+        let sub_gt = m.cmp(b, pred::OGT, sub_h, zero_h);
+        m.call(b, sink, vec![h_from_i, i_from_h, lt, nan_ord, sub_gt]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let Some(sink_call) = m.blocks[b].body.iter().copied().find(|&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 5)
+        }) else {
+            panic!("missing sink call");
+        };
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], m.f16(0x3C00));
+        assert_eq!(args[1], m.i16(0x4000));
+        assert_eq!(args[2], m.bool(true));
+        assert_eq!(args[3], m.bool(false));
+        assert_eq!(args[4], m.bool(true));
+    }
+
+    #[test]
+    fn tracks_native_16bit_usage_and_clears_when_dead() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let a = m.f16(0x3C00);
+        let c = m.f16(0x4000);
+        let _dead = m.bin(b, Bin::Add, a, c);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.usage().native_16bit);
+        m.optimise(DEAD);
+        assert!(!m.usage().native_16bit);
+    }
+
+    #[test]
+    fn const_bitcast_rejects_f16_snan_and_keeps_qnan_inf_and_finite() {
+        let mut m = Module::default();
+        let void = m.void();
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, f16t, f16t, f16t, f16t, f16t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let (i_snan_pos, i_snan_neg, i_qnan, i_pinf, i_ninf, i_one) = (
+            m.i16(0x7c01),
+            m.i16(0xfdff),
+            m.i16(0x7e00),
+            m.i16(0x7c00),
+            m.i16(0xfc00),
+            m.i16(0x3c00),
+        );
+        let c_snan_pos = m.cast(b, Cast::Bitcast, i_snan_pos, f16t);
+        let c_snan_neg = m.cast(b, Cast::Bitcast, i_snan_neg, f16t);
+        let c_qnan = m.cast(b, Cast::Bitcast, i_qnan, f16t);
+        let c_pinf = m.cast(b, Cast::Bitcast, i_pinf, f16t);
+        let c_ninf = m.cast(b, Cast::Bitcast, i_ninf, f16t);
+        let c_one = m.cast(b, Cast::Bitcast, i_one, f16t);
+        m.call(b, sink, vec![c_snan_pos, c_snan_neg, c_qnan, c_pinf, c_ninf, c_one]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD);
+        let sink_call = m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .find(|&i| matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 6))
+            .expect("sink call");
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], c_snan_pos);
+        assert_eq!(args[1], c_snan_neg);
+        assert_eq!(args[2], m.f16(0x7e00));
+        assert_eq!(args[3], m.f16(0x7c00));
+        assert_eq!(args[4], m.f16(0xfc00));
+        assert_eq!(args[5], m.f16(0x3c00));
+    }
+
+    /// Once a lane mask is known to be all lanes, the packing of a `half` between its
+    /// operation and its reader is gone, and what holds no `half` is read as before.
+    #[test]
+    fn halves_are_unpacked_once_a_lane_mask_is_known() {
+        let mut m = Module::default();
+        let (void, i1, i16t, i32t) = (m.void(), m.int(1), m.int(16), m.int(32));
+        let (f16t, f32t) = (m.half(), m.float());
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let source = |m: &mut Module, name, ty| {
+            let t = m.func_ty(ty, vec![]);
+            m.function(name, t, None, false)
+        };
+        let (half, dword, mask) =
+            (source(&mut m, "test.half", f16t), source(&mut m, "test.dword", i32t), source(&mut m, "test.mask", i1));
+        let widen_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let widen = m.function("dx.op.legacyF16ToF32", widen_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![f16t, f32t, f16t, i16t, i16t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let (h, g) = (m.call(b, half, vec![]), m.call(b, half, vec![]));
+        let (old, lane) = (m.call(b, dword, vec![]), m.call(b, mask, vec![]));
+        let dwords = [h, g].map(|h| {
+            let bits = m.cast(b, Cast::Bitcast, h, i16t);
+            m.cast(b, Cast::ZExt, bits, i32t)
+        });
+        let all = m.int_const(i1, 1);
+        let (k16, high) = (m.i32(16), m.i32(0xFFFF_0000));
+        // `h` in the low half of the register and `g` in the high one, under a known mask.
+        let kept = m.bin(b, Bin::And, old, high);
+        let low = m.bin(b, Bin::Or, kept, dwords[0]);
+        let low = m.select(b, all, low, old);
+        let shifted = m.bin(b, Bin::Shl, dwords[1], k16);
+        let both = m.bin(b, Bin::Or, shifted, dwords[0]);
+        let both = m.select(b, all, both, old);
+        let upper = m.bin(b, Bin::LShr, both, k16);
+        // Under a mask that stays unknown, with no `half` on its other side.
+        let masked = m.select(b, lane, dwords[0], old);
+        let read = |m: &mut Module, x| {
+            let bits = m.cast(b, Cast::Trunc, x, i16t);
+            (bits, m.cast(b, Cast::Bitcast, bits, f16t))
+        };
+        let (from_low, from_upper) = (read(&mut m, low).1, read(&mut m, upper).1);
+        let (from_masked, from_old) = (read(&mut m, masked).0, read(&mut m, old).0);
+        let op = m.i32(131);
+        let wide = m.call(b, widen, vec![op, low]);
+        m.call(b, sink, vec![from_low, wide, from_upper, from_masked, from_old]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let args = m.blocks[b]
+            .body
+            .iter()
+            .find_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(_, args) if args.len() == 5 => Some(args.clone()),
+                _ => None,
+            })
+            .expect("the sink");
+        let cast = |v| match v {
+            V::Inst(i) => match m.insts[i as usize].op {
+                Op::Cast(op, x) => Some((op, x)),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!((args[0], args[2]), (h, g));
+        assert_eq!(cast(args[1]), Some((Cast::FpExt, h)));
+        assert_eq!(cast(args[3]), Some((Cast::Trunc, masked)));
+        assert_eq!(cast(args[4]), Some((Cast::Trunc, old)));
+        m.write();
     }
 }
 

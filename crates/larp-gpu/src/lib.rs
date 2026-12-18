@@ -168,9 +168,10 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    SubmissionState, WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_second,
-    set_borderless, submission, submission_words,
+    SubmissionState, WindowMessageHandler, alt_enter, apply_host_native16, dispatch_presenter_message,
+    native16_env_override, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, on_second, probe_device_native16, set_borderless, submission,
+    submission_words,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

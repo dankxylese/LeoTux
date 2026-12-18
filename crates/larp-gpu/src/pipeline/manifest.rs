@@ -437,6 +437,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
         "the translator's host float fast-paths (bit 0 FMax/FMin, bit 1 legacy_mul with one never-zero factor, bit 2 med3 clamp, bit 3 plain-product legacy_mul, bit 4 drops the f16 NaN arm), part of the translation; in `larp_shader::SWITCHES`, and the resolved bits are hashed by the translation settings and the shader cache",
     ),
     (
+        "LARP_HOST_NATIVE16",
+        "whether native SM 6.2 16-bit float lowering is in use (`larp_shader::emit::native_f16()`: `LARP_SHADER_OPT` bit 1024 and the host device passed the startup check); in `larp_shader::SWITCHES`, and the resolved state is hashed by the translation settings and the shader cache",
+    ),
+    (
         "LARP_REFUSED_WRITE_REPORT",
         "a diagnostics build's counter for heap stores and atomics a refusal guard would drop; it adds the counting atomic to the emitted program, so the translated code differs",
     ),
@@ -872,6 +876,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // `LARP_HOST_FLOAT`: the shader cache hashes it too, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
+    // Whether native SM 6.2 16-bit float code is in use: the device probe's
+    // answer is no environment variable, so it is named here.
+    hash.update(&[u8::from(larp_shader::emit::native_f16())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -1360,6 +1367,7 @@ mod tests {
         "LARP_HEAP_LINE",
         "LARP_HEAP_SMALL_MAX",
         "LARP_HOST_FLOAT",
+        "LARP_HOST_NATIVE16",
         "LARP_HOST_RAM_FLOOR_MB",
         "LARP_HUD_PLACEMENT",
         "LARP_HUD_SCALE",
