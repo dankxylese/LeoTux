@@ -1,34 +1,53 @@
-//! `LARP_MESH_EXACT`: a mesh program's own vertex and primitive counts instead
-//! of the declared maxima — report mode only in this tree.
+//! `LARP_MESH_EXACT`: mesh programs tell the host their own vertex and
+//! primitive counts instead of the declared maxima.
 //!
 //! The console program sends its counts from thread 0 in one allocation
 //! request (`s_sendmsg` 9, `m0 = vertices | primitives << 12`), inside a
 //! branch only thread 0 takes; DXIL wants one `setMeshOutputCounts` that
 //! dominates every output write, with the same values in every thread. The
 //! two count values are made in the block before that branch, which every
-//! lane runs ([`plan`]): the exact form's call would go at that block's exit.
-//! Upstream larp-amd 4.7 (`5414ec2`, `LARP_MESH_EXACT`) lowers that call and
-//! the culls it needs; this tree keeps the declared maxima (lower.rs's
-//! `mesh_prologue`) and only reports.
+//! lane runs ([`plan`]): the call goes at that block's exit.
 //!
-//! Modes (unset, `0`, `off`: off; `report`: on, report only; any other value
-//! — upstream's `1`/`on`/`live` and `verify` — is not supported here: off,
-//! named once on standard error by [`mesh_exact_setting`], and it keys as off
-//! because the cache key hashes the effective mode, not the raw value):
-//! - `report`: the maxima stay live and no emitted code changes. Each mesh
+//! Modes (unset, `0`, `off`, `""`: off; `report`: report only; `verify`:
+//! report plus must-be-zero counters and the exact form lowered and compared
+//! at translation; `1`, `on` (upstream's exact form): live exact counts, no
+//! report buffer). Upstream larp-amd 4.7 (`5414ec2`, `LARP_MESH_EXACT`)
+//! defaults to the exact form; this tree defaults to off. `live` is not one
+//! of upstream's words either (`parse` takes `1`/`on` for it; `live` is
+//! named as unsupported and stays off). Any other value is off and named
+//! once on standard error by [`mesh_exact_setting`]; it keys as off because
+//! the cache key hashes the effective mode, not the raw value.
+//! - `report`: the maxima stay live; thread 0 of each group adds its counts
+//!   to the host's report buffer (`shader::mesh_report_slot`), and each mesh
 //!   program lowered writes one `MESH-COUNTS <hash>: ...` line to standard
 //!   error (this crate has no tracing) with the declared maxima it was
 //!   lowered with and whether its own counts hold a plan (`exact`, with the
 //!   block the count call would go at and the two IR values) or why not
-//!   ([`plan`]'s reason, the class the fallbacks are tallied by). A
-//!   translation served from the shader cache is not lowered and not counted.
+//!   ([`plan`]'s reason). A translation served from the shader cache is not
+//!   lowered and not counted.
+//! - `verify`: `report` plus must-be-zero counters (`cut_*`, `over_max`,
+//!   `unequal`), still with the maxima live, and at translation the exact
+//!   form is lowered as well and compared with the live one
+//!   (`shape_mismatch`).
+//! - `1`/`on`: live exact counts, no report buffer. A program without a
+//!   plan keeps the maxima, counted by reason.
+//!
+//! A program's counts clamped to the declared maxima, and the culls that
+//! keep vertices and primitives past the counts out of the host's view, are
+//! the lowering's side (`emit::lower`'s `meshcounts` child module). The
+//! host-side report buffer is not bound by this tree's `larp-gpu` (upstream
+//! 5414ec2 has the shader side of the buffer and no host reader for it
+//! either): where the slot is null, the adds do nothing.
 //!
 //! The plan's conditions are conservative: a program whose counts it cannot
 //! prove must keep the maxima, since a wrong count is missing geometry.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use super::container::SigElement;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, M0, Program, Reg, Value};
 
@@ -37,6 +56,8 @@ use crate::ir::{Exit, M0, Program, Reg, Value};
 pub enum MeshExact {
     Off,
     Report,
+    Verify,
+    Live,
 }
 
 impl MeshExact {
@@ -45,13 +66,20 @@ impl MeshExact {
         match self {
             MeshExact::Off => "0",
             MeshExact::Report => "report",
+            MeshExact::Verify => "verify",
+            MeshExact::Live => "1",
         }
+    }
+
+    /// Whether translations add to the report buffer.
+    pub fn counts(self) -> bool {
+        matches!(self, MeshExact::Report | MeshExact::Verify)
     }
 }
 
 /// The mode of a switch value (`None`: unset -> OFF in this tree; upstream
-/// defaults to its exact form, which this tree does not lower yet); the
-/// second is the value when it is none of the known ones (then off).
+/// defaults to its exact form); the second is the value when it is none of
+/// the known ones (then off).
 fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
     let Some(v) = v else {
         return (MeshExact::Off, None);
@@ -60,16 +88,17 @@ fn parse(v: Option<&str>) -> (MeshExact, Option<String>) {
     match v.as_str() {
         "" | "0" | "off" => (MeshExact::Off, None),
         "report" => (MeshExact::Report, None),
-        // The exact form (`1`/`on`/`live`) and verify are upstream's; this
-        // tree reports only, so they stay off (named as unsupported).
+        "verify" => (MeshExact::Verify, None),
+        // Upstream's exact form. (Upstream takes `1`/`on`; `live` is not one
+        // of its words and stays unknown here too.)
+        "1" | "on" => (MeshExact::Live, None),
         _ => (MeshExact::Off, Some(v)),
     }
 }
 
 /// The switch as set (`LARP_MESH_EXACT`), and the value it was set to when
 /// that is none of the known ones (then off). An unsupported value is said
-/// once on standard error when the switch is first read (`LARP_MESH_EXACT=1`
-/// is upstream's exact form, which this tree does not lower).
+/// once on standard error when the switch is first read.
 pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
     static SET: std::sync::OnceLock<(MeshExact, Option<&'static str>)> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
@@ -77,18 +106,37 @@ pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
         let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
         if let Some(ref u) = unknown {
             eprintln!(
-                "MESH-COUNTS: LARP_MESH_EXACT={u} is not supported in this tree (only `report`; unset, 0, off is off); off"
+                "MESH-COUNTS: LARP_MESH_EXACT={u} is not supported here (unset, 0, off is off; report, verify, 1, on); off"
             );
         }
         (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
     })
 }
 
+thread_local! {
+    /// The mode a lowering on this thread runs in, over the switch ([`with_mode`]).
+    static FORCE: Cell<Option<MeshExact>> = const { Cell::new(None) };
+}
+
 /// The mode translations run in: `LARP_MESH_EXACT` (part of the shader
 /// cache's key, `crate::SWITCHES`, as the effective mode this returns: the
-/// raw value does not key).
+/// raw value does not key), or the one [`with_mode`] sets.
 pub fn mesh_exact() -> MeshExact {
-    mesh_exact_setting().0
+    FORCE.get().unwrap_or_else(|| mesh_exact_setting().0)
+}
+
+/// Whether a lowering on this thread runs under [`with_mode`].
+pub(super) fn forced() -> bool {
+    FORCE.get().is_some()
+}
+
+/// Runs `f` with lowerings on this thread in mode `m` (verify's second,
+/// exact lowering).
+pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
+    let was = FORCE.replace(Some(m));
+    let r = f();
+    FORCE.set(was);
+    r
 }
 
 /// Where the counts are and where the exact form's call would go.
@@ -224,15 +272,75 @@ fn reached(p: &Program, from: usize, avoid: usize) -> Vec<bool> {
     seen
 }
 
+/// Whether host block `dom` dominates every block of `blocks` in the graph
+/// `succ` from `entry`.
+pub(super) fn dominates_all(succ: &[Vec<usize>], entry: usize, dom: usize, blocks: &[usize]) -> bool {
+    if dom == entry {
+        return true;
+    }
+    let mut seen = vec![false; succ.len()];
+    let mut stack = vec![entry];
+    seen[entry] = true;
+    while let Some(b) = stack.pop() {
+        for &s in &succ[b] {
+            if s != dom && !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+            }
+        }
+    }
+    blocks.iter().all(|&b| b == dom || !seen.get(b).copied().unwrap_or(false))
+}
+
+/// What verify compares between the live (maxima) lowering and the exact
+/// one of a program: the outputs' signatures and declared maxima, the
+/// count calls and output writes, the wave size; and, of the exact one,
+/// whether its count call dominates every output write in the host's own
+/// block graph.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Shape {
+    pub count_calls: u32,
+    pub vertex_stores: u32,
+    pub primitive_stores: u32,
+    pub index_writes: u32,
+    pub outputs: Vec<SigElement>,
+    pub prims: Vec<SigElement>,
+    pub max: (u32, u32),
+    pub wave: Option<u32>,
+    /// Exact form: the call dominates every write (`true` for the maxima form, whose call is
+    /// in the entry block).
+    pub dominated: bool,
+}
+
 /// Mesh programs lowered under the switch, by class: `exact` or the reason
 /// the plan failed.
 static CLASSES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+/// Verify: programs whose two forms were compared, and those that differed.
+static SHAPES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Verify: the first programs that differed (hashes), for the summary.
+static MISMATCHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Counts one lowered mesh program in `class`.
+pub(super) fn tally(class: &'static str) {
+    *CLASSES.lock().unwrap_or_else(|e| e.into_inner()).entry(class).or_insert(0) += 1;
+}
+
+/// Counts one comparison of verify's two forms.
+pub(super) fn tally_shape(same: bool, hash: u64) {
+    SHAPES[0].fetch_add(1, Relaxed);
+    if !same {
+        SHAPES[1].fetch_add(1, Relaxed);
+        let mut m = MISMATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() < 8 {
+            m.push(hash);
+        }
+    }
+}
 
 /// Counts one mesh program in `class`, and says its report line. This crate
 /// logs to standard error (as `emit::sites::note`'s `RT-HOST` lines do):
 /// a line per mesh program lowered with the switch on.
 pub(super) fn reported(hash: u64, class: &'static str, max: (u32, u32), plan: Option<(usize, u32, u32)>) {
-    *CLASSES.lock().unwrap_or_else(|e| e.into_inner()).entry(class).or_insert(0) += 1;
     match plan {
         Some((block, vertices, primitives)) => eprintln!(
             "MESH-COUNTS {hash:016x}: class=exact call_block={block} plan_vertices=v{vertices} \
@@ -248,10 +356,11 @@ pub(super) fn reported(hash: u64, class: &'static str, max: (u32, u32), plan: Op
 
 /// The translation-time tally as one line (`None` with the switch off): mesh
 /// programs lowered this run (a translation served from the shader cache is
-/// not lowered and not counted) by class, the declared maxima form either way.
-/// Upstream's export as well; **no caller in this tree prints it** (no caller
-/// there either): the log carries the per-program `MESH-COUNTS` lines, and a
-/// caller of this helper gets the tally.
+/// not lowered and not counted) by class, and in verify the comparisons of
+/// the two forms. Upstream's export as well; **no caller in this tree prints
+/// it** (no caller there either): the log carries the per-program
+/// `MESH-COUNTS` lines in report mode, and a caller of this helper gets the
+/// tally.
 pub fn summary() -> Option<String> {
     let mode = mesh_exact_setting().0;
     if mode == MeshExact::Off {
@@ -263,13 +372,24 @@ pub fn summary() -> Option<String> {
     let pct = if total == 0 { 0.0 } else { 100.0 * exact as f64 / total as f64 };
     let fallback: Vec<String> =
         classes.iter().filter(|(k, _)| **k != "exact").map(|(k, n)| format!("{k}={n}")).collect();
-    Some(format!(
-        "mesh exact (LARP_MESH_EXACT={}, report only): mesh programs lowered this run {total}: exact {exact} ({pct:.1} %), \
+    let mut line = format!(
+        "mesh exact (LARP_MESH_EXACT={}): mesh programs lowered this run {total}: exact {exact} ({pct:.1} %), \
          fallback {} [{}]",
         mode.name(),
         total - exact,
         fallback.join(", ")
-    ))
+    );
+    if mode == MeshExact::Verify {
+        let mismatched = MISMATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let list: Vec<String> = mismatched.iter().map(|h| format!("{h:016x}")).collect();
+        line.push_str(&format!(
+            "; forms compared {}, shape_mismatch {} (must be 0){}",
+            SHAPES[0].load(Relaxed),
+            SHAPES[1].load(Relaxed),
+            if list.is_empty() { String::new() } else { format!(" e.g. {}", list.join(" ")) }
+        ));
+    }
+    Some(line)
 }
 
 #[cfg(test)]
@@ -277,17 +397,30 @@ mod tests {
     use super::{MeshExact, parse};
 
     #[test]
-    fn the_switch_parses_report_only_with_off_default() {
+    fn the_switch_parses_with_off_default() {
         assert_eq!(parse(None).0, MeshExact::Off);
         assert_eq!(parse(Some("")).0, MeshExact::Off);
         assert_eq!(parse(Some("0")).0, MeshExact::Off);
         assert_eq!(parse(Some("off")).0, MeshExact::Off);
         assert_eq!(parse(Some(" Report ")).0, MeshExact::Report);
-        // Upstream's exact and verify modes are not lowered here: off, named.
-        for unsupported in ["1", "on", "live", "verify", "yes"] {
+        assert_eq!(parse(Some("verify")).0, MeshExact::Verify);
+        assert_eq!(parse(Some("1")).0, MeshExact::Live);
+        assert_eq!(parse(Some(" on ")).0, MeshExact::Live);
+        // `live` is not one of upstream's words either; unknown values are
+        // named and stay off.
+        for unsupported in ["live", "yes"] {
             let (mode, unknown) = parse(Some(unsupported));
             assert_eq!(mode, MeshExact::Off, "{unsupported:?}");
             assert_eq!(unknown.as_deref(), Some(unsupported), "{unsupported:?}");
         }
+    }
+
+    #[test]
+    fn the_report_buffer_slot_is_past_the_refused_write_counter() {
+        use super::super::shader::{heap_view_slot, loop_report_slot, mesh_report_slot, refused_write_slot};
+        assert_eq!(loop_report_slot(), heap_view_slot() + 1);
+        assert_eq!(refused_write_slot(), loop_report_slot() + 1);
+        assert_eq!(mesh_report_slot(), refused_write_slot() + 1);
+        assert_ne!(mesh_report_slot(), refused_write_slot());
     }
 }

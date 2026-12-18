@@ -529,7 +529,20 @@ impl HostHeap {
         // The dynamic slots that are never handed out.
         let loop_report = cfg!(feature = "diagnostics") && larp_shader::emit::loop_report();
         let refused = cfg!(feature = "diagnostics") && larp_shader::emit::refused_write_report();
-        let fixed = if refused { 3 } else if loop_report { 2 } else { 1 };
+        // `LARP_MESH_EXACT=report|verify` makes shaders add to the mesh count
+        // report buffer at `mesh_report_slot`; reserve its fixed slot so no
+        // view the host hands out lands there. (No host-side reader is
+        // bound: upstream 5414ec2 has none either, so the slot stays null.)
+        let mesh_report = larp_shader::emit::mesh_exact().counts();
+        let fixed = if mesh_report {
+            4
+        } else if refused {
+            3
+        } else if loop_report {
+            2
+        } else {
+            1
+        };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -556,8 +569,10 @@ impl HostHeap {
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`, and with the refused-write
-            // report its third is the counter's, `crate::refusedwrite`.)
+            // the report's, `crate::loopreport`, with the refused-write
+            // report its third is the counter's, `crate::refusedwrite`, and
+            // with `LARP_MESH_EXACT=report|verify` its fourth is reserved for
+            // the mesh count report's buffer, `mesh_report_slot`.)
             next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),

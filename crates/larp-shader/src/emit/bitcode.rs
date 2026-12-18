@@ -1062,6 +1062,11 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Number of blocks in the function (all of them, reachable or not).
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
