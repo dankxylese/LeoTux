@@ -19,6 +19,13 @@
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
 //! outputs byte-for-byte identical).
 //!
+//! A source that includes `ray_guard.hlsli` is compiled a second time with
+//! `-DLARP_RQ_GUARDS=1`, into `rq-guards/` beside the others (mirroring the
+//! variant folders, `rq-guards/heap-2097152/` and so on): its ray queries
+//! leave out a ray with an infinite component or a zero direction, which the
+//! layer takes with the switch `LARP_RQ_GUARDS=1` (`larp-gpu`
+//! `shader_replace`).
+//!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
@@ -111,11 +118,15 @@ fn compile(
     to: &Path,
     profile: &str,
     heap_size: Option<u32>,
+    define: Option<&str>,
     opt_flag: &str,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -165,7 +176,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, Option<&'static str>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -192,6 +203,10 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        // Its ray queries' guards (`ray_guard.hlsli`, `LARP_RQ_GUARDS=1`): a second
+        // copy is compiled under `rq-guards/`, mirroring the variant folders.
+        let guards_ray = source.contains("\"ray_guard.hlsli\"");
+        const VARIANT_DIRS: [&str; 4] = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"];
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
         ]
@@ -205,10 +220,31 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
+            if !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                jobs.push((path.as_path(), to, profile, heap_size, None, opt_flag));
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            if guards_ray {
+                let rel = dir.strip_prefix(&out).unwrap_or(Path::new(""));
+                let guarded = out.join("rq-guards").join(rel);
+                std::fs::create_dir_all(&guarded).unwrap_or_else(|e| panic!("{}: {e}", guarded.display()));
+                let to = guarded.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((path.as_path(), to, profile, heap_size, Some("LARP_RQ_GUARDS=1"), opt_flag));
+            }
+        }
+        // A source that no longer includes `ray_guard.hlsli` has no guarded variant: an
+        // old one is removed, so a player with the switch on cannot take it.
+        if !guards_ray {
+            for rel in VARIANT_DIRS {
+                let stale = out.join("rq-guards").join(rel).join(format!("{name}.dxil"));
+                if let Err(e) = std::fs::remove_file(&stale)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    failed.push(format!("{}: {e}", stale.display()));
+                }
+            }
         }
     }
     if !jobs.is_empty() {
@@ -224,10 +260,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, define, opt_flag)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, define, opt_flag) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

@@ -199,6 +199,9 @@
 
 #include "view_heap_layout.hlsli"
 
+// LARP_RQ_GUARDS: each trace's guard goes through RQ_RAY_GUARD, which the rq-guards/ variant compiles (ray_guard.hlsli).
+#include "ray_guard.hlsli"
+
 static uint _571;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -812,7 +815,8 @@ void comp_main()
                     {
                         _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         float _2349 = asfloat(_1003);
-                        bool _2381 = ((((((0.0f <= _2349) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
+                        // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                        bool _2381 = RQ_RAY_GUARD(((((((0.0f <= _2349) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733))), float3(_470, _472, _474), float3(_766, _776, _733), 0.0f, _2349);
                         if (_2381)
                         {
                             RayDesc _16ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), _2349};
@@ -1966,7 +1970,8 @@ void comp_main()
                             uint _1915 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                             _67[_1915 >> 2u] = 4294967295u;
                             float _1918 = asfloat(_1003);
-                            bool _1950 = ((((((0.0f <= _1918) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
+                            // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                            bool _1950 = RQ_RAY_GUARD(((((((0.0f <= _1918) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733))), float3(_470, _472, _474), float3(_766, _776, _733), 0.0f, _1918);
                             if (_1950)
                             {
                                 RayDesc _17ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), _1918};
@@ -2970,7 +2975,8 @@ void comp_main()
                             bool _1153 = !(isnan(_766) || isnan(_766));
                             bool _1158 = !(isnan(_776) || isnan(_776));
                             bool _1163 = !(isnan(_733) || isnan(_733));
-                            bool _1164 = ((((((0.0f <= _1130) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && _1153) && _1158) && _1163;
+                            // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                            bool _1164 = RQ_RAY_GUARD(((((((0.0f <= _1130) && (!(isnan(_470) || isnan(_470)))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && _1153) && _1158) && _1163, float3(_470, _472, _474), float3(_766, _776, _733), 0.0f, _1130);
                             if (_1164)
                             {
                                 RayDesc _18ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), _1130};
@@ -3386,7 +3392,8 @@ void comp_main()
                                         float _1264 = mad(_1253, _776, _472);
                                         uint64_t _1270 = (uint64_t(_481) | (uint64_t(_482 & 65535u) << 32ull)) >> 8ull;
                                         _67[_1127] = 4294967295u;
-                                        bool _1293 = ((((((0.0f <= _1254) && (!(isnan(_1260) || isnan(_1260)))) && (!(isnan(_1264) || isnan(_1264)))) && (!(isnan(_1262) || isnan(_1262)))) && _1153) && _1158) && _1163;
+                                        // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                                        bool _1293 = RQ_RAY_GUARD(((((((0.0f <= _1254) && (!(isnan(_1260) || isnan(_1260)))) && (!(isnan(_1264) || isnan(_1264)))) && (!(isnan(_1262) || isnan(_1262)))) && _1153) && _1158) && _1163, float3(_1260, _1264, _1262), float3(_766, _776, _733), 0.0f, _1254);
                                         if (_1293)
                                         {
                                             RayDesc _19ident = {float3(_1260, _1264, _1262), 0.0f, float3(_766, _776, _733), _1254};
@@ -4668,7 +4675,8 @@ void comp_main()
                                 uint _2982 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u;
                                 _67[_2982 >> 2u] = 4294967295u;
                                 float _2985 = asfloat(_2798);
-                                bool _3017 = ((((((0.0f <= _2985) && (!(isnan(_2794) || isnan(_2794)))) && (!(isnan(_2792) || isnan(_2792)))) && (!(isnan(_2796) || isnan(_2796)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
+                                // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                                bool _3017 = RQ_RAY_GUARD(((((((0.0f <= _2985) && (!(isnan(_2794) || isnan(_2794)))) && (!(isnan(_2792) || isnan(_2792)))) && (!(isnan(_2796) || isnan(_2796)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733))), float3(_2794, _2792, _2796), float3(_766, _776, _733), 0.0f, _2985);
                                 if (_3017)
                                 {
                                     RayDesc _20ident = {float3(_2794, _2792, _2796), 0.0f, float3(_766, _776, _733), _2985};
@@ -5557,7 +5565,8 @@ void comp_main()
                                     bool _3530 = !(isnan(_766) || isnan(_766));
                                     bool _3535 = !(isnan(_776) || isnan(_776));
                                     bool _3540 = !(isnan(_733) || isnan(_733));
-                                    bool _3541 = ((((((0.0f <= _3509) && (!(isnan(_3363) || isnan(_3363)))) && (!(isnan(_3340) || isnan(_3340)))) && (!(isnan(_3386) || isnan(_3386)))) && _3530) && _3535) && _3540;
+                                    // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                                    bool _3541 = RQ_RAY_GUARD(((((((0.0f <= _3509) && (!(isnan(_3363) || isnan(_3363)))) && (!(isnan(_3340) || isnan(_3340)))) && (!(isnan(_3386) || isnan(_3386)))) && _3530) && _3535) && _3540, float3(_3363, _3340, _3386), float3(_766, _776, _733), 0.0f, _3509);
                                     if (_3541)
                                     {
                                         RayDesc _21ident = {float3(_3363, _3340, _3386), 0.0f, float3(_766, _776, _733), _3509};
@@ -5964,7 +5973,8 @@ void comp_main()
                                                 float _3637 = mad(_3628, _766, _3363);
                                                 uint64_t _3643 = (uint64_t(_481) | (uint64_t(_482 & 65535u) << 32ull)) >> 8ull;
                                                 _67[_3507] = 4294967295u;
-                                                bool _3666 = ((((((0.0f <= _3629) && (!(isnan(_3637) || isnan(_3637)))) && (!(isnan(_3634) || isnan(_3634)))) && (!(isnan(_3636) || isnan(_3636)))) && _3530) && _3535) && _3540;
+                                                // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                                                bool _3666 = RQ_RAY_GUARD(((((((0.0f <= _3629) && (!(isnan(_3637) || isnan(_3637)))) && (!(isnan(_3634) || isnan(_3634)))) && (!(isnan(_3636) || isnan(_3636)))) && _3530) && _3535) && _3540, float3(_3637, _3634, _3636), float3(_766, _776, _733), 0.0f, _3629);
                                                 if (_3666)
                                                 {
                                                     RayDesc _22ident = {float3(_3637, _3634, _3636), 0.0f, float3(_766, _776, _733), _3629};
@@ -8270,7 +8280,8 @@ void comp_main()
                     if (0u == _4182)
                     {
                         _67[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
-                        bool _6531 = (((((!(isnan(_470) || isnan(_470))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733)));
+                        // LARP_RQ_GUARDS (ray_guard.hlsli): the rq-guards/ variant also leaves out a ray with an infinite component or a zero direction.
+                        bool _6531 = RQ_RAY_GUARD((((((!(isnan(_470) || isnan(_470))) && (!(isnan(_472) || isnan(_472)))) && (!(isnan(_474) || isnan(_474)))) && (!(isnan(_766) || isnan(_766)))) && (!(isnan(_776) || isnan(_776)))) && (!(isnan(_733) || isnan(_733))), float3(_470, _472, _474), float3(_766, _776, _733), 0.0f, 10000.0f);
                         if (_6531)
                         {
                             RayDesc _23ident = {float3(_470, _472, _474), 0.0f, float3(_766, _776, _733), 10000.0f};

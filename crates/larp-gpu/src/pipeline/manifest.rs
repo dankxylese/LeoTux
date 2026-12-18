@@ -418,6 +418,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
         "whether the measurement-only replacement for pixel `4a399c417a239bc8` is selected; the replacement is a name's `code` part",
     ),
     (
+        "LARP_RQ_GUARDS",
+        "whether the guarded variants of the two ray-walking replacements (`3592426e3e9142d8`, `b58eb3ca6ee46427`, `rq-guards/`) are selected; the replacement is a name's `code` part",
+    ),
+    (
         "LARP_PIPELINE_BLOBS",
         "the blobs' own switch: off, no pipeline is read by or written to its blob, so a run with it off cannot share a manifest made with it on",
     ),
@@ -1563,6 +1567,7 @@ mod tests {
         "LARP_RELAUNCHED_FROM",
         "LARP_RESIDENCY_PRIORITY",
         "LARP_RESOLUTION",
+        "LARP_RQ_GUARDS",
         "LARP_RT_POSITIONS_MB",
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",

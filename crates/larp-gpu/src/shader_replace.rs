@@ -10,6 +10,11 @@
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
 //!
+//! With `LARP_RQ_GUARDS=1` ([`rq_guards`]) a container is taken from
+//! `rq-guards/<hash>.<stage>.dxil` when the build made one (`ray_guard.hlsli`):
+//! the same replacement whose ray queries also leave out a ray with an
+//! infinite component or a zero direction.
+//!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
 //! the code is replaced: the translation still runs (or comes from the
@@ -189,6 +194,7 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    hash.update(&[u8::from(rq_guards())]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -215,7 +221,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "rq-guards",
+        "rq-guards/heap-2097152",
+        "rq-guards/nvidia-od",
+        "rq-guards/nvidia-od/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -312,6 +327,33 @@ fn off_value(value: &str) -> bool {
     ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
 }
 
+/// `LARP_RQ_GUARDS=1`, read once: the replacements' variants in `rq-guards/` are used where
+/// the build made one (`ray_guard.hlsli`). Their ray queries leave out a ray whose origin,
+/// direction or t min is not finite or whose t max is below its t min, which D3D12 leaves
+/// undefined, and one whose direction is zero. Off by default. Not part of the shader cache
+/// key: the cache never holds a replacement, and a pipeline's blob name hashes its code. It
+/// is in the warm manifest's identity ([`identity`], and `pipeline::manifest`'s
+/// `DESCRIPTION_INPUTS`: the replacement selected is a name's `code` part).
+fn rq_guards() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rq_guards_value(std::env::var_os("LARP_RQ_GUARDS").as_deref()))
+}
+
+/// [`rq_guards`] for this value of the variable: on only for `1`.
+fn rq_guards_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).is_some_and(|v| v.trim() == "1")
+}
+
+/// `LARP_RQ_GUARDS=1`: the variant of `path` (a file of the folder `dir`) with its ray
+/// queries' guards, where the build made one (`rq-guards/`).
+fn rq_guards_variant(dir: &Path, path: &Path) -> Option<PathBuf> {
+    if path.parent() != Some(dir) {
+        return None;
+    }
+    let variant = dir.join("rq-guards").join(path.file_name()?);
+    variant.is_file().then_some(variant)
+}
+
 /// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
 /// left out: a cmd line's `set X=<folder> && ...` keeps the one before
 /// `&&`, no Windows name ends in a space, and the folder with it could not
@@ -383,6 +425,8 @@ fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let guards = rq_guards();
+    let mut guarded = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -394,6 +438,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
+        let path = match guards.then(|| rq_guards_variant(dir, &path)).flatten() {
+            Some(variant) => {
+                guarded += 1;
+                variant
+            }
+            None => path,
+        };
         match load(&path) {
             Ok((key, file)) => {
                 files.insert(key, file);
@@ -457,6 +508,18 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     }
     attach_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
+    if guards && guarded == 0 {
+        tracing::warn!(
+            folder = %dir.display(),
+            "LARP_RQ_GUARDS=1, but the replacements' folder has no rq-guards variants: no ray query is guarded"
+        );
+    } else if guards {
+        tracing::info!(
+            folder = %dir.display(),
+            variants = guarded,
+            "LARP_RQ_GUARDS=1: replacements whose ray queries leave out non-finite rays and zero directions (rq-guards)"
+        );
+    }
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
@@ -512,10 +575,17 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        // A replacement taken from a variant folder (`rq-guards/`, `LARP_RQ_GUARDS=1`)
+        // takes its own wide and `-Od` variants from that folder's copies of them, so
+        // the guard holds in them too.
+        let root = match file.path.parent().filter(|parent| *parent != dir) {
+            Some(parent) => parent.to_path_buf(),
+            None => dir.to_path_buf(),
+        };
+        file.wide = load_variant(&root.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if let Some(mut od) = load_variant(&root.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
-                &dir.join("nvidia-od").join("heap-2097152").join(&fname),
+                &root.join("nvidia-od").join("heap-2097152").join(&fname),
                 file,
                 "-Od wide",
                 refused,
@@ -1331,6 +1401,39 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+}
+
+#[cfg(test)]
+mod rq_guard_tests {
+    use super::{rq_guards_value, rq_guards_variant};
+
+    #[test]
+    fn rq_guards_is_on_only_for_one() {
+        use std::ffi::OsStr;
+        assert!(!rq_guards_value(None));
+        for off in ["", "0", "off", "true", "yes", "2"] {
+            assert!(!rq_guards_value(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 "] {
+            assert!(rq_guards_value(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn rq_guards_variant_is_the_file_of_the_same_name_in_rq_guards() {
+        let dir = std::env::temp_dir().join(format!("larp-rq-guards-{}", std::process::id()));
+        let guards = dir.join("rq-guards");
+        std::fs::create_dir_all(&guards).unwrap();
+        let with = dir.join("3592426e3e9142d8.compute.dxil");
+        let without = dir.join("0000caed66eea3b1.compute.dxil");
+        std::fs::write(guards.join("3592426e3e9142d8.compute.dxil"), b"x").unwrap();
+        assert_eq!(rq_guards_variant(&dir, &with), Some(guards.join("3592426e3e9142d8.compute.dxil")));
+        assert_eq!(rq_guards_variant(&dir, &without), None);
+        // A file already taken from another variant's folder (heap-2097152/) stays as it is.
+        let other = dir.join("heap-2097152").join("3592426e3e9142d8.compute.dxil");
+        assert_eq!(rq_guards_variant(&dir, &other), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
