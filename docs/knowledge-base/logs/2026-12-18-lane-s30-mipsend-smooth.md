@@ -267,7 +267,7 @@ Environment exactly as the common brief (`x86_64-pc-windows-msvc`, `clang-cl-xwi
 | host `miphold.rs` probe | 1 passed, 0 failed at `f23b04e6` and head (RED `84c9e7a6`: 0/1) |
 | docs: `for t in tests/test_*.py; do python3 -I "$t"; done` | 11 files, all OK (`test_check_no_game_data` 8, `test_docs_cli_flags` 4, `test_docs_design_rows` 4, `test_docs_links` 7, `test_docs_list_items` 3, `test_docs_pr_template` 2, `test_docs_repeated_lines` 2, `test_docs_repo_paths` 3, `test_docs_table_ids` 2, `test_docs_table_rows` 2, `test_run_log` 14) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 at head |
-| manifest classification check (python over `pipeline/manifest.rs`) | `CODE_READS` 240 names, sorted, repeat-free, contains `LARP_MIP_SEND_MAX` once; `RUNTIME_ONLY` 222 names, contains it once, no duplicates |
+| manifest classification check (python over `pipeline/manifest.rs`) | at the removal head `CODE_READS` 240 names (sorted, repeat-free) and `RUNTIME_ONLY` 222 (no duplicates), `LARP_MIP_SEND_MAX` absent from both (before the removal, at `e1a34d11`, the lists were 241 / 223 and contained it once) |
 
 **Not verified here (owed to the Wine gate):** all of `larp-gpu`'s Windows unit
 tests, including the new `the_mips_send_split_names_make_and_copies_and_the_send_glue`,
@@ -419,13 +419,15 @@ regressions absent with the switch off on the same binary/route
   (the texture update lagging the geometry).
 
 The cap engaged (`mip handles: at most this many whole changes sent a
-submission ... max_changes=2` at log line ~40). The split rows worked: the
-max stage line in that log (the per-frame window over 26 frames, to frame
-5082) reads `submit: texture_send / mips / send 3.60 ms` = `/ make 0.99 ms` +
-`/ copies 2.11 ms` + `/ other 0.70 ms` (vs the 6.71 ms send peak in the
-room-exit dig with the switch off), and the mip store sat at 2,044 of
-2,048 MiB. The make share is under a third of the send, the copies nearly
-three fifths.
+submission (LARP_MIP_SEND_MAX); the rest wait for the next max_changes=2` at
+log line 78). The split rows worked: the max stage line in that log (the
+per-frame window over 26 frames, to frame 5082, log line 3431) reads
+`submit: texture_send / mips / send 3.60 ms` = `/ make 0.99 ms` + `/ copies
+2.11 ms` + `/ other 0.51 ms` (vs the 6.71 ms send peak in the room-exit dig
+with the switch off). The mip store reached 2,044 of 2,048 MiB later in the
+run (frame 10,422, log line 6,073, 03:53:19; it was 1,339 MiB in the
+frame-5082 window). The make share is under a third of the send, the copies
+nearly three fifths.
 
 ### Diagnosis: what the code does with a deferred `Op::Shows`
 
@@ -552,7 +554,7 @@ path of the clean `dense-inplace-1` run.
 |---|---|---|
 | `2aa62ff5` | `test(larp-gpu)`: pin the removed LARP_MIP_SEND_MAX off the switch lists (T30-35) | 1 file, **10 insertions(+)** — `pipeline/manifest.rs` (the `the_removed_mip_send_cap_is_not_classified` test) |
 | `ead58fe7` | `fix(larp-gpu)`: remove the LARP_MIP_SEND_MAX cap, keep the mips/send split rows (T30-35) | 8 files, **16 insertions(+), 208 deletions(-)** — `host.rs` +1/-1 (`Op::Shows` pattern), `lib.rs` -2 (modules), `mipcap.rs` -113 (deleted), `miphold.rs` -37 (deleted), `mips.rs` +7/-44 (`take` restored, `Op::Shows` field), `pipeline/manifest.rs` +1/-3 (three list entries), `texevents.rs` +7/-7 (inline wait, comment), `docs/environment-variables.md` -1 (row) |
-| this file's commit | `docs(knowledge-base)`: the record for the removed cap and the negative run (T30-35) | 1 file, this record |
+| `b0ed90be` | `docs(knowledge-base)`: the record for the removed cap and the negative run (T30-35) | 1 file, **191 insertions(+)** — this record |
 
 Test-first RED: `the_removed_mip_send_cap_is_not_classified` asserts
 `!RUNTIME_ONLY.contains("LARP_MIP_SEND_MAX")` and the same for `CODE_READS`;

@@ -10072,8 +10072,9 @@ impl Host {
         }
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
+            // One exchanged with no drain's copies behind it waited for the
+            // handle's sent entry (its earlier entry, or none for a first
+            // change): it becomes the entry from here on, before the
             // handle's slots are made again below.
             crate::texevents::handle_sent(*handle, hosted);
         }
