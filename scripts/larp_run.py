@@ -159,6 +159,12 @@ EXCUSED = (
     ("native 16-bit", re.compile(
         r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+WARN\s+larp_gpu::host:\s+"
         r"host device: no native 16-bit shader operations")),
+    #   send as prepared: once a run at start and at exit, the report-mode line
+    #               `send as prepared: groups planned and timed, behaviour unchanged (report)`
+    #               (target larp_gpu::host::sendprep).
+    ("send as prepared", re.compile(
+        r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+INFO\s+larp_gpu::host::sendprep:\s+"
+        r"send as prepared")),
 )
 # f9d5a35's tail on the frame line, after the counted fields and the dropped
 # ones: the card's busy share, or the wording it uses when no card clock answers

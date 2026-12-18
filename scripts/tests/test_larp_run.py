@@ -556,6 +556,14 @@ class ParseRobustness(Harness):
             larp_run.excused_by(
                 f"{t(4)}  WARN {HOST}: host device: no native 16-bit shader operations (D3D12_OPTIONS4.Native16BitShaderOpsSupported): the shader replacements"),
             "native 16-bit")
+        self.assertEqual(
+            larp_run.excused_by(
+                f'{t(4)}  INFO larp_gpu::host::sendprep: send as prepared: groups planned and timed, behaviour unchanged (report) mode="report" parts=3'),
+            "send as prepared")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO larp_gpu::host::sendprep: send as prepared (LARP_SEND_AS_PREPARED=report, report only) at exit: frames=1"),
+            "send as prepared")
         # A frame line is not an excuse, and neither is a frame line cut short.
         self.assertIsNone(larp_run.excused_by(window(
             t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)[1]))
