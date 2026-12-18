@@ -93,3 +93,18 @@ All lanes' records list their new switches, tests and what to read.
 2. Clean-context verification for every lane with one fix round and a bounded round-2 fresh verifier — the
    owner's standing expectation; all 13 lanes closed with no substantive findings remaining.
 3. Merged-tree Wine gate is the merge authority: 1070/0/40 and 418/0/10 at `ecc2fdb6`.
+
+
+## Runs (after the merge)
+
+The owner's run window ran the fleet batch on the merged binary (master `8b4d3fe2`, binary `40e09840…`) — 8 planned
+arms plus split arms, recorded in `performance.jsonl` and the tracker; detail in
+[`2026-12-18-run-fleet-batch.md`](2026-12-18-run-fleet-batch.md). What the runs added: baseline 31.70 ms on the
+driven route; the report/opt-in surface clean; the shader-options bundle voided by a black texture and bisected
+into three single switches — `LARP_WIDE_JOINS_ANY_GROUP=1` (missing textures) and `LARP_SHADER_D2=1` (texture
+pop-in) are bad, `LARP_SHADER_OPT=6271` (bits 2048/4096) is clean, and the native FP16 probe fails on this host;
+`LARP_KEEP_COMPUTE=dispatched` is void (delayed/broken RT lighting, one missed dialogue line); the 30-fps capped
+pair shows no gain from spin+even pacing on this route. Three defects are open for lane follow-up: wide joins,
+D2, and KEEP_COMPUTE selective retention. Tooling: `scripts/larp_run.py` gained an EXCUSED entry for the
+`host::sendprep` line (`1fda1af4`); `play.sh`'s `LARP_FRAME_RATE` comes from `play.conf` `cap` (a capped arm must
+set it there).

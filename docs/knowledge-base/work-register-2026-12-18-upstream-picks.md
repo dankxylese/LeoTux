@@ -74,3 +74,21 @@ WARN, `memory gates: …`) were unclassified in `scripts/larp_run.py` `EXCUSED` 
 Cosmetic, left: dead `COPY_BEHIND_TILES` naming after the tile route moved to the copy queue; em-dash-only churn in
 `docs/environment-variables.md` from the merge conflict. All other shared-invariant pairs were checked and clean (fields/constants,
 switch lists and guard coverage, printed lines/tables, both hand-resolved conflicts, duplicate mechanisms).
+
+
+## Runs on the fleet binary (2026-12-18 session, master 8b4d3fe2, binary 40e09840…)
+
+Ten recorded runs on the driven scripted route (64 in-world samples; see the tracker rows and
+[`logs/2026-12-18-run-fleet-batch.md`](logs/2026-12-18-run-fleet-batch.md)):
+baseline 31.70 ms; `fleet-2-off-bundle` 31.85 ms (partially confirmed: 3 switches untriggered);
+`fleet-3-report-bundle` 34.05 ms (instrument; all report/opt-in lines and visual clean).
+Voids and defects: `fleet-4-shader-all` **VOID** (black texture at the town entrance) — bisect shows
+`LARP_WIDE_JOINS_ANY_GROUP=1` alone reproduces missing textures (`fleet-4a-wj`) and `LARP_SHADER_D2=1` alone gives
+texture pop-in (`fleet-4b-d2`), while `LARP_SHADER_OPT=6271` (bits 2048/4096) alone is clean (`fleet-4c-opt6271`);
+native SM 6.2 FP16 probe **failed on this host** (`a * b + c fused gave 0x3c02, not 0x3c01`), so bit 1024 is inert.
+`fleet-5-kc-a1` **VOID**: `LARP_KEEP_COMPUTE=dispatched` caused delayed/broken RT lighting and one missed dialogue
+line (`fleet-6-kc-a2` stopped on report, attempt-1 kept). Capped route: `fleet-7b-capped-base` 33.90 ms /
+29.5 fps and `fleet-8b-capped-bundle` (spin 1500 + even pacing) 33.80 ms / 29.6 fps, p90 38.0 vs 39.1 — no
+measurable gain on this route; framewait planned/blocked/late fields are diagnostics-only (release absent).
+`LARP_WIDE_JOINS_ANY_GROUP`, `LARP_SHADER_D2` and `LARP_KEEP_COMPUTE=dispatched` stay OFF (default off / all-kept)
+pending lane fixes.
