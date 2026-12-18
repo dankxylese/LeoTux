@@ -62,7 +62,8 @@ pub(crate) struct Pending {
     /// Created by the title inside a load window (after the menu's hold,
     /// before the render phases): made and kept, since its draws arrive
     /// within seconds ([`created`], [`load_marks`]) — every creation with
-    /// `LARP_KEEP_WORLD_LOAD=1`, and a warmed-and-released one without it.
+    /// `LARP_KEEP_WORLD_LOAD` on (the default), and a warmed-and-released one
+    /// with it off.
     world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
@@ -1522,9 +1523,9 @@ fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless a load window marked it ([`load_marks`]): a blob on disk is not
     // a live pipeline, so that one is made and kept now — every creation in
-    // the world's load with `LARP_KEEP_WORLD_LOAD=1`, and any load window's
-    // warmed ones without it (row 3 of the register: the draw that would make
-    // it is the frame's stop).
+    // the world's load with `LARP_KEEP_WORLD_LOAD` on (the default), and any
+    // load window's warmed ones with it off (row 3 of the register: the draw
+    // that would make it is the frame's stop).
     let preloaded = if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         // A compute one is made now instead with `LARP_PRELOAD_ON_CREATION`
         // ([`preload_on_creation`]): a dispatch is synchronous, and its create
@@ -1569,7 +1570,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let p = shared(p);
     // A load window (after the menu's hold, before the render phases): marked
     // to be made and kept at once ([`marks_at_creation`]) — every creation in
-    // the world's load with `LARP_KEEP_WORLD_LOAD=1` (opt-in), and the
+    // the world's load with `LARP_KEEP_WORLD_LOAD` (on unless `0`), and the
     // warmed-and-released ones without it, whose making is a read of the blob
     // they left on disk. Otherwise these are made and let go with nothing
     // asking, and the world's first frames make them again at their draws
@@ -1629,49 +1630,87 @@ fn made_at_load(made: bool, kept: bool, warmed: bool) -> bool {
     made && kept && warmed
 }
 
-/// The most creations the world's load marks to keep: the world's first
-/// second made 139 at their draws in one run, so this covers the entry burst
-/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
-const WORLD_LOAD_MAX: u64 = 256;
+/// The fewest creations the world's load marks to keep, and the most when
+/// the Windows commit headroom is under every one of [`WORLD_LOAD_TIERS`] or
+/// unknown: the world's first second made 139 at their draws in one run, so
+/// this covers the entry burst while bounding what an 8-12 GB card or a
+/// 16-32 GB PC holds extra.
+const WORLD_LOAD_FLOOR: usize = 256;
 
-/// Creations a load window has marked ([`world_load_admits`]).
+/// The larger caps, the highest first: from this much Windows commit
+/// headroom (bytes), at most this many creations.
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+
+/// The most creations the world's load marks to keep, for the Windows commit
+/// headroom when the menu's hold ended: the cap of the first of
+/// [`WORLD_LOAD_TIERS`] it reaches, else (or unread) [`WORLD_LOAD_FLOOR`].
+fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
+    headroom_bytes
+        .and_then(|headroom| WORLD_LOAD_TIERS.iter().find(|(from, _)| headroom >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
+/// floor until then, so a creation that sees the window open before it sees
+/// this store is bounded by the floor.
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
+
+/// Creations the world's load has marked ([`world_load_admits`]).
 static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether one more creation in a load window may be marked to keep: not past
-/// [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the same
-/// 4 GiB floor that pauses drawn-pipeline retention). The cap is shared by the
-/// switch's marks and the window's warmed ones ([`load_marks`]): both are
-/// said by `WORLD_LOAD_MARKED`.
+/// Whether one more creation in the world's load may be marked to keep: not
+/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
+/// same 4 GiB floor that pauses drawn-pipeline retention). The cap is shared
+/// by the switch's marks and the window's warmed ones ([`load_marks`]): both
+/// are said by `WORLD_LOAD_MARKED`.
 fn world_load_admits(p: &Pending) -> bool {
     if p.world.load(Ordering::Relaxed) {
         return true;
     }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if world_load_reads_commit(marked, WORLD_LOAD_MAX) {
+    if world_load_reads_commit(marked, cap) {
         refresh_drawn_commit_guard();
     }
-    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+    if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
-    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+    take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Counts one more creation in `marked` if that leaves it within `cap`,
+/// and says whether it did. Threads that ask at once for the last place
+/// get it once: the count never passes the cap, so the end-of-load line's
+/// `world_load_marked` is the number marked.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| under_world_load_cap(n, cap).then_some(n + 1))
+        .is_ok()
 }
 
 /// Whether [`world_load_admits`] reads the commit guard first: at every
 /// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached,
 /// where the count stands still and every creation would read it.
-fn world_load_reads_commit(marked: u64, cap: u64) -> bool {
-    marked < cap && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
+fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
-/// [`world_load_admits`] for `marked` creations so far and the commit guard.
-fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
-    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+/// [`world_load_admits`] for `marked` creations so far, the cap and the
+/// commit guard.
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    kept_under_commit_guard(under_world_load_cap(marked, cap), commit_low)
+}
+
+/// Whether `marked` creations so far leave room for one more under `cap`.
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
+/// load: on unless an off word (`larp_core::switch`'s off words). Unset and
+/// blanked read as on, as upstream's tri-state `switch::asked` does.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn keep_world_load() -> bool {
@@ -1691,13 +1730,19 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the load window ([`in_load_window`]).
+/// The menu's hold ended: sets the world load's cap for the commit headroom
+/// now ([`world_load_cap`]) and opens the world-load window
+/// ([`in_load_window`]). The cap is set only with `LARP_KEEP_WORLD_LOAD` on.
 ///
 /// The clock is kept in every run, not only with `LARP_KEEP_WORLD_LOAD=1`: a
 /// load window marks a warmed-and-released creation without that switch
 /// ([`load_marks`]), so a run with it off needs to know when the hold ended
 /// too. One clock read, here — not one per creation.
 fn note_hold_ended() {
+    if keep_world_load() {
+        let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
+        WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
+    }
     HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
 }
 
@@ -1736,8 +1781,8 @@ fn in_load_window() -> bool {
 
 /// Whether a creation is marked to be made and kept at once
 /// ([`Pending::world`]): inside a load window ([`in_load_window`]), either
-/// because `LARP_KEEP_WORLD_LOAD=1` marks every creation in it
-/// ([`keep_world_load`]), or — without that switch — because it was warmed
+/// because `LARP_KEEP_WORLD_LOAD` (on unless `0`) marks every creation in it
+/// ([`keep_world_load`]), or — with that switch off — because it was warmed
 /// from a blob and released before (`warmed`), so the draw that would have
 /// made it finds it made (row 3 of the register).
 ///
@@ -1747,7 +1792,7 @@ fn in_load_window() -> bool {
 /// read of that blob and the driver's create (45.3 ms measured for one such
 /// pipeline), not a translation and not the draw thread's frame. Marked, it is
 /// kept as the switch keeps its own, and [`world_load_admits`] bounds both to
-/// the same 256 and the same commit guard.
+/// the same cap and the same commit guard.
 fn load_marks(warmed: bool, keep_world_load: bool, in_load_window: bool) -> bool {
     in_load_window && (keep_world_load || warmed)
 }
@@ -1755,7 +1800,7 @@ fn load_marks(warmed: bool, keep_world_load: bool, in_load_window: bool) -> bool
 /// Whether the title's creation of a pipeline is marked to be made and kept at
 /// once ([`Pending::world`]): a graphics one (`computes` false), inside a load
 /// window, warmed from a blob and released before (`warmed`, [`load_marks`]'s
-/// warmed arm, row 3 of the register) or with `LARP_KEEP_WORLD_LOAD=1`, and
+/// warmed arm, row 3 of the register) or with `LARP_KEEP_WORLD_LOAD` on, and
 /// admitted by the cap and the commit guard ([`world_load_admits`]).
 ///
 /// The two that cost are closures, asked last and only once the cheap answers
@@ -2156,7 +2201,8 @@ pub fn wait_until_all_made() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
-            "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (LARP_KEEP_WORLD_LOAD=0 to disable)"
         );
     }
 }
@@ -3744,10 +3790,62 @@ mod tests {
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-        assert!(world_load_may_mark(0, false));
-        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-        assert!(!world_load_may_mark(0, true));
+        for cap in [256, 512, 1024] {
+            let last = u64::try_from(cap).unwrap() - 1;
+            assert!(world_load_may_mark(0, cap, false), "cap {cap}");
+            assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
+            assert!(!world_load_may_mark(last + 1, cap, false), "cap {cap}: past it");
+            assert!(!world_load_may_mark(0, cap, true), "cap {cap}: commit low");
+        }
+        // A larger cap admits what a smaller one refuses.
+        assert!(!world_load_may_mark(256, 256, false));
+        assert!(world_load_may_mark(256, 512, false));
+    }
+
+    #[test]
+    fn world_load_places_taken_at_once_never_pass_the_cap() {
+        // Eight threads ask for a place at the same moment, with fewer
+        // places than threads: as many get one as there are places, and
+        // the count ends at the cap, whichever thread is first.
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..200 {
+                let marked = AtomicU64::new(0);
+                let start = std::sync::Barrier::new(THREADS);
+                let got: usize = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                usize::from(take_world_load_place(&marked, cap))
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|t| t.join().expect("a thread that asks for a place")).sum()
+                });
+                assert_eq!(got, cap, "cap {cap}: places given");
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64, "cap {cap}: the count");
+            }
+        }
+        // One thread: a place while one is left, none after, and the count stays.
+        let marked = AtomicU64::new(0);
+        assert!(take_world_load_place(&marked, 2));
+        assert!(take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert_eq!(marked.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn world_load_cap_scales_with_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(world_load_cap(None), 256, "unread: the floor");
+        assert_eq!(world_load_cap(Some(0)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(u64::MAX)), 1024);
     }
 
     #[test]
@@ -3900,9 +3998,11 @@ mod tests {
     #[test]
     fn the_hold_ends_the_window_in_every_run_not_only_with_the_switch() {
         // The one line that makes a load window open at all: the hold's end is
-        // kept with `LARP_KEEP_WORLD_LOAD` unset. `keep_world_load()` is false
-        // in a test, so a `note_hold_ended` re-gated on it leaves this at 0 and
-        // row 3 never fires.
+        // stored whatever `keep_world_load()` reads (on unless `0` now, and a
+        // load window still marks warmed-and-released creations with it off,
+        // row 3). A `note_hold_ended` that stored the clock only inside
+        // `if keep_world_load()` would leave this at 0 with the switch off and
+        // row 3 would never fire.
         HOLD_ENDED_MS.store(0, Ordering::Relaxed);
         note_hold_ended();
         let ended = HOLD_ENDED_MS.swap(0, Ordering::Relaxed);
@@ -3935,14 +4035,15 @@ mod tests {
     }
 
     #[test]
-    fn keep_world_load_is_off_unless_one() {
-        assert!(!parse_keep_world_load(None));
+    fn keep_world_load_is_on_unless_zero() {
+        assert!(parse_keep_world_load(None), "unset is on");
+        assert!(parse_keep_world_load(Some("")), "blanked is on");
         assert!(parse_keep_world_load(Some("1")));
         assert!(parse_keep_world_load(Some(" 1 ")));
-        assert!(!parse_keep_world_load(Some("")));
-        assert!(!parse_keep_world_load(Some("junk")));
-        assert!(!parse_keep_world_load(Some("0")));
-        assert!(!parse_keep_world_load(Some(" 0 ")));
+        assert!(parse_keep_world_load(Some("junk")), "an unknown word is not an off word");
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_keep_world_load(Some(off)), "{off}");
+        }
     }
 
     #[test]
