@@ -126,12 +126,16 @@ enum Said<'a> {
     Unknown(&'a OsStr),
 }
 
-/// Classify a switch's raw value (see the module docs).
+/// Classify a switch's raw value (see the module docs): surrounding
+/// whitespace and one pair of surrounding double quotes are ignored
+/// ([`unquoted_once`]), so `set LARP_X="0"` reads as off.
 fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(value) = value else {
         return Said::Unset;
     };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+    let lossy = value.to_string_lossy();
+    let text = unquoted_once(&lossy).to_ascii_lowercase();
+    match text.as_str() {
         "1" | "on" | "true" | "yes" => Said::On,
         "" | "0" | "off" | "false" | "no" => Said::Off,
         _ => Said::Unknown(value),
@@ -140,7 +144,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, number_in, said, unquoted, value_on, word_in};
+    use super::{Said, match_word, number_in, said, unquoted, value_on, word_in};
     use std::ffi::OsStr;
 
     struct WarnLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -237,12 +241,22 @@ mod tests {
 
     #[test]
     fn other_values_are_unknown() {
-        for value in ["2", "00", "offline", "disabled", "\"0\""] {
+        for value in ["2", "00", "offline", "disabled", "\"0", "0\"", "\"\"0\"\""] {
             assert_eq!(
                 said_str(value),
                 Said::Unknown(OsStr::new(value)),
                 "{value:?} should not be a switch word"
             );
+        }
+    }
+
+    #[test]
+    fn switch_words_ignore_one_pair_of_surrounding_quotes() {
+        for value in ["\"0\"", " \"off\" ", "\"NO\"", "\"\"", "\" \""] {
+            assert_eq!(said_str(value), Said::Off, "{value:?} should be an off word");
+        }
+        for value in ["\"1\"", " \"on\" ", "\"YES\"", "\"True\" "] {
+            assert_eq!(said_str(value), Said::On, "{value:?} should be an on word");
         }
     }
 
@@ -253,6 +267,8 @@ mod tests {
         assert!(!on(Some("0")), "\"0\", the documented off");
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
+        assert!(!on(Some("\"0\"")), "a quoted off word reads as off");
+        assert!(on(Some(" \"on\" ")), "a quoted on word reads as on");
         assert!(on(Some("garbage")), "an unknown word reads as on");
     }
 
@@ -260,6 +276,15 @@ mod tests {
 
     fn word_str(value: &str) -> Option<&'static str> {
         word_in("LARP_TEST", Some(OsStr::new(value)), WORDS)
+    }
+
+    #[test]
+    fn match_word_trims_and_ignores_ascii_case_without_warning() {
+        assert_eq!(match_word(" OFF ", &["0", "off"]), Some("off"));
+        assert_eq!(match_word("FALSE", &["false", "no"]), Some("false"));
+        assert_eq!(match_word(" 0 ", &["0"]), Some("0"));
+        assert_eq!(match_word("C:\\logs", &["0"]), None);
+        assert_eq!(match_word(" ", &["0"]), None);
     }
 
     #[test]

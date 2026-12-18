@@ -912,4 +912,3 @@ mod tests {
         assert_eq!(boost_disable_arg(0, false), 0);
     }
 }
-

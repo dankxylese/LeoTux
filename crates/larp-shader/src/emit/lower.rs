@@ -18365,17 +18365,28 @@ mod heap_bytes_tests {
         assert!(has(7, 4), "units = entry << 4: {ops:?}");
         assert!(has(8, 26), "place = entry >> 26: {ops:?}");
         assert!(has(10, 12), "place &= 0xC: {ops:?}");
-        let ors = binop_count(&dxil, 11);
-        assert!(ors >= 1, "bytes = units | place: {ors} ors");
+        let places = ops.iter().filter(|&&(o, c, from)| o == 8 && c == 26 && from).count();
+        let joins = ors_of_values(&dxil);
+        assert_eq!(joins, places, "bytes = units | place: {joins} joins for {places} places");
+        assert!(joins >= 1, "bytes = units | place: {joins} joins");
     }
 
-    /// The `binop` instructions of the emitted function with opcode `op`.
-    fn binop_count(dxil: &[u8], op: u64) -> usize {
+    /// The `or` instructions of the emitted function with two function-value
+    /// operands (neither a constant, undef or argument): the `units | place` join.
+    fn ors_of_values(dxil: &[u8]) -> usize {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
         let mut n = 0;
-        dxil_records(dxil, |blk, code, ops, _| {
-            n += usize::from(blk == Some(FUNCTION_BLOCK) && code == 2 && ops.get(2) == Some(&op));
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 2 || ops.len() < 3 || ops[2] != 11 {
+                return;
+            }
+            let from_value =
+                |operand: u64| inst.checked_sub(operand).is_some_and(|id| id >= first_value);
+            if from_value(ops[0]) && from_value(ops[1]) {
+                n += 1;
+            }
         });
         n
     }
 }
-
