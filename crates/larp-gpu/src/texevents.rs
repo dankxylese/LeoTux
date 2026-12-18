@@ -2990,7 +2990,6 @@ pub(crate) fn ours(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let shards = texture_shards();
     for from in [Some(at), crate::streamed::alias(at)].into_iter().flatten() {
         let (start, end) = (from as u64, (from as u64).saturating_add(len as u64));
         with_registry(|r| {
@@ -2998,6 +2997,7 @@ pub(crate) fn ours(at: usize, len: usize) {
             if hit.is_empty() {
                 return;
             }
+            let shards = texture_shards();
             with_queue(|q| {
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
