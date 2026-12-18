@@ -242,7 +242,9 @@ mod tests {
     }
 
     #[test]
-    fn shader_d2_needs_loads_and_the_switch() {
+    fn shader_d2_is_read_and_always_acts_as_off() {
+        // The words are still parsed (`shader_d2_requested` names the ignored
+        // request for the host's one-shot warning)...
         assert!(crate::emit::parse_shader_d2(Some("1")));
         assert!(crate::emit::parse_shader_d2(Some(" ON ")));
         assert!(crate::emit::parse_shader_d2(Some("true")));
@@ -250,21 +252,55 @@ mod tests {
         assert!(!crate::emit::parse_shader_d2(Some("")));
         assert!(!crate::emit::parse_shader_d2(Some("maybe")));
         assert!(!crate::emit::parse_shader_d2(None));
-        // LOADS on: the switch decides; LOADS off: D2 stays off whatever the switch says.
+        // ...but the effective state is off whatever LOADS or the switch say:
+        // the ported mesh half cannot fire on this tree's mesh barriers (mode
+        // 9) and the raw-SRV widening half is not ported.
         crate::emit::with_shader_opt(crate::emit::bitcode::opt::LOADS, || {
-            crate::emit::with_shader_d2(true, || assert!(crate::emit::shader_d2(), "LOADS and switch on"));
-            crate::emit::with_shader_d2(false, || assert!(!crate::emit::shader_d2(), "LOADS on, switch off"));
+            assert!(!crate::emit::shader_d2(), "D2 stays off under LOADS");
         });
-        crate::emit::with_shader_opt(0, || {
-            crate::emit::with_shader_d2(true, || {
-                assert!(!crate::emit::shader_d2(), "LOADS off gates D2 off");
-            });
+        crate::emit::with_shader_opt(crate::emit::bitcode::opt::ALL, || {
+            assert!(!crate::emit::shader_d2(), "D2 stays off under every pass");
         });
+        assert!(!crate::emit::shader_d2(), "D2 is off by default and inert");
         if std::env::var_os("LARP_SHADER_D2").is_none() {
-            assert!(!crate::emit::shader_d2(), "D2 is off by default");
+            assert!(!crate::emit::shader_d2_requested());
         }
     }
 
+    /// The shape every title mesh program's barrier has: mode 9 (`1 | 8`).
+    /// `pass_barrier` must leave it exactly as it is — with TGSM accesses
+    /// before it, with none at all, and with a UAV access before it.
+    #[test]
+    fn mode_nine_mesh_barriers_are_never_changed() {
+        for (lds, uav) in [(true, false), (false, false), (false, true), (true, true)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let one = s.m.i32(1);
+            if lds {
+                let ptr = shared(&mut s);
+                s.m.store(b, ptr, one);
+            }
+            if uav {
+                store_uav(&mut s, b, one);
+            }
+            let bar = barrier(&mut s, 9);
+            s.m.terminate(b, Term::Ret);
+            s.m.pass_barrier();
+            assert_eq!(
+                s.m.int_k(args(&s.m, bar)[1]),
+                Some((32, 9)),
+                "lds={lds} uav={uav}: a mode-9 barrier must keep its mode"
+            );
+            assert!(
+                s.m.blocks[b].body.iter().any(|&id| V::Inst(id) == bar),
+                "lds={lds} uav={uav}: a mode-9 barrier must not be removed"
+            );
+        }
+    }
+
+    /// `optimise_shader`'s `d2` argument still gates `pass_barrier` on mesh
+    /// programs; production passes [`crate::emit::shader_d2`], which is
+    /// constant false here, so this exercises the pass itself.
     #[test]
     fn optimise_shader_prunes_mesh_barriers_only_for_mesh_and_d2() {
         for (mesh, d2, pruned) in [(true, true, true), (true, false, false), (false, true, false)] {

@@ -560,8 +560,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scoped per program by the translated code and the rules digest
     // (`larp_shader::emit::rules_for`), not a description input of every pipeline.
     "LARP_WIDE_JOINS_ANY_GROUP",
-    // Effective state (`shader_d2()`) is hashed by the translation settings;
-    // the raw value alone changes nothing.
+    // Inert in this tree (`shader_d2()` is constant false): the translation
+    // settings hash the effective state, which is always off, so the raw value
+    // changes nothing and the identity stays the off state's identity.
     "LARP_SHADER_D2",
     // Effective state (`mesh_exact()`): `report` is its own translation key;
     // an unsupported value (`1`, `on`, `live`, `verify`) keys as off, so the
@@ -1107,8 +1108,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // Whether native SM 6.2 16-bit float code is in use: the device probe's
     // answer is no environment variable, so it is named here.
     hash.update(&[u8::from(larp_shader::emit::native_f16())]);
-    // Whether the opt-in D2 mesh fence pruning is in use (LOADS and
-    // `LARP_SHADER_D2`), hashed as the effective state.
+    // Whether the opt-in D2 mesh fence pruning is in use: `shader_d2()` is
+    // constant false in this tree (the ported half cannot fire on the title's
+    // mesh barriers and the widening half is not ported), hashed as the
+    // effective state so the off state's identity is kept and `LARP_SHADER_D2`
+    // does not re-key the warm manifest.
     hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
     // Whether the mesh count report is on (`LARP_MESH_EXACT=report`), hashed
     // as the effective mode: an unsupported value keys as off.
@@ -1308,8 +1312,10 @@ mod tests {
             .to_owned()
     }
 
-    /// The typed cache states (`native_f16()`, `shader_d2()`) and the opt mask enter
+    /// The typed cache states (`native_f16()`, `mesh_exact()`) and the opt mask enter
     /// the translation identity; deleting any of those inputs must fail this test.
+    /// `shader_d2()` is constant false here (inert switch), so `LARP_SHADER_D2` must
+    /// leave the identity unchanged: no re-key.
     #[test]
     fn typed_identity_inputs_change_the_digest() {
         let native16_off = identity_digest(&[("LARP_SHADER_OPT", "1151")], false);
@@ -1322,7 +1328,10 @@ mod tests {
         assert_ne!(default_mask, native16_off, "LARP_SHADER_OPT is part of the digest");
         let d2_off = identity_digest(&[("LARP_SHADER_OPT", "127")], false);
         let d2_on = identity_digest(&[("LARP_SHADER_OPT", "127"), ("LARP_SHADER_D2", "1")], false);
-        assert_ne!(d2_off, d2_on, "shader_d2() must enter the translation settings digest");
+        assert_eq!(
+            d2_off, d2_on,
+            "LARP_SHADER_D2 is inert here and must not re-key the translation settings digest"
+        );
         let no_loads_off = identity_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = identity_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the identity");

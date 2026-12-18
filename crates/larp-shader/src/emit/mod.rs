@@ -285,46 +285,36 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// Whether mesh fence pruning runs. Requires LOADS and defaults to off
-/// unless `LARP_SHADER_D2` enables it. The shader cache and warm manifest
-/// use this effective value.
+/// Whether D2's mesh memory passes run: always false in this tree.
+///
+/// The ported half (upstream d77e3a67's mesh fence pruning, `bitcode/d2.rs`)
+/// is faithful but inert here: every barrier the title's mesh programs emit
+/// is mode `9` (`1 | 8`, group sync and TGSM fence — `lower.rs`'s `s_barrier`
+/// adds the UAV fence bit only for a program that writes a UAV, and none of
+/// the title's 6,694 mesh programs does), and `pass_barrier` never rewrites a
+/// mode-9 barrier. The other half (same-block raw-SRV widening) is not
+/// ported. Asking for the pass in this tree changed no translated shader
+/// byte (the D2-on and D2-off shader-cache sets are identical), so
+/// `LARP_SHADER_D2` is read, warned about at host start
+/// ([`shader_d2_requested`]) and treated as off.
+///
+/// The shader cache and warm manifest hash this effective value; keeping it a
+/// constant false keeps their keys identical to the off state, so setting
+/// `LARP_SHADER_D2` does not re-key either one.
 pub fn shader_d2() -> bool {
-    if shader_opt() & bitcode::opt::LOADS == 0 {
-        return false;
-    }
-    #[cfg(test)]
-    if let Some(on) = TEST_SHADER_D2.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| parse_shader_d2(std::env::var("LARP_SHADER_D2").ok().as_deref()))
+    false
 }
 
-/// `LARP_SHADER_D2`'s words: trimmed, case-insensitive; the on words enable it and
-/// every other value (empty, off word, unknown) leaves it off.
+/// Whether `LARP_SHADER_D2` asks for D2 (an on word), whether or not this tree
+/// applies it: the host warns once when this is true and [`shader_d2`] is off.
+pub fn shader_d2_requested() -> bool {
+    parse_shader_d2(std::env::var("LARP_SHADER_D2").ok().as_deref())
+}
+
+/// `LARP_SHADER_D2`'s words: trimmed, case-insensitive; the on words ask for it
+/// and every other value (empty, off word, unknown) leaves it off.
 pub(crate) fn parse_shader_d2(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// For tests on this thread: [`shader_d2`]'s switch answer, whatever the environment says.
-    static TEST_SHADER_D2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Runs `f` with [`shader_d2`]'s switch answering `on` on this thread (tests); the
-/// `LOADS` gate still applies.
-#[cfg(test)]
-pub(crate) fn with_shader_d2<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_SHADER_D2.with(|c| c.set(self.0));
-        }
-    }
-    let prev = TEST_SHADER_D2.with(|c| c.replace(Some(on)));
-    let _guard = Reset(prev);
-    f()
 }
 
 /// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
