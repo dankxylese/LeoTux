@@ -70,11 +70,15 @@ pub const FIRST: u32 = 32;
 /// Native SM 6.2 16-bit float (`half`) lowering, where the host device's rounding was
 /// found to be the console's (opt-in; no pass over the module, so not in [`MODULE`]).
 pub const NATIVE_F16: u32 = 1024;
-/// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// The passes enabled by default (the established passes; [`NATIVE_F16`] is opt-in).
-pub const DEFAULT: u32 = MODULE | FIRST;
-/// Every recognized bit, including opt-in [`NATIVE_F16`].
+/// Replace trivial two-arm scalar diamonds with selects.
+pub const DIAMONDS: u32 = 2048;
+/// Sink cheap scalar instructions to the common dominator of their uses.
+pub const SINK: u32 = 4096;
+/// All passes over the module. [`FIRST`] and [`NATIVE_F16`] run during lowering.
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DIAMONDS | SINK;
+/// Keep diamonds and sinking opt-in, as native FP16 is.
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
+/// Every recognized bit, including both lowering and module passes.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
@@ -380,9 +384,54 @@ enum UsageCall {
 /// it, and each block's children in the dominator tree.
 struct Tree {
     order: Vec<usize>,
+    idom: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+}
+
+impl Tree {
+    fn depths(&self) -> Vec<usize> {
+        let mut depth = vec![0; self.idom.len()];
+        for &b in &self.order[1..] {
+            depth[b] = depth[self.idom[b]] + 1;
+        }
+        depth
+    }
+
+    fn common(&self, depth: &[usize], mut a: usize, mut b: usize) -> usize {
+        while depth[a] > depth[b] {
+            a = self.idom[a];
+        }
+        while depth[b] > depth[a] {
+            b = self.idom[b];
+        }
+        while a != b {
+            a = self.idom[a];
+            b = self.idom[b];
+        }
+        a
+    }
+}
+
+/// Whether block `a` dominates block `b` (both reached; see [`Tree::idom`]).
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    loop {
+        if b == a {
+            return true;
+        }
+        if b == 0 {
+            return false;
+        }
+        let d = idom[b];
+        if d == b || d == usize::MAX {
+            return false;
+        }
+        b = d;
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -960,6 +1009,192 @@ impl Module {
             self.drop_unused_functions();
             self.drop_unused_tables();
         }
+        if passes & DIAMONDS != 0 {
+            self.fold_simple_diamonds();
+        }
+        if passes & SINK != 0 {
+            self.sink_to_lca();
+        }
+    }
+
+    /// Only scalar ALU whose result is defined independently of the active lanes.
+    fn movable_scalar(&self, id: u32) -> bool {
+        let inst = &self.insts[id as usize];
+        if !matches!(
+            self.types[inst.ty.0 as usize],
+            TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+        ) {
+            return false;
+        }
+        match inst.op {
+            Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, _, _) => false,
+            // A shift by the width or more has no defined result.
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, amount) => self
+                .int_k(amount)
+                .zip(self.int_bits(inst.ty))
+                .is_some_and(|((_, k), bits)| k < u64::from(bits)),
+            Op::Bin(..) => true,
+            Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => false,
+            Op::Cast(..) | Op::Cmp(..) | Op::Select(..) => true,
+            _ => false,
+        }
+    }
+
+    /// Only a closed diamond: each arm has one predecessor and the join has
+    /// exactly those two incoming edges. Reuse the phi ids as selects, so all
+    /// their users (including downstream phi edges) keep the same definitions.
+    fn fold_simple_diamonds(&mut self) {
+        const MAX_ARM_OPS: usize = 6;
+        if self.blocks.len() < 4 {
+            return;
+        }
+        let mut incoming = vec![0usize; self.blocks.len()];
+        for block in &self.blocks {
+            for &to in successors(block.term).iter() {
+                incoming[to] += 1;
+            }
+        }
+        for entry in 0..self.blocks.len() {
+            let Some(Term::CondBr(cond, t, f)) = self.blocks[entry].term else {
+                continue;
+            };
+            let Some(Term::Br(join)) = self.blocks[t].term else {
+                continue;
+            };
+            if t == f
+                || join == 0
+                || join == entry
+                || incoming[join] != 2
+                || self.blocks[join].phis.is_empty()
+                || self.blocks[t].body.len() + self.blocks[f].body.len() > MAX_ARM_OPS
+                || ![t, f].iter().all(|&b| {
+                    b != 0
+                        && b != entry
+                        && b != join
+                        && incoming[b] == 1
+                        && self.blocks[b].phis.is_empty()
+                        && matches!(self.blocks[b].term, Some(Term::Br(dest)) if dest == join)
+                        && self.blocks[b].body.iter().all(|&i| self.movable_scalar(i))
+                })
+            {
+                continue;
+            }
+            let selects: Option<Vec<_>> = self.blocks[join]
+                .phis
+                .iter()
+                .map(|&p| {
+                    let inst = &self.insts[p as usize];
+                    if !matches!(
+                        self.types[inst.ty.0 as usize],
+                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                    ) {
+                        return None;
+                    }
+                    let Op::Phi(edges) = &inst.op else {
+                        return None;
+                    };
+                    match *edges.as_slice() {
+                        [(a, x), (b, y)] if (x, y) == (t, f) => Some(Op::Select(cond, a, b)),
+                        [(a, x), (b, y)] if (x, y) == (f, t) => Some(Op::Select(cond, b, a)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let Some(selects) = selects else { continue };
+            for arm in [t, f] {
+                let block = std::mem::take(&mut self.blocks[arm]);
+                self.blocks[entry].body.extend(block.body);
+            }
+            for (p, select) in std::mem::take(&mut self.blocks[join].phis)
+                .into_iter()
+                .zip(selects)
+            {
+                self.insts[p as usize].op = select;
+                self.blocks[entry].body.push(p);
+            }
+            self.blocks[entry].term = Some(Term::Br(join));
+            incoming[join] = 1;
+        }
+    }
+
+    /// Reverse postorder puts definitions before uses, except for phi operands
+    /// which are used on their incoming edges. Record those first, then walk
+    /// backwards so each ordinary use is recorded at its final destination.
+    fn sink_to_lca(&mut self) {
+        if self.blocks.len() < 2 {
+            return;
+        }
+        let tree = self.dominator_tree();
+        let depth = tree.depths();
+        let mut uses = vec![None; self.insts.len()];
+        let record = |uses: &mut [Option<usize>], v, b| {
+            if let V::Inst(i) = v {
+                let site = &mut uses[i as usize];
+                *site = Some(site.map_or(b, |old| tree.common(&depth, old, b)));
+            }
+        };
+        // A region continues only when every path arrives without crossing
+        // a hazard. An unvisited predecessor (back edge) starts a region too:
+        // no instruction from outside a loop can move into it.
+        let mut enter = vec![None; self.blocks.len()];
+        let mut leave = vec![None; self.blocks.len()];
+        for &b in &tree.order {
+            let block = &self.blocks[b];
+            for &p in &block.phis {
+                if let Op::Phi(edges) = &self.insts[p as usize].op {
+                    for &(v, from) in edges {
+                        if tree.idom[from] != usize::MAX {
+                            record(&mut uses, v, from);
+                        }
+                    }
+                }
+            }
+            let preds = &tree.preds[b];
+            if let Some(&first) = preds.first()
+                && preds.iter().all(|&p| leave[p] == leave[first])
+            {
+                enter[b] = leave[first];
+            }
+            leave[b] = if block.body.iter().all(|&i| self.movable_scalar(i)) {
+                enter[b].or(Some(b))
+            } else {
+                Some(b)
+            };
+        }
+        let mut prepend = vec![Vec::new(); self.blocks.len()];
+        let mut moved = vec![false; self.insts.len()];
+        for &b in tree.order.iter().rev() {
+            let block = &self.blocks[b];
+            if let Some(Term::CondBr(c, ..)) = block.term {
+                record(&mut uses, c, b);
+            }
+            let mut clear = true;
+            for &id in block.body.iter().rev() {
+                let inst = &self.insts[id as usize];
+                clear &= self.movable_scalar(id);
+                let mut dest = b;
+                let cheap = !matches!(inst.op, Op::Bin(Bin::Mul, V::Inst(_), V::Inst(_)));
+                if clear
+                    && cheap
+                    && let Some(to) = uses[id as usize]
+                    && to != b
+                    && enter[to] == leave[b]
+                    && dominates(&tree.idom, b, to)
+                {
+                    dest = to;
+                    prepend[to].push(id);
+                    moved[id as usize] = true;
+                }
+                for_each_operand(&inst.op, |v| record(&mut uses, v, dest));
+            }
+        }
+        for &b in &tree.order {
+            let body = &mut self.blocks[b].body;
+            body.retain(|&id| !moved[id as usize]);
+            if !prepend[b].is_empty() {
+                body.splice(..0, prepend[b].drain(..).rev());
+            }
+        }
     }
 
     /// Per function: what a call of it does.
@@ -1060,6 +1295,7 @@ impl Module {
         }
         Tree {
             order,
+            idom,
             children,
             preds,
         }
@@ -5213,6 +5449,254 @@ mod tests {
         assert_eq!(cast(args[3]), Some((Cast::Trunc, masked)));
         assert_eq!(cast(args[4]), Some((Cast::Trunc, old)));
         m.write();
+    }
+
+    struct Diamond {
+        k: Kit,
+        x: V,
+        y: V,
+        then: usize,
+        other: usize,
+    }
+
+    fn diamond() -> Diamond {
+        let mut k = kit();
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![one, one]);
+        let y = k.m.call(k.b, k.reads, vec![two, two]);
+        let c = k.m.cmp(k.b, pred::IULT, x, y);
+        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(c, then, other));
+        k.m.terminate(then, Term::Br(join));
+        k.m.terminate(other, Term::Br(join));
+        k.m.terminate(join, Term::Ret);
+        Diamond {
+            k,
+            x,
+            y,
+            then,
+            other,
+        }
+    }
+
+    fn home(m: &Module, v: V) -> Option<usize> {
+        let V::Inst(i) = v else { return None };
+        (0..m.blocks.len()).find(|&b| m.blocks[b].body.contains(&i))
+    }
+
+    /// `b -> head (counted to 8, its own latch) -> exit`; the loop's header
+    /// and its counter.
+    fn counted(m: &mut Module, b: usize) -> (usize, V) {
+        let i32t = m.int(32);
+        let (zero, one, eight) = (m.i32(0), m.i32(1), m.i32(8));
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(b, Term::Br(head));
+        let count = m.phi(head, i32t);
+        let next = m.bin(head, Bin::Add, count, one);
+        let more = m.cmp(head, pred::IULT, next, eight);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(count, vec![(zero, b), (next, head)]);
+        m.terminate(exit, Term::Ret);
+        (head, count)
+    }
+
+    fn select_operands(m: &Module, v: V) -> Option<(V, V, V)> {
+        let V::Inst(i) = v else { return None };
+        match m.insts.get(i as usize)?.op {
+            Op::Select(c, t, f) => Some((c, t, f)),
+            _ => None,
+        }
+    }
+
+    fn inst_id(v: V) -> u32 {
+        let V::Inst(i) = v else {
+            unreachable!()
+        };
+        i
+    }
+
+    fn in_block(m: &Module, b: usize, v: V) -> bool {
+        m.blocks[b].body.contains(&inst_id(v))
+    }
+
+    #[test]
+    fn micro_diamond_uses_edge_order_and_rejects_unsafe_arms() {
+        for hazard in [
+            None,
+            Some("read"),
+            Some("write"),
+            Some("waveReadLaneFirst.i32"),
+            Some("unary.f32"),
+            Some("barrier"),
+            Some("discard"),
+            Some("divide"),
+            Some("shift"),
+        ] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                    },
+                x,
+                y,
+                then,
+                other,
+            } = diamond();
+            let Some(Term::Br(join)) = m.blocks[then].term else {
+                unreachable!()
+            };
+            let Some(Term::CondBr(cond, ..)) = m.blocks[b].term else {
+                unreachable!()
+            };
+            let t = m.bin(then, Bin::Add, x, y);
+            let f = m.bin(other, Bin::Sub, x, y);
+            let ty = m.int(32);
+            match hazard {
+                None => {}
+                Some("read") => {
+                    m.call(then, reads, vec![x, y]);
+                }
+                Some("write") => {
+                    m.call(other, writes, vec![x, y]);
+                }
+                Some("divide") => {
+                    m.bin(then, Bin::UDiv, x, y);
+                }
+                Some("shift") => {
+                    m.bin(other, Bin::Shl, x, y);
+                }
+                Some(name) => {
+                    let attr = if name == "unary.f32" {
+                        Attr::ReadNone
+                    } else {
+                        Attr::NoUnwind
+                    };
+                    let ft = m.func_ty(ty, vec![ty, ty]);
+                    let fun = m.function(&format!("dx.op.{name}"), ft, Some(attr), false);
+                    let op = m.i32(83);
+                    m.call(other, fun, vec![op, x]);
+                }
+            }
+            let p = m.phi(join, ty);
+            m.set_phi(p, vec![(f, other), (t, then)]);
+            m.call(join, writes, vec![p, x]);
+            m.optimise(DIAMONDS);
+            if let Some(name) = hazard {
+                assert!(matches!(m.blocks[b].term, Some(Term::CondBr(..))), "{name}");
+                assert_eq!(m.blocks[join].phis, [inst_id(p)], "{name}");
+            } else {
+                assert_eq!(
+                    select_operands(&m, stores(&m, join)[0][0]),
+                    Some((cond, t, f))
+                );
+                assert_eq!(m.reached().iter().filter(|&&live| live).count(), 2);
+                assert!(m.blocks[join].phis.is_empty());
+                assert!(in_block(&m, b, t) && in_block(&m, b, f));
+            }
+        }
+    }
+
+    #[test]
+    fn micro_sink_tracks_final_users_and_phi_edges() {
+        let Diamond {
+            k: Kit {
+                mut m, b, writes, ..
+            },
+            x,
+            y,
+            then,
+            other,
+        } = diamond();
+        let Some(Term::Br(join)) = m.blocks[then].term else {
+            unreachable!()
+        };
+        let start = m.bin(b, Bin::Add, x, y);
+        let both = m.bin(b, Bin::Xor, start, x);
+        let edge = m.bin(b, Bin::Sub, x, y);
+        let fork = m.new_block();
+        m.blocks[fork].term = m.blocks[b].term;
+        m.blocks[b].term = Some(Term::Br(fork));
+        m.call(then, writes, vec![x, both]);
+        m.call(other, writes, vec![y, both]);
+        let ty = m.int(32);
+        let p = m.phi(join, ty);
+        m.set_phi(p, vec![(edge, then), (x, other)]);
+        m.call(join, writes, vec![p, y]);
+        m.optimise(SINK);
+        let Some(Term::CondBr(cond, ..)) = m.blocks[fork].term else {
+            unreachable!()
+        };
+        assert_eq!(
+            m.blocks[fork].body,
+            [inst_id(cond), inst_id(start), inst_id(both)]
+        );
+        assert_eq!(home(&m, edge), Some(then));
+        assert_eq!(m.blocks[then].body[0], inst_id(edge));
+        m.write();
+    }
+
+    #[test]
+    fn micro_sink_stops_at_loops_and_lane_or_memory_operations() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+        } = kit();
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let before = m.bin(b, Bin::Add, x, one);
+        let read = m.call(b, reads, vec![x, one]);
+        let middle = m.new_block();
+        let dest = m.new_block();
+        m.terminate(b, Term::Br(middle));
+        m.terminate(middle, Term::Br(dest));
+        let ty = m.int(32);
+        let ft = m.func_ty(ty, vec![ty, ty]);
+        let wave = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            ft,
+            Some(Attr::NoUnwind),
+            false,
+        );
+        let deriv = m.function("dx.op.unary.f32", ft, Some(Attr::ReadNone), false);
+        let op = m.i32(83);
+        let across_wave = m.bin(b, Bin::Xor, read, one);
+        let lane = m.call(middle, wave, vec![one, x]);
+        let across_deriv = m.bin(middle, Bin::Add, lane, one);
+        let dx = m.call(middle, deriv, vec![op, x]);
+        let safe = m.bin(middle, Bin::Sub, x, one);
+        let (head, count) = counted(&mut m, dest);
+        for v in [before, read, across_wave, lane, across_deriv, dx, safe] {
+            m.call(dest, writes, vec![v, one]);
+        }
+        let invariant = m.bin(dest, Bin::Or, x, one);
+        m.call(head, writes, vec![count, invariant]);
+        m.optimise(SINK);
+        for v in [before, read, across_wave] {
+            assert_eq!(home(&m, v), Some(b));
+        }
+        for v in [lane, across_deriv, dx] {
+            assert_eq!(home(&m, v), Some(middle));
+        }
+        assert_eq!(home(&m, safe), Some(dest));
+        assert_eq!(home(&m, invariant), Some(dest));
+    }
+
+    #[test]
+    fn micro_pass_bits_are_independent() {
+        use crate::emit::parse_shader_opt;
+
+        assert_eq!(parse_shader_opt(Some("1024")), NATIVE_F16);
+        assert_eq!(parse_shader_opt(Some("1024")) & MODULE, 0);
+        assert_eq!(parse_shader_opt(Some("2048")), DIAMONDS);
+        assert_eq!(parse_shader_opt(Some("4096")), SINK);
+        assert_eq!(parse_shader_opt(Some("0x1c00")) & MODULE, DIAMONDS | SINK);
+        assert_eq!(parse_shader_opt(Some("7167")), ALL & !NATIVE_F16);
+        assert_eq!(parse_shader_opt(Some("8191")), ALL);
     }
 }
 
