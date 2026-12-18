@@ -5629,7 +5629,7 @@ mod tests {
         let stride = |index: u32| {
             let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
             // SAFETY: inside the table's mapping, which the heap owns.
-            unsafe { data.card.add(index as usize).read_volatile() }
+            unsafe { (*data as *mut u32).add(index as usize).read_volatile() }
         };
         let listed = |index: u32| heap.buffer_slots().contains(&index);
         let made = |index: u32| heap.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
