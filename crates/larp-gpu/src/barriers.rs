@@ -126,7 +126,14 @@ pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_RTAS_READ: u32 = 0x4000;
 const ACCESS_RTAS_WRITE: u32 = 0x8000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+// Buffer reads in the title mapping: vertex, constant, index, shader,
+// indirect, copy and resolve source. Texture-only bits are not evidence
+// of a buffer read. COMMON is zero and must be excluded on each side.
+const PURE_READ_ACCESSES: u32 =
+    0x1 | 0x2 | 0x4 | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -153,7 +160,7 @@ const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
+    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | ACCESS_RESOLVE_SOURCE | 0x10000;
 
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
@@ -162,7 +169,13 @@ const ACCESS_IMAGE: u32 =
 /// DEPTH_STENCIL_READ, RESOLVE_SOURCE, SHADING_RATE_SOURCE), RENDER_TARGET,
 /// DEPTH_STENCIL_WRITE (with DEPTH_STENCIL_READ), RESOLVE_DEST. The other
 /// access bits are a buffer's, which has no layout.
-const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
+const LAYOUTS: [u32; 5] = [
+    0x80 | 0x400 | 0x800 | 0x10,
+    0x80 | 0x800 | 0x40 | ACCESS_RESOLVE_SOURCE | 0x10000,
+    0x8,
+    0x20 | 0x40,
+    0x1000,
+];
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
@@ -462,6 +475,18 @@ pub(crate) struct Global {
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
 impl Global {
+    /// DirectX-Specs, Enhanced Barriers, "Single-Queue Simultaneous Access":
+    /// buffers have no layout and concurrent reads need no ordering. But
+    /// "Access Transitions" and "Sequential Barriers" permit a read pair
+    /// to extend a previous write's visibility or execution dependency.
+    /// An adjacent ALL/COMMON -> ALL/COMMON already covers both.
+    fn buffer_reads(self) -> bool {
+        self.known()
+            && !self.sync.contains(&SYNC_NONE)
+            && !self.orders_indirect()
+            && self.access.iter().all(|&a| a != ACCESS_COMMON && a & !PURE_READ_ACCESSES == 0)
+    }
+
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
@@ -784,6 +809,10 @@ pub(crate) struct Read {
     pub(crate) kept: Vec<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
+    #[cfg(feature = "diagnostics")]
+    rar: u32,
+    #[cfg(feature = "diagnostics")]
+    split_begins: u32,
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
@@ -824,7 +853,7 @@ pub(crate) struct Read {
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
 /// outside the title's mappings, become [`FULL`] (counted).
-pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
+pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read, after_full: bool) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
@@ -839,6 +868,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     {
         read.told.clear();
         read.ranged_named.clear();
+        read.rar = 0;
+        read.split_begins = 0;
     }
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
@@ -847,6 +878,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // A texture group can insert twin copies ahead of this batch.
+        let covered = after_full && groups.iter().all(|group| group.kind == GROUP_BUFFER);
         #[cfg(feature = "diagnostics")]
         let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
@@ -877,7 +910,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take(g);
+                        read.take_buffer(g, covered);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -918,9 +951,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         stats::add(stats::CALLS, 1);
         stats::add(stats::TEXTURES_PASSED, read.textures.len() as u64);
         stats::add(stats::TEXTURES_REFUSED, u64::from(read.refused));
-        if read.kept.is_empty() && read.textures.is_empty() {
-            stats::add(stats::EMPTY_CALLS, 1);
-        }
         if read.orders_indirect {
             stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
@@ -1013,6 +1043,26 @@ impl Read {
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
+    }
+
+    /// Enhanced Barriers, "Split Barriers": a begin and its end must
+    /// match. At record time we cannot rule out an end in this execution
+    /// scope. A global cannot carry SYNC_SPLIT (no resource for the driver
+    /// to track). Both halves are outside SYNC_IMAGE and go through
+    /// `take`'s FULL fallback, even for read pairs.
+    fn take_buffer(&mut self, g: Global, covered: bool) {
+        if covered && g.buffer_reads() {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.rar += 1;
+            }
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if g.sync[1] == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32 {
+            self.split_begins += 1;
+        }
+        self.take(g);
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1109,11 +1159,12 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
         widened
     };
     text.push_str(&format!(
-        " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}){}; {recorded}",
+        " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}, covered reads {}){}; {recorded}",
         read.kept.len(),
-        read.dropped[0] + read.dropped[1],
+        read.dropped[0] + read.dropped[1] + read.rar,
         read.dropped[0],
         read.dropped[1],
+        read.rar,
         if read.orders_indirect { ", orders execute-indirect" } else { "" },
     ));
     text
@@ -1270,11 +1321,12 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
     record(&list.list7, &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+/// barriers `textures`, a group of each kind there is. No call for none.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
@@ -1294,14 +1346,18 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
+    if count == 0 {
+        return;
+    }
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    unsafe { list7.Barrier(&groups[..count]) }
 }
 
 /// One `Barrier` call of the enhanced buffer barriers in `barriers`.
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    list.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1418,6 +1474,35 @@ pub(crate) fn card_copy_after(
     record_buffers(list, &barriers[..count]);
 }
 
+/// Whether the host command list ends [`title_groups`] immediately after a
+/// full global barrier.
+///
+/// Only a truly command-empty batch (no barriers, no `twin_out` before, and
+/// no `twin_in` after) preserves a prior `after_full`. A non-empty batch
+/// leaves the list after a full barrier only when it records solely `[FULL]`
+/// with no texture barriers and no trailing `twin_in` pass (a preceding
+/// `twin_out` runs before the barrier and is covered by it).
+fn after_full_state(
+    after_full: bool,
+    kept: &[Global],
+    has_textures: bool,
+    twins: impl IntoIterator<Item = bool>,
+) -> bool {
+    let (mut has_twin_out, mut has_twin_in) = (false, false);
+    for is_in in twins {
+        if is_in {
+            has_twin_in = true;
+        } else {
+            has_twin_out = true;
+        }
+    }
+    if kept.is_empty() && !has_textures {
+        after_full && !has_twin_out && !has_twin_in
+    } else {
+        !has_textures && kept == [FULL] && !has_twin_in
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1431,7 +1516,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        self::read(count, groups, read);
+        let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
+        self::read(count, groups, read, after_full);
         read.widen();
         read.host_access();
         // Last, on the values as they will be recorded: two entries that
@@ -1442,11 +1528,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         dedup_globals(&mut read.kept);
         let kept = read.kept.len();
         merged::call(kept_before, kept);
+        let empty = read.kept.is_empty() && read.textures.is_empty();
+        #[cfg(feature = "diagnostics")]
+        stats::elisions(read.rar, read.split_begins, empty);
         #[cfg(feature = "diagnostics")]
         stats::add(stats::GLOBAL_ENTRIES, read.kept.len() as u64);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+            let recorded = if empty {
                 "nothing recorded".to_owned()
             } else {
                 format!(
@@ -1467,7 +1556,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
+        if !empty {
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
@@ -1480,6 +1569,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        let full = after_full_state(
+            after_full,
+            &read.kept,
+            !read.textures.is_empty(),
+            read.twins.iter().map(|t| t.0),
+        );
+        list.after_full_barrier.store(full, std::sync::atomic::Ordering::Relaxed);
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
@@ -1515,6 +1611,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
+    list.after_full_barrier.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1976,7 +2073,9 @@ pub(crate) mod stats {
     /// `LARP_CARD_TIMES` (`super::merged`).
     pub(crate) const GLOBAL_ENTRIES: usize = 36;
     pub(crate) const SITE_WINDOW_CULL: usize = 37;
-    const COUNTERS: usize = 38;
+    const READS_ELIDED: usize = 38;
+    const SPLIT_BEGINS_KEPT: usize = 39;
+    const COUNTERS: usize = 40;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1986,6 +2085,68 @@ pub(crate) mod stats {
 
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
+    }
+
+    // Publish once per 64 title calls and on thread exit. A reporting
+    // interval may lag by at most 63 calls per other recording thread.
+    #[derive(Default)]
+    struct Batch {
+        calls: u32,
+        reads: u64,
+        split_kept: u64,
+        empty: u64,
+    }
+
+    impl Batch {
+        fn flush(&mut self) {
+            for (counter, value) in [
+                (READS_ELIDED, self.reads),
+                (SPLIT_BEGINS_KEPT, self.split_kept),
+                (EMPTY_CALLS, self.empty),
+            ] {
+                if value != 0 {
+                    add(counter, value);
+                }
+            }
+            self.calls = 0;
+            self.reads = 0;
+            self.split_kept = 0;
+            self.empty = 0;
+        }
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+
+    thread_local! {
+        static BATCH: std::cell::RefCell<Batch> = Default::default();
+    }
+
+    /// Count skipped reads and calls, and split begins sent through FULL.
+    pub(super) fn elisions(reads: u32, split_kept: u32, empty: bool) {
+        BATCH.with_borrow_mut(|batch| {
+            batch.reads += u64::from(reads);
+            batch.split_kept += u64::from(split_kept);
+            batch.empty += u64::from(empty);
+            batch.calls += 1;
+            if batch.calls == 64 {
+                batch.flush();
+            }
+        });
+    }
+
+    #[test]
+    fn elision_counts_publish_in_batches() {
+        BATCH.with_borrow_mut(Batch::flush);
+        for _ in 0..63 {
+            elisions(2, 1, true);
+        }
+        BATCH.with_borrow(|b| assert_eq!((b.calls, b.reads, b.split_kept, b.empty), (63, 126, 63, 63)));
+        elisions(0, 0, false);
+        BATCH.with_borrow(|b| assert_eq!((b.calls, b.reads, b.split_kept, b.empty), (0, 0, 0, 0)));
     }
 
     /// What the title's barriers said of a texture a command of the
@@ -2019,6 +2180,7 @@ pub(crate) mod stats {
 
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
+        BATCH.with_borrow_mut(Batch::flush);
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
         let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -2038,7 +2200,8 @@ pub(crate) mod stats {
              ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
              kept as global barriers, {:.1} of them recorded after the merge pass ({:.1} of them given any access, \
              their pair being none a global barrier takes), \
-             dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
+             dropped {:.1} with SyncBefore NONE, {:.1} with SyncAfter NONE and {:.1} covered reads, \
+             kept {:.1} split begins as full barriers; of the texture entries {:.1} passed as \
              texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
              groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \
              made a full barrier; of the buffer entries {most}, {:.1} name {} other objects",
@@ -2052,6 +2215,8 @@ pub(crate) mod stats {
             c[ANY_ACCESS],
             c[DROPPED_BEFORE],
             c[DROPPED_AFTER],
+            c[READS_ELIDED],
+            c[SPLIT_BEGINS_KEPT],
             c[TEXTURES_PASSED],
             c[TEXTURES_REFUSED],
             c[UNKNOWN_GROUPS],
@@ -2242,6 +2407,130 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    fn buffer(sync: [u32; 2], access: [u32; 2]) -> BufferRecord {
+        BufferRecord { sync, access, resource: 0x1000, offset: 0, size: u64::MAX }
+    }
+
+    fn buffers(entries: &[BufferRecord]) -> Group {
+        Group { kind: GROUP_BUFFER, count: entries.len() as u32, records: entries.as_ptr().cast() }
+    }
+
+    fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> TextureRecord {
+        TextureRecord {
+            sync: [0, 0],
+            access: [0, 0],
+            layout: [from, to],
+            resource,
+            sub: [sub, 0, 0, 0, 0, 0],
+            flags,
+            _pad: 0,
+        }
+    }
+
+    #[test]
+    fn pure_reads_after_full_skip_the_entire_barrier_call() {
+        use crate::host::pix_test_support::{MockListPixOp::Barrier, mock_host_list};
+        let (list, log) = mock_host_list();
+        let reads = [
+            buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2]),
+            buffer([0x8, SYNC_COPY], [0x1, ACCESS_COPY_SOURCE]),
+            buffer([0x4, 0x10], [0x4, ACCESS_SHADER_RESOURCE]),
+            buffer([0x8, 0x8], [0x1 | 0x2, 0x2 | ACCESS_SHADER_RESOURCE]),
+        ];
+        let groups = [buffers(&reads[..2]), buffers(&reads[2..])];
+        let submit = || title_groups(&list, 2, groups.as_ptr().cast());
+        // An earlier list could have made a write visible to only the first reader.
+        assert!(!submit());
+        sync_wait(&list);
+        assert!(!submit());
+        assert!(!submit());
+        log.assert_no_failures();
+        assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), Barrier(1)]);
+    }
+
+    #[test]
+    fn buffer_writes_unknowns_and_split_halves_still_order_after_full() {
+        use crate::host::pix_test_support::{MockListPixOp::Barrier, mock_host_list};
+        let (list, log) = mock_host_list();
+        let check = |entry| {
+            let entries = [entry];
+            let group = buffers(&entries);
+            sync_wait(&list);
+            title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+            assert_eq!(std::mem::take(&mut *log.ops.lock().unwrap()), [Barrier(1), Barrier(1)], "{:?}", entries[0].access);
+        };
+        for access in [
+            ACCESS_COMMON, ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST,
+            ACCESS_RENDER_TARGET, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_RTAS_WRITE, 0x100, 0x1000,
+            ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, 0x4000_0000,
+        ] {
+            for pair in [[access, ACCESS_SHADER_RESOURCE], [ACCESS_SHADER_RESOURCE, access], [access, access]] {
+                check(buffer([SYNC_ALL; 2], pair));
+            }
+        }
+        let split = windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+        for sync in [[SYNC_COPY, split], [split, SYNC_COMPUTE_SHADING], [0x4000, 0x100000]] {
+            check(buffer(sync, [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]));
+        }
+        check(buffer([SYNC_COPY, SYNC_EXECUTE_INDIRECT], [ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT]));
+        log.assert_no_failures();
+    }
+
+    #[test]
+    fn a_write_between_reads_and_full_ends_coverage() {
+        let mut batch = Read::default();
+        let entries = [
+            buffer([0x8, SYNC_COPY], [0x1, ACCESS_COPY_SOURCE]),
+            buffer([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+        ];
+        let group = buffers(&entries);
+        read(1, std::ptr::from_ref(&group).cast(), &mut batch, true);
+        assert_eq!(batch.kept, [Global { sync: entries[1].sync, access: entries[1].access }]);
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        sync_wait(&list);
+        title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+        let next = [buffer([SYNC_COMPUTE_SHADING, 0x8], [ACCESS_SHADER_RESOURCE, 0x2])];
+        title_groups(&list, 1, std::ptr::from_ref(&buffers(&next)).cast());
+        log.assert_no_failures();
+        assert_eq!(log.ops.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn texture_layout_changes_and_discards_reach_the_list_but_empty_groups_do_not() {
+        use crate::host::pix_test_support::{MockListPixOp::Barrier, mock_host_list};
+        let (list, log) = mock_host_list();
+        let mut change = tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0);
+        change.sync = [SYNC_COMPUTE_SHADING, SYNC_COPY];
+        change.access = [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE];
+        let discard = tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET, 1);
+        // The mock counts groups without dereferencing their resource pointers.
+        record(&list.list7, &[], &[]);
+        record(&list.list7, &[], &[change]);
+        record(&list.list7, &[FULL], &[discard]);
+        log.assert_no_failures();
+        assert_eq!(*log.ops.lock().unwrap(), [Barrier(1), Barrier(2)]);
+    }
+
+    #[test]
+    fn empty_barrier_batch_with_twin_pass_clears_full_adjacency() {
+        assert!(after_full_state(true, &[], false, []));
+        assert!(!after_full_state(false, &[], false, []));
+        assert!(!after_full_state(true, &[], false, [false]));
+        assert!(!after_full_state(true, &[], false, [true]));
+        assert!(!after_full_state(true, &[], false, [false, true]));
+    }
+
+    #[test]
+    fn full_barrier_with_trailing_twin_in_clears_adjacency_while_preceding_twin_out_keeps_it() {
+        assert!(after_full_state(false, &[FULL], false, []));
+        assert!(after_full_state(false, &[FULL], false, [false]));
+        assert!(!after_full_state(false, &[FULL], false, [true]));
+        assert!(!after_full_state(true, &[FULL], false, [false, true]));
+        assert!(!after_full_state(true, &[FULL], true, []));
+        let non_full = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] };
+        assert!(!after_full_state(true, &[non_full], false, [false]));
     }
 }
 
