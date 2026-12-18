@@ -496,8 +496,7 @@ static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
-/// to the maker that needs the texture). Written by the one thread that
-/// makes ahead.
+/// to the maker that needs the texture).
 static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -512,7 +511,7 @@ pub(crate) enum Maker {
     Slot = 2,
     /// The mip handles' copies ahead of a submission (`Host::mips_send`).
     Handles = 3,
-    /// The mip handles' thread that makes the textures of queued copies
+    /// The mip handles' worker pool that makes the textures of queued copies
     /// before the drain that sends them (`crate::mips`).
     Ahead = 4,
 }
@@ -653,7 +652,7 @@ impl Hosted {
     }
 
     /// Makes its texture ahead of the first that needs it, on the mip
-    /// handles' thread (`crate::mips`), which holds no lock of theirs. One
+    /// handles' worker pool (`crate::mips`), which holds no lock of theirs. One
     /// that needs it meanwhile waits for this make instead of placing a
     /// second texture ([`ahead_or_now`]); a make the host has no memory
     /// for is left to that one, which asks again after the frame's trim
@@ -4595,18 +4594,18 @@ pub(crate) fn nulled_naming(view: Option<&View>) {
 }
 
 /// The mip handles' textures made ahead of the drains ([`Maker::Ahead`]),
-/// and the targets left to them since the start: the queue of the thread
-/// that makes them ahead had no place ([`crate::mips::ahead_no_place`]),
+/// and the targets left to them since the start: the queue of the worker
+/// pool that makes them ahead had no place ([`crate::mips::ahead_no_place`]),
 /// or the host had no memory for the make ahead ([`AHEAD_FAILED`]). What
 /// the ahead line of `crate::host` prints (the part of upstream's drain
 /// line this tree's drains have: their timings are `crate::submitzones`
 /// and `crate::texsend`).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct AheadStats {
-    /// Host textures the mip handles' thread made ahead of the drain that
-    /// sends their copies ([`Maker::Ahead`]).
+    /// Host textures the mip handles' worker pool made ahead of the drain
+    /// that sends their copies ([`Maker::Ahead`]).
     pub(crate) made: u64,
-    /// Textures left to the drain because the thread's queue had no place
+    /// Textures left to the drain because the workers' queue had no place
     /// for them (`crate::mips::ahead_no_place`).
     pub(crate) no_place: u64,
     /// Textures left to the drain because the host had no memory for the

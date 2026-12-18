@@ -1448,7 +1448,7 @@ pub(crate) fn copy_line(frames: f64) {
     }
 }
 
-/// The line of what the mip handles' thread made ahead of its drain and
+/// The line of what the mip handles' worker pool made ahead of its drain and
 /// what was left to the drains, since the last line: in every build, quiet
 /// while nothing was made ahead and none left to them (idle menus stay
 /// quiet). The part of upstream 3bb6c427's drain line this tree has (it has
@@ -3326,7 +3326,7 @@ pub fn on_frame_thread(start: fn()) {
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the detile thread (a loaded texture's
-/// detile, `mips::send_detile`), the mip handles' thread that makes their
+/// detile, `mips::send_detile`), the mip handles' workers that make their
 /// textures ahead, the frame pacer. The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
