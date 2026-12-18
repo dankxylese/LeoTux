@@ -1938,8 +1938,8 @@ mod tests {
     }
 
     /// A stray part of a part — charged while its parent was no stage — counts
-    /// on its own, and names no glue: a parent that never ran has nothing to
-    /// attribute.
+    /// on its own; its own glue (its parts at 0.00) is named, and its absent
+    /// parent's is not (a stage that never ran has nothing to attribute).
     #[test]
     fn stage_text_counts_a_stray_part_of_a_part_on_its_own() {
         let frames = 2000.0;

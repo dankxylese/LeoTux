@@ -533,8 +533,10 @@ pub(crate) enum Op {
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
-    /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    /// showing the handle are made again after them. `loaded`: a loaded
+    /// handle's hand-out (`hand_out_loaded`), whose texture the title may
+    /// already name (`object_asked`), so the cap never holds it back.
+    Shows { handle: u64, hosted: Arc<Hosted>, loaded: bool },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -566,14 +568,18 @@ fn send_max() -> Option<usize> {
 /// keeps the rest, in order, for the next drain. A change ends at its
 /// `Shows` (the exchange, one per completed change), so a prefix never takes
 /// an exchange without the uploads and card copies queued before it, and the
-/// queue's lock is held across the split and every exchange.
+/// queue's lock is held across the split and every exchange. A queue holding
+/// a loaded handle's change is taken whole (`Op::Shows::loaded`): its
+/// texture is handed out before any drain (`object_asked`), so its upload is
+/// never held back by the cap.
 pub(crate) fn take() -> Vec<Op> {
     let max = send_max();
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(max) = max else {
         return std::mem::take(&mut *queued);
     };
-    let n = crate::mipcap::prefix(queued.len(), max, |i| matches!(queued[i], Op::Shows { .. }));
+    let loaded = queued.iter().any(|op| matches!(op, Op::Shows { loaded: true, .. }));
+    let n = crate::mipcap::take_len(queued.len(), max, loaded, |i| matches!(queued[i], Op::Shows { .. }));
     if n >= queued.len() {
         std::mem::take(&mut *queued)
     } else {
@@ -1574,7 +1580,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    ops.push(Op::Shows { handle, hosted: hosted.clone(), loaded: false });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
@@ -2090,7 +2096,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+            ops.push(Op::Shows { handle: 0, hosted: hosted.clone(), loaded: true });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {

@@ -8,16 +8,19 @@
 //! with its `Op::Shows` exchange, one per completed change, so a prefix that
 //! stops after the cap's `Shows` never takes an exchange without the uploads
 //! and card copies before it and never splits a change's order across a
-//! boundary (`mips::take` holds the queue's lock across the split). Unset,
-//! empty, `0` or a value that is not a positive integer leaves the cap off:
+//! boundary (`mips::take` holds the queue's lock across the split). A queue
+//! holding a loaded handle's change (`Op::Shows::loaded`) is taken whole
+//! ([`take_len`]): the title may already name that texture (`object_asked`)
+//! before a drain has sent its upload. Unset, empty, `0` or a value that is
+//! not a positive decimal integer (ASCII digits only) leaves the cap off:
 //! every queued op is taken, as before.
 
 /// The cap `LARP_MIP_SEND_MAX` asks for: a positive decimal count of whole
-/// changes, or `None` when the switch is off (unset, empty, `0`, or anything
-/// that is not a positive integer).
+/// changes (ASCII digits only; a leading `+` is not), or `None` when the
+/// switch is off (unset, empty, `0`, or anything that is not one).
 pub(crate) fn parse(value: Option<&str>) -> Option<usize> {
     let text = value?.trim();
-    if text.is_empty() {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let max: usize = text.parse().ok()?;
@@ -50,8 +53,11 @@ pub(crate) fn prefix(len: usize, max: usize, ends_change: impl Fn(usize) -> bool
 /// on `sent`), so its upload is never held back by the cap; else the prefix
 /// of at most `max` whole changes from [`prefix`].
 pub(crate) fn take_len(len: usize, max: usize, loaded: bool, ends_change: impl Fn(usize) -> bool) -> usize {
-    let _ = loaded;
-    prefix(len, max, ends_change)
+    if loaded {
+        len
+    } else {
+        prefix(len, max, ends_change)
+    }
 }
 
 #[cfg(test)]

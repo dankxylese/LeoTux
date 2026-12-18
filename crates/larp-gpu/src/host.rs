@@ -10021,7 +10021,7 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::Shows { handle, hosted } => {
+                        Op::Shows { handle, hosted, .. } => {
                             let _ = find(&mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }

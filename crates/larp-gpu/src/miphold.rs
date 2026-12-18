@@ -17,8 +17,7 @@
 /// drain first sent its copies, 0 before any) into `waiting` instead of
 /// making it the handle's entry.
 pub(crate) fn exchange_waits(sent: u64) -> bool {
-    let _ = sent;
-    false
+    sent == 0
 }
 
 #[cfg(test)]
