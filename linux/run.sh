@@ -226,6 +226,7 @@ export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 export LARP_HOST_FLOAT="${LARP_HOST_FLOAT:-24}"
 export LARP_FED_GPU_UPLOAD="${LARP_FED_GPU_UPLOAD:-1}"
 export LARP_SUBMIT_AHEAD="${LARP_SUBMIT_AHEAD:-1}"
+export LARP_INPLACE_OBJECTS="${LARP_INPLACE_OBJECTS:-1}"
 # The dump's device, asked here because the guest cannot: Wine refuses the
 # volume's seek-penalty ioctl, so `LARP_DSTORAGE_SEEK_PENALTY=auto` has no
 # answer inside the prefix. This is the same fact read off
@@ -368,6 +369,7 @@ LARP_DSTORAGE_DEVICE:         $LARP_DSTORAGE_DEVICE
 LARP_HOST_FLOAT:              $LARP_HOST_FLOAT
 LARP_FED_GPU_UPLOAD:          $LARP_FED_GPU_UPLOAD
 LARP_SUBMIT_AHEAD:            $LARP_SUBMIT_AHEAD
+LARP_INPLACE_OBJECTS:         $LARP_INPLACE_OBJECTS
 LARP_MEMORY_LIMIT_MB:         ${LARP_MEMORY_LIMIT_MB:-}
 LARP_MEMORY_USED_MB:          ${LARP_MEMORY_USED_MB:-}
 LARP_MEMORY_CGROUP_DIR:       ${LARP_MEMORY_CGROUP_DIR:-}

@@ -45,9 +45,12 @@
 # LARP_HOST_FLOAT=24 (bits 3+4: the plain legacy_mul product and the f16 NaN
 # arm dropped — a documented fast-math lowering), LARP_FED_GPU_UPLOAD=1 (the
 # fed heap written in place where the device supports it, staging otherwise)
-# and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread). A value in
-# the environment or ~/.config/larp/linux.env wins; LARP_HOST_FLOAT=0,
-# LARP_FED_GPU_UPLOAD=0 and LARP_SUBMIT_AHEAD=0 turn them off.
+# and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread); with them
+# LARP_INPLACE_OBJECTS=1 (buffer objects and taken buffers written in place in
+# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). A
+# value in the environment or ~/.config/larp/linux.env wins;
+# LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0, LARP_SUBMIT_AHEAD=0 and
+# LARP_INPLACE_OBJECTS=0 turn them off.
 # LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
 # mode is a race.
 #
@@ -360,11 +363,12 @@ compose() {
   case "${CFG[priority]}" in auto) ;; *) ENVV+=( "LARP_DSTORAGE_PRIORITY=${CFG[priority]}" ) ;; esac
   case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
   ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
-  # The three dense-scene switches are the launcher's defaults now (T30-27).
+  # The dense-scene switches are the launcher's defaults now (T30-27; the
+  # in-place objects switch joined them after `dense-inplace-1`).
   # The caller's environment wins, then linux.env, then the default;
   # linux/run.sh repeats the same defaults for a direct launch.
   local sw name val
-  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1; do
+  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1; do
     name="${sw%%=*}"; val="${!name:-}"
     [ -n "$val" ] || val="$(linux_env_value "$name")"
     ENVV+=( "$name=${val:-${sw#*=}}" )
@@ -855,16 +859,19 @@ self_test() {
   expect_word host_float_default   "LARP_HOST_FLOAT=24" --print
   expect_word fed_upload_default   "LARP_FED_GPU_UPLOAD=1" --print
   expect_word submit_ahead_default "LARP_SUBMIT_AHEAD=1" --print
-  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_word inplace_default      "LARP_INPLACE_OBJECTS=1" --print
+  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 LARP_INPLACE_OBJECTS=0 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_wins
   expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_wins
   expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_wins
+  expect_sub "$out" "LARP_INPLACE_OBJECTS=0" inplace_env_wins
   mkdir -p "$tmp/larp"
-  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\n' > "$tmp/larp/linux.env"
+  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\nLARP_INPLACE_OBJECTS=0\n' > "$tmp/larp/linux.env"
   out="$(LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_file_wins
   expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_file_wins
   expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_file_wins
+  expect_sub "$out" "LARP_INPLACE_OBJECTS=0" inplace_env_file_wins
   out="$(LARP_HOST_FLOAT=8 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=8" host_float_shell_beats_env_file
   rm -f "$tmp/larp/linux.env"
