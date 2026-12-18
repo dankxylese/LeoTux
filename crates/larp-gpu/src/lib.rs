@@ -24,6 +24,7 @@ mod texsend;
 /// and counted, printed behind the frame line (`LARP_CARD_TIMES`).
 mod cardcalls;
 mod mipstore;
+mod mipcap;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
