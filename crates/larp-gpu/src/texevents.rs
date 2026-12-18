@@ -2504,9 +2504,9 @@ pub(crate) fn handle_released(handle: u64) {
 /// again, a due flip) would be read by this submission's lists unfilled and
 /// in the copy state, with no hold if it showed nothing or another texture.
 /// So a texture no drain has sent ([`Hosted::set_sent`]) never becomes the
-/// handle's entry, with or without an earlier entry ([`crate::miphold::exchange_waits`]):
-/// it waits in [`Registry`]'s `waiting` list, and makings go on showing the
-/// entry's texture — or, for a first change, the creation-null record
+/// handle's entry, with or without an earlier entry: it waits in
+/// [`Registry`]'s `waiting` list, and makings go on showing the entry's
+/// texture — or, for a first change, the creation-null record
 /// (`Miss::Creation`) — whose copies are ahead of every list sent from here
 /// on, until the drain that sends the new texture's copies makes it the entry
 /// ([`handle_sent`]) and then the slots that show the handle again
@@ -2515,9 +2515,9 @@ pub(crate) fn handle_released(handle: u64) {
 /// it. A making on a bind or a copy shows the older texture too: the slot it
 /// writes is read by every list that names it, those of a submission in its
 /// drain among them. A slot showing another texture is made at once only
-/// from an entry the drain has already sent (`exposure` clear): with
-/// `LARP_MIP_SEND_MAX` holding a change's `Shows` back, an unsent entry
-/// would have let that making read an unfilled texture with no copy queued.
+/// from an entry the drain has already sent (`exposure` clear): an unsent
+/// entry would have let that making read an unfilled texture with no copy
+/// queued.
 ///
 /// A texture already sent (a kept one drained before) replaces the entry at
 /// once, and those waiting before it are passed over. Either way a staged
@@ -2526,7 +2526,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = crate::miphold::exchange_waits(hosted.sent.load(Relaxed));
+        let waits = hosted.sent.load(Relaxed) == 0;
         hosted.enter();
         let entry = Entry {
             key,
