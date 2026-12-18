@@ -2510,14 +2510,20 @@ mod tests {
         assert!(!ahead_covers(&hi, max - 21, max));
         assert!(!ahead_covers(&hi, max, max - 1));
         let mut hi_set = PageBits::new();
-        hi_set.insert_range(max - 4, max);
-        assert!(hi_set.all(max - 4, max));
-        assert_eq!(hi_set.missing_runs(max - 4, max), Vec::new());
-        hi_set.remove(&(max - 2));
+        // PageBits holds page numbers below PAGE_LIMIT (address / 64 KiB), so
+        // the top of its range is PAGE_LIMIT, not usize::MAX; out-of-range
+        // probes are refused rather than folded onto a valid page.
+        let top = PAGE_LIMIT;
+        hi_set.insert_range(top - 4, top);
+        assert!(hi_set.all(top - 4, top));
+        assert_eq!(hi_set.missing_runs(top - 4, top), Vec::new());
+        hi_set.remove(&(top - 2));
+        assert!(!hi_set.all(top - 4, top));
+        assert_eq!(hi_set.missing_runs(top - 4, top), vec![(top - 2, top - 1)]);
+        assert!(hi_set.all(top, top));
+        assert_eq!(hi_set.missing_runs(top, top), Vec::new());
         assert!(!hi_set.all(max - 4, max));
-        assert_eq!(hi_set.missing_runs(max - 4, max), vec![(max - 2, max - 1)]);
-        assert!(hi_set.all(max, max));
-        assert_eq!(hi_set.missing_runs(max, max), Vec::new());
+        assert!(!hi_set.any(max - 4, max));
 
         // Randomized equivalence: normalize_ahead, incremental insert_ahead_run,
         // and ahead_covers vs exact page-union coverage.
