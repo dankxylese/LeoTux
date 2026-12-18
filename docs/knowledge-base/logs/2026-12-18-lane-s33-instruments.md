@@ -21,7 +21,7 @@ shader contents; `crates/larp-shader` and `shader_cache.rs` untouched (no cache-
 | `822e0fc9` | `docs(knowledge-base): lane record for s33-instruments` | — |
 | `937c3af3` | `fix(gpu/diag): s33-instruments round-1 verification fixes` | verifier findings 1–6 |
 
-Delta over base (code, excluding this record): 7 files, +687 / -95
+Delta over base (code, excluding this record): 7 files, +714 / -109 (host +256/-49, mipstore +118/-15, mips +27/-2)
 (`host.rs` +253/-49, `host/hitch_detail.rs` +133 new, `texevents.rs` +171/-40,
 `mipstore.rs` +96/-3, `mips.rs` +25, `manifest.rs` +5/-1,
 `docs/environment-variables.md` +4/-2).
