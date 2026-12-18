@@ -231,19 +231,6 @@ pub(crate) fn note_dispatched(key: &str) {
     noted.get_or_insert_with(Noted::default).note_dispatched(key);
 }
 
-/// Whether a dispatch has already asked for the compute pipeline with `key`
-/// in this run ([`note_dispatched`]): kept resident from its making on under
-/// `LARP_KEEP_COMPUTE=dispatched` (`make::keep_compute`), whatever earlier
-/// runs' `dispatched-pipelines.txt` says, so a key a dispatch uses again is
-/// never warmed-and-released between uses. Reads this run's set only, no disk.
-pub(crate) fn dispatched_now(key: &str) -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|noted| noted.dispatched.contains(key))
-}
-
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -963,11 +950,11 @@ fn is_valid_dispatched_key(key: &str) -> bool {
 }
 
 /// The keys of the compute pipelines dispatches of earlier runs asked for
-/// (a torn last line, cut short by a stop, is left out).
-pub(crate) fn dispatched() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| dispatched_in(dir))
-}
-
+/// (a torn last line, cut short by a stop, is left out). Written every run
+/// (`note_dispatched`); `LARP_KEEP_COMPUTE=dispatched` is disabled in this
+/// tree (`make::SELECTIVE_COMPUTE_RETENTION_ENABLED`), so nothing reads it
+/// here but the tests.
+#[cfg(test)]
 fn dispatched_in(dir: &Path) -> HashSet<String> {
     std::fs::read(dir.join(DISPATCHED_FILE))
         .map_or_else(|_| HashSet::new(), |bytes| dispatched_index(&bytes))

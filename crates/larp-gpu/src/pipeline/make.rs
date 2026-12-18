@@ -196,14 +196,12 @@ impl Pending {
         // synchronous and what it writes lasts ([`Pending::lasting`]), and the
         // path that would leave a graphics one to its first draw
         // ([`queue_skips_warmed`]) has no compute arm at all. With
-        // `LARP_KEEP_COMPUTE=dispatched` only those dispatches of earlier runs
-        // asked for are kept, plus a key once a dispatch has asked for it this
-        // run and every compute pipeline made once the title is in play: a
-        // compute dispatch waits for its pipeline synchronously, so a released
-        // one would put its remake on the title thread at its first dispatch
-        // ([`keep_compute`]).
+        // `LARP_KEEP_COMPUTE` is read once, here: `dispatched` is accepted as a
+        // word, warns and acts as `all` ([`keep_compute`],
+        // [`SELECTIVE_COMPUTE_RETENTION_ENABLED`]), so every compute pipeline
+        // is kept.
         let keep_resident =
-            (compute && keep_compute(&self.key)) || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+            keeps_compute_resident(compute) || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -976,18 +974,43 @@ fn waits_for_all() -> bool {
 /// How compute pipelines are retained after being made (`LARP_KEEP_COMPUTE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeepCompute {
-    /// Keep every compute pipeline resident once made (the default).
+    /// Keep every compute pipeline resident once made: the default, and the
+    /// only mode this tree acts on.
     All,
-    /// Keep only compute pipelines dispatched in earlier runs (`created::dispatched`).
+    /// `LARP_KEEP_COMPUTE=dispatched`: the word is accepted and the switch is
+    /// disabled here ([`SELECTIVE_COMPUTE_RETENTION_ENABLED`]).
     Dispatched,
 }
 
 /// The words `LARP_KEEP_COMPUTE` takes.
 const KEEP_COMPUTE_WORDS: [&str; 2] = ["all", "dispatched"];
 
-/// Parses `LARP_KEEP_COMPUTE`: `dispatched` selects selective retention;
+/// Whether `LARP_KEEP_COMPUTE=dispatched` has any effect in this tree: it does
+/// not.
+///
+/// Upstream 28722094 (#192) keeps the compute pipelines dispatches of earlier
+/// runs named (`dispatched-pipelines.txt`) and releases the rest for their blob
+/// at the warmup hold. A compute pipeline the history does not name that is
+/// then dispatched is made again **synchronously on the title thread and with
+/// no wait budget**: compute is [`Pending::lasting`], so the dispatch takes
+/// `Ask::Full` → `wait_for` → `claim`/`make_here` (the frame line's "longest
+/// pipeline wait" counts only the budgeted graphics wait, `wait_budgeted`).
+/// The 2026-12-18 run `fleet-5-kc-a1` with the switch on showed delayed/broken
+/// RT lighting and a missed dialogue line (owner report; the logs record no
+/// dropped dispatch and no wait of 250 ms or more in play, so the mechanism is
+/// a code reading, not a logged event). Keeping a key already dispatched in the
+/// run and every compute pipeline made once the hold was over (round 1 of this
+/// lane) left that first-dispatch remake in place. Until it is closed — which
+/// in practice means not releasing a compute pipeline at the hold at all — the
+/// word is read, warned about once ([`resolve_keep_compute`]) and acted as
+/// `all`: every compute pipeline is kept, exactly as the default.
+/// `dispatched-pipelines.txt` is still written, as it was with the switch
+/// unset.
+const SELECTIVE_COMPUTE_RETENTION_ENABLED: bool = false;
+
+/// Parses `LARP_KEEP_COMPUTE`: `dispatched` names selective retention;
 /// unset, empty, `all`, or any unknown value (with a warning via
-/// `larp_core::switch::word_in`) keeps every compute pipeline.
+/// `larp_core::switch::word_in`) names keeping every compute pipeline.
 fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
     match larp_core::switch::word_in("LARP_KEEP_COMPUTE", value, &KEEP_COMPUTE_WORDS) {
         Some("dispatched") => KeepCompute::Dispatched,
@@ -995,72 +1018,58 @@ fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
     }
 }
 
-/// Whether a compute pipeline with `key` is kept resident once made, given the
-/// parsed `LARP_KEEP_COMPUTE` mode, whether dispatches wait in full
-/// ([`waits_for_all`]), the keys of compute pipelines dispatched in earlier
-/// runs (`listed`), whether a dispatch has asked for this key in this run
-/// (`dispatched`), whether the title is still held at its menu (`holding`,
-/// [`holding_input`]), and the key.
-///
-/// Falls back to keeping every compute pipeline when `mode` is `All`, when
-/// full waits are disabled, or when `listed` is empty (first run, or missing,
-/// unreadable, or corrupt history). Keeps `key` from the making on once a
-/// dispatch has asked for it this run (`dispatched`), and keeps every compute
-/// pipeline made once the title is in play (`!holding`): a compute dispatch is
-/// synchronous ([`Pending::lasting`]), so a pipeline released then would be
-/// made again on the title thread at its first dispatch.
-fn keep_compute_for(
-    mode: KeepCompute,
-    waits_for_all: bool,
-    listed: &std::collections::HashSet<String>,
-    dispatched: bool,
-    holding: bool,
-    key: &str,
-) -> bool {
-    match mode {
-        KeepCompute::All => true,
-        KeepCompute::Dispatched => {
-            !waits_for_all || listed.is_empty() || dispatched || !holding || listed.contains(key)
-        }
+/// What a parsed `LARP_KEEP_COMPUTE` word acts as in this tree: the word, with
+/// `dispatched` acted as `all` while selective retention is disabled here
+/// ([`SELECTIVE_COMPUTE_RETENTION_ENABLED`]).
+fn effective_keep_compute(parsed: KeepCompute) -> KeepCompute {
+    if parsed == KeepCompute::Dispatched && !SELECTIVE_COMPUTE_RETENTION_ENABLED {
+        KeepCompute::All
+    } else {
+        parsed
     }
 }
 
-/// Whether a compute pipeline is kept from its making on. Every one, unless
-/// `LARP_KEEP_COMPUTE=dispatched`: then only the ones dispatches of earlier
-/// runs asked for (`created::dispatched`), every one while none is listed,
-/// only while a dispatch waits for a pipeline being made ([`waits_for_all`]),
-/// every key a dispatch has asked for this run (`created::dispatched_now`),
-/// and every one made once the hold is over ([`holding_input`] cleared).
-/// The rest are made for their blob and released, or passed over where the blob
-/// is on disk; a dispatch that asks for one waits while it is made again from
-/// its blob (dispatches are [`Pending::lasting`]) and lists it for the next
-/// start — once, and kept from then on.
-fn keep_compute(key: &str) -> bool {
-    static MODE: OnceLock<KeepCompute> = OnceLock::new();
-    static LISTED: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| {
-        let mode = parse_keep_compute(std::env::var_os("LARP_KEEP_COMPUTE").as_deref());
-        if mode == KeepCompute::Dispatched {
-            tracing::info!(
-                waits = waits_for_all(),
-                "pipelines: only compute pipelines dispatched in earlier runs are kept once made, while dispatches wait \
-                 for theirs (LARP_KEEP_COMPUTE=dispatched)"
-            );
-        }
-        mode
-    });
-    if mode == KeepCompute::All || !waits_for_all() {
-        return true;
+/// The mode `LARP_KEEP_COMPUTE` acts as for `value` in this tree: the parsed
+/// word acted as `effective_keep_compute` says, with the one startup warning
+/// when the value named selective retention and it is disabled here
+/// ([`warn_selective_compute_disabled_once`]).
+fn resolve_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
+    let parsed = parse_keep_compute(value);
+    if parsed == KeepCompute::Dispatched && !SELECTIVE_COMPUTE_RETENTION_ENABLED {
+        warn_selective_compute_disabled_once();
     }
-    let listed = LISTED.get_or_init(|| {
-        let listed = super::created::dispatched();
-        tracing::info!(
-            count = listed.len(),
-            "pipelines: compute pipelines dispatched in earlier runs (LARP_KEEP_COMPUTE)"
+    effective_keep_compute(parsed)
+}
+
+/// The one startup warning for `LARP_KEEP_COMPUTE=dispatched`, said once per
+/// process: selective compute retention is disabled in this tree, and why.
+fn warn_selective_compute_disabled_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "pipelines: LARP_KEEP_COMPUTE=dispatched is disabled in this tree: selective compute retention \
+             makes a compute pipeline the history does not name again on the title thread at its first \
+             dispatch, with no wait budget, and the 2026-12-18 run showed delayed/broken RT lighting with \
+             it; every compute pipeline is kept, as with all"
         );
-        listed
     });
-    keep_compute_for(mode, true, listed, super::created::dispatched_now(key), holding_input(), key)
+}
+
+/// Whether a compute pipeline is kept from its making on ([`Pending::make`]'s
+/// `keep_resident` term for one): every one, whatever `LARP_KEEP_COMPUTE` says
+/// ([`keep_compute`]); a graphics pipeline is not kept by this term.
+fn keeps_compute_resident(compute: bool) -> bool {
+    compute && keep_compute()
+}
+
+/// Whether a compute pipeline is kept from its making on: every one, always.
+/// `LARP_KEEP_COMPUTE` is read once, here; `dispatched` is accepted, warns
+/// once and acts as `all` ([`resolve_keep_compute`]), so this answers `true`
+/// for every word while [`SELECTIVE_COMPUTE_RETENTION_ENABLED`] is off.
+fn keep_compute() -> bool {
+    static MODE: OnceLock<KeepCompute> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| resolve_keep_compute(std::env::var_os("LARP_KEEP_COMPUTE").as_deref()));
+    mode == KeepCompute::All
 }
 
 /// The title's watchdog heartbeat (0: not known for this build).
@@ -1649,15 +1658,8 @@ fn queue(p: &Arc<Pending>) {
     // a live pipeline, so that one is made and kept now — every creation in
     // the world's load with `LARP_KEEP_WORLD_LOAD` on (the default), and any
     // load window's warmed ones with it off (row 3 of the register: the draw
-    // that would make it is the frame's stop). A compute one is made and kept
-    // now once the hold is over ([`queue_skips_warmed`]): a dispatch waits for
-    // its pipeline synchronously, so it is never left to its first dispatch.
-    let computes_in_play = p.computes() && !holding_input();
-    let preloaded = if queue_skips_warmed(
-        p.warmed.load(Ordering::Relaxed),
-        p.world.load(Ordering::Relaxed),
-        computes_in_play,
-    ) {
+    // that would make it is the frame's stop).
+    let preloaded = if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         // A compute one is made now instead with `LARP_PRELOAD_ON_CREATION`
         // ([`preload_on_creation`]): a dispatch is synchronous, and its create
         // on the dispatch thread is a frame's stop, not a missing effect.
@@ -1687,22 +1689,9 @@ static SKIPPED_WARMED: AtomicU64 = AtomicU64::new(0);
 static PRELOADED_ON_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
-/// its blob and released, unless a load window marked it ([`load_marks`]) or
-/// it is a compute pipeline the title creates once the hold is over
-/// (`computes_in_play`).
-///
-/// A compute pipeline is never left to its first dispatch: a dispatch waits
-/// for its pipeline synchronously and for as long as it takes
-/// ([`Pending::lasting`], `Ask::Full` → `wait_for`), where a draw is dropped
-/// for one frame by the budget. `LARP_KEEP_COMPUTE=dispatched` releases the
-/// compute pipelines the history does not name while the title is held at its
-/// menu; one the title creates again in play is made now by a worker and kept
-/// ([`keep_compute_for`]'s `!holding`), not left warm-and-released for the
-/// dispatch that would remake it on the title thread. With the default
-/// (`all`) a compute pipeline is never released unasked, so its `warmed` is
-/// never set and nothing here changes.
-fn queue_skips_warmed(warmed: bool, marked: bool, computes_in_play: bool) -> bool {
-    warmed && !marked && !computes_in_play
+/// its blob and released, unless a load window marked it ([`load_marks`]).
+fn queue_skips_warmed(warmed: bool, marked: bool) -> bool {
+    warmed && !marked
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -3938,7 +3927,6 @@ fn preload_exit_code(queued: u64, waited: Duration, limit: Duration) -> Option<i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn a_full_world_load_stops_reading_the_commit() {
@@ -4171,15 +4159,10 @@ mod tests {
 
     #[test]
     fn a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it() {
-        assert!(!queue_skips_warmed(false, false, false));
-        assert!(!queue_skips_warmed(false, true, false));
-        assert!(queue_skips_warmed(true, false, false));
-        assert!(!queue_skips_warmed(true, true, false));
-        // A compute pipeline the title creates again in play is made now rather
-        // than left to its first dispatch: a dispatch waits for it on the title
-        // thread, a draw is dropped for one frame by the budget.
-        assert!(!queue_skips_warmed(true, false, true));
-        assert!(!queue_skips_warmed(true, true, true));
+        assert!(!queue_skips_warmed(false, false));
+        assert!(!queue_skips_warmed(false, true));
+        assert!(queue_skips_warmed(true, false));
+        assert!(!queue_skips_warmed(true, true));
     }
 
     #[test]
@@ -5075,7 +5058,7 @@ mod tests {
             assert_eq!(
                 parse(Some(dispatched)),
                 KeepCompute::Dispatched,
-                "{dispatched:?} must enable selective compute retention"
+                "{dispatched:?} must name selective compute retention (accepted, disabled here)"
             );
         }
         #[cfg(windows)]
@@ -5086,176 +5069,131 @@ mod tests {
         }
     }
 
-    #[test]
-    fn keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled() {
-        let empty = HashSet::new();
-        let populated = HashSet::from(["aa11".to_owned()]);
-        let (held, play) = (true, false);
+    /// Every WARN line `f` logs, as its `message` field's debug text (the tree's
+    /// tests keep lines the way `host.rs` and `safecopy.rs` do).
+    fn warn_lines(f: impl FnOnce()) -> Vec<String> {
+        struct Lines(Arc<Mutex<Vec<String>>>);
 
-        // Default `All` always keeps every compute pipeline.
-        assert!(keep_compute_for(KeepCompute::All, true, &populated, false, held, "aa11"));
-        assert!(keep_compute_for(KeepCompute::All, true, &populated, false, held, "unseen"));
-        assert!(keep_compute_for(KeepCompute::All, false, &populated, false, held, "unseen"));
+        impl tracing::Subscriber for Lines {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
 
-        // `Dispatched` falls back to keeping all when history is empty (missing/empty/corrupt).
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, false, held, "unseen"));
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
 
-        // `Dispatched` falls back to keeping all when full wait (`waits_for_all`) is disabled.
-        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, false, held, "aa11"));
-        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, false, held, "unseen"));
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
 
-        // `Dispatched` with full wait and populated history retains only previously dispatched keys.
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, false, held, "aa11"));
-        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &populated, false, held, "unseen"));
-        // ... unless a dispatch has asked for the key in this run, or the title is in play.
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, true, held, "unseen"));
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, false, play, "unseen"));
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Text(String);
+                impl tracing::field::Visit for Text {
+                    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut text = Text(String::new());
+                event.record(&mut text);
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.0);
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lines(lines.clone()), f);
+        let kept = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        kept
     }
 
-    /// A compute dispatch key used again is not released between uses.
+    /// `LARP_KEEP_COMPUTE` is disabled in this tree: the word `dispatched` is
+    /// part of the contract and acts as `all`, every word keeps every compute
+    /// pipeline, and `Pending::make`'s compute term keeps one.
     ///
-    /// Under `LARP_KEEP_COMPUTE=dispatched` an unseen compute pipeline was
-    /// warmed for its blob, released, and then made a second time from its
-    /// blob on the title thread at its first dispatch (`Ask::Full` →
-    /// `wait_for` → `make_here`, unbudgeted). A key a dispatch has asked for
-    /// in this run, and any compute pipeline the title makes once the hold is
-    /// over, is kept from its making on; a one-shot pipeline the history does
-    /// not name is still warmed and released while the title is held.
+    /// The word table is `parse` → `effective`: `keep_compute()` reads the
+    /// environment once per process (`OnceLock`) and caches one word, so the
+    /// process itself sees a single word (whichever the test environment has,
+    /// unset here).
     #[test]
-    fn keep_compute_dispatched_keeps_a_key_used_again_and_releases_a_one_shot() {
-        use super::super::manifest::{Mode, Warm, warm_decision};
-
-        let history = HashSet::from(["aa11".to_owned()]);
-        let (held, play) = (true, false);
-
-        // A key a dispatch has asked for in this run: kept from the making on,
-        // even while the title is still held, never blob-only, never released.
-        let again = pending("compute", "compute-used-twice");
-        let keep_again = keep_compute_for(KeepCompute::Dispatched, true, &history, true, held, again.key());
-        assert!(keep_again, "a key a dispatch has used in this run is not released between uses");
-        assert!(!again.needs_blob_only(keep_again));
-        assert_eq!(warm_decision(Mode::On, again.needs_blob_only(keep_again), true, true), Warm::Normal);
-        again.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(!again.release_if_unasked(keep_again), "a key dispatched this run stays resident");
-        assert!(!again.warmed.load(Ordering::Relaxed));
-        assert!(!queue_skips_warmed(
-            again.warmed.load(Ordering::Relaxed),
-            again.world.load(Ordering::Relaxed),
-            true,
-        ));
-
-        // A compute pipeline the title makes once the hold is over: kept,
-        // whatever the history says, so its dispatch does not remake it.
-        let scene = pending("compute", "compute-new-in-play");
-        let keep_scene = keep_compute_for(KeepCompute::Dispatched, true, &history, false, play, scene.key());
-        assert!(keep_scene, "a compute pipeline made in play is kept, not warmed and released for a remake");
-        assert!(!scene.needs_blob_only(keep_scene));
-        scene.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(!scene.release_if_unasked(keep_scene));
-
-        // A one-shot pipeline: while the title is held, not in the history and
-        // not dispatched this run, warmed for its blob and released.
-        let one_shot = pending("compute", "compute-one-shot");
-        let keep_one_shot = keep_compute_for(KeepCompute::Dispatched, true, &history, false, held, one_shot.key());
-        assert!(!keep_one_shot);
-        assert!(one_shot.needs_blob_only(keep_one_shot));
-        one_shot.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(one_shot.release_if_unasked(keep_one_shot), "an unasked one-shot compute pipeline is released");
-        assert!(one_shot.warmed.load(Ordering::Relaxed));
-        assert_eq!(one_shot.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        // Recreated after the hold, it is made and kept, not left to its first dispatch.
-        assert!(!queue_skips_warmed(
-            one_shot.warmed.load(Ordering::Relaxed),
-            one_shot.world.load(Ordering::Relaxed),
-            true,
-        ));
-        let keep_recreated = keep_compute_for(KeepCompute::Dispatched, true, &history, false, play, one_shot.key());
-        assert!(keep_recreated);
-        assert!(!one_shot.release_if_unasked(keep_recreated), "recreated in play, it is kept once made");
+    fn keep_compute_dispatched_is_disabled_and_acts_as_all() {
+        use std::ffi::OsStr;
+        // Re-enabling selective compute retention without closing the remake it
+        // costs fails here: a compute pipeline the history does not name is
+        // made again synchronously on the title thread, with no wait budget, at
+        // its first dispatch (the fleet-5-kc-a1 defect).
+        assert!(
+            !SELECTIVE_COMPUTE_RETENTION_ENABLED,
+            "selective compute retention was re-enabled: close the unbudgeted first-dispatch remake of a \
+             compute pipeline the history does not name before turning LARP_KEEP_COMPUTE=dispatched back on"
+        );
+        // The word is still part of the contract ...
+        for dispatched in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
+            assert_eq!(
+                parse_keep_compute(Some(OsStr::new(dispatched))),
+                KeepCompute::Dispatched,
+                "{dispatched:?} must name selective compute retention (accepted, disabled here)"
+            );
+        }
+        // ... and every word acts as `all`: every compute pipeline is kept.
+        for word in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("all"),
+            Some(" ALL "),
+            Some("0"),
+            Some("1"),
+            Some("dispatched"),
+            Some("DISPATCHED"),
+            Some(" dispatched "),
+            Some("Dispatched\r"),
+        ] {
+            let parsed = parse_keep_compute(word.map(OsStr::new));
+            assert_eq!(
+                effective_keep_compute(parsed),
+                KeepCompute::All,
+                "{word:?} must keep every compute pipeline"
+            );
+        }
+        // The wiring `Pending::make` uses: the compute term asks `keep_compute`,
+        // which answers keep; a graphics pipeline is not kept by that term.
+        assert!(keeps_compute_resident(true), "a compute pipeline is kept, whatever LARP_KEEP_COMPUTE says");
+        assert!(!keeps_compute_resident(false), "a graphics pipeline is not kept by the compute term");
     }
 
+    /// `LARP_KEEP_COMPUTE=dispatched` warns once (per process) that selective
+    /// compute retention is disabled in this tree, and why, and acts as `all`.
     #[test]
-    fn keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand() {
-        use super::super::manifest::{Mode, Warm, warm_decision};
-
-        let dispatched_pso = pending("compute", "compute-dispatched");
-        let unseen_cold = pending("compute", "compute-unseen-cold");
-        let unseen_warm = pending("compute", "compute-unseen-warm");
-        let unseen_raced = pending("compute", "compute-unseen-raced");
-        let history = HashSet::from([dispatched_pso.key().to_owned()]);
-
-        // 1. Previously dispatched compute PSO stays resident (never blob-only or skipped).
-        let keep_dispatched = keep_compute_for(KeepCompute::Dispatched, true, &history, false, true, dispatched_pso.key());
-        assert!(keep_dispatched);
-        assert!(!dispatched_pso.needs_blob_only(keep_dispatched));
-        assert_eq!(warm_decision(Mode::On, dispatched_pso.needs_blob_only(keep_dispatched), true, true), Warm::Normal);
-        dispatched_pso.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(!dispatched_pso.release_if_unasked(keep_dispatched));
-
-        // 2. Unseen compute PSO without blob on disk compiles for its blob and is then released.
-        let keep_cold = keep_compute_for(KeepCompute::Dispatched, true, &history, false, true, unseen_cold.key());
-        assert!(!keep_cold);
-        assert!(unseen_cold.needs_blob_only(keep_cold));
-        unseen_cold.queue_state.store(MAKING, Ordering::Relaxed);
-        let warmed = warm_or_make(
-            false,
-            || (Some("compiled-for-blob"), false),
-            || panic!("compiled path releases after warm_or_make"),
-            || panic!("no remake"),
+    fn keep_compute_dispatched_warns_once_that_selective_retention_is_disabled_here() {
+        use std::ffi::OsStr;
+        // One warning per process (`Once`), so the test process must not have
+        // resolved the word before this test (an unset variable does not).
+        assert!(
+            std::env::var_os("LARP_KEEP_COMPUTE").is_none(),
+            "the test process must run with LARP_KEEP_COMPUTE unset: keep_compute() caches it once"
         );
-        assert_eq!(warmed, Some(Some("compiled-for-blob")));
-        assert!(unseen_cold.release_if_unasked(keep_cold), "unseen compute PSO must drop after blob warmup");
-        assert!(unseen_cold.warmed.load(Ordering::Relaxed));
-        assert_eq!(unseen_cold.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        assert!(queue_skips_warmed(
-            unseen_cold.warmed.load(Ordering::Relaxed),
-            unseen_cold.world.load(Ordering::Relaxed),
-            false,
-        ));
-
-        // 3. Unseen compute PSO on a warm run with blob on disk is passed over and dropped without compiling.
-        let keep_warm = keep_compute_for(KeepCompute::Dispatched, true, &history, false, true, unseen_warm.key());
-        assert!(!keep_warm);
-        let warming = unseen_warm.needs_blob_only(keep_warm);
-        assert!(warming);
-        let skip = warm_decision(Mode::On, warming, true, true) == Warm::Skip;
-        assert!(skip);
-        unseen_warm.queue_state.store(MAKING, Ordering::Relaxed);
-        let skipped = warm_or_make(
-            skip,
-            || panic!("warm manifest hit must not compile or describe"),
-            || unseen_warm.release_if_unasked(keep_warm),
-            || -> Option<&str> { panic!("unasked compute PSO must not remake") },
-        );
-        assert_eq!(skipped, None);
-        assert!(unseen_warm.warmed.load(Ordering::Relaxed));
-        assert_eq!(unseen_warm.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-
-        // 4. Runtime dispatch of a released unseen compute PSO re-queues, never drops on budget,
-        //    and reloads cleanly from its warm blob without releasing again.
-        unseen_warm.asked.store(42, Ordering::Relaxed);
-        assert!(unseen_warm.lasting(), "compute dispatches are lasting and never dropped on budget");
-        let mut queue = Queue::new();
-        assert_eq!(queue.push(&unseen_warm, REQUESTED), Some(true));
-        let popped = queue.pop(0).expect("requested compute PSO must pop");
-        assert!(Arc::ptr_eq(&popped, &unseen_warm));
-        assert!(!unseen_warm.needs_blob_only(keep_warm), "asked compute PSO is no longer blob-only");
-        assert_eq!(warm_decision(Mode::On, unseen_warm.needs_blob_only(keep_warm), true, true), Warm::Normal);
-        assert!(!unseen_warm.release_if_unasked(keep_warm), "asked compute PSO must stay resident after reload");
-
-        // 5. Runtime dispatch racing a manifest skip refuses release and reloads immediately.
-        let keep_raced = keep_compute_for(KeepCompute::Dispatched, true, &history, false, true, unseen_raced.key());
-        assert!(!keep_raced);
-        unseen_raced.queue_state.store(MAKING, Ordering::Relaxed);
-        unseen_raced.asked.store(43, Ordering::Relaxed);
-        let reloaded = warm_or_make(
-            true,
-            || panic!("skipped before ask"),
-            || unseen_raced.release_if_unasked(keep_raced),
-            || Some("reloaded-from-blob"),
-        );
-        assert_eq!(reloaded, Some(Some("reloaded-from-blob")));
-        assert!(!unseen_raced.warmed.load(Ordering::Relaxed));
+        let lines = warn_lines(|| {
+            for _ in 0..3 {
+                assert_eq!(
+                    resolve_keep_compute(Some(OsStr::new("dispatched"))),
+                    KeepCompute::All,
+                    "dispatched acts as all"
+                );
+            }
+            assert_eq!(resolve_keep_compute(Some(OsStr::new("DISPATCHED"))), KeepCompute::All);
+            assert_eq!(resolve_keep_compute(Some(OsStr::new("all"))), KeepCompute::All);
+            assert_eq!(resolve_keep_compute(None), KeepCompute::All);
+        });
+        assert_eq!(lines.len(), 1, "one warning for the run, got {lines:?}");
+        assert!(lines[0].contains("LARP_KEEP_COMPUTE=dispatched is disabled"), "{lines:?}");
+        assert!(lines[0].contains("RT lighting"), "{lines:?}");
+        assert!(lines[0].contains("every compute pipeline is kept"), "{lines:?}");
     }
 }
 
