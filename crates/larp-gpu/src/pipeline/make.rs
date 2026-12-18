@@ -3896,6 +3896,7 @@ fn preload_exit_code(queued: u64, waited: Duration, limit: Duration) -> Option<i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn a_full_world_load_stops_reading_the_commit() {
@@ -4989,6 +4990,131 @@ mod tests {
         assert_eq!(lanes.filled_for[1], None);
         assert!(lanes.filled_for[2].is_some_and(|age| age > Duration::from_secs(119)));
     }
+
+    #[test]
+    fn keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched() {
+        use std::ffi::OsStr;
+        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
+
+        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
+            assert_eq!(parse(all), KeepCompute::All, "{all:?} must keep all compute pipelines");
+        }
+        for dispatched in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
+            assert_eq!(
+                parse(Some(dispatched)),
+                KeepCompute::Dispatched,
+                "{dispatched:?} must enable selective compute retention"
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let non_utf16 = std::ffi::OsString::from_wide(&[0x64, 0xD800]);
+            assert_eq!(parse_keep_compute(Some(&non_utf16)), KeepCompute::All);
+        }
+    }
+
+    #[test]
+    fn keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled() {
+        let empty = HashSet::new();
+        let populated = HashSet::from(["aa11".to_owned()]);
+
+        // Default `All` always keeps every compute pipeline.
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "unseen"));
+        assert!(keep_compute_for(KeepCompute::All, false, &populated, "unseen"));
+
+        // `Dispatched` falls back to keeping all when history is empty (missing/empty/corrupt).
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
+
+        // `Dispatched` falls back to keeping all when full wait (`waits_for_all`) is disabled.
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "unseen"));
+
+        // `Dispatched` with full wait and populated history retains only previously dispatched keys.
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, "aa11"));
+        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &populated, "unseen"));
+    }
+
+    #[test]
+    fn keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand() {
+        use super::super::manifest::{Mode, Warm, warm_decision};
+
+        let dispatched_pso = pending("compute", "compute-dispatched");
+        let unseen_cold = pending("compute", "compute-unseen-cold");
+        let unseen_warm = pending("compute", "compute-unseen-warm");
+        let unseen_raced = pending("compute", "compute-unseen-raced");
+        let history = HashSet::from([dispatched_pso.key().to_owned()]);
+
+        // 1. Previously dispatched compute PSO stays resident (never blob-only or skipped).
+        let keep_dispatched = keep_compute_for(KeepCompute::Dispatched, true, &history, dispatched_pso.key());
+        assert!(keep_dispatched);
+        assert!(!dispatched_pso.needs_blob_only(keep_dispatched));
+        assert_eq!(warm_decision(Mode::On, dispatched_pso.needs_blob_only(keep_dispatched), true, true), Warm::Normal);
+        dispatched_pso.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!dispatched_pso.release_if_unasked(keep_dispatched));
+
+        // 2. Unseen compute PSO without blob on disk compiles for its blob and is then released.
+        let keep_cold = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_cold.key());
+        assert!(!keep_cold);
+        assert!(unseen_cold.needs_blob_only(keep_cold));
+        unseen_cold.queue_state.store(MAKING, Ordering::Relaxed);
+        let warmed = warm_or_make(
+            false,
+            || (Some("compiled-for-blob"), false),
+            || panic!("compiled path releases after warm_or_make"),
+            || panic!("no remake"),
+        );
+        assert_eq!(warmed, Some(Some("compiled-for-blob")));
+        assert!(unseen_cold.release_if_unasked(keep_cold), "unseen compute PSO must drop after blob warmup");
+        assert!(unseen_cold.warmed.load(Ordering::Relaxed));
+        assert_eq!(unseen_cold.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(queue_skips_warmed(unseen_cold.warmed.load(Ordering::Relaxed), unseen_cold.world.load(Ordering::Relaxed)));
+
+        // 3. Unseen compute PSO on a warm run with blob on disk is passed over and dropped without compiling.
+        let keep_warm = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_warm.key());
+        assert!(!keep_warm);
+        let warming = unseen_warm.needs_blob_only(keep_warm);
+        assert!(warming);
+        let skip = warm_decision(Mode::On, warming, true, true) == Warm::Skip;
+        assert!(skip);
+        unseen_warm.queue_state.store(MAKING, Ordering::Relaxed);
+        let skipped = warm_or_make(
+            skip,
+            || panic!("warm manifest hit must not compile or describe"),
+            || unseen_warm.release_if_unasked(keep_warm),
+            || -> Option<&str> { panic!("unasked compute PSO must not remake") },
+        );
+        assert_eq!(skipped, None);
+        assert!(unseen_warm.warmed.load(Ordering::Relaxed));
+        assert_eq!(unseen_warm.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // 4. Runtime dispatch of a released unseen compute PSO re-queues, never drops on budget,
+        //    and reloads cleanly from its warm blob without releasing again.
+        unseen_warm.asked.store(42, Ordering::Relaxed);
+        assert!(unseen_warm.lasting(), "compute dispatches are lasting and never dropped on budget");
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&unseen_warm, REQUESTED), Some(true));
+        let popped = queue.pop(0).expect("requested compute PSO must pop");
+        assert!(Arc::ptr_eq(&popped, &unseen_warm));
+        assert!(!unseen_warm.needs_blob_only(keep_warm), "asked compute PSO is no longer blob-only");
+        assert_eq!(warm_decision(Mode::On, unseen_warm.needs_blob_only(keep_warm), true, true), Warm::Normal);
+        assert!(!unseen_warm.release_if_unasked(keep_warm), "asked compute PSO must stay resident after reload");
+
+        // 5. Runtime dispatch racing a manifest skip refuses release and reloads immediately.
+        let keep_raced = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_raced.key());
+        assert!(!keep_raced);
+        unseen_raced.queue_state.store(MAKING, Ordering::Relaxed);
+        unseen_raced.asked.store(43, Ordering::Relaxed);
+        let reloaded = warm_or_make(
+            true,
+            || panic!("skipped before ask"),
+            || unseen_raced.release_if_unasked(keep_raced),
+            || Some("reloaded-from-blob"),
+        );
+        assert_eq!(reloaded, Some(Some("reloaded-from-blob")));
+        assert!(!unseen_raced.warmed.load(Ordering::Relaxed));
+    }
 }
 
 #[cfg(test)]
@@ -5187,7 +5313,6 @@ mod take_tests {
 #[cfg(test)]
 mod ask_tests {
     use super::*;
-    use std::collections::HashSet;
 
     /// `LARP_PIPELINE_WAIT_MS=8`, the launcher's own value.
     const BUDGET: Option<Duration> = Some(BUDGET_EIGHT);
@@ -5566,128 +5691,4 @@ mod ask_tests {
         assert_eq!(counted_as(Made::Making), Missing::Unmade);
     }
 
-    #[test]
-    fn keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched() {
-        use std::ffi::OsStr;
-        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
-
-        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
-            assert_eq!(parse(all), KeepCompute::All, "{all:?} must keep all compute pipelines");
-        }
-        for dispatched in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
-            assert_eq!(
-                parse(Some(dispatched)),
-                KeepCompute::Dispatched,
-                "{dispatched:?} must enable selective compute retention"
-            );
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStringExt;
-            let non_utf16 = std::ffi::OsString::from_wide(&[0x64, 0xD800]);
-            assert_eq!(parse_keep_compute(Some(&non_utf16)), KeepCompute::All);
-        }
-    }
-
-    #[test]
-    fn keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled() {
-        let empty = HashSet::new();
-        let populated = HashSet::from(["aa11".to_owned()]);
-
-        // Default `All` always keeps every compute pipeline.
-        assert!(keep_compute_for(KeepCompute::All, true, &populated, "aa11"));
-        assert!(keep_compute_for(KeepCompute::All, true, &populated, "unseen"));
-        assert!(keep_compute_for(KeepCompute::All, false, &populated, "unseen"));
-
-        // `Dispatched` falls back to keeping all when history is empty (missing/empty/corrupt).
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
-
-        // `Dispatched` falls back to keeping all when full wait (`waits_for_all`) is disabled.
-        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "aa11"));
-        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "unseen"));
-
-        // `Dispatched` with full wait and populated history retains only previously dispatched keys.
-        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, "aa11"));
-        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &populated, "unseen"));
-    }
-
-    #[test]
-    fn keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand() {
-        use super::super::manifest::{Mode, Warm, warm_decision};
-
-        let dispatched_pso = pending("compute", "compute-dispatched");
-        let unseen_cold = pending("compute", "compute-unseen-cold");
-        let unseen_warm = pending("compute", "compute-unseen-warm");
-        let unseen_raced = pending("compute", "compute-unseen-raced");
-        let history = HashSet::from([dispatched_pso.key().to_owned()]);
-
-        // 1. Previously dispatched compute PSO stays resident (never blob-only or skipped).
-        let keep_dispatched = keep_compute_for(KeepCompute::Dispatched, true, &history, dispatched_pso.key());
-        assert!(keep_dispatched);
-        assert!(!dispatched_pso.needs_blob_only(keep_dispatched));
-        assert_eq!(warm_decision(Mode::On, dispatched_pso.needs_blob_only(keep_dispatched), true, true), Warm::Normal);
-        dispatched_pso.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(!dispatched_pso.release_if_unasked(keep_dispatched));
-
-        // 2. Unseen compute PSO without blob on disk compiles for its blob and is then released.
-        let keep_cold = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_cold.key());
-        assert!(!keep_cold);
-        assert!(unseen_cold.needs_blob_only(keep_cold));
-        unseen_cold.queue_state.store(MAKING, Ordering::Relaxed);
-        let warmed = warm_or_make(
-            false,
-            || (Some("compiled-for-blob"), false),
-            || panic!("compiled path releases after warm_or_make"),
-            || panic!("no remake"),
-        );
-        assert_eq!(warmed, Some(Some("compiled-for-blob")));
-        assert!(unseen_cold.release_if_unasked(keep_cold), "unseen compute PSO must drop after blob warmup");
-        assert!(unseen_cold.warmed.load(Ordering::Relaxed));
-        assert_eq!(unseen_cold.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        assert!(queue_skips_warmed(unseen_cold.warmed.load(Ordering::Relaxed), unseen_cold.world.load(Ordering::Relaxed)));
-
-        // 3. Unseen compute PSO on a warm run with blob on disk is passed over and dropped without compiling.
-        let keep_warm = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_warm.key());
-        assert!(!keep_warm);
-        let warming = unseen_warm.needs_blob_only(keep_warm);
-        assert!(warming);
-        let skip = warm_decision(Mode::On, warming, true, true) == Warm::Skip;
-        assert!(skip);
-        unseen_warm.queue_state.store(MAKING, Ordering::Relaxed);
-        let skipped = warm_or_make(
-            skip,
-            || panic!("warm manifest hit must not compile or describe"),
-            || unseen_warm.release_if_unasked(keep_warm),
-            || -> Option<&str> { panic!("unasked compute PSO must not remake") },
-        );
-        assert_eq!(skipped, None);
-        assert!(unseen_warm.warmed.load(Ordering::Relaxed));
-        assert_eq!(unseen_warm.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-
-        // 4. Runtime dispatch of a released unseen compute PSO re-queues, never drops on budget,
-        //    and reloads cleanly from its warm blob without releasing again.
-        unseen_warm.asked.store(42, Ordering::Relaxed);
-        assert!(unseen_warm.lasting(), "compute dispatches are lasting and never dropped on budget");
-        let mut queue = Queue::new();
-        assert_eq!(queue.push(&unseen_warm, REQUESTED), Some(true));
-        let popped = queue.pop(0).expect("requested compute PSO must pop");
-        assert!(Arc::ptr_eq(&popped, &unseen_warm));
-        assert!(!unseen_warm.needs_blob_only(keep_warm), "asked compute PSO is no longer blob-only");
-        assert_eq!(warm_decision(Mode::On, unseen_warm.needs_blob_only(keep_warm), true, true), Warm::Normal);
-        assert!(!unseen_warm.release_if_unasked(keep_warm), "asked compute PSO must stay resident after reload");
-
-        // 5. Runtime dispatch racing a manifest skip refuses release and reloads immediately.
-        let keep_raced = keep_compute_for(KeepCompute::Dispatched, true, &history, unseen_raced.key());
-        assert!(!keep_raced);
-        unseen_raced.queue_state.store(MAKING, Ordering::Relaxed);
-        unseen_raced.asked.store(43, Ordering::Relaxed);
-        let reloaded = warm_or_make(
-            true,
-            || panic!("skipped before ask"),
-            || unseen_raced.release_if_unasked(keep_raced),
-            || Some("reloaded-from-blob"),
-        );
-        assert_eq!(reloaded, Some(Some("reloaded-from-blob")));
-        assert!(!unseen_raced.warmed.load(Ordering::Relaxed));
-    }
 }
