@@ -474,6 +474,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RESIDENCY_PRIORITY",
     "LARP_RT_POSITIONS_MB",
     "LARP_RT_WHOLE",
+    // Barrier scoping changes command recording, not a pipeline description.
+    "LARP_SCOPED_COPY_BARRIER",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_WINE_NO_SPARSE",
     "LARP_ZEROED_HEAPS",
@@ -1364,7 +1366,7 @@ mod tests {
             "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
             "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
-            "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD", "LARP_INPLACE_OBJECTS",
+            "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD", "LARP_INPLACE_OBJECTS", "LARP_SCOPED_COPY_BARRIER",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
             "LARP_DESCRIPTOR_STRIPES", "LARP_COPY_MEMO", "LARP_OPT_SKIP_UNTOUCHED_LISTS", "LARP_INDIRECT_PARTS",
@@ -1383,6 +1385,8 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_INPLACE_OBJECTS", "0"),
             ("LARP_INPLACE_OBJECTS", "1"),
+            ("LARP_SCOPED_COPY_BARRIER", "0"),
+            ("LARP_SCOPED_COPY_BARRIER", "1"),
             // The host-runtime knobs upstream covers in its own analogue of this
             // test: neither side of an A/B of them may invalidate the manifest.
             ("LARP_DESCRIPTOR_STRIPES", "0"),
@@ -1806,6 +1810,7 @@ mod tests {
         "LARP_RT_POSITIONS_MB",
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
+        "LARP_SCOPED_COPY_BARRIER",
         "LARP_SDL_PATH",
         "LARP_SEND_AS_PREPARED",
         "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
