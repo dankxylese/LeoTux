@@ -1,0 +1,70 @@
+# Work register — the 2026-12-18 upstream-pick fleet (s31 / s32)
+
+Checklist for the fleet that implemented the 2026-12-18 scout picks
+([`logs/2026-12-18-save-levers-inplace-dec16-scouts.md`](logs/2026-12-18-save-levers-inplace-dec16-scouts.md) §"What is left").
+Status is one of `done`, `running`, `queued`, `blocked`, `parked`. The narrative of the 30 fps plan stays in
+[`TODO.md`](TODO.md); the 30 fps register is [`work-register-2026-12-17-30fps.md`](work-register-2026-12-17-30fps.md).
+Every lane has a record at `logs/2026-12-18-lane-<lane>.md`, a fresh-context verification report under
+`$PROJECT/run-dirs/fleet/s31/<lane>-verify-*.md`, and (where a round found something) a fix round and bounded
+round-2 verification. All lanes were cut into their own worktrees; each port was verified against its upstream
+commit (hunks and tests); every lane ran `cargo check` (both feature arms + bare + `larp-gpu --tests` both arms)
+with zero errors and warnings; the orchestrator re-ran the merged tree's checks and Wine gate.
+
+## Wave 1 (6 lanes, merged `069740d7`)
+
+| id | lane | picks (upstream) | record status |
+|---|---|---|---|
+| P1 | `s31-mips-async` | larp `9f1018d3` + `f44a8dad` + `6fc5c0e7` + `c2ff68ba` (#3045 deferred detile), `13d9b4f1` (#4448 mip lock release), `fad4e5d2` (#6555 AVX2 unsent mip reads) | **done**; optional `edc05190`/`3cd5fb0c` not taken (depend on un-briefed `769817e8`/`f3a7113f`); verifier PASS WITH NOTES |
+| P2 | `s31-rt` | larp `86ae4598` (#5464), `245c7f9d` (#6364 kept indices), `06f513b8` (#5507 cross-queue RT order), `c5f9a1d1` (#2004), `559c45bc` (#6124), `da23cacf` (#6757), `7d8c67e1` (#5484), `de4ae5b4` (#4927); `2fb9b927` already in base (#6856) | **done**; #101 (`641c812c`) blocked (touches pieces.rs/draw.rs); verifier PASS WITH NOTES |
+| P3 | `s31-twins-barriers` | larp `f93a07e9` (#4011), vodka `0baee1c`, larp `17ee07f4` (#5563), larp `2ba567bc` (#252), vodka `17b0a51` card-constants scoped buffer barriers (NOT `7e11294`, issue #3417), larp-amd `LARP_DEPTH_ONLY_WAIT`, `LARP_EXP_WINDOW_CULL_ORDER` | **done**; verifier PASS WITH NOTES; start line added for the depth-only switch |
+| P4 | `s31-pieces-alloc` | vodka `f5377c8` + `d0ac26f` pieces PENDING split, `19c68e6` allocator retirement (`LARP_ALLOCATOR_RESETS`), `d0ac26f` `landable` Option, larp-amd #1404 pieces, larp-amd #1071 ray-query loop cap 4096, larp `47207067` texheap retry cell | **done** (texevents half of #4950 out of lane); verifier PASS WITH NOTES |
+| P5 | `s31-worldload-descriptor` | larp `8f9c7e96` (#6845 commit guard), `3384f9f0` (#6491), `3fe1d518` (#5145), `7ad8040b` (#6652), `c27ca4d1` startup overlap half, `41ad4993` (#6458 keep world-load pipelines default) | **done**; `25f5fdf8` (#6886) blocked (absent seams), `ebd92b72` premise absent (no dropped-once memory here); verifier PASS WITH NOTES |
+| P6 | `s31-shader-opt` | larp `0a7a86bd` native SM 6.2 FP16 behind `LARP_SHADER_OPT` bit 1024 + probe (+ larp-amd `LARP_NATIVE_HALF_OPS` capability check folded in), `faf162a6`, `2e254adc` bits 2048/4096, `196630ef`, `143d75f3`, `d77e3a67` (mesh fence half), `441178b1` | **done** (d77e3a67 raw-SRV widening blocked on absent `coalesce_raw_loads`); round-1 FAIL (3 substantive) → fix round → round-2 PASS WITH NOTES |
+
+## Wave 2 (7 lanes, merged `e0d5e4eb` + `lan/s32-mips-send`, `lane/s32-shader-more`)
+
+| id | lane | picks (upstream) | record status |
+|---|---|---|---|
+| P7 | `s32-texevents` | vodka `f95c0ab` + `24c529a` texevents reader shards (+ #2796 per-address HoL shape), `LARP_TEXEVENT_THREADS`; `3f1f5ef` HELD_LATELY 64×2; `4d323f0` descriptor spin yield; `24c529a` watch PageBits | **done**; round-1 FAIL (test completeness) → fix round → round-2 PASS WITH NOTES; prewarm/USED_LATELY/CopyBatch left (infra absent) |
+| P8 | `s32-copy-submit` | larp `4009a7ec` copy-wait class attribution, `27deb6d0` staging GPU_UPLOAD arenas, `8b7cb1b5` barrier-read skip, `cb9f97dc` empty indirect tails + `LARP_INDIRECT_PARTS`, `85e4df3c` heapfeed draw-record merge (partial), `c68ecc2f` RT/BVH descriptor batching | **done in part**; `46ee3524` absent, `d659cb9a` blocked (absent sendprep shape), `a89c9146` remainder blocked, `85e4df3c` remainder blocked; verifier PASS WITH NOTES |
+| P9 | `s32-pacing` | vodka `0e53bc9` frame plan/wait_until + issue #4056, larp `b5360b09` spin tail (`LARP_FRAME_SPIN_US`), larp `8644240d` fence-wait preservation | **done**; round-1 two low substantive (zero-wait yield, clamped late_us) → fix round → round-2 clean PASS |
+| P10 | `s32-amd-extra` | larp-amd #1412 `LARP_RQ_GUARDS`, `LARP_MESH_EXACT` report mode, `LARP_ALIAS_DIRECT`, `LARP_ZEROED_HEAPS`/`LARP_CARD_SPLIT`, `LARP_SEND_AS_PREPARED` report mode, `LARP_RETIRED_RAY_WALKS` opt-in A/B, memory-writing draws lasting, wave32 rows | **done in part**; round-1 FAIL (heaps assertion) + cosmetics → fix round → round-2 PASS WITH NOTES; mesh-exact exact/verify lowering, sendprep live split, #712 residency guard left |
+| P11 | `s32-memory-cache` | larp `d6310f96` finals::refresh, `92a9e408` allocator home cap (resized to this tree's 588 opens/frame supply), vodka `9ae1b88` descriptor ShaderHeaps leak + stage churn, larp `28722094` `LARP_KEEP_COMPUTE=dispatched`, `a54a203a` per-identity warm manifests, `45e647c0` preload exit status, `5bcdd98a` geometry tile mappings on the copy queue | **done in part**; round-1 FAIL (HOME_MOST=16 regression, test compile, toggle test, omitted descriptor hunks) → fix round → round-2 clean PASS; cache fsync (92a9e408 1a: pre-background-writer here), compile-concurrency, kept-mip ceiling `eb32d257` (feasible as adaptation, not done), commit-pressure, dstorage store left |
+| P12 | `s32-mips-send` | larp `3bb6c427` mip make-ahead (+ `Maker::Handles`), `4321006b` batch index + wave-batched mip barriers, `58f4edc2` parallel mip pre-creation WorkQueue pools | **done**; drain-accounting #6456 absent (AheadStats/ahead_line stand in); texevents half of #6797 untargetable (sharded readers); verifier PASS WITH NOTES |
+| P13 | `s32-shader-more` | larp `4a7c61ec` counted mask loops (+ retire 2 replacements), `0e1f8649` heap word place bits, `65de5065` frame-report batching, `2aae93b7` switch helpers + `LARP_TITLE_PRIORITY_MAX` + `LARP_DENORMALS` FTZ/DAZ + audio worker | **done in part**; pick 3 FG correctness and pick 5 blocked (FG stack / `coalesce_raw_loads` absent upstream parity); round-1 low substantive (quoted switch values) → fix round → round-2 PASS WITH NOTES |
+
+## Orchestrator change
+
+- Launcher default `LARP_INPLACE_OBJECTS=1` in `play.sh` and `linux/run.sh` (commit `7548613b`, owner decision):
+  the 30 fps dense-spot arm (`dense-inplace-1`, 32.65 ms / 30.55 fps; spot 33.00 / 30.3) is now a launcher default
+  beside `LARP_HOST_FLOAT=24`, `LARP_FED_GPU_UPLOAD=1` and `LARP_SUBMIT_AHEAD=1`; the layer default stays off.
+
+## Owed to the owner's next run window (no controlled A/B has been run on this tree)
+
+- **Dense spot / reference route A/Bs of this batch** on the merged tree: in-place default; baseline median/pair ms.
+- New switches to arm: `LARP_TEXEVENT_THREADS=1/2` (sharded readers), `LARP_ALLOCATOR_RESETS` (600 default under Wine),
+  `LARP_DEPTH_ONLY_WAIT=0` / `LARP_EXP_WINDOW_CULL_ORDER=0`, `LARP_SHADER_OPT=1151` (native FP16, needs passing device probe) /
+  `7295` (add bits 2048/4096), `LARP_WIDE_JOINS_ANY_GROUP=1`, `LARP_SHADER_D2=1`, `LARP_HOST_NATIVE16`, `LARP_KEEP_WORLD_LOAD=0` vs default,
+  `LARP_ALLOCATOR_RESETS=0` vs 600, `LARP_CARD_TIMES=1` copy-wait classes, `LARP_INDIRECT_PARTS=6`, `LARP_KEEP_COMPUTE=dispatched`
+  (second run), `LARP_RQ_GUARDS=1`, `LARP_RETIRED_RAY_WALKS=1`, `LARP_ALIAS_DIRECT`, `LARP_ZEROED_HEAPS`, `LARP_CARD_SPLIT`,
+  `LARP_MESH_EXACT=report`, `LARP_SEND_AS_PREPARED=report`, `LARP_FRAME_SPIN_US=1500`, `LARP_DENORMALS=flush`, `LARP_TITLE_PRIORITY_MAX=1`,
+  `LARP_TEXEVENT_THREADS`, descriptor spin policy A/B (128+yield vs 2048).
+- Wine gate tests are green on the merged tree; per-lane records list their new tests and what to read.
+
+## Still queued / not in a lane (the remaining scout picks and ideas)
+
+- larp: `81733f2f` slot-upkeep worker (large), `3d4ebb94` (19/21 hunks apply), `e6a95615` RT update revalidation (44 hunks),
+  `#4910` dense heap partial scan (`5d358114` + branch commits), `#4136` heap-pass unchanged slot, `#3900` dirty-span buffer-object
+  uploads, `#771` scoped copy barriers, `#2411` map/phone stalls, `#4550`/`#4871` ray TMin clamps, `#1049` replay PSOs, `#2689`/`#5549`
+  pool-empty, `0761c8d9` per-list draw counters, `998ef26a` drain accounting diagnostics, `25f5fdf8` (blocked seams), `#6456` drain line,
+  FG stack backport (needed for `7e525d66`/`7a13e445`/`3e602471`), alias/streamed-arena memory (`01c1a913`/`337f8646`/`b994ce6f`),
+  `eb32d257` + `e46f0110` kept-mip ceiling adaptation, `d659cb9a` full submission join, `a89c9146`/`85e4df3c` rest.
+- larp-amd: `LARP_MESH_EXACT` exact/verify lowering, `LARP_SEND_AS_PREPARED` live split, `LARP_COMPACT_TEXTURES`,
+  `TEXHEAP_FAST_SEARCH`, `LARP_DROP_UNBUILT_RT`, present pacing #1227, #1340/#1407/#1173 streaming pressure, #1295, #1440 RT tops async
+  (needs async compute), `LARP_ASYNC_COMPUTE` (own lane, ordering risk).
+- vodka: `24c529a` RT host-path batch (400–700 lines), `f226c2b` async close (dig: title CPU not the limit), `2475487` plain-ZLIB store,
+  `0e53bc9` non-frame.rs fence parts, `9ae1b88` remainder, `4d323f0` rest, `17b0a51`/`#3472` copy-barrier scoping switch.
+
+*Cross-lane review over the merged batch was done by the orchestrator's merge and gate; a fresh cross-lane interaction review
+(the shared-invariant checklist: shared fields/constants, switch lists and guard coverage, printed lines/counter tables, hand-resolved
+conflicts) has not been run on the 13-lane batch yet — it is the first follow-up for the next session before pushing more code on top.*

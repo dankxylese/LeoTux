@@ -1,15 +1,18 @@
 # TODO — the plan to 30 fps in the dense scene (2026-12-17)
 
-The tree: larpcity/larp `645cc19` plus our delta, master `18af3314` (30 fps batch 5: launcher
-defaults — `LARP_HOST_FLOAT=24`, `LARP_FED_GPU_UPLOAD=1`, `LARP_SUBMIT_AHEAD=1`; `LARP_COPY_WAIT_SMART`
-stays off), Wine gate `larp-gpu` 851 / 0 / 35 and `larp-hle` 413 / 0 / 8, host `larp-shader` 120 / 0 / 4, release `5fcc2e3b…`. The checklist is
-[`work-register-2026-12-17-30fps.md`](work-register-2026-12-17-30fps.md) (T30-1..T30-11, the session's
-task list); this page is the narrative — the measurements the plan rests on and what would falsify
-it. The queue before this rewrite is [`work-register-2026-12-17.md`](work-register-2026-12-17.md) and
+The tree: larpcity/larp `645cc19` plus our delta, master `1cd142e7` (2026-12-18: the 13-lane upstream-pick
+fleet and the launcher default `LARP_INPLACE_OBJECTS=1`; the 30 fps batch 5 was `18af3314` —
+`LARP_HOST_FLOAT=24`, `LARP_FED_GPU_UPLOAD=1`, `LARP_SUBMIT_AHEAD=1`; `LARP_COPY_WAIT_SMART` stays off),
+Wine gate `larp-gpu` 1070 / 0 / 40 and `larp-hle` 418 / 0 / 10, host `larp-shader` 147 / 0 / 4. The
+checklists are [`work-register-2026-12-18-upstream-picks.md`](work-register-2026-12-18-upstream-picks.md)
+(the 2026-12-18 fleet, P1..P13) and [`work-register-2026-12-17-30fps.md`](work-register-2026-12-17-30fps.md)
+(T30-*); this page is the narrative — the measurements the plan rests on and what would falsify
+it. The queue before the fleet is [`work-register-2026-12-17.md`](work-register-2026-12-17.md) and
 its predecessors ([`work-register-2026-12-13.md`](work-register-2026-12-13.md),
 [`work-register-2026-12-11.md`](work-register-2026-12-11.md), and the old narrative of this page in git
 history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md) and
-`performance.jsonl`; the session is
+`performance.jsonl`; sessions are
+[`logs/2026-12-18-fleet-upstream-picks.md`](logs/2026-12-18-fleet-upstream-picks.md) and
 [`logs/2026-12-17-remaining-items-lanes-and-runs.md`](logs/2026-12-17-remaining-items-lanes-and-runs.md).
 
 ## Where the time goes (the measurements the plan rests on)
