@@ -79,6 +79,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
+    // A draw into a depth target alone waits for its pipeline as a dispatch
+    // does (`make.rs`, `Pending::lasting`); no pipeline is described
+    // differently.
+    "LARP_DEPTH_ONLY_WAIT",
     "LARP_WORKER_STACK_MB",
     "LARP_WARM_MANIFEST",
     // Logging and instrumentation: every one of these prints or counts, and a
@@ -182,8 +186,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // What is recorded for the title's barriers: an entry merged is a barrier
     // recorded differently, not a pipeline described differently
     // (`crates/larp-gpu/src/barriers.rs`, `LARP_BARRIER_MERGE`).
-    "LARP_BARRIER_MERGE",
-    // Host-runtime knobs, none reaching a pipeline's description or a
+    "LARP_BARRIER_MERGE",    // Host-runtime knobs, none reaching a pipeline's description or a
     // translation's settings: `LARP_DESCRIPTOR_STRIPES` picks the descriptor
     // slot locks (`descriptor::host`), `LARP_COPY_MEMO` memoizes a list's
     // shadow lookups (`descriptor::host`),
@@ -1302,6 +1305,7 @@ mod tests {
         "LARP_D3D12_GBV",
         "LARP_DARK_TITLE",
         "LARP_DATA_DIR",
+        "LARP_DEPTH_ONLY_WAIT",
         "LARP_DESCRIPTOR_STRIPES",
         "LARP_DISPLAY_MODE",
         "LARP_DITTOSR_PATH",
@@ -1331,8 +1335,7 @@ mod tests {
         "LARP_DXIL",
         "LARP_EVEN_PACING",
         "LARP_EXPERIMENTAL_VIRTUAL_HUD",
-        "LARP_EXPOSURE",
-        "LARP_FAST_HEAP_TABLES",
+        "LARP_EXPOSURE",        "LARP_FAST_HEAP_TABLES",
         "LARP_FED_GPU_UPLOAD",
         "LARP_FEED_CHECK",
         "LARP_FEED_DROP",
