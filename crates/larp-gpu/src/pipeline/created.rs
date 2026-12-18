@@ -231,6 +231,19 @@ pub(crate) fn note_dispatched(key: &str) {
     noted.get_or_insert_with(Noted::default).note_dispatched(key);
 }
 
+/// Whether a dispatch has already asked for the compute pipeline with `key`
+/// in this run ([`note_dispatched`]): kept resident from its making on under
+/// `LARP_KEEP_COMPUTE=dispatched` (`make::keep_compute`), whatever earlier
+/// runs' `dispatched-pipelines.txt` says, so a key a dispatch uses again is
+/// never warmed-and-released between uses. Reads this run's set only, no disk.
+pub(crate) fn dispatched_now(key: &str) -> bool {
+    NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|noted| noted.dispatched.contains(key))
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
