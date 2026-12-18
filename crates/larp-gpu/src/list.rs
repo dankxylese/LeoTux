@@ -1026,7 +1026,10 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+        // `LARP_ASYNC_CLOSE=1` (`crate::host::closing`): the native `Close` may
+        // run on the closer thread; the host joins the ticket before the list
+        // is sent or opened again.
+        host.close_async();
     }
     S_OK
 }
