@@ -33,6 +33,35 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Read a three-state switch `name` from the environment: `Some(true)` for an
+/// on word, `Some(false)` for an off word, `None` when unset or empty, and
+/// `None` with a warning for any other value (the caller keeps its default).
+/// One pair of surrounding double quotes and surrounding whitespace are
+/// ignored, as in [`on`]. Each call reads the variable again and warns again,
+/// so a caller that needs a fixed answer caches it.
+pub fn asked(name: &str) -> Option<bool> {
+    asked_in(name, std::env::var_os(name).as_deref())
+}
+
+/// [`asked`] of a value already read; `name` is only for the warning.
+pub fn asked_in(name: &str, value: Option<&OsStr>) -> Option<bool> {
+    if value
+        .and_then(OsStr::to_str)
+        .is_some_and(|v| unquoted_once(v).is_empty())
+    {
+        return None;
+    }
+    match said(value) {
+        Said::Unset => None,
+        Said::Off => Some(false),
+        Said::On => Some(true),
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, its default is kept; use 1 or 0");
+            None
+        }
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
@@ -144,7 +173,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, match_word, number_in, said, unquoted, value_on, word_in};
+    use super::{Said, asked_in, match_word, number_in, said, unquoted, value_on, word_in};
     use std::ffi::OsStr;
 
     struct WarnLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -431,6 +460,29 @@ mod tests {
         assert_eq!(warns.len(), 1, "{warns:?}");
         assert!(warns[0].contains("LARP_TEST"), "{warns:?}");
         assert!(warns[0].contains("not Unicode text"), "{warns:?}");
+    }
+
+    #[test]
+    fn asked_reads_three_states() {
+        let asked = |v: Option<&str>| asked_in("A_SWITCH", v.map(OsStr::new));
+        assert_eq!(asked(None), None);
+        assert_eq!(asked(Some(" ON ")), Some(true));
+        assert_eq!(asked(Some("yes")), Some(true));
+        assert_eq!(asked(Some("0 ")), Some(false));
+        assert_eq!(asked(Some("")), None);
+        assert_eq!(asked(Some("  ")), None);
+        assert_eq!(asked(Some("\"\"")), None);
+        // An unknown word keeps the caller's default and warns on stderr.
+        let (got, warns) = capture_warns(|| asked(Some("maybe")));
+        assert_eq!(got, None);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert!(warns[0].contains("A_SWITCH"), "{warns:?}");
+        // One pair of surrounding quotes goes, as for any switch.
+        assert_eq!(asked(Some("\"0\"")), Some(false));
+        assert_eq!(asked(Some(" \"on\" ")), Some(true));
+        let (got, warns) = capture_warns(|| asked(Some("\"maybe\"")));
+        assert_eq!(got, None);
+        assert_eq!(warns.len(), 1, "{warns:?}");
     }
 
     #[cfg(windows)]

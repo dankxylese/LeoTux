@@ -67,6 +67,8 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    /// OPTIONS5 at device creation, before any title list or lazy RT setup.
+    pub(crate) raytracing_tier: Option<i32>,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -3441,7 +3443,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => {
             require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
+            require_ray_queries(host.raytracing_tier);
             note_shader_d2();
             if let Err(text) = note_native_16bit(&host) {
                 tracing::error!("{text}");
@@ -3905,13 +3907,18 @@ enum RayQueries {
     Refused,
 }
 
+/// Host builds need inline ray queries and the tier-1.1 vertex formats.
+pub(crate) fn supports_ray_queries(tier: i32) -> bool {
+    tier >= D3D12_RAYTRACING_TIER_1_1.0
+}
+
 /// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
 /// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
 /// `LARP_ALLOW_NO_RT`.
 fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
     match tier {
         None => RayQueries::Unknown,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_1.0 => RayQueries::Supported,
+        Some(t) if supports_ray_queries(t) => RayQueries::Supported,
         Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 => RayQueries::Partial,
         Some(_) if allow_without => RayQueries::AllowedWithout,
         Some(_) => RayQueries::Refused,
@@ -3970,8 +3977,7 @@ fn ray_queries_partial(wine: bool) -> String {
 /// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
 /// when the tier can't be read. `create()` has one caller, `host()`, which
 /// runs this; larp_shader's `Host` makes its own device and is not checked.
-fn require_ray_queries(device: &ID3D12Device) {
-    let tier = raytracing_tier(device);
+fn require_ray_queries(tier: Option<i32>) {
     let wine = on_wine();
     match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
         RayQueries::Supported => {}
@@ -4431,6 +4437,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         Ok(Host {
+            raytracing_tier: raytracing_tier(&device),
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -17906,7 +17913,7 @@ mod headline_tests {
 /// for that test, for tests that read or change process-wide state other tests
 /// of the binary also touch.
 #[cfg(test)]
-mod alone_in_process {
+pub(crate) mod alone_in_process {
     /// Set, to the test's name, in the process [`start`] starts.
     const MARKER: &str = "TEST_ALONE_OF";
 
@@ -17915,7 +17922,7 @@ mod alone_in_process {
     /// starts that process with `envs` set; a process with the marker set for
     /// another test (or by the caller) fails, so that isolation is never
     /// skipped.
-    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+    pub(crate) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
         match std::env::var(MARKER) {
             Ok(of) if of == name => body(),
             Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
@@ -17928,7 +17935,7 @@ mod alone_in_process {
     pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
         let path = module.split_once("::").map_or(module, |(_, rest)| rest);
         let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
             .env(MARKER, name)
             .envs(envs.iter().copied())
             .output()
@@ -17938,6 +17945,9 @@ mod alone_in_process {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        if said.contains("skipped: no host GPU here") {
+            eprintln!("skipped: no host GPU here");
+        }
         // One test run: a name that matches none passes with 0.
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }

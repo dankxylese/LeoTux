@@ -112,15 +112,15 @@ Env as AGENTS.md (`CC_x86_64_pc_windows_msvc=scripts/clang-cl-xwin`,
 `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link`, cargo-xwin `LIB`,
 `CARGO_BUILD_JOBS=2 nice -n 19`, rustup `1.98.1-x86_64-unknown-linux-gnu`):
 
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`:
+- Tests arm: `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`:
   exit 0, 0 errors, 0 warnings.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests
+- Diagnostics arm: `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests
   --features diagnostics`: exit 0, 0 errors, 0 warnings.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare:
+- Bare lib arm: `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare):
   exit 0, 0 errors, 0 warnings.
-- `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests`:
+- GPU tests arm: `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests`:
   exit 0, 0 errors, 0 warnings.
-- `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests
+- GPU diagnostics arm: `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests
   --features diagnostics`: exit 0, 0 errors, 0 warnings.
 - Host `cargo test --locked -p larp-shader --lib`: **150 passed, 0 failed, 4
   ignored** (includes `emit::meshexact::tests::the_switch_parses_with_off_default`
