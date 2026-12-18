@@ -474,32 +474,24 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-/// The graphics pipeline keys earlier runs' draws asked for
-/// (`drawn-pipelines.txt`), read once. Reading it is quiet: the commit sample
-/// and the line that says what is kept belong to the retention that wants the
-/// list ([`keep_drawn_pipeline`]), not to a lookup.
-fn drawn_keys() -> &'static std::collections::HashSet<String> {
+/// The keys of the graphics pipelines draws of earlier runs asked for
+/// (`super::created::drawn`), read once, the commit guard sampled first.
+fn drawn_set() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
 }
 
 fn drawn_before(key: &str) -> bool {
-    drawn_keys().contains(key)
-}
-
-/// Said once, where retention is decided: the one sample of the commit
-/// headroom ([`refresh_drawn_commit_guard`]) and how many of earlier runs'
-/// drawn pipelines are kept resident. Not read, sampled or said at all when
-/// retention is off (`LARP_KEEP_DRAWN_PIPELINES=0`, a `--warm` run).
-fn note_drawn_retention() {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        refresh_drawn_commit_guard();
-        tracing::info!(
-            count = drawn_keys().len(),
-            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-        );
-    });
+    drawn_set().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -563,11 +555,7 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
-    if !keep_drawn_pipelines_enabled() {
-        return false;
-    }
-    note_drawn_retention();
-    !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -1830,7 +1818,10 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        // Drawn keys among the listed ones, only when that retention is on
+        // (otherwise its list is never read).
+        let count_drawn = keep_drawn_pipelines_enabled();
+        let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
@@ -1838,6 +1829,7 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             queued += 1;
+            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1879,6 +1871,21 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        if count_drawn {
+            // Of the keys draws of earlier runs left: those the list names
+            // are made by the hold, the others only if the title creates
+            // them again. Whether each is then kept is the commit guard's
+            // call when it is made, so this says the guard's state now, not
+            // a count of kept ones.
+            let drawn = u64::try_from(drawn_set().len()).unwrap_or(u64::MAX);
+            tracing::info!(
+                drawn,
+                listed = listed_drawn,
+                not_listed = drawn.saturating_sub(listed_drawn),
+                paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+            );
+        }
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
