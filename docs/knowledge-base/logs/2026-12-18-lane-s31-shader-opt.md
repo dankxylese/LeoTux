@@ -97,10 +97,19 @@ verified base; 7 is 43 lines; 1 is the big one and its Windows check was run fir
     `SettingsKeyInputs`, no `shader_cache/tests.rs`, no tests/pipeline_sources.rs (upstream file, absent here)), so
     those tests have no host API here. The typed hashing they prove is present in
     `build()`/`translation_settings_for`.
-  - The `buffer_tests.rs` `ONE_AT_A_TIME` -> `host::GPU_TEST_LOCK` refactor (an unrelated
-    intermediate test-lock move; our lock stays).
   - Should-probe and resolve unit tests are taken; the startup probe itself is not
     exercised on the host and is owed to the Wine gate.
+  - `raw_buffer_load_i32` (probe/test helper) takes `_proven_in_bounds` but always goes
+    through `Shader::op`'s UMin clamp; only the probe's own test shaders use it, with
+    small offsets, so the emitted code is unchanged by that difference from upstream's
+    `op_inner(..., !proven_in_bounds)`.
+  - Note: the `buffer_tests` `ONE_AT_A_TIME` -> `host::GPU_TEST_LOCK` hunk was skipped
+    in round 0 and adopted in the round-1 verification fix (`e9c3c2eb`, §4); it is the
+    shared-lock unification, not an unrelated move. The a8a9b683 commit message's
+    "LARP_NATIVE_HALF_OPS-style capability check from larp-amd" is loose wording: no
+    `LARP_NATIVE_HALF_OPS` read exists; the check is upstream 0a7a86bd's
+    `native_16bit_supported` (same `D3D12_OPTIONS4` query as larp-amd) with the
+    `LARP_HOST_NATIVE16` override and no competing native-half path.
 - Gate: default tests arm, diagnostics tests arm and bare lib arm all exit 0, 0 errors,
   0 warnings (commands in §3). `cargo test -p larp-shader --lib` host run: green.
 
@@ -161,7 +170,8 @@ verified base; 7 is 43 lines; 1 is the big one and its Windows check was run fir
   `cuts_segment`, `decompose_raw_offset`, `known_align`, `coalesce_handle_kind`,
   `CoalesceHandle`, and the `coalesce_raw_loads` call-site changes; upstream tests
   `scalar_coalescing_*`, `contiguous_vectors_*`, `descending_load_*`,
-  `finished_dxil_respects_d2_switch_on_both_hosts`) cannot be ported here: this tree's
+  `finished_dxil_respects_d2_switch_on_both_hosts`, `float_loads_rewrite_successor_uses_but_never_look_through_independent_clamps`,
+  `unsafe_pairs_stay_apart`) cannot be ported here: this tree's
   `crates/larp-shader/src/emit/bitcode/opt.rs` has no `coalesce_raw_loads` pass and none
   of those helpers. Exact next step: port the upstream coalesce pass
   (`FixedFuncs`/`CoalesceHandle`/`coalesce_handle_kind`/`decompose_raw_offset`/`known_align`)
@@ -190,9 +200,11 @@ worktree:
 - `cargo check --locked -p larp-shader --target x86_64-pc-windows-msvc --tests` → exit 0.
 - `cargo check --locked -p larp-shader --features host --target x86_64-pc-windows-msvc`
   → exit 0.
-- Host (`cargo test --locked -p larp-shader --lib`): 139 passed, 0 failed, 4 ignored
-  (was 121 passed / 4 ignored at base; the growth is 1 (pick 2) + 6 (pick 1) + 5 (pick 3)
-  + 3 (pick 4) + 1 (pick 5) + 3 (pick 6)). No warnings.
+- Host (`cargo test --locked -p larp-shader --lib`): 141 passed, 0 failed, 4 ignored
+  after the round-1 fix (§4); 139 before it. Base was 120 passed / 4 ignored; round-0
+  growth 1 (pick 2) + 6 (pick 1) + 5 (pick 3) + 3 (pick 4) + 1 (pick 5) + 3 (pick 6)
+  = 19; round-1 added 2 net host tests (parse/d2 gate) after replacing the default-off
+  d2 test. No warnings.
 - `for t in tests/test_docs_*.py`: all exit 0; `python3 -I scripts/check_no_game_data.py`:
   exit 0.
 - Not run (owed to the orchestrator): the Wine test binary (`larp_shader` tests, notably
@@ -200,7 +212,34 @@ worktree:
   `buffer_tests`), an A/B run of `LARP_SHADER_OPT=1151` with a device that passes the
   probe and `LARP_WIDE_JOINS_ANY_GROUP=1` / `LARP_SHADER_D2=1`.
 
-## 4. Open questions and notes for the orchestrator
+## 4. Round-1 verification fixes (verify-1.md)
+
+Fresh-context verification round 1 returned FAIL on two substantive items (manifest
+guard tests red; GPU test-lock split) plus test/doc findings. Fix commits on top of
+`2ccce980`:
+
+| SHA | What |
+|---|---|
+| `e9c3c2eb` | fix(shader): unify the GPU test locks on `host::GPU_TEST_LOCK` (upstream 0a7a86bd hunk; drops `ONE_AT_A_TIME` in `crates/larp-shader/src/emit/buffer_tests.rs`) |
+| `4d374f00` | fix(gpu/pipeline): `description_inputs()` filters runtime-only translator switches, so `runtime_knobs_never_name_a_description_input` and `a_config_differing_only_by_a_description_input_gets_another_identity` are green on inspection |
+| `1ec97106` | test(shader,gpu): mutation-catching tests — positive/negative `wide_joins_any_group` via a test-only override, `wide_joins_word` trimming, `shader_d2` parse + LOADS gate + `optimise_shader` mesh/d2 gate, child-process probes proving `native_f16()`/`shader_d2()` enter `translation_settings()` and `build()`, plus typed-only keying (raw `LARP_HOST_NATIVE16` no longer hashed alongside `native_f16()`) |
+| `b24b754d` | docs(shader): cosmetic fixes — D2/WIDE_JOINS/HOST_NATIVE16 doc rows, `guard_folded_half_zeros` doc first line, `SWITCHES` sorted |
+
+- Guard tests (`runtime_knobs_never_name_a_description_input`,
+  `a_config_differing_only_by_a_description_input_gets_another_identity`) and the new
+  child-process probe tests (`typed_identity_inputs_change_the_digest`,
+  `typed_settings_change_the_build_key`) live in larp-gpu's Windows-only test binary:
+  they are compiled by `cargo check --tests` (both arms) and are **owed to the Wine gate**
+  to execute.
+- Gates after the fix round: host `cargo test --locked -p larp-shader --lib` 141 passed /
+  0 failed / 4 ignored, no warnings; `cargo check --locked -p larp --target
+  x86_64-pc-windows-msvc --tests` (default and `--features diagnostics`) and the bare lib
+  arm all exit 0, 0 errors, 0 warnings; `cargo check --locked -p larp-gpu --target
+  x86_64-pc-windows-msvc --tests` (default and `--features diagnostics`) exit 0, 0
+  errors, 0 warnings; `tests/test_docs_*.py` all exit 0; `scripts/check_no_game_data.py`
+  exit 0.
+
+## 5. Open questions and notes for the orchestrator
 
 - `LARP_HOST_NATIVE16` is parsed with `larp_core::switch::word` in this tree (no
   `switch::asked`), so quoted values are not unquoted as upstream's `asked` would do;
