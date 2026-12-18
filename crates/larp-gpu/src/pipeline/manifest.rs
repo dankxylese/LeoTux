@@ -376,6 +376,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AMD_GLASS_PREPASS",
     "LARP_LEAVE_OUT",
     "LARP_SKIP_PIPELINES",
+    // Scoped per program by the translated code and the rules digest
+    // (`larp_shader::emit::rules_for`), not a description input of every pipeline.
+    "LARP_WIDE_JOINS_ANY_GROUP",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
 /// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
@@ -884,6 +887,13 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
+        if *name == "LARP_WIDE_JOINS_ANY_GROUP" {
+            // Scoped per program by the translated code and the rules digest
+            // (`emit::rules_for`): the global settings leave it out so
+            // unrelated pipelines keep their identity.
+            hash.update(&[0]);
+            continue;
+        }
         match std::env::var_os(name) {
             Some(value) => {
                 let value = value.as_encoded_bytes();
@@ -1509,6 +1519,7 @@ mod tests {
         "LARP_WATCH_PICKS",
         "LARP_WCHEAP_FINAL_CHECK",
         "LARP_WHEEL_SCROLL_INVERT",
+        "LARP_WIDE_JOINS_ANY_GROUP",
         "LARP_WINE_NO_SPARSE",
         "LARP_WORKER_STACK_MB",
         "LARP_WRITERS",

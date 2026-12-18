@@ -452,6 +452,28 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+/// Multi-wave descriptor joins and their cache tag must apply to the same programs.
+/// Adapted from cuddlyblanket/larp-frontier (61211a18, 9140499a), GPL-3.0-or-later.
+pub(super) fn wide_joins_any_group(hash: u64) -> bool {
+    const PROGRAMS: [u64; 3] = [
+        0x5451_38fd_b1d9_4e1b,
+        0x8cb2_7ccf_2d50_c606,
+        0xc309_eb1b_2234_e63c,
+    ];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    PROGRAMS.contains(&hash)
+        && *ON.get_or_init(|| std::env::var_os("LARP_WIDE_JOINS_ANY_GROUP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+#[test]
+fn wide_joins_any_group_only_names_the_three_programs() {
+    // With the switch unset (the parallel test process never sets it) no program is widened.
+    for h in [0x5451_38fd_b1d9_4e1b, 0x8cb2_7ccf_2d50_c606, 0xc309_eb1b_2234_e63c, 0x1111_2222_3333_4444] {
+        assert!(!wide_joins_any_group(h), "{h:016x}");
+    }
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -552,6 +574,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // programs in the other form, and this key holds no bit of the host's answer.
     if leaves_at_kills_of(h) {
         f.u64(8);
+        any = true;
+    }
+    if wide_joins_any_group(h) {
+        f.u64(40);
         any = true;
     }
     any |= super::sites::feed(h, &mut f);

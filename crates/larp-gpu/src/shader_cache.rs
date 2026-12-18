@@ -92,6 +92,11 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
+            if *name == "LARP_WIDE_JOINS_ANY_GROUP" {
+                // Keyed per program by the rules digest (`emit::rules_for`), not here:
+                // unrelated shaders keep their translations when it changes.
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {

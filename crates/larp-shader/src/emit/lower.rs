@@ -9916,10 +9916,10 @@ impl<'a> Lower<'a> {
     /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
     /// the whole wave there. In a compute program [`super::widen`] can make them so: the
     /// lowering names the joins' predecessors in such regions and stops with [`LANE_MASK`],
-    /// the retry takes those branches wave-wide, and the joins are then alike. That is done
-    /// only in a thread group of one console wave, where that wave is one host wave and the
-    /// program is lowered in its plain form. Elsewhere (another stage; a group of several
-    /// console waves; a wave64 program on a host of 32-lane waves, whose
+    /// the retry takes those branches wave-wide, and the joins are then alike. By default this
+    /// requires a group of one console wave. [`super::by_hash::wide_joins_any_group`] also
+    /// admits larger groups in plain wave form. Elsewhere (another stage; a wave64 program on a
+    /// host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
     /// known; an AMD host under Windows, below), or where the retry failed
@@ -9941,12 +9941,13 @@ impl<'a> Lower<'a> {
         if self.joined_alike(src) {
             return Ok(false);
         }
-        // (a group of one console wave: in a group of several the waves would decide the
-        // branch each on its own, and a group barrier in its region would wait for waves that
-        // never enter it, as [`super::widen`] says)
+        // Waves decide independently in a larger group. The retry still rejects a group
+        // barrier inside a widened region, where other waves might never reach it.
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let whole = self.whole_blocks();
-        let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
+        let widenable = matches!(self.x.native.io, StageIo::Cs(cs)
+            if cs.threads.iter().product::<u32>() <= wave
+                || super::by_hash::wide_joins_any_group(super::by_hash::current_hash()))
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
