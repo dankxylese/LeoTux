@@ -1,98 +1,115 @@
-# Lane s33-keepcompute — `LARP_KEEP_COMPUTE=dispatched`: released compute pipelines remade at first dispatch
+# Lane s33-keepcompute — `LARP_KEEP_COMPUTE=dispatched` (disabled: the first-dispatch remake)
 
 Branch `lane/s33-keepcompute`, worktree `worktrees/s33-keepcompute`, from master `d4fc2c1b`.
 Brief: `../run-dirs/fleet/s33/s33-keepcompute-brief.md`. Findings:
-`../run-dirs/fleet/s33/s33-keepcompute-findings.md`.
+`../run-dirs/fleet/s33/s33-keepcompute-findings.md`. Verify round 1:
+`../run-dirs/fleet/s33/s33-keepcompute-verify-1.md` (FAIL, four findings).
 
 Nothing was launched: no game run, no Wine, no Windows test binary, no `play.sh`/`linux/run.sh`.
 `docs/knowledge-base/TODO.md`, the work register and the tracker are untouched; nothing merged or pushed;
 no game data in any file here or in the diff. `crates/larp-shader` and `shader_cache.rs` untouched.
+Line numbers are at base `d4fc2c1b` unless marked HEAD.
 
-## 1. Commit
+## 1. Commits
 
 | commit | subject |
 |---|---|
-| `eda71c2a` | fix(gpu/pipeline): keep compute pipelines dispatched or made in play (LARP_KEEP_COMPUTE=dispatched) |
-| record | docs(knowledge-base): lane s33-keepcompute record — root cause, fix, gates |
+| `eda71c2a` | fix(gpu/pipeline): keep compute pipelines dispatched or made in play (round 1 — superseded by `806f54b4`) |
+| `86dc60c2` | docs(knowledge-base): lane s33-keepcompute record (round 1) |
+| `806f54b4` | fix(gpu/pipeline): disable LARP_KEEP_COMPUTE=dispatched in this tree (verify-1 findings 1-4) |
+| `9e884e5a` | fix(gpu/pipeline): keeps_resident, the compute-kept term tested at Pending::make's wiring |
+| record (HEAD) | docs(knowledge-base): lane s33-keepcompute record — round 2 |
 
-Base `d4fc2c1b`. One code commit; no upstream commit follows `28722094` on `keep_compute`
-(`git log -S keep_compute 68c00690 -- crates/larp-gpu/src/pipeline/` returns only `28722094`), so this is
-a downstream root-cause fix, not a cherry-pick. `Cache: NONE`.
+No upstream commit follows `28722094` on `keep_compute` (`git log -S keep_compute 68c00690 --
+crates/larp-gpu/src/pipeline/` returns only `28722094`), so this is downstream, not a cherry-pick.
+`Cache: NONE`.
 
-## 2. Root cause (make.rs)
+## 2. What the logs show (corrected in round 2)
 
-The switch (`979cab39`, upstream `28722094` #192) decides a compute pipeline's retention **only** from
-earlier runs' history:
+- `fleet-5-kc-a1` (`=dispatched`, listed 1,171): start `waits=true`, `count=1171`; warmup line
+  `made=89774 resident_graphics=5682 loaded_with_blob=8364 skipped_with_blob=81404
+  created_without_blob=0`; render-phases line (12:04:11) `loaded_with_blob=9225 skipped_warmed=20948
+  warmed_at_load=861 world_load_marked=1024 world_load_kept=861`, next line `world_load_cap=1024`.
+- `fleet-2-off-bundle`: warmup line the same (`loaded_with_blob=8364 skipped_with_blob=81404`);
+  render-phases `loaded_with_blob=8620 skipped_warmed=23425 warmed_at_load=256 world_load_marked=256
+  world_load_kept=256` — the 256 floor cap.
+- `fleet-1-warm-base` is the cold first run: `loaded_with_blob=2407` at warmup, `3268` at the render
+  phases, `created_without_blob=24106`; it never reads 8620.
+- 9225 − 8620 = 605 = `world_load_kept` 861 − 256: the world-load-keep cap (Windows commit headroom),
+  **graphics only** — `world` and `marks_at_creation` exclude compute (make.rs:193-194, 1920-1958), and
+  each kept graphics pipeline reads its blob (blobs.rs:696). Round 1's "+605 = released compute PSOs
+  made again" is withdrawn; the graphics term accounts for the whole 605. `fleet-6-kc-a2` (listed
+  1,194, +23) reads the same 9225: the figure does not move with the compute list.
+- `dispatched-pipelines.txt`: 1,205 keys after both runs (39,765 bytes); a2 read 1,194 → a1 wrote
+  1,194.
+- In-play present gaps in a1: 278.5 ms (12:04:25), 660.7 ms (12:06:42); the 620.9 ms gap is at
+  12:03:24, during the hold. At the 660.7 ms window the frame line reads `(0 being made)`.
+- No `pipeline: a draw or dispatch waited for its pipeline in play` line (a single wait ≥ 250 ms in
+  play) and no dropped dispatch in a1/a2. `loaded_with_blob` is printed only on the warmup and
+  render-phases lines, i.e. before play, so it cannot witness an in-play remake.
 
-- `make.rs:201-202` — for a compute pipeline `keep_resident` is exactly `keep_compute(&self.key)`.
-- `make.rs:1022-1047` `keep_compute` / `make.rs:1002-1012` `keep_compute_for` — the decision reads `LISTED`,
-  a `OnceLock` snapshot of `created::dispatched()` (`dispatched-pipelines.txt`). A key a dispatch asks for
-  in **this** run is recorded by `created::note_dispatched` (make.rs:693-694 → created.rs:226-232) only as
-  a line for the next save; nothing in make.rs ever consults this run's set.
-- With `keep_resident == false`: `make.rs:203` `needs_blob_only` → the pipeline is made for its blob only
-  (or passed over, `Warm::Skip`), and `release_if_unasked` (make.rs:234, 259; 299-310) drops it, leaving
-  `made` unset, `queue_state = NOT_QUEUED`, `warmed = true`.
-- The dispatch that then asks for it reaches `ready()` (make.rs:680-720): `made == None` reads as
-  `Making`; compute is `lasting` (make.rs:335-341), so `ask_of` returns `Ask::Full` (make.rs:786-795) →
-  `wait_for` → `claim` + `make_here` (make.rs:1126, 1398-1425). The PSO is created **a second time from
-  its blob, synchronously on the title thread, with no wait budget**. `LONGEST_WAIT_US` — the frame
-  line's "longest pipeline wait" — is written only by the budgeted graphics wait (`wait_budgeted`,
-  make.rs:2592-2616), so such a run reports `0.0 ms` while the title thread is stopped.
-- `queue_skips_warmed` (make.rs:1668, from `queue()` at 1637) has no compute arm, as the code itself says
-  at make.rs:195-200 ("the path that would leave a graphics one to its first draw ([`queue_skips_warmed`])
-  has no compute arm at all") — because a compute pipeline was never warmed. The switch broke that
-  invariant: a compute PSO the title creates again in play (`warmed` already true, or fresh and unseen) is
-  either released again or left to its first dispatch.
+## 3. Root cause — a code reading, not a logged event
 
-### Evidence in the run logs
+- make.rs:201-203: for compute `keep_resident` is `keep_compute(&self.key)`; `keep_compute_for`
+  (1002-1012) / `keep_compute` (1022-1047) decide from `LISTED`, a `OnceLock` snapshot of
+  `created::dispatched()` (created.rs:954). `created::note_dispatched` (created.rs:226-232, from
+  `ready()`, make.rs:693-694) only queues a key for the next save; this run's set is never consulted.
+- With `keep_resident=false`: `needs_blob_only` (312-314) → made for its blob; `release_if_unasked`
+  (234, 259, 299-310) drops it, leaving `made` unset. `blobs.rs:696` excludes compute (`kind !=
+  "compute"`) from the manifest pass-over, so an unseen compute PSO is loaded from its blob at the
+  hold (round 1's "passed over, `Warm::Skip`" was the graphics half and is withdrawn).
+- The first dispatch then takes `ready()` (680-733) → compute `lasting()` (335-341) → `Ask::Full`
+  (716-723) → `wait_for` (1126) → `claim` (1398) + `make_here` (1417): the PSO is created **again from
+  its blob, synchronously on the title thread, with no wait budget**. `LONGEST_WAIT_US` is written only
+  by `wait_budgeted` (2610), so the frame line reads `0.0 ms` meanwhile.
+- No per-use loop: `SHARED` (1552-1558) keeps one `Pending` per key, `release_if_unasked` refuses once
+  `asked != u64::MAX` (303-310). Round 1's fix kept a key dispatched this run and every compute
+  pipeline made once the hold was over; it left this first-dispatch remake in place (verify-1 finding
+  3), and its evidence claim was wrong (§2).
 
-- `fleet-5-kc-a1`: warmup line identical to `fleet-2-off-bundle` (`made=89774 resident_graphics=5682
-  loaded_with_blob=8364 skipped_with_blob=81404`), but the render-phases line reads
-  `loaded_with_blob=9225` against **8620** in `fleet-1-warm-base` and `fleet-2-off-bundle`: **+605
-  pipelines loaded from their blob a second time** by the end of the hold — released compute PSOs made
-  again. Listed count 1,171; `dispatched-pipelines.txt` after a1: 1,205 keys.
-- No `pipeline: a draw or dispatch waited for its pipeline in play` line (>= 250 ms single wait) and no
-  dropped dispatch in a1/a2: the title-thread waits here are under that threshold each, in clusters; the
-  largest in-play present gaps in a1 are 660.7 ms (12:06:42), 620.9 ms and 278.5 ms.
-- `fleet-6-kc-a2` (listed 1,194) was stopped on the owner's report; its log ends at world entry with a
-  1059 ms frame.
+## 4. Fix: `=dispatched` is disabled in this tree (brief's fallback, `806f54b4` + `9e884e5a`)
 
-### Corrected premise
+The word is still accepted and parsed (`parse_keep_compute`, words `all`/`dispatched` unchanged);
+`resolve_keep_compute` warns once per process —
 
-The brief's hypothesis — a per-use loop, "re-made on every use this session" — does **not** hold for one
-`Pending`: once asked, `asked != u64::MAX` makes `release_if_unasked` refuse (make.rs:304-306) and `made`
-is set at make.rs:275, and `SHARED` (make.rs:1552-1558) keeps one `Pending` per key for the process. What
-does hold, and is what the run shows, is the release-then-synchronous-remake at first dispatch (each
-unseen compute PSO made twice), and that a key dispatched this run is still "unseen" to `keep_compute`.
+`pipelines: LARP_KEEP_COMPUTE=dispatched is disabled in this tree: selective compute retention makes a
+compute pipeline the history does not name again on the title thread at its first dispatch, with no
+wait budget, and the 2026-12-18 run showed delayed/broken RT lighting with it; every compute pipeline
+is kept, as with all`
 
-## 3. Fix (`eda71c2a`)
+— and every word acts as `all` (`effective_keep_compute`, `SELECTIVE_COMPUTE_RETENTION_ENABLED =
+false`). `keep_compute()` reads `LARP_KEEP_COMPUTE` once and answers keep; `Pending::make`'s
+`keep_resident` is `keeps_resident(compute, keep_quad, keep_graphics, keep_drawn, world)` with
+`keeps_compute_resident(compute) = compute && keep_compute()`.
 
-- `created.rs`: `dispatched_now(key)` — this run's dispatched keys from the `Noted` set (one mutex, no
-  disk).
-- `make.rs` `keep_compute_for(mode, waits_for_all, listed, dispatched, holding, key)`: `Dispatched` keeps
-  the key when `dispatched` (a key a dispatch has used this run is not released between uses) and when
-  `!holding` (`holding_input()`, the title's menu hold is over: a compute pipeline made in play is kept,
-  so no release puts its remake on the title thread). `keep_compute` passes
-  `created::dispatched_now(key)` and `holding_input()`. Default `all`, the `waits_for_all` / empty-history
-  fallbacks, the words and the log lines are unchanged.
-- `make.rs` `queue_skips_warmed(warmed, marked, computes_in_play)`: a warmed compute pipeline the title
-  creates once the hold is over is queued (worker makes it, `!holding` keeps it) instead of being left to
-  its first dispatch; `queue()` passes `p.computes() && !holding_input()`. Default mode never sets
-  `warmed` on a compute pipeline, so nothing changes there.
-- `docs/environment-variables.md`: `LARP_KEEP_COMPUTE` row rewritten to what the switch now does;
-  `LARP_PRELOAD_ON_CREATION` row's tail qualified (released at creation only during the hold).
+Round-1 wiring that only served the selective path is removed (`keep_compute_for`, `LISTED`, the
+`holding`/`dispatched` arguments, `queue_skips_warmed`'s `computes_in_play` arm, `created::dispatched_now`,
+`created::dispatched()`; `dispatched_in` is `#[cfg(test)]`). `queue()`/`queue_skips_warmed` are
+upstream's again. `note_dispatched` and the `dispatched-pipelines.txt` writing stay — the switch-unset
+behaviour of this tree's port, the history kept for a fixed re-enable. `docs/environment-variables.md`:
+the `LARP_KEEP_COMPUTE` row rewritten (word accepted and disabled, the warning, why, what stays
+written) and the `LARP_PRELOAD_ON_CREATION` tail (the word changes nothing).
 
-Tests (compile-only here, run at the wine gate):
-- `keep_compute_dispatched_keeps_a_key_used_again_and_releases_a_one_shot` (new): a key dispatched this
-  run is kept from the making on, never blob-only, never released; a compute pipeline made in play is
-  kept; a one-shot pipeline while held is still warmed and released; recreated in play it is not skipped
-  by `queue_skips_warmed` and is kept once made.
-- `keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled`: new arguments plus the
-  dispatched-this-run and in-play cases.
-- `a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it`: the compute-in-play arm.
-- `keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand`: adapted to the new arguments.
+## 5. Tests
 
-## 4. Gates
+- `keep_compute_dispatched_is_disabled_and_acts_as_all` (new): `!SELECTIVE_COMPUTE_RETENTION_ENABLED`
+  (fails if selective retention is re-enabled without closing the remake); the word table
+  (`parse → effective` is `All` for every word; `dispatched` spellings parse as `Dispatched`); the
+  wiring, `keeps_compute_resident(true/false)` and `keeps_resident(...)` term by term (a flip or drop
+  of the compute term there fails this test).
+- `keep_compute_dispatched_warns_once_that_selective_retention_is_disabled_here` (new): `warn_lines`
+  subscriber capture over three `dispatched` resolves, `DISPATCHED`, `all` and unset → exactly one
+  WARN, with its text, and `All` returned (no `Once`: four lines).
+- `keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched`: kept, message updated (the
+  word names selective retention, accepted, disabled here).
+- Removed with the disabled path: `keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled`,
+  `keep_compute_dispatched_warms_drops_unseen_and_reloads_on_demand` (upstream tests of the selective
+  decision), `keep_compute_dispatched_keeps_a_key_used_again_and_releases_a_one_shot`, and
+  `a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it`'s round-1 third argument.
+
+Tests compile only here; the Wine gate runs them.
+
+## 6. Gates (round 2, HEAD `9e884e5a`)
 
 Worktree, AGENTS.md environment (`CC_x86_64_pc_windows_msvc`/`CXX_...` = `scripts/clang-cl-xwin`,
 `AR_...` = `llvm-lib`, linker `lld-link`, `LIB` from `~/.cache/cargo-xwin/xwin`), `CARGO_BUILD_JOBS=1
@@ -100,37 +117,40 @@ nice -n 19 rustup run 1.98.1-x86_64-unknown-linux-gnu`:
 
 | arm | command tail | rc | warnings | s |
 |---|---|---|---|---|
-| `larp`, tests | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | 0 | 205 |
-| `larp`, diagnostics + tests | same with `--features diagnostics` | 0 | 0 | 35 |
-| `larp`, bare | same without `--tests` | 0 | 0 | 3 |
-| `larp-gpu`, tests | `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | 0 | 60 |
-| `larp-gpu`, diagnostics + tests | same with `--features diagnostics` | 0 | 0 | 37 |
+| `larp`, tests | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | 0 | 5 |
+| `larp`, diagnostics + tests | same with `--features diagnostics` | 0 | 0 | 5 |
+| `larp`, bare | same without `--tests` | 0 | 0 | 0 |
+| `larp-gpu`, tests | `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | 0 | 10 |
+| `larp-gpu`, diagnostics + tests | same with `--features diagnostics` | 0 | 0 | 13 |
 
-Docs and no-game-data checks from the worktree root, after the record:
+(A warm target dir: the same five were run cold in round 1 at `eda71c2a` — 205 / 35 / 3 / 60 / 37 s,
+rc 0, 0 warnings.) Docs and no-game-data checks from the worktree root, after this record:
+`tests/test_docs_cli_flags.py`, `test_docs_design_rows.py`, `test_docs_links.py`,
+`test_docs_list_items.py`, `test_docs_pr_template.py`, `test_docs_repeated_lines.py`,
+`test_docs_repo_paths.py`, `test_docs_table_ids.py`, `test_docs_table_rows.py` all OK;
+`scripts/check_no_game_data.py` rc 0.
 
-`python3 -I tests/test_docs_cli_flags.py` (4 OK) · `test_docs_design_rows.py` (4 OK) ·
-`test_docs_links.py` (7 OK) · `test_docs_list_items.py` (3 OK) · `test_docs_pr_template.py` (2 OK) ·
-`test_docs_repeated_lines.py` (2 OK) · `test_docs_repo_paths.py` (3 OK) ·
-`test_docs_table_ids.py` (2 OK) · `test_docs_table_rows.py` (2 OK) · `scripts/check_no_game_data.py` rc 0.
+## 7. Owed to the orchestrator
 
-## 5. Owed to the orchestrator
+- Wine gate for `pipeline::make`: `keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched`,
+  `keep_compute_dispatched_is_disabled_and_acts_as_all`,
+  `keep_compute_dispatched_warns_once_that_selective_retention_is_disabled_here` (and the `created`
+  `dispatched_*` tests still compiled with `dispatched_in` under `cfg(test)`).
+- A defaults run is unaffected (the default was always `all`); a run with `LARP_KEEP_COMPUTE=dispatched`
+  must now log the one WARN line and keep every compute pipeline (falsifier: the WARN line present,
+  no release for the switch; the old `pipelines: only compute pipelines dispatched in earlier runs
+  are kept` info line gone).
+- A re-enable decision needs a valid witness for an in-play compute remake: the `pipeline: a draw or
+  dispatch waited for its pipeline in play` line with `compute=true`, or a diagnostic-build
+  `pipelines: title threads waited for pipelines being made` line — not `loaded_with_blob` on the
+  render-phases line (prints before play) and not `world_load_kept` (graphics, follows commit
+  headroom).
 
-- Wine gate for the new/changed tests: `pipeline::make` `keep_compute_*`,
-  `a_warmed_pipeline_is_queued_again_only_when_a_load_marks_it`.
-- An A/B run of `LARP_KEEP_COMPUTE=dispatched` against the defaults: the falsifier is the `LOADED`
-  count on the render-phases line (`loaded_with_blob`, +605 in a1) and the in-world frame gap at a light
-  change; the model is unchanged for the first dispatch of a compute key the history does not name (that
-  rebuild is the switch's contract — one per key per run), and removed for compute pipelines the title
-  creates or recreates once the hold is over. If the first-use rebuild still shows as a scene stop, the
-  remaining lever is the switch's own contract (release-before-first-dispatch), not a repeat.
-- No unit test covers `created::dispatched_now` (needs a cache dir set for `note_dispatched`); the
-  `Noted` set itself is exercised by the existing `dispatched_*` tests.
+## 8. Open questions
 
-## 6. Open questions
-
-- Whether `LARP_KEEP_COMPUTE=dispatched` is worth keeping: after this fix it keeps only the compute
-  pipelines the history names while the title is held, and everything else from the hold's end on; the
-  memory win is the ~1,500 catalog compute PSOs the route never dispatches, the price the first-use
-  rebuild for the ones it does. A measured A/B of memory against the scene-stop cost decides it.
-- The owner's missed dialogue line has no logged drop or >= 250 ms pipeline wait in a1/a2; the fix
-  removes the unbudgeted title-thread rebuild it is most consistent with, but the link is not proven.
+- Whether the switch is worth a fixed re-enable at all: the selective release at the hold makes the
+  first dispatch of an unseen compute pipeline a synchronous, unbudgeted remake on the title thread.
+  Closing that means keeping a compute pipeline the title may dispatch — in practice not releasing at
+  the hold — which is most of the switch's memory win.
+- The owner's RT/lighting and dialogue-line report has no logged drop or ≥ 250 ms wait in a1/a2; the
+  code reading explains it, and the fallback removes the mechanism rather than proving the link.
