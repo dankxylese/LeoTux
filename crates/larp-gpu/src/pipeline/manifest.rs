@@ -1664,6 +1664,7 @@ mod tests {
         "LARP_INFLATE",
         "LARP_INPLACE_OBJECTS",
         "LARP_INPUT_SCRIPT",
+        "LARP_KEEP_COMPUTE",
         "LARP_KEEP_DRAWN_PIPELINES",
         "LARP_KEEP_WORLD_LOAD",
         "LARP_KEPT_CHECK",
