@@ -9962,7 +9962,10 @@ impl Host {
             if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
                 return Some(i);
             }
-            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let texture = {
+                let _make = crate::submitzones::part(crate::submitzones::Place::MipsMake);
+                hosted.texture(crate::texevents::Maker::Drain)?.clone()
+            };
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
@@ -9997,6 +10000,7 @@ impl Host {
                         Op::Upload { into, buffer, copies, .. } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
+                            let _copies = crate::submitzones::part(crate::submitzones::Place::MipsCopies);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -10019,6 +10023,7 @@ impl Host {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
+                            let _copies = crate::submitzones::part(crate::submitzones::Place::MipsCopies);
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
@@ -10038,7 +10043,7 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        Op::Shows { handle, hosted } => {
+                        Op::Shows { handle, hosted, .. } => {
                             let _ = find(&mut seen, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
@@ -21840,6 +21845,28 @@ mod submitting_line_tests {
             submitting_line(1, 1, 958.3, Some((crate::submitzones::Place::MipsSend.name(), 0.4)), Some(("texture_send", 958.3))),
             "the submitting thread is preparing a submission (of 1 lists) for 958.3 ms, \
              in 'submit: texture_send / mips / send' for 0.4 ms, texture_send 958.3 ms in all of it"
+        );
+    }
+
+    /// A part of `mips / send` (the creation row `/ make`, the copy loop
+    /// `/ copies`) names its whole path too, and still carries the send's
+    /// whole: the split of a 6.71 ms send names which of the two it was in.
+    #[test]
+    fn submitting_line_names_the_part_of_mips_send() {
+        assert_eq!(
+            submitting_line(
+                1,
+                1,
+                958.3,
+                Some((crate::submitzones::Place::MipsMake.name(), 0.4)),
+                Some(("texture_send", 958.3))
+            ),
+            "the submitting thread is preparing a submission (of 1 lists) for 958.3 ms, \
+             in 'submit: texture_send / mips / send / make' for 0.4 ms, texture_send 958.3 ms in all of it"
+        );
+        assert_eq!(
+            crate::submitzones::Place::MipsCopies.name(),
+            "submit: texture_send / mips / send / copies"
         );
     }
 

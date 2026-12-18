@@ -1943,7 +1943,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// exchanged by a storage worker (`crate::mips` `complete`) or made the
 /// entry by a drain ([`handle_sent`]), and a second reading after the
 /// decision could find the next one with no hold. A mip handle's texture
-/// that no drain has sent waits behind its entry and is not found here
+/// that no drain has sent waits in the handle's list and is not found here
 /// ([`handle_shows`]).
 ///
 /// A slot made is noted under that texture in the same step (by handle and
@@ -2503,27 +2503,30 @@ pub(crate) fn handle_released(handle: u64) {
 /// and a slot this drain made of it (a record the events wrote, a slot made
 /// again, a due flip) would be read by this submission's lists unfilled and
 /// in the copy state, with no hold if it showed nothing or another texture.
-/// So a texture no drain has sent ([`Hosted::set_sent`]) does not replace
-/// the entry: it waits behind it ([`Registry`]'s `waiting`), and makings go
-/// on showing the entry's texture, whose copies are ahead of every list
-/// sent from here on, until the drain that sends the new texture's copies
-/// makes it the entry ([`handle_sent`]) and then the slots that show the
-/// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
-/// old texture until the new one's copy runs before every list that can
-/// read it. A making on a bind or a copy shows the older texture too: the
-/// slot it writes is read by every list that names it, those of a
-/// submission in its drain among them.
+/// So a texture no drain has sent ([`Hosted::set_sent`]) never becomes the
+/// handle's entry, with or without an earlier entry ([`crate::miphold::exchange_waits`]):
+/// it waits in [`Registry`]'s `waiting` list, and makings go on showing the
+/// entry's texture — or, for a first change, the creation-null record
+/// (`Miss::Creation`) — whose copies are ahead of every list sent from here
+/// on, until the drain that sends the new texture's copies makes it the entry
+/// ([`handle_sent`]) and then the slots that show the handle again
+/// ([`slots_showing_batch`]) under [`hold`], which keeps each on the old
+/// texture until the new one's copy runs before every list that can read
+/// it. A making on a bind or a copy shows the older texture too: the slot it
+/// writes is read by every list that names it, those of a submission in its
+/// drain among them. A slot showing another texture is made at once only
+/// from an entry the drain has already sent (`exposure` clear): with
+/// `LARP_MIP_SEND_MAX` holding a change's `Shows` back, an unsent entry
+/// would have let that making read an unfilled texture with no copy queued.
 ///
-/// A texture already sent (a kept one drained before) replaces the entry
-/// at once, and those waiting before it are passed over; so does any
-/// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
-/// Either way a staged view of the handle is made again at its next use.
+/// A texture already sent (a kept one drained before) replaces the entry at
+/// once, and those waiting before it are passed over. Either way a staged
+/// view of the handle is made again at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = crate::miphold::exchange_waits(hosted.sent.load(Relaxed));
         hosted.enter();
         let entry = Entry {
             key,
@@ -2560,8 +2563,9 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 
 /// A drain sent `hosted`'s copies ahead of its submission's lists
 /// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
+/// slots showing `handle` again): if it waits in the handle's list
+/// ([`handle_shows`]), it is the entry from now on — replacing the handle's
+/// entry if it has one, or inserted as its first — and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
@@ -2579,11 +2583,16 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         }
         // (The handle's entry leaves only at its release, which takes
         // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
+        match r.entries.get_mut(&handle) {
+            Some(shown) => {
+                std::mem::replace(shown, entry).hosted.leave();
+            }
+            // The handle's first change, no entry yet: the drain that took
+            // its `Shows` is the first to make it the entry.
+            None => {
+                r.entries.insert(handle, entry);
+            }
+        }
         add(HANDLE_SENT, 1);
         true
     });
@@ -2632,9 +2641,10 @@ pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> 
 }
 
 /// The memory `[start, start + len)` holds no texture any more: the entries
-/// starting there leave the registry, their queued uploads are dropped,
-/// and the slots showing textures of the range show released textures from
-/// here on ([`linger`], from the next drain). The entries removed.
+/// starting there leave the registry (and mip handle changes waiting there,
+/// with or without an entry), their queued uploads are dropped, and the
+/// slots showing textures of the range show released textures from here on
+/// ([`linger`], from the next drain). The entries removed.
 fn release(start: u64, len: u64, why: usize) -> u64 {
     if len == 0 {
         return 0;
@@ -2651,6 +2661,14 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             told(*a);
         }
         add(REMOVED, gone.len() as u64);
+        // A mip handle's change waiting behind its entry (or before a first
+        // entry exists) leaves with its handle's range too: its entry (and
+        // its hold of the texture) goes here, not when its stale `Shows` is
+        // drained.
+        let waiting: Vec<u64> = r.waiting.range(start..end).map(|(a, _)| *a).collect();
+        for a in waiting {
+            r.remove_entry(a);
+        }
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }

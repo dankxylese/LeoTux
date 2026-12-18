@@ -91,6 +91,13 @@ pub(crate) enum Place {
     /// `mips`' own send: the queue taken, the handles' copies recorded, the
     /// list closed and executed on the host queue, the buffers retired.
     MipsSend,
+    /// `mips / send`'s making of the host textures its ops need: the
+    /// `hosted.texture` creation in `find` (`crate::texevents::Hosted::texture`,
+    /// `crate::texevents::Maker::Drain`).
+    MipsMake,
+    /// `mips / send`'s copy loop: the barriers and the `CopyTextureRegion`
+    /// calls recording each upload and card copy.
+    MipsCopies,
     /// `mips`' slots: the registry asked which slots show the drained handles,
     /// and one `descriptor::remake` per slot.
     MipsSlots,
@@ -217,6 +224,8 @@ impl Place {
         Place::TextureMips,
         Place::MipsTrim,
         Place::MipsSend,
+        Place::MipsMake,
+        Place::MipsCopies,
         Place::MipsSlots,
         Place::TextureTake,
         Place::TextureDrain,
@@ -278,6 +287,7 @@ impl Place {
             | Place::TextureFlips
             | Place::TextureLinger => Some(Place::TextureSend),
             Place::MipsTrim | Place::MipsSend | Place::MipsSlots => Some(Place::TextureMips),
+            Place::MipsMake | Place::MipsCopies => Some(Place::MipsSend),
             Place::PreludeLists | Place::PreludeLayouts | Place::PreludeCopyback => Some(Place::Preludes),
             Place::SmallTake
             | Place::SmallCopies
@@ -316,6 +326,8 @@ impl Place {
             Place::TextureMips => "submit: texture_send / mips",
             Place::MipsTrim => "submit: texture_send / mips / trim",
             Place::MipsSend => "submit: texture_send / mips / send",
+            Place::MipsMake => "submit: texture_send / mips / send / make",
+            Place::MipsCopies => "submit: texture_send / mips / send / copies",
             Place::MipsSlots => "submit: texture_send / mips / slots",
             Place::TextureTake => "submit: texture_send / take",
             Place::TextureDrain => "submit: texture_send / drain",
@@ -391,6 +403,12 @@ pub(crate) const SEND_PARTS: [Place; 6] = [
 /// but for the glue between them.
 pub(crate) const MIPS_PARTS: [Place; 3] = [Place::MipsTrim, Place::MipsSend, Place::MipsSlots];
 
+/// The parts of `mips / send`, in the order they run: the host textures its
+/// ops need made (`/ make`), then their copies recorded (`/ copies`). What
+/// neither covers — the list opened, closed and sent, the buffers retired, the
+/// send's own accounting — is the send's glue (`/ other`).
+pub(crate) const MIPS_SEND_PARTS: [Place; 2] = [Place::MipsMake, Place::MipsCopies];
+
 /// The parts of `preludes`, in the order they run inside a submission's list
 /// loop: each list's tail made (its prelude list), the layouts submitted, and
 /// the copy-back behind the lists — all of it after the last list.
@@ -439,6 +457,7 @@ fn parts(place: Place) -> &'static [Place] {
     match place {
         Place::TextureSend => &SEND_PARTS,
         Place::TextureMips => &MIPS_PARTS,
+        Place::MipsSend => &MIPS_SEND_PARTS,
         Place::Preludes => &PRELUDE_PARTS,
         Place::SmallSend => &SMALL_PARTS,
         Place::SmallCopies => &COPIES_PARTS,
@@ -599,6 +618,8 @@ fn of(place: Place) -> Zone {
         Place::TextureMips => at!("submit: texture_send / mips"),
         Place::MipsTrim => at!("submit: texture_send / mips / trim"),
         Place::MipsSend => at!("submit: texture_send / mips / send"),
+        Place::MipsMake => at!("submit: texture_send / mips / send / make"),
+        Place::MipsCopies => at!("submit: texture_send / mips / send / copies"),
         Place::MipsSlots => at!("submit: texture_send / mips / slots"),
         Place::TextureTake => at!("submit: texture_send / take"),
         Place::TextureDrain => at!("submit: texture_send / drain"),
@@ -1322,6 +1343,8 @@ mod tests {
     fn a_part_of_a_part_is_named_with_its_whole_path() {
         assert_eq!(Place::MipsTrim.name(), "submit: texture_send / mips / trim");
         assert_eq!(Place::MipsSend.name(), "submit: texture_send / mips / send");
+        assert_eq!(Place::MipsMake.name(), "submit: texture_send / mips / send / make");
+        assert_eq!(Place::MipsCopies.name(), "submit: texture_send / mips / send / copies");
         assert_eq!(Place::MipsSlots.name(), "submit: texture_send / mips / slots");
         assert_eq!(Place::PreludeLists.name(), "submit: preludes / lists");
         assert_eq!(Place::PreludeLayouts.name(), "submit: preludes / layouts");
@@ -1329,10 +1352,15 @@ mod tests {
         for part in MIPS_PARTS {
             assert_eq!(part.part_of(), Some(Place::TextureMips), "{part:?} splits mips");
         }
+        for part in MIPS_SEND_PARTS {
+            assert_eq!(part.part_of(), Some(Place::MipsSend), "{part:?} splits mips / send");
+            assert_eq!(whole_root(part), Some(Place::TextureSend), "{part:?} is the send's whole's");
+        }
         for part in PRELUDE_PARTS {
             assert_eq!(part.part_of(), Some(Place::Preludes), "{part:?} splits preludes");
         }
         assert_eq!(MIPS_PARTS.len(), 3, "trim, send, slots");
+        assert_eq!(MIPS_SEND_PARTS.len(), 2, "make, copies");
         assert_eq!(PRELUDE_PARTS.len(), 3, "lists, layouts, copyback");
         assert_eq!(
             Place::TextureMips.part_of(),
@@ -1437,6 +1465,10 @@ mod tests {
             assert!(parts(Place::TextureSend).contains(&part), "{part:?} is one of the send's");
         }
         assert_eq!(parts(Place::TextureMips).len(), 3, "mips' list is its three");
+        assert_eq!(parts(Place::MipsSend).len(), 2, "send's list is its two");
+        for part in MIPS_SEND_PARTS {
+            assert!(parts(Place::MipsSend).contains(&part), "{part:?} is one of mips / send's");
+        }
         assert_eq!(parts(Place::Preludes).len(), 3, "preludes' list is its three");
         assert_eq!(parts(Place::SmallSend).len(), 7, "small_send's list is its seven");
         for part in SMALL_PARTS {
@@ -1906,8 +1938,8 @@ mod tests {
     }
 
     /// A stray part of a part — charged while its parent was no stage — counts
-    /// on its own, and names no glue: a parent that never ran has nothing to
-    /// attribute.
+    /// on its own; its own glue (its parts at 0.00) is named, and its absent
+    /// parent's is not (a stage that never ran has nothing to attribute).
     #[test]
     fn stage_text_counts_a_stray_part_of_a_part_on_its_own() {
         let frames = 2000.0;
@@ -1915,8 +1947,39 @@ mod tests {
         spent[Place::MipsSend.id() as usize] = 60_000; // 0.03 ms, with mips and the send at zero
         let text = text(frames, 7, &spent);
         assert!(text.contains("submit: texture_send / mips / send 0.03 ms"), "{text}");
+        assert!(text.contains("submit: texture_send / mips / send / other 0.03 ms"), "the stray send's own glue is named: {text}");
         assert!(text.contains("0.03 ms in all of them"), "the stray part is in the total: {text}");
-        assert!(!text.contains("/ other"), "no parent ran, so no glue is named: {text}");
+        assert!(!text.contains("submit: texture_send / mips / other"), "no parent of the send ran, so no glue of it is named: {text}");
+    }
+
+    /// The room-exit dig's lever 1 asks for the split of `mips / send` into the
+    /// lazy `hosted.texture` creation (`Hosted::texture`, `find`) and the
+    /// `CopyTextureRegion` loop, with the list open/close/send as the send's own
+    /// glue: two parts of `MipsSend`, named with its whole path, each charged up
+    /// the chain to the send, and `send / other` what neither covers.
+    #[test]
+    fn the_mips_send_split_names_make_and_copies_and_the_send_glue() {
+        assert_eq!(Place::MipsMake.name(), "submit: texture_send / mips / send / make");
+        assert_eq!(Place::MipsCopies.name(), "submit: texture_send / mips / send / copies");
+        assert_eq!(Place::MipsMake.part_of(), Some(Place::MipsSend), "make is mips / send's");
+        assert_eq!(Place::MipsCopies.part_of(), Some(Place::MipsSend), "copies is mips / send's");
+        assert_eq!(whole_root(Place::MipsMake), Some(Place::TextureSend), "make carries the send's whole");
+        assert_eq!(whole_root(Place::MipsCopies), Some(Place::TextureSend), "copies carries the send's whole");
+        let frames = 1000.0;
+        let mut spent = [0u64; STAGES];
+        spent[Place::TextureSend.id() as usize] = 4_000_000; // 4.00 ms a frame
+        spent[Place::TextureMips.id() as usize] = 3_500_000; // 3.50
+        spent[Place::MipsSend.id() as usize] = 3_000_000; // 3.00
+        spent[Place::MipsMake.id() as usize] = 1_000_000; // 1.00
+        spent[Place::MipsCopies.id() as usize] = 1_500_000; // 1.50
+        let text = text(frames, 7, &spent);
+        assert!(text.contains("submit: texture_send / mips / send 3.00 ms"), "{text}");
+        assert!(text.contains("submit: texture_send / mips / send / make 1.00 ms"), "{text}");
+        assert!(text.contains("submit: texture_send / mips / send / copies 1.50 ms"), "{text}");
+        assert!(text.contains("submit: texture_send / mips / send / other 0.50 ms"), "the send's glue: {text}");
+        assert!(text.contains("submit: texture_send / mips / other 0.50 ms"), "mips' glue is still mips less send: {text}");
+        assert!(text.contains("submit: texture_send / other 0.50 ms"), "the send's glue is the send less mips: {text}");
+        assert!(text.contains("4.00 ms in all of them"), "make and copies are counted once, through send: {text}");
     }
 
     /// Every stage that has parts names its glue, not only the send: `preludes`'
