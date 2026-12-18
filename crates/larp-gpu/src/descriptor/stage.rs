@@ -3007,6 +3007,52 @@ mod tests {
         assert!(registry.lock().unwrap().is_empty());
     }
 
+    /// Thread churn: short-lived threads register their mine and exit while a
+    /// sweeper calls `sweep_mines`; every exited mine is extracted, its unused
+    /// slots are returned exactly once, and the registry ends empty.
+    #[test]
+    fn thread_churn_returns_every_exited_mines_unused_slots_once() {
+        let registry = Arc::new(Mutex::new(Vec::<Arc<Mutex<Mine>>>::new()));
+        let returned = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = {
+            let (registry, returned, stop) = (registry.clone(), returned.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    sweep_mines(&registry, 1000, |slots| {
+                        returned.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
+                    });
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let mut want: Vec<u32> = Vec::new();
+        for t in 0..10u32 {
+            let registry = registry.clone();
+            let base = t * BLOCK;
+            let n = (t + 1) * 8;
+            std::thread::spawn(move || {
+                let mine = Arc::new(Mutex::new(Mine::new()));
+                mine.lock().unwrap_or_else(|e| e.into_inner()).slots.extend(base..base + n);
+                registry.lock().unwrap_or_else(|e| e.into_inner()).push(mine);
+            })
+            .join()
+            .unwrap();
+            want.extend(t * BLOCK..t * BLOCK + n);
+        }
+        stop.store(true, Relaxed);
+        sweeper.join().unwrap();
+        // One last sweep for a mine the sweeper saw before the thread let go.
+        sweep_mines(&registry, 1000, |slots| {
+            returned.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
+        });
+        assert!(registry.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "an exited mine stayed in the registry");
+        let mut got = returned.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "every exited mine's unused slots returned exactly once");
+    }
+
     #[test]
     fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
         // Production table, range index, and list order are process globals.
