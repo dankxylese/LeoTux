@@ -83,6 +83,14 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// Mesh with `LARP_MESH_EXACT=report`: `exact` (a count plan holds) or why
+    /// the declared maxima stay (`None`: not a mesh program, or the switch off).
+    pub mesh_class: Option<&'static str>,
+    /// Mesh, report mode: the declared maxima the program was lowered with.
+    pub mesh_max: Option<(u32, u32)>,
+    /// Mesh, report mode, an `exact` plan: the block an exact count call would
+    /// go at, and the `.0` of its two IR values (`meshexact::Plan`).
+    pub mesh_plan: Option<(usize, u32, u32)>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -119,6 +127,12 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+            Ok(l) if l.mesh_class.is_some() && super::meshexact::mesh_exact() != super::meshexact::MeshExact::Off => {
+                if let (Some(class), Some(max)) = (l.mesh_class, l.mesh_max) {
+                    super::meshexact::reported(super::by_hash::current_hash(), class, max, l.mesh_plan);
+                }
+                return Ok(l);
+            }
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -577,6 +591,12 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh, `LARP_MESH_EXACT=report`: `exact` or why the maxima stay
+    /// (`None`: not a mesh program or the switch off).
+    mesh_class: Option<&'static str>,
+    /// Mesh, report mode: the block an exact count call would go at and the two
+    /// IR values' numbers.
+    mesh_plan: Option<(usize, u32, u32)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -3102,7 +3122,20 @@ impl<'a> Lower<'a> {
             }
         }
         let mut no_barrier = HashSet::new();
+        let (mut mesh_class, mut mesh_plan) = (None, None);
         if let StageIo::Ms(ms) = &x.native.io {
+            if super::meshexact::mesh_exact() == super::meshexact::MeshExact::Report {
+                // The report of the program's own counts: no emitted code changes
+                // here (the maxima form below is the same as without the switch).
+                let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                    Ok(plan) => {
+                        mesh_class = Some("exact");
+                        mesh_plan = Some((plan.block, plan.vertices.0, plan.primitives.0));
+                    }
+                    Err(why) => mesh_class = Some(why),
+                }
+            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -3235,6 +3268,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_class,
+            mesh_plan,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4146,6 +4181,7 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        let mesh_max = self.s.mesh.map(|m| (m.max_vertices, m.max_primitives));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4166,6 +4202,9 @@ impl<'a> Lower<'a> {
             dxil,
             user_data,
             samplers: self.samplers,
+            mesh_class: self.mesh_class,
+            mesh_max,
+            mesh_plan: self.mesh_plan,
         })
     }
 

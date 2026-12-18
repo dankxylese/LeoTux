@@ -212,6 +212,17 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
   walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
 
+### A ray from the title's data
+
+D3D12 leaves a ray undefined whose origin, direction or t min is infinite or NaN, or whose t max is below its
+t min. A replacement whose guard before `TraceRayInline` tests only for NaN includes `ray_guard.hlsli` and wraps
+that guard in `RQ_RAY_GUARD(guard, origin, direction, t min, t max)`. The build compiles such a file a second
+time with `LARP_RQ_GUARDS=1`, into `rq-guards/`, where a ray is traced only when its origin, direction and t min
+are finite, its direction is not zero (nor all subnormal), t min is at least 0 and t max is not below t min
+(t max may be infinite). A ray left out is a miss, as one with a NaN is. The layer takes that copy with the
+switch `LARP_RQ_GUARDS=1`. Without the define the file compiles to the same DXIL as without `RQ_RAY_GUARD`. The
+finite rule is LarpCity PR 1482's, in its translator.
+
 ### The hit triangle's positions
 
 The host keeps, per host bottom level, a copy of its

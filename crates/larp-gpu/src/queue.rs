@@ -389,7 +389,15 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    if first > 0 && crate::host::late() {
+    // `LARP_SEND_AS_PREPARED` (upstream larp-amd `5414ec2`, report mode only
+    // here): plans the call's cuts and submits the lists itself when it has
+    // the switch on; `false` leaves the send below to run as before.
+    let planned = first > 0
+        && crate::host::late()
+        && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    if planned {
+        // The call was sent by `sendprep` above.
+    } else if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.

@@ -137,7 +137,28 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+/// Whether a translation with these answers can write memory beside its
+/// compute outputs or render targets: a replacement whose stores the
+/// translation does not know (`Translated::replaced`), or console code that
+/// stores to buffers, through raw addresses or to textures
+/// (`Translated::stores`, `stores_by_address`, `stores_images`).
+pub(crate) fn stores_memory_flags(replaced: bool, stores: bool, stores_by_address: bool, stores_images: bool) -> bool {
+    replaced || stores || stores_by_address || stores_images
+}
+
 impl Shader {
+    /// Whether the translation it has says its code can write memory beside
+    /// its render targets ([`stores_memory_flags`]). No translation yet:
+    /// `false` (its code is unknown and `Pending::lasting` keeps its old
+    /// answer; a pipeline a draw is using has its stages translated for its
+    /// bindings before the pipeline is asked for).
+    pub(crate) fn stores_memory(&self) -> bool {
+        self.translated
+            .get()
+            .and_then(|t| t.as_ref())
+            .is_some_and(|t| stores_memory_flags(t.replaced, t.stores, t.stores_by_address, t.stores_images))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {

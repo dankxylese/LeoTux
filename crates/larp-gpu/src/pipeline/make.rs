@@ -319,15 +319,21 @@ impl Pending {
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
     /// results are read by later passes and frames, the title's decoration
-    /// bake draws its characters' skin once, while it loads, and a draw into
-    /// a depth target alone is a shadow caster: the title draws the cascades
-    /// of its static shadow cache once and keeps them, and one drawn without
-    /// a caster stays without its shadow (vodka 08aa0a4: "the shadow cache
+    /// bake draws its characters' skin once, while it loads, a draw whose
+    /// programs can store memory beside their render targets — stores to
+    /// buffers, raw addresses or images, or a replacement's unknown stores
+    /// (`Shader::stores_memory`; upstream larp-amd 4.7.4 PR 1126's finding
+    /// that a draw that writes memory must last) — and a draw into a depth
+    /// target alone is a shadow caster: the title draws the cascades of its
+    /// static shadow cache once and keeps them, and one drawn without a
+    /// caster stays without its shadow (vodka 08aa0a4: "the shadow cache
     /// never commits with dropped casters for the first 15-30 s of play";
     /// `LARP_DEPTH_ONLY_WAIT=0` drops such a draw as before).
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| {
+                crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()) || s.stores_memory()
+            })
             || (depth_only_waits() && self.graphics.as_ref().is_some_and(|g| g.depth_only()))
     }
 
@@ -4164,6 +4170,31 @@ mod tests {
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    /// A draw whose program stores memory is lasting: any one of the three
+    /// store classes or a replacement's unknown stores answers so, and a
+    /// translation that answers no to all four does not; a program not
+    /// translated yet leaves the old answer (not lasting because of stores).
+    #[test]
+    fn a_draw_that_stores_memory_is_lasting() {
+        for replaced in [false, true] {
+            for stores in [false, true] {
+                for by_address in [false, true] {
+                    for images in [false, true] {
+                        assert_eq!(
+                            super::super::stores_memory_flags(replaced, stores, by_address, images),
+                            replaced || stores || by_address || images,
+                            "replaced={replaced} stores={stores} by_address={by_address} images={images}"
+                        );
+                    }
+                }
+            }
+        }
+        // No translation yet: `stores_memory` is false and `lasting` keeps the
+        // old answer for a plain graphics pipeline.
+        let p = pending("pixel", "0123456789abcdef");
+        assert!(!p.lasting(), "an untranslated graphics pipeline is not lasting for want of stores");
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {

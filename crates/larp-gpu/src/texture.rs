@@ -11,9 +11,11 @@
 //! such a texture that neither has reached ([`used`]).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -23,6 +25,120 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// `LARP_ALIAS_DIRECT` (default on; `0`, `off` or `false` disables): copy
+/// compatible aliased textures directly GPU-to-GPU via `CopyResource`
+/// instead of staging through an intermediate buffer (half the VRAM
+/// bandwidth, zero staging allocation, zero staging barriers).
+/// Upstream larp-amd `5414ec2` (4.7 `texture.rs`); ours has no change to the
+/// staging path, only this copy plan chosen ahead of it.
+fn alias_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_ALIAS_DIRECT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+        tracing::info!(on, "alias copies: direct texture-to-texture CopyResource (LARP_ALIAS_DIRECT)");
+        on
+    })
+}
+
+/// Counts of direct vs staged alias copies for diagnostics.
+static ALIAS_DIRECT_HITS: AtomicU64 = AtomicU64::new(0);
+static ALIAS_STAGED_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a typeless format-family tag for DXGI formats that D3D12 allows
+/// direct `CopyResource` between (same family => bit-compatible direct copy).
+fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
+    match f {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => Some(1),
+        DXGI_FORMAT_R32G32B32_TYPELESS
+        | DXGI_FORMAT_R32G32B32_FLOAT
+        | DXGI_FORMAT_R32G32B32_UINT
+        | DXGI_FORMAT_R32G32B32_SINT => Some(2),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT => Some(3),
+        DXGI_FORMAT_R32G32_TYPELESS
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32G32_SINT => Some(4),
+        DXGI_FORMAT_R10G10B10A2_TYPELESS
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UINT => Some(5),
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT => Some(6),
+        DXGI_FORMAT_R16G16_TYPELESS
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R16G16_SINT => Some(7),
+        DXGI_FORMAT_R32_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R32_SINT => Some(8),
+        DXGI_FORMAT_R8G8_TYPELESS
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT => Some(9),
+        DXGI_FORMAT_R16_TYPELESS
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_D16_UNORM
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT => Some(10),
+        DXGI_FORMAT_R8_TYPELESS
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_UINT
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_R8_SINT => Some(11),
+        DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(12),
+        DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB => Some(13),
+        DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC2_UNORM | DXGI_FORMAT_BC2_UNORM_SRGB => Some(14),
+        DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC3_UNORM | DXGI_FORMAT_BC3_UNORM_SRGB => Some(15),
+        DXGI_FORMAT_BC4_TYPELESS | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM => Some(16),
+        DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM => Some(17),
+        DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16 => Some(18),
+        DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => Some(19),
+        _ => None,
+    }
+}
+
+/// Whether `from` and `to` can be copied directly via `CopyResource` in D3D12.
+fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    a.Dimension == b.Dimension
+        && a.Width == b.Width
+        && a.Height == b.Height
+        && a.DepthOrArraySize == b.DepthOrArraySize
+        && a.MipLevels == b.MipLevels
+        && a.SampleDesc.Count == b.SampleDesc.Count
+        && a.SampleDesc.Quality == b.SampleDesc.Quality
+        && (a.Format == b.Format
+            || dxgi_typeless_family(a.Format)
+                .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
+}
+
+enum AliasPlan {
+    /// Direct GPU-to-GPU `CopyResource(to, from)` (same dimensions & typeless family).
+    Direct,
+    /// Staged copy through a device-local buffer for cross-family format casts.
+    Through(Through),
 }
 
 /// The buffer a texture the host writes is copied through into the texture
@@ -46,8 +162,8 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+/// The copy plans of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -69,14 +185,28 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let plan = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+            Some(plan) => plan.clone(),
             None => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
+                    tracing::debug!(
+                        view = ?placed,
+                        texture = ?source,
+                        width = of_from.Width,
+                        height = of_from.Height,
+                        written_as = of_from.Format.0,
+                        read_as = of_to.Format.0,
+                        "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
+                    );
+                    let plan = Arc::new(AliasPlan::Direct);
+                    map.insert(placed as usize, plan.clone());
+                    plan
+                } else {
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -146,12 +276,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
+                let through = Arc::new(AliasPlan::Through(Through {
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
-                });
+                }));
                 map.insert(placed as usize, through.clone());
                 through
+                }
             }
         }
     };
@@ -174,6 +305,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    let through = match plan.as_ref() {
+        AliasPlan::Direct => {
+            ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::formatviews::add(crate::formatviews::N::Copies, 1);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            // SAFETY: an open list and live compatible resources (`from` is in
+            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
+            unsafe { list.list.CopyResource(to, from) };
+            list.alias_refreshed(&to_copy, &from_copy, write_epoch);
+            return true;
+        }
+        AliasPlan::Through(through) => {
+            ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
+            through
+        }
+    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -554,4 +702,92 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+
+#[cfg(test)]
+mod alias_direct_tests {
+    use super::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT,
+        DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_TYPELESS,
+        DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_SINT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_UNKNOWN, direct_copy_compatible, dxgi_typeless_family,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn desc(format: DXGI_FORMAT, width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    /// The same format, and another format of the same typeless family, are
+    /// one direct copy; two families, or a family-less format against another,
+    /// are not.
+    #[test]
+    fn the_typeless_family_decides_a_direct_alias_copy() {
+        for (a, b, direct) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, true),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, true),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS, true),
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_SINT, true),
+            (DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, true),
+            (DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_TYPELESS, true),
+            (DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_UINT, true),
+            // One depth format and its colour twin.
+            (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, true),
+            // Two families: R8G8B8A8 against R32G32, R32G32B32A32 against R16G16B16A16.
+            (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_UINT, false),
+            (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            // A format out of every family (`DXGI_FORMAT_UNKNOWN`): with itself only.
+            (DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, true),
+            (DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+        ] {
+            assert_eq!(
+                direct_copy_compatible(&desc(a, 64, 64), &desc(b, 64, 64)),
+                direct,
+                "{a:?} against {b:?}"
+            );
+        }
+        assert_eq!(dxgi_typeless_family(DXGI_FORMAT_UNKNOWN), None);
+        assert_eq!(
+            dxgi_typeless_family(DXGI_FORMAT_R8G8B8A8_UNORM),
+            dxgi_typeless_family(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        );
+        assert_ne!(
+            dxgi_typeless_family(DXGI_FORMAT_R8G8B8A8_UNORM),
+            dxgi_typeless_family(DXGI_FORMAT_R32G32_UINT)
+        );
+    }
+
+    /// The shape must be one too: dimension, size, layers, levels and sample
+    /// count; the format family alone is not enough.
+    #[test]
+    fn a_direct_alias_copy_needs_one_shape() {
+        let base = desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64);
+        assert!(direct_copy_compatible(&base, &desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 64, 64)));
+        assert!(!direct_copy_compatible(&base, &desc(DXGI_FORMAT_R8G8B8A8_UNORM, 128, 64)));
+        assert!(!direct_copy_compatible(&base, &desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 32)));
+        let mut mips = desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64);
+        mips.MipLevels = 4;
+        assert!(!direct_copy_compatible(&base, &mips));
+        let mut layers = desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64);
+        layers.DepthOrArraySize = 6;
+        assert!(!direct_copy_compatible(&base, &layers));
+        let mut samples = desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64);
+        samples.SampleDesc.Count = 4;
+        assert!(!direct_copy_compatible(&base, &samples));
+        let buffer = desc(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64);
+        let buffer = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..buffer };
+        assert!(!direct_copy_compatible(&base, &buffer));
+    }
 }

@@ -139,6 +139,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // arenas and copied up the copy queue (`crate::heapfeed`). The heap's
     // bytes are the same either way; no pipeline is described differently.
     "LARP_FED_GPU_UPLOAD",
+    // Submission splitting (`crate::host::sendprep`): plans cuts of a large
+    // immediate title submission and, upstream, sends each group as it is
+    // prepared. Here report mode only: no pipeline is described differently.
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_SEND_AS_PREPARED_PARTS",
     // Where buffer objects' and taken buffers' copies live and how the CPU
     // fills them: mapped GPU_UPLOAD memory written in place, or staged
     // through upload memory and copied up the copy queue (`crate::inplace`).
@@ -287,10 +293,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // capability refusal: they choose where bytes and handles live, how they
     // are decoded or whether a path runs, never what a pipeline is described
     // as.
+    "LARP_ALIAS_DIRECT",
     "LARP_ALLOW_NO_RT",
     "LARP_BCPACK_OLD_BC7",
     "LARP_BYTE_VIEWS",
     "LARP_CARD_BUFFERS_PLACED",
+    "LARP_CARD_SPLIT",
     "LARP_COPY_WAIT_SMART",
     "LARP_EVEN_PACING",
     "LARP_FAST_HEAP_TABLES",
@@ -312,6 +320,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXTURE_AT_CACHE",
     "LARP_TILES_AFTER_COPIES",
     "LARP_WINE_NO_SPARSE",
+    "LARP_ZEROED_HEAPS",
+    "LARP_ZEROED_HEAP_MB",
     // Presentation's other names: HDR10 output, the window's borderless and
     // tearing modes, the theme and the overlay's parts, the upscalers' and
     // frame generation's own settings (the launcher's A/B arms, like
@@ -397,6 +407,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Effective state (`shader_d2()`) is hashed by the translation settings;
     // the raw value alone changes nothing.
     "LARP_SHADER_D2",
+    // Effective state (`mesh_exact()`): `report` is its own translation key;
+    // an unsupported value (`1`, `on`, `live`, `verify`) keys as off, so the
+    // raw value changes nothing.
+    "LARP_MESH_EXACT",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
 /// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
@@ -420,6 +434,14 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
     (
         "LARP_SHADOW_PS_PROBE",
         "whether the measurement-only replacement for pixel `4a399c417a239bc8` is selected; the replacement is a name's `code` part",
+    ),
+    (
+        "LARP_RETIRED_RAY_WALKS",
+        "whether the seven ray-walking replacements upstream larp-amd 4.7.4 retired are left out (the translator's own code runs instead); the code is a name's `code` part",
+    ),
+    (
+        "LARP_RQ_GUARDS",
+        "whether the guarded variants of the two ray-walking replacements (`3592426e3e9142d8`, `b58eb3ca6ee46427`, `rq-guards/`) are selected; the replacement is a name's `code` part",
     ),
     (
         "LARP_PIPELINE_BLOBS",
@@ -903,15 +925,22 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // Whether the opt-in D2 mesh fence pruning is in use (LOADS and
     // `LARP_SHADER_D2`), hashed as the effective state.
     hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
+    // Whether the mesh count report is on (`LARP_MESH_EXACT=report`), hashed
+    // as the effective mode: an unsupported value keys as off.
+    hash.update(&[u8::from(larp_shader::emit::mesh_exact() != larp_shader::emit::MeshExact::Off)]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16") {
+        if matches!(
+            *name,
+            "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16" | "LARP_MESH_EXACT"
+        ) {
             // Scoped per program by the translated code and the rules digest
             // (`emit::rules_for`), or hashed above as the effective state
-            // (`native_f16()`, `shader_d2()`): the raw value is left out here.
+            // (`native_f16()`, `shader_d2()`, `mesh_exact()`): the raw value
+            // is left out here.
             hash.update(&[0]);
             continue;
         }
@@ -1112,6 +1141,16 @@ mod tests {
         let no_loads_off = identity_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = identity_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the identity");
+        // `LARP_MESH_EXACT`: `report` enters the identity as the effective state;
+        // an unsupported value keys as off (as unset), and the raw value is not
+        // in the environment part either (RUNTIME_ONLY).
+        let mesh_off = identity_digest(&[], false);
+        let mesh_report = identity_digest(&[("LARP_MESH_EXACT", "report")], false);
+        assert_ne!(mesh_off, mesh_report, "mesh_exact() `report` must enter the translation settings digest");
+        for unsupported in ["1", "on", "live", "verify", "yes"] {
+            let value = identity_digest(&[("LARP_MESH_EXACT", unsupported)], false);
+            assert_eq!(value, mesh_off, "LARP_MESH_EXACT={unsupported} keys as off in the identity");
+        }
     }
 
     #[test]
@@ -1384,6 +1423,7 @@ mod tests {
         "LARP_ADS_SENS",
         "LARP_AFTERMATH",
         "LARP_AFTERMATH_PATH",
+        "LARP_ALIAS_DIRECT",
         "LARP_ALIAS_POOL_DUMP",
         "LARP_ALIAS_SHARE",
         "LARP_ALLOCATOR_RESETS",
@@ -1404,6 +1444,7 @@ mod tests {
         "LARP_CAPTURE_WORLD",
         "LARP_CAPTURE_WORLD_EVERY",
         "LARP_CARD_BUFFERS_PLACED",
+        "LARP_CARD_SPLIT",
         "LARP_CARD_TIMES",
         "LARP_COHERENT_VIEWS",
         "LARP_CONTROLS",
@@ -1507,6 +1548,7 @@ mod tests {
         "LARP_MEMORY_ORPHANS",
         "LARP_MEMORY_USED_MB",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_MESH_EXACT",
         "LARP_MFG_UNLOCKER",
         "LARP_MOUSE_CAMERA",
         "LARP_MOUSE_CAMERA_SENS",
@@ -1570,10 +1612,15 @@ mod tests {
         "LARP_RELAUNCHED_FROM",
         "LARP_RESIDENCY_PRIORITY",
         "LARP_RESOLUTION",
+        "LARP_RETIRED_RAY_WALKS",
+        "LARP_RQ_GUARDS",
         "LARP_RT_POSITIONS_MB",
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
         "LARP_SDL_PATH",
+        "LARP_SEND_AS_PREPARED",
+        "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+        "LARP_SEND_AS_PREPARED_PARTS",
         "LARP_SHADER_D2",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_NAMES",
@@ -1629,6 +1676,8 @@ mod tests {
         "LARP_WRITERS",
         "LARP_XMA_DUMP",
         "LARP_XMA_PRIORITY",
+        "LARP_ZEROED_HEAPS",
+        "LARP_ZEROED_HEAP_MB",
     ];
 
     /// What `Parts::identity` feeds its hasher as the environment's part: the

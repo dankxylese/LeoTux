@@ -258,8 +258,9 @@ pub(crate) fn heap(bytes: u64, heap: &D3D12_HEAP_PROPERTIES) {
 
 /// A heap of `bytes` bytes of `crate::heaps`' was made (`crate::hostmem`'s
 /// `heap_of_pieces`). The door knows the heap's size and not its properties,
-/// so a heap under the block — none is today; every one of that module's is
-/// 128 MiB — is counted in the unclassified bucket rather than guessed at.
+/// so a heap under the block — none is today; that module's heaps are 128 MiB
+/// and its zeroed ones 4 to 64 MiB (`LARP_ZEROED_HEAP_MB`, 16 by default) —
+/// is counted in the unclassified bucket rather than guessed at.
 /// One over the block is an allocation of its own: the driver zeroes it and
 /// vkd3d queues no clear.
 pub(crate) fn heaps(bytes: u64) {

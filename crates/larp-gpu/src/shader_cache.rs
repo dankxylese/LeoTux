@@ -86,6 +86,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the opt-in D2 mesh fence pruning is in use: its raw
         // switch follows the same rule as the manifest's settings.
         hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
+        // And whether the mesh count report is on (`LARP_MESH_EXACT=report`):
+        // hashed as the effective mode, so a value this tree does not accept
+        // (`1`, `on`, `live`, `verify`) keys as off.
+        hash.update(&[u8::from(larp_shader::emit::mesh_exact() != larp_shader::emit::MeshExact::Off)]);
         // And whether a scalar descriptor joined after a per-lane skip keeps each
         // lane's own handle (`split_joins_per_lane`: the Windows AMD host bit,
         // which is no switch, and `LARP_AMD_SPLIT_JOINS`): the widened form and
@@ -95,10 +99,13 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
-            if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16") {
+            if matches!(
+                *name,
+                "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16" | "LARP_MESH_EXACT"
+            ) {
                 // Keyed per program by the rules digest (`emit::rules_for`) or hashed
-                // above as the effective state (`native_f16()`, `shader_d2()`): the raw
-                // value is left out here.
+                // above as the effective state (`native_f16()`, `shader_d2()`,
+                // `mesh_exact()`): the raw value is left out here.
                 continue;
             }
             hash.update(name.as_bytes());
@@ -556,5 +563,17 @@ mod tests {
         let no_loads_off = build_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = build_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the build key");
+        // `LARP_MESH_EXACT`: `report` is the state that keys; an unsupported value
+        // (`1`, `on`, `live`, `verify`) keys as off, as unset does (verify-1 finding 3).
+        let mesh_off = build_digest(&[], false);
+        let mesh_report = build_digest(&[("LARP_MESH_EXACT", "report")], false);
+        assert_ne!(mesh_off, mesh_report, "mesh_exact() `report` must enter the shader-cache build key");
+        for unsupported in ["1", "on", "live", "verify", "yes"] {
+            let value = build_digest(&[("LARP_MESH_EXACT", unsupported)], false);
+            assert_eq!(
+                value, mesh_off,
+                "LARP_MESH_EXACT={unsupported} is not accepted here and must key as off"
+            );
+        }
     }
 }
