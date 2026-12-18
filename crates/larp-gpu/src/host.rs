@@ -17920,7 +17920,7 @@ pub(crate) mod alone_in_process {
     pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
         let path = module.split_once("::").map_or(module, |(_, rest)| rest);
         let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
             .env(MARKER, name)
             .envs(envs.iter().copied())
             .output()
@@ -17930,6 +17930,9 @@ pub(crate) mod alone_in_process {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        if said.contains("skipped: no host GPU here") {
+            eprintln!("skipped: no host GPU here");
+        }
         // One test run: a name that matches none passes with 0.
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
