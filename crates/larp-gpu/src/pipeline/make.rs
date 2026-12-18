@@ -200,8 +200,7 @@ impl Pending {
         // word, warns and acts as `all` ([`keep_compute`],
         // [`SELECTIVE_COMPUTE_RETENTION_ENABLED`]), so every compute pipeline
         // is kept.
-        let keep_resident =
-            keeps_compute_resident(compute) || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let keep_resident = keeps_resident(compute, keep_quad, keep_graphics_pipelines(), keep_drawn, world);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -1060,6 +1059,15 @@ fn warn_selective_compute_disabled_once() {
 /// ([`keep_compute`]); a graphics pipeline is not kept by this term.
 fn keeps_compute_resident(compute: bool) -> bool {
     compute && keep_compute()
+}
+
+/// Whether a pipeline is kept resident once made, `Pending::make`'s
+/// `keep_resident`: every compute pipeline ([`keeps_compute_resident`]), a quad
+/// mask variant (`keep_quad`), a kept graphics pipeline (`keep_graphics`,
+/// [`keep_graphics_pipelines`]), one draws asked for in earlier runs
+/// (`keep_drawn`) or one the world's load marked (`world`).
+fn keeps_resident(compute: bool, keep_quad: bool, keep_graphics: bool, keep_drawn: bool, world: bool) -> bool {
+    keeps_compute_resident(compute) || keep_quad || keep_graphics || keep_drawn || world
 }
 
 /// Whether a compute pipeline is kept from its making on: every one, always.
@@ -5165,6 +5173,14 @@ mod tests {
         // which answers keep; a graphics pipeline is not kept by that term.
         assert!(keeps_compute_resident(true), "a compute pipeline is kept, whatever LARP_KEEP_COMPUTE says");
         assert!(!keeps_compute_resident(false), "a graphics pipeline is not kept by the compute term");
+        // `Pending::make`'s keep_resident: a compute pipeline is kept by its own
+        // term alone; a graphics pipeline with nothing else keeping it is not.
+        assert!(keeps_resident(true, false, false, false, false), "compute alone keeps it");
+        assert!(!keeps_resident(false, false, false, false, false), "no term keeps a bare graphics pipeline");
+        assert!(keeps_resident(false, true, false, false, false), "a quad mask variant");
+        assert!(keeps_resident(false, false, true, false, false), "LARP_KEEP_GRAPHICS_PIPELINES");
+        assert!(keeps_resident(false, false, false, true, false), "a graphics pipeline draws asked for");
+        assert!(keeps_resident(false, false, false, false, true), "one the world's load marked");
     }
 
     /// `LARP_KEEP_COMPUTE=dispatched` warns once (per process) that selective
