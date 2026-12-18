@@ -950,11 +950,11 @@ fn is_valid_dispatched_key(key: &str) -> bool {
 }
 
 /// The keys of the compute pipelines dispatches of earlier runs asked for
-/// (a torn last line, cut short by a stop, is left out).
-pub(crate) fn dispatched() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| dispatched_in(dir))
-}
-
+/// (a torn last line, cut short by a stop, is left out). Written every run
+/// (`note_dispatched`); `LARP_KEEP_COMPUTE=dispatched` is disabled in this
+/// tree (`make::SELECTIVE_COMPUTE_RETENTION_ENABLED`), so nothing reads it
+/// here but the tests.
+#[cfg(test)]
 fn dispatched_in(dir: &Path) -> HashSet<String> {
     std::fs::read(dir.join(DISPATCHED_FILE))
         .map_or_else(|_| HashSet::new(), |bytes| dispatched_index(&bytes))
