@@ -4321,6 +4321,9 @@ fn create() -> windows::core::Result<Host> {
         // and its own `ERR` only prints with `VKD3D_DEBUG=err`
         // (`crate::allocators::start`).
         crate::allocators::start();
+        // The texture-event reader pool: starts its shards here and says the
+        // effective count and how many arrived, once at startup.
+        crate::texevents::start_line();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native

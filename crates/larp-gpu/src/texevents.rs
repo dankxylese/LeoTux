@@ -1309,6 +1309,35 @@ fn shard_index(address: u64, count: usize) -> usize {
     (x ^ (x >> 31)) as usize % count
 }
 
+/// The one-line startup witness for the reader pool: the effective count,
+/// the host's logical threads, where the setting came from, and how many
+/// shard threads actually arrived (spawned successfully). Pure so the words
+/// can be read without threads.
+fn readers_line(logical: usize, setting: Option<&str>, count: usize, arrived: usize) -> String {
+    let source = match setting {
+        Some(v) if v.trim().parse::<usize>().ok().is_some_and(|n| (1..=8).contains(&n)) => {
+            format!("LARP_TEXEVENT_THREADS={}", v.trim())
+        }
+        Some(v) => format!("LARP_TEXEVENT_THREADS={v:?} invalid, default used"),
+        None => "LARP_TEXEVENT_THREADS unset".to_owned(),
+    };
+    format!(
+        "texture event readers: {count} requested on {logical} logical threads ({source}), {arrived} shards arrived"
+    )
+}
+
+/// Logs the reader pool's effective count and arrived shards once at
+/// startup (`Host::create`), also bringing the pool up there so the start
+/// lines say how many threads the run really has (digs noted the default of
+/// 2 on a 16-logical host had no log witness).
+pub(crate) fn start_line() {
+    let shards = texture_shards();
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let setting = std::env::var("LARP_TEXEVENT_THREADS").ok();
+    let count = texture_threads(logical, setting.as_deref());
+    tracing::info!("{}", readers_line(logical, setting.as_deref(), count, shards.len()));
+}
+
 /// Route only over successful starts. With no readers the drain still
 /// owns every pending upload and reads it inline.
 fn texture_shards() -> &'static [Arc<Shard>] {
@@ -5580,6 +5609,21 @@ mod texture_shard_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texture_threads(12, Some(invalid)), 2);
         }
+        // The startup witness names the effective count, the host's logical
+        // threads, the setting (or its absence / refusal) and arrived shards.
+        assert_eq!(
+            readers_line(16, None, 2, 2),
+            "texture event readers: 2 requested on 16 logical threads (LARP_TEXEVENT_THREADS unset), 2 shards arrived"
+        );
+        assert_eq!(
+            readers_line(32, Some(" 4 "), 4, 3),
+            "texture event readers: 4 requested on 32 logical threads (LARP_TEXEVENT_THREADS=4), 3 shards arrived"
+        );
+        assert_eq!(
+            readers_line(16, Some("9"), 2, 1),
+            "texture event readers: 2 requested on 16 logical threads \
+             (LARP_TEXEVENT_THREADS=\"9\" invalid, default used), 1 shards arrived"
+        );
         assert_eq!(shard_index(u64::MAX, 0), 0);
         assert_eq!(shard_index(u64::MAX, 8), 1);
         for count in 1..=8 {
