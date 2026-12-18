@@ -83,7 +83,8 @@
 //   8 (0x462c, 0x5234). The count (v32 of sites 4 and 6, site46_count; v27 of 5 and 8, site58_count) is read after
 //   the pair: past 0xfffe, as a hit with the nearest back face's result (0x5c58-0x5ccc, 0x9728-0x97a0).
 // - Site 7: the count reaching 0xffffffff, a constant of the code, ends the walk (0x79a4-0x79ac) with the cap flag
-//   v46 (site7_cap) all ones, which the code after X takes as a hit (0x7f70-0x7f94).
+//   v46 (site7_cap) all ones, which the code after X takes as a hit (0x7f70-0x7f94). The host bounds this loop
+//   at 4096 passes (larp-amd #1071), the console's own bound never being reached.
 //
 // The reading of the sites (the comments of the program's entry in emit/sites/table.rs):
 //
@@ -8298,9 +8299,10 @@ void comp_main()
                                 break;
                             }
                             // The title's stop (console 0x79a4-0x79ac): the count reaching 0xffffffff ends the walk
-                            // with the cap flag all ones.
+                            // with the cap flag all ones. The host bounds the loop at 4096 passes instead
+                            // (Host PR #1071): the console's own bound is never reached.
                             site7_count = site7_count + 1u;
-                            if (site7_count == 4294967295u)
+                            if (site7_count >= 4096u)
                             {
                                 _6502.Abort();
                                 site7_cap = 4294967295u;
