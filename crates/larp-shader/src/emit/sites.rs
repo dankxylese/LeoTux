@@ -3107,3 +3107,35 @@ pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::{TABLE, listed, program, program_hash, sites_listed};
+
+    /// The seven ray-walking programs whose replacements upstream larp-amd
+    /// 4.7.4 retired (larp-amd issues 1131, 1120, 1150; this tree leaves them
+    /// out only under `LARP_RETIRED_RAY_WALKS=1`, `larp-gpu`'s
+    /// `shader_replace`): the translator's site table still maps every one of
+    /// them, so retiring the replacement leaves the translation's own host
+    /// ray queries in place.
+    #[test]
+    fn the_retired_ray_walking_programs_are_all_in_the_table() {
+        let retired: [(u64, &str); 7] = [
+            (0x0873_f80d_d84a_3c5c, "CS_RaytraceShadows_Mixed"),
+            (0x32ed_072b_9f84_5048, "32ed072b9f845048"),
+            (0x3592_426e_3e91_42d8, "Primary_GatherVBuffer_WithFar"),
+            (0x36f0_4a4e_d0ad_1d9b, "36f04a4ed0ad1d9b"),
+            (0xb58e_b3ca_6ee4_6427, "IrradianceCache_GatherVBuffer_WithFar"),
+            (0xf22a_76fc_b967_ee59, "f22a76fcb967ee59"),
+            (0xf607_780a_a8e5_02d0, "IrradianceCache_ShadowTrace_WithFar"),
+        ];
+        for (hash, name) in retired {
+            assert!(listed(hash), "{name} ({hash:016x}) is not in the table");
+            let k = program(hash).unwrap_or_else(|| panic!("{name} ({hash:016x}) has no entry"));
+            assert_eq!(program_hash(k), Some(hash));
+            assert!(!TABLE[k].sites.is_empty(), "{name} ({hash:016x}) has no site");
+        }
+        assert!(sites_listed() >= 7);
+    }
+}

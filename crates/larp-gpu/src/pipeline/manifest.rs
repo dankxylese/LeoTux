@@ -419,6 +419,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
         "whether the measurement-only replacement for pixel `4a399c417a239bc8` is selected; the replacement is a name's `code` part",
     ),
     (
+        "LARP_RETIRED_RAY_WALKS",
+        "whether the seven ray-walking replacements upstream larp-amd 4.7.4 retired are left out (the translator's own code runs instead); the code is a name's `code` part",
+    ),
+    (
         "LARP_RQ_GUARDS",
         "whether the guarded variants of the two ray-walking replacements (`3592426e3e9142d8`, `b58eb3ca6ee46427`, `rq-guards/`) are selected; the replacement is a name's `code` part",
     ),
@@ -1569,6 +1573,7 @@ mod tests {
         "LARP_RELAUNCHED_FROM",
         "LARP_RESIDENCY_PRIORITY",
         "LARP_RESOLUTION",
+        "LARP_RETIRED_RAY_WALKS",
         "LARP_RQ_GUARDS",
         "LARP_RT_POSITIONS_MB",
         "LARP_RT_WHOLE",
