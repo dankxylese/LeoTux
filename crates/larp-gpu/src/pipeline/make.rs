@@ -594,20 +594,27 @@ struct SystemCommit {
 }
 
 impl SystemCommit {
+    /// The system's commit charge and its limit, in bytes: the commit of every
+    /// process together, and what the physical memory and the page files can
+    /// back. `None` when the system does not answer.
+    ///
+    /// Not `K32GetPerformanceInfo`: it gives the same two but also counts every
+    /// process, thread and handle, 4 ms a call with 380 processes, and pipeline
+    /// creations read this. `GlobalMemoryStatusEx` gives the same commit total
+    /// and limit (outside a job that caps commit) in about a microsecond.
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
-            ..Default::default()
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut m = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..unsafe { std::mem::zeroed() }
         };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        // SAFETY: `dwLength` is initialized to the struct's exact size.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullTotalPageFile == 0 {
             return None;
         }
         Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+            used: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+            limit: m.ullTotalPageFile,
         })
     }
 
@@ -1652,13 +1659,20 @@ fn world_load_admits(p: &Pending) -> bool {
         return true;
     }
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked, WORLD_LOAD_MAX) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+/// Whether [`world_load_admits`] reads the commit guard first: at every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached,
+/// where the count stands still and every creation would read it.
+fn world_load_reads_commit(marked: u64, cap: u64) -> bool {
+    marked < cap && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// [`world_load_admits`] for `marked` creations so far and the commit guard.
@@ -3712,6 +3726,14 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0, 1024));
+        assert!(world_load_reads_commit(64, 1024));
+        assert!(!world_load_reads_commit(65, 1024));
+        assert!(!world_load_reads_commit(1024, 1024));
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
