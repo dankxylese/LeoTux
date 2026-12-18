@@ -1617,6 +1617,16 @@ mod tests {
         assert_eq!(sorted, CODE_READS, "CODE_READS is not sorted and without repeats");
     }
 
+    /// The `LARP_MIP_SEND_MAX` cap was removed after its first run showed a
+    /// deferred change exposes stale/null textures to the title's draws
+    /// (`dense-mipcap-1`, kept as a negative finding in the lane record):
+    /// its name must not stay in either runtime switch list.
+    #[test]
+    fn the_removed_mip_send_cap_is_not_classified() {
+        assert!(!RUNTIME_ONLY.contains(&"LARP_MIP_SEND_MAX"), "LARP_MIP_SEND_MAX is removed");
+        assert!(!CODE_READS.contains(&"LARP_MIP_SEND_MAX"), "LARP_MIP_SEND_MAX is removed");
+    }
+
     /// Two runs of one build whose environments differ only in what the
     /// launchers export, or in another name the list holds, are one identity:
     /// the manifest one writes is read by the other, entries and all.
