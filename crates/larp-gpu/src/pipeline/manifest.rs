@@ -110,7 +110,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_COALESCE_KB",
     "LARP_DSTORAGE_COALESCE_WAIT_US",
     "LARP_KEPT_MIPS_MB",
-    "LARP_MIP_SEND_MAX",
     "LARP_TEX_DEDUPE",
     "LARP_INFLATE",
     // The memory gates: the cgroup's ceiling and used figure, which the
@@ -1033,7 +1032,7 @@ mod tests {
             "LARP_PIPELINE_BLOBS_MEMORY_MB", "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY",
             "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
-            "LARP_MIP_SEND_MAX", "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
+            "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
             "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD", "LARP_INPLACE_OBJECTS",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
@@ -1389,7 +1388,6 @@ mod tests {
         "LARP_MEMORY_USED_MB",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_MFG_UNLOCKER",
-        "LARP_MIP_SEND_MAX",
         "LARP_MOUSE_CAMERA",
         "LARP_MOUSE_CAMERA_SENS",
         "LARP_MOUSE_INVERT_Y",
@@ -1615,6 +1613,16 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted, CODE_READS, "CODE_READS is not sorted and without repeats");
+    }
+
+    /// The `LARP_MIP_SEND_MAX` cap was removed after its first run showed a
+    /// deferred change exposes stale/null textures to the title's draws
+    /// (`dense-mipcap-1`, kept as a negative finding in the lane record):
+    /// its name must not stay in either runtime switch list.
+    #[test]
+    fn the_removed_mip_send_cap_is_not_classified() {
+        assert!(!RUNTIME_ONLY.contains(&"LARP_MIP_SEND_MAX"), "LARP_MIP_SEND_MAX is removed");
+        assert!(!CODE_READS.contains(&"LARP_MIP_SEND_MAX"), "LARP_MIP_SEND_MAX is removed");
     }
 
     /// Two runs of one build whose environments differ only in what the
