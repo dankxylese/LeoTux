@@ -563,9 +563,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Effective state (`shader_d2()`) is hashed by the translation settings;
     // the raw value alone changes nothing.
     "LARP_SHADER_D2",
-    // Effective state (`mesh_exact()`): `report` is its own translation key;
-    // an unsupported value (`1`, `on`, `live`, `verify`) keys as off, so the
-    // raw value changes nothing.
+    // Effective state (`mesh_exact()`): each mode (`report`, `verify`, `1`) is
+    // its own translation key; an unsupported value (`live`, anything else)
+    // keys as off, so the raw value changes nothing.
     "LARP_MESH_EXACT",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
@@ -1110,9 +1110,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // Whether the opt-in D2 mesh fence pruning is in use (LOADS and
     // `LARP_SHADER_D2`), hashed as the effective state.
     hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
-    // Whether the mesh count report is on (`LARP_MESH_EXACT=report`), hashed
-    // as the effective mode: an unsupported value keys as off.
-    hash.update(&[u8::from(larp_shader::emit::mesh_exact() != larp_shader::emit::MeshExact::Off)]);
+    // The effective `LARP_MESH_EXACT` mode (`0`, `report`, `verify`, `1`),
+    // hashed by name: an unsupported value (`live`, anything else) keys as off.
+    let mesh = larp_shader::emit::mesh_exact();
+    hash.update(mesh.name().as_bytes());
+    hash.update(&[0]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -1326,13 +1328,20 @@ mod tests {
         let no_loads_off = identity_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = identity_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the identity");
-        // `LARP_MESH_EXACT`: `report` enters the identity as the effective state;
-        // an unsupported value keys as off (as unset), and the raw value is not
-        // in the environment part either (RUNTIME_ONLY).
+        // `LARP_MESH_EXACT`: every effective mode (`report`, `verify`, `1`)
+        // enters the identity as its own key; an unsupported value (`live`,
+        // `yes`) keys as off (as unset), and the raw value is not in the
+        // environment part either (RUNTIME_ONLY).
         let mesh_off = identity_digest(&[], false);
         let mesh_report = identity_digest(&[("LARP_MESH_EXACT", "report")], false);
+        let mesh_verify = identity_digest(&[("LARP_MESH_EXACT", "verify")], false);
+        let mesh_live = identity_digest(&[("LARP_MESH_EXACT", "1")], false);
+        let mesh_on = identity_digest(&[("LARP_MESH_EXACT", "on")], false);
         assert_ne!(mesh_off, mesh_report, "mesh_exact() `report` must enter the translation settings digest");
-        for unsupported in ["1", "on", "live", "verify", "yes"] {
+        assert_ne!(mesh_report, mesh_verify, "mesh_exact() `verify` must be its own key");
+        assert_ne!(mesh_off, mesh_live, "mesh_exact() `1` must enter the translation settings digest");
+        assert_eq!(mesh_live, mesh_on, "`on` and `1` are the same mesh_exact mode");
+        for unsupported in ["live", "yes"] {
             let value = identity_digest(&[("LARP_MESH_EXACT", unsupported)], false);
             assert_eq!(value, mesh_off, "LARP_MESH_EXACT={unsupported} keys as off in the identity");
         }

@@ -86,10 +86,12 @@ fn build() -> &'static [u8; 32] {
         // And whether the opt-in D2 mesh fence pruning is in use: its raw
         // switch follows the same rule as the manifest's settings.
         hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
-        // And whether the mesh count report is on (`LARP_MESH_EXACT=report`):
-        // hashed as the effective mode, so a value this tree does not accept
-        // (`1`, `on`, `live`, `verify`) keys as off.
-        hash.update(&[u8::from(larp_shader::emit::mesh_exact() != larp_shader::emit::MeshExact::Off)]);
+        // And the effective `LARP_MESH_EXACT` mode (`0`, `report`, `verify`,
+        // `1`): hashed by name, so a value this tree does not accept (`live`,
+        // anything else) keys as off.
+        let mesh = larp_shader::emit::mesh_exact();
+        hash.update(mesh.name().as_bytes());
+        hash.update(&[0]);
         // And whether a scalar descriptor joined after a per-lane skip keeps each
         // lane's own handle (`split_joins_per_lane`: the Windows AMD host bit,
         // which is no switch, and `LARP_AMD_SPLIT_JOINS`): the widened form and
@@ -563,12 +565,19 @@ mod tests {
         let no_loads_off = build_digest(&[("LARP_SHADER_OPT", "0")], false);
         let no_loads_on = build_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
         assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the build key");
-        // `LARP_MESH_EXACT`: `report` is the state that keys; an unsupported value
-        // (`1`, `on`, `live`, `verify`) keys as off, as unset does (verify-1 finding 3).
+        // `LARP_MESH_EXACT`: every effective mode (`report`, `verify`, `1`) is
+        // its own key; an unsupported value (`live`, `yes`) keys as off, as
+        // unset does.
         let mesh_off = build_digest(&[], false);
         let mesh_report = build_digest(&[("LARP_MESH_EXACT", "report")], false);
+        let mesh_verify = build_digest(&[("LARP_MESH_EXACT", "verify")], false);
+        let mesh_live = build_digest(&[("LARP_MESH_EXACT", "1")], false);
+        let mesh_on = build_digest(&[("LARP_MESH_EXACT", "on")], false);
         assert_ne!(mesh_off, mesh_report, "mesh_exact() `report` must enter the shader-cache build key");
-        for unsupported in ["1", "on", "live", "verify", "yes"] {
+        assert_ne!(mesh_report, mesh_verify, "mesh_exact() `verify` must be its own key");
+        assert_ne!(mesh_off, mesh_live, "mesh_exact() `1` must enter the shader-cache build key");
+        assert_eq!(mesh_live, mesh_on, "`on` and `1` are the same mesh_exact mode");
+        for unsupported in ["live", "yes"] {
             let value = build_digest(&[("LARP_MESH_EXACT", unsupported)], false);
             assert_eq!(
                 value, mesh_off,
