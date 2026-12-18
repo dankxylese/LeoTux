@@ -15,15 +15,22 @@ No game data, no shader contents, `crates/larp-shader` and `shader_cache.rs` unt
 | SHA | Subject | Upstream |
 |---|---|---|
 | `f6c6bff7` | `cherry-pick(gpu/barriers): scope buffer-only copy waits away from RT/DS stages (LARP_SCOPED_COPY_BARRIER)` | larp #771: `5b4c8bf4`, `c829cebd`, `98754c58`, `02e069e3` |
+| `9154e3fa` | `fix(gpu): let alone_in_process children run ignored tests` | helper shape from upstream `7b84ad19` (verification round 1 fix) |
 | this record's commit | `docs(knowledge-base): lane record for s33-scoped-barrier` | — |
 
-Delta over base (code + docs, excluding this record): 9 files, +523 / -49 — `barriers.rs`
-+~420/-~35 (scoped barriers, tests, SDK-bit assertions), `larp-core/src/switch.rs` +54/-4
-(`asked`/`asked_in` + test), `host.rs` +14/-5 (cached DXR tier, `supports_ray_queries`,
-`require_ray_queries(tier)`, `alone_in_process` visibility), `rt.rs` +14/-2 (`copy_scope`,
-tier-cached `make_ready`), `list.rs` +11/-3 (buffer copy waits), `passrec.rs` 1 line,
-`copyback/readbacks/tests.rs` 1 line, `pipeline/manifest.rs` +5/-1 (RUNTIME_ONLY, CODE_READS,
-reuse/env tests), `docs/environment-variables.md` +1 row.
+Delta over base `d4fc2c1b` (code + docs, excluding records): 9 files, +527 / -50 — `barriers.rs`
++425/-34 (scoped barriers, tests, SDK-bit assertions), `larp-core/src/switch.rs` +53/-1
+(`asked`/`asked_in` + test), `host.rs` +17/-7 (cached DXR tier, `supports_ray_queries`,
+`require_ray_queries(tier)`, `alone_in_process` visibility and child args/skip passthrough),
+`rt.rs` +14/-2 (`copy_scope`, tier-cached `make_ready`), `list.rs` +9/-3 (buffer copy waits),
+`pipeline/manifest.rs` +6/-1 (RUNTIME_ONLY, CODE_READS, reuse/env tests), `passrec.rs` +1/-1,
+`copyback/readbacks/tests.rs` +1/-1, `docs/environment-variables.md` +1/-0 (row).
+
+Round-1 verification fixes (verifier report `s33-scoped-barrier-verify-1.md`): the substantive
+finding — `alone_in_process` child skipped `#[ignore]` tests because its args lacked
+`--include-ignored` (and `--nocapture`/skip passthrough) — fixed in `9154e3fa`; cosmetic record
+counts and manifest wording corrected; docs row gained the later upstream `f358f320` results
+note; the `rt::copy_scope` tier-only test gap is noted in §4.
 
 ## 2. Upstream accounting
 
@@ -48,8 +55,9 @@ Taken (every production hunk and every test):
 - Copy sites: `list.rs` `copy_owned` and `owned_footprint_source` -> `BufferCopyBefore/After`
   (`CopyBetween` kept); `passrec.rs` constant copies -> `BufferCopyAfter`;
   `copyback/readbacks/tests.rs` -> `BufferCopyAfter`.
-- Manifest: `LARP_SCOPED_COPY_BARRIER` in `RUNTIME_ONLY` and `CODE_READS`, both `0`/`1` in
-  the warm-manifest reuse test and the runtime-knobs env test; docs row.
+- Manifest: `LARP_SCOPED_COPY_BARRIER` in `RUNTIME_ONLY` and `CODE_READS`; both `0`/`1` in
+  the warm-manifest reuse test, and the runtime-knobs env test filters the name out once
+  (only the reuse test carries both settings); docs row.
 - Tests: `scoped_copy_barriers_env_defaults_off_and_honors_enable_values`,
   `scoped_copy_queries_are_lazy_for_waits_that_cannot_narrow`,
   `scoped_copy_precedes_lazy_rt_setup` (`#[ignore]`, hardware), full-mask assertions,
@@ -68,6 +76,13 @@ Hand adaptations / absent seams:
   `Result` verdict); adapted `require_ray_queries(tier: Option<i32>)` and the single call
   site. No `host/safe_stamp_tests.rs` mock `Host` exists in this tree, so the mock
   `raytracing_tier: None` hunk has no seam.
+- `alone_in_process::start` predated upstream `7b84ad19`'s helper: the child ran with only
+  `--exact <name> --test-threads=1`, so libtest skipped the `#[ignore]` hardware test in the
+  child (`0 passed; ... 1 ignored`) and the parent's `"1 passed;"` assert failed without
+  touching a GPU. Fixed in `9154e3fa` to upstream's shape: child args add `--include-ignored
+  --nocapture`, and the `skipped: no host GPU here` line is forwarded with `eprintln!`; the
+  parent assertion stays `out.status.success() && said.contains("1 passed;")`, which is the
+  child's real output now that the ignored test actually runs.
 - `list.rs` `read_back` already used general `CopyBefore`/`CopyAfter` (c1+c2 net effect), and
   this tree's `copy_into_block` has no `Wait` calls at all (newer shape; c1+c2 also net-zero),
   so those hunks needed no edit.
@@ -97,12 +112,16 @@ Env from `AGENTS.md` (`PATH`, `CC_x86_64_pc_windows_msvc`, `CXX_x86_64_pc_window
 
 | command | rc | result |
 |---|---|---|
-| `cargo test --locked -p larp-core` (host) | 0 | 116 passed, 0 failed, 0 ignored |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | Finished 1m 29s, 0 `^warning`/`^error` |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | Finished 49.57s, 0 `^warning`/`^error` |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | Finished 1m 29s, 0 `^warning`/`^error` |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` | 0 | Finished 37.81s, 0 `^warning`/`^error` |
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare) | 0 | Finished 2.85s, 0 `^warning`/`^error` |
+| `cargo test --locked -p larp-core` (host, re-run after fix) | 0 | 116 passed, 0 failed, 0 ignored |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` (after fix) | 0 | Finished 9.36s, 0 `^warning`/`^error` |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests --features diagnostics` (after fix) | 0 | Finished 16.05s, 0 `^warning`/`^error` |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` (after fix) | 0 | Finished 6.12s, 0 `^warning`/`^error` |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics` (after fix) | 0 | Finished 7.70s, 0 `^warning`/`^error` |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare, after fix) | 0 | Finished 1.00s, 0 `^warning`/`^error` |
+
+Original port (`f6c6bff7`) gates, before the round-1 helper fix: larp-core 116 passed; larp-gpu
+`--tests` 1m29s / diagnostics 49.57s; larp `--tests` 1m29s / diagnostics 37.81s / bare 2.85s —
+all rc 0, 0 warnings/errors.
 
 Docs/no-game-data (run after the commits):
 
@@ -121,7 +140,14 @@ Nothing was run under Wine; Windows test binaries and a real A/B remain with the
   `scoped_buffer_copy_waits_cover_stream_output`,
   `scoped_buffer_copy_waits_keep_rt_scopes_before_the_first_hook`, and the readback writes
   fixture now using `BufferCopyAfter`; the `#[ignore]` hardware
-  `scoped_copy_precedes_lazy_rt_setup` can be run on a D3D12 adapter.
+  `scoped_copy_precedes_lazy_rt_setup` now actually runs in its child (after `9154e3fa`)
+  and can be run on a D3D12 DXR 1.1 adapter or under the Wine gate without a parent
+  `"1 passed;"` failure; without a GPU it prints `skipped: no host GPU here` and passes.
+- **Test gap noted (upstream has it too)**: `rt::copy_scope`'s tier-only (never
+  `bvh::hooked`) rule has no default/pure test; the derived masks are asserted by
+  `scoped_buffer_copy_waits_keep_rt_scopes_before_the_first_hook`, while the actual
+  `copy_scope` path is only exercised by the ignored hardware test above, which must be run
+  on a DXR 1.1 adapter/Wine gate to cover a regression re-adding the hook gate.
 - **A/B arm owed**: `LARP_SCOPED_COPY_BARRIER=1` vs default off on the dense spot / dips.
   Expect movement only in GPU drain around in-list copies (`sent and not begun`, card-busy
   buckets), not in the host-side copy-queue wait class (`LARP_CARD_TIMES` copy-wait bits);
@@ -133,5 +159,8 @@ Nothing was run under Wine; Windows test binaries and a real A/B remain with the
   larp-core tests and docs/no-game-data checks were run here.
 - `larp_core::switch::asked_in`/`asked` is a small addition to the pure crate (upstream
   already had it); no other crate was touched.
+- The docs row keeps the upstream `98754c58` evidence and adds a note on later upstream
+  `f358f320` (isolated A/B flat on RX 6700 XT/RADV, +4.2% RTX 4080, neutral busy RTX 4060 Ti,
+  promote-or-remove pending); this tree has not run its own A/B yet.
 - The brief's "T30-35 mips/send rows" and "copy-wait class bits" were read as analysis
   targets, not code seams: the switch touches neither path.
