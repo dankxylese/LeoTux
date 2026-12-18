@@ -92,6 +92,15 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
   objects and taken buffers (−1.5..−2.5 ms entry, −0.8 ms steady; `s30-inplace-objects`), (3) RT
   builds (diagnostics first), (4) depth twins (+0.4 entry), (5) kept-mip ceiling 3,072 arm, (6) the
   337 ms stall (`LARP_STORE_STATS`).
+- **Upstream picks scouted 2026-12-18 (not yet triaged)** — the full list with context and report
+  links is in [`logs/2026-12-18-save-levers-inplace-dec16-scouts.md`](logs/2026-12-18-save-levers-inplace-dec16-scouts.md)
+  §"What is left". Tops: larp forge `68c00690` (178 commits: `9f1018d3` detile off the placing thread
+  — applies clean; `8f9c7e96` K32 commit guard; `245c7f9d` RT decoded-index reuse; mip-send trio
+  `3bb6c427`/`4321006b`/`58f4edc2`; depth-twin retention `f93a07e9`); larp-amd mirror `b6f89491`
+  (`LARP_DEPTH_ONLY_WAIT`, #1404 pieces room-wait fix, #1412 ray-query guards, #1071 loop cap);
+  vodka `6a4f304` v0.7.7 (texevents reader sharding `f95c0ab`+`24c529a`; scoped enhanced barriers
+  `17b0a51` — not `7e11294` blindly, #3417; pieces split `f5377c8`+`d0ac26f`; allocator retirement
+  `19c68e6`). Reports: `run-dirs/fleet/2026-12-18-scout-{larp,larp-amd,vodka}.md`.
 
 ## The order to work them
 
