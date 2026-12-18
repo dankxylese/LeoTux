@@ -24,7 +24,8 @@
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
 //! and every lease is back, the allocator is reset and returned to the
-//! thread that created it (or dropped if that thread has ended). Keeping
+//! thread that created it (or dropped if that thread has ended, or if that
+//! thread already keeps [`HOME_MOST`] reset allocators of its kind). Keeping
 //! reset allocators affine to their thread prevents a thread that records
 //! dozens of lists a frame from rotating its allocators into lighter
 //! threads' pools and inflating every pool's command-buffer high-water
@@ -343,6 +344,34 @@ const _: () = assert!(
     "the copy ceiling is under the measured demand: copy opens will share in the steady state"
 );
 
+/// The most reset allocators of one kind a thread's [`Home`] keeps for its
+/// later lists: [`MOST_ALIVE`] of that kind, this tree's whole supply. The
+/// demand it must not sit under is one thread's own three-frame sum —
+/// `LISTS_A_FRAME` (588) opens a frame times `FRAMES_IN_FLIGHT` (3): the
+/// 588-open frame was one thread's (its set reached 586, `MOST_ALIVE`'s doc),
+/// so a cap under that would drop and make that thread's pools again every
+/// frame, undoing the kept stock and the command buffers reset onto it. Above
+/// the ceiling's own figure there is nothing to keep anyway; a pool given back
+/// past the most is dropped ([`home_keeps`]), counted in [`DROPPED`].
+const HOME_MOST: [usize; 2] = [MOST_ALIVE[DIRECT] as usize, MOST_ALIVE[COPY] as usize];
+
+// The cap is not under the supply it exists to keep: the same compile-time
+// refusal as the ceiling's own guard above.
+const _: () = assert!(
+    HOME_MOST[DIRECT] >= LISTS_A_FRAME * FRAMES_IN_FLIGHT,
+    "the home cap is under the measured per-thread demand: steady-state allocators will be dropped every frame"
+);
+const _: () = assert!(
+    HOME_MOST[COPY] >= COPIES_A_FRAME * FRAMES_IN_FLIGHT,
+    "the copy home cap is under the copy demand"
+);
+
+/// Whether a [`Home`] already keeping `kept` reset allocators of `kind` keeps
+/// one more: below [`HOME_MOST`] of that kind.
+fn home_keeps(kept: usize, kind: usize) -> bool {
+    kept < HOME_MOST[kind]
+}
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse): the
 /// thread's *kept stock*, and the supply an open is served from in the steady
 /// state.
@@ -364,7 +393,9 @@ impl<T> Home<T> {
         self.free[kind].load(Relaxed) > 0
     }
 
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
+    /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
+    /// gives it back: the caller drops it once the pool is unlocked.
+    fn keep(&self, kind: usize, item: T, free_count: &AtomicUsize) -> Option<T> {
         // The counts are taken under the same lock the vectors are: a `drain_all`
         // on another thread reads a vector's length and subtracts it from the
         // count, so a push whose count landed after that subtraction would make
@@ -372,9 +403,13 @@ impl<T> Home<T> {
         // the stock that `has` will not offer; over-counted (an `usize` wrap),
         // `has` true for ever, which is the share path for every open.
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if !home_keeps(by_kind[kind].len(), kind) {
+            return Some(item);
+        }
         by_kind[kind].push(item);
         self.free[kind].fetch_add(1, Relaxed);
         free_count.fetch_add(1, Relaxed);
+        None
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
@@ -596,8 +631,9 @@ fn retires(pooled: &Pooled) -> bool {
 }
 
 /// Resets an allocator no lease and no thread holds and returns it to its
-/// owning thread's [`Home`] pool, or drops it if that thread has ended, or
-/// lets it go where it is due ([`retires`]).
+/// owning thread's [`Home`] pool, or drops it if that thread has ended or its
+/// pool keeps [`HOME_MOST`] of its kind already, or lets it go where it is
+/// due ([`retires`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     let Some(home) = pooled.home.upgrade() else {
@@ -622,7 +658,12 @@ fn free(pooled: Arc<Pooled>) {
         }
     }
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    if let Some(over) = home.keep(kind, pooled, &FREE_COUNT) {
+        // Let go with the pool unlocked: the last reference to go (this one,
+        // or the lease's being dropped) releases the allocator, a host call.
+        COUNTS[DROPPED].fetch_add(1, Relaxed);
+        drop(over);
+    }
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -647,10 +688,11 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        CLEAN_BAR_US, COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, Home, LABELS, LISTS_A_FRAME,
+        CLEAN_BAR_US, COPY, COPIES_A_FRAME, Choice, DIRECT, FRAMES_IN_FLIGHT, HOME_MOST, Home, LABELS, LISTS_A_FRAME,
         MOST_ALIVE, NO_SET, OPENED, OPENS, OPENS_AT, OPENS_MOST, OPENS_MOST_RUN, Opened, RETIRE_AFTER_WINE, Seen,
         State, Wait, Where, advances, after_a_kept_miss, choose, claim_retirement, clean_figure,
-        drain_preserving_capacity, may_reset, note_open, release, reserve, retirement_limit, split, wait_figure,
+        drain_preserving_capacity, home_keeps, may_reset, note_open, release, reserve, retirement_limit, split,
+        wait_figure,
     };
 
     /// The demand the ceiling is sized on, as the run's own `allocators` line
@@ -837,9 +879,9 @@ mod tests {
         };
 
         agree(&home, 0);
-        home.push(DIRECT, 1, &free_count);
-        home.push(COPY, 2, &free_count);
-        home.push(DIRECT, 3, &free_count);
+        assert!(home.keep(DIRECT, 1, &free_count).is_none());
+        assert!(home.keep(COPY, 2, &free_count).is_none());
+        assert!(home.keep(DIRECT, 3, &free_count).is_none());
         assert_eq!(free_count.load(Relaxed), 3);
         agree(&home, 3);
         assert_eq!(home.pop(DIRECT, &free_count), Some(3));
@@ -871,7 +913,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut landed = 0u64;
                 while !stop.load(Relaxed) {
-                    home.push(DIRECT, landed, &free_count);
+                    let _ = home.keep(DIRECT, landed, &free_count);
                     landed += 1;
                     // Give the drain its turn: without this the pusher can hold
                     // the lock often enough that the loop below never finishes.
@@ -1258,10 +1300,10 @@ mod tests {
         let light = Arc::new(Home::new());
 
         assert!(!heavy.has(DIRECT), "an empty home has nothing of a kind");
-        heavy.push(DIRECT, "heavy-1", &free_count);
-        heavy.push(DIRECT, "heavy-2", &free_count);
-        light.push(DIRECT, "light-1", &free_count);
-        light.push(COPY, "light-copy", &free_count);
+        assert!(heavy.keep(DIRECT, "heavy-1", &free_count).is_none());
+        assert!(heavy.keep(DIRECT, "heavy-2", &free_count).is_none());
+        assert!(light.keep(DIRECT, "light-1", &free_count).is_none());
+        assert!(light.keep(COPY, "light-copy", &free_count).is_none());
         assert_eq!(free_count.load(Relaxed), 4);
         // What an open asks before it reads its set: is there stock of this
         // kind? A kind's stock is its own — the copy queue's does not answer
@@ -1289,8 +1331,8 @@ mod tests {
         let home = Arc::new(Home::new());
         let weak = Arc::downgrade(&home);
 
-        home.push(DIRECT, 10u32, &free_count);
-        home.push(COPY, 20u32, &free_count);
+        assert!(home.keep(DIRECT, 10u32, &free_count).is_none());
+        assert!(home.keep(COPY, 20u32, &free_count).is_none());
         assert_eq!(free_count.load(Relaxed), 2);
         assert!(home.has(DIRECT) && home.has(COPY));
 
@@ -1301,6 +1343,94 @@ mod tests {
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    /// `HOME_MOST` is the most a thread's home keeps of a kind; past it, one
+    /// given back is returned for the caller to drop (upstream 92a9e408).
+    #[test]
+    fn home_keeps_below_its_most() {
+        for kind in [DIRECT, COPY] {
+            let most = HOME_MOST[kind];
+            assert!(home_keeps(0, kind));
+            assert!(home_keeps(most - 1, kind), "the last place below the most, kind {kind}");
+            assert!(!home_keeps(most, kind), "full, kind {kind}");
+            assert!(!home_keeps(most + 600, kind), "past the most, kind {kind}");
+        }
+        // The cap is this tree's own supply, per kind: one thread's measured
+        // frame of opens (588) times the frames in flight — not an order under it.
+        assert_eq!(HOME_MOST[DIRECT], MOST_ALIVE[DIRECT] as usize);
+        assert_eq!(HOME_MOST[COPY], MOST_ALIVE[COPY] as usize);
+        assert!(HOME_MOST[DIRECT] >= LISTS_A_FRAME * FRAMES_IN_FLIGHT);
+        assert!(HOME_MOST[COPY] >= COPIES_A_FRAME * FRAMES_IN_FLIGHT);
+    }
+
+    /// The frame-rate reuse this cap must not break: a thread opening its
+    /// measured frame of direct lists (588, the run's peak, all one thread's),
+    /// whose allocators come back to its home when their flights land, takes
+    /// every one of them back out of the home on the next frame and makes no
+    /// new allocator after the first frame. A cap under the three-frame supply
+    /// (the 16 an earlier reading of upstream used here) drops ~572 a frame and
+    /// remakes them, which this test fails on at `home.keep` returning `Some`.
+    #[test]
+    fn a_threads_measured_frame_of_opens_is_kept_and_reused_not_dropped() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+        let mut made = 0usize;
+        for frame in 0..=FRAMES_IN_FLIGHT {
+            let mut opened = Vec::with_capacity(LISTS_A_FRAME);
+            for _ in 0..LISTS_A_FRAME {
+                let id = home.pop(DIRECT, &free_count).unwrap_or_else(|| {
+                    made += 1;
+                    made
+                });
+                opened.push(id);
+            }
+            assert_eq!(
+                made, LISTS_A_FRAME,
+                "frame {frame}: the home held {made} of the {LISTS_A_FRAME} opens; the rest were made again"
+            );
+            // The frame's lists have landed: every allocator goes back to the home.
+            for id in opened {
+                assert!(home.keep(DIRECT, id, &free_count).is_none(), "frame {frame}: a steady-state allocator was dropped");
+            }
+        }
+        assert_eq!(free_count.load(Relaxed), LISTS_A_FRAME);
+    }
+
+    /// One kind's stock caps at `HOME_MOST` without touching the other kind's,
+    /// the per-kind count stays equal to what the vector holds, and a place
+    /// freed by a pop is taken again.
+    #[test]
+    fn home_gives_back_what_it_does_not_keep_per_kind() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+        let most = HOME_MOST[DIRECT];
+        for i in 0..most {
+            assert!(home.keep(DIRECT, i, &free_count).is_none(), "kept below the most: {i}");
+        }
+        // Past the most, the very allocator given back comes back out to be
+        // dropped, and the count of free ones stays at the most.
+        assert_eq!(home.keep(DIRECT, 1000 + most, &free_count), Some(1000 + most));
+        assert_eq!(home.keep(DIRECT, 1001 + most, &free_count), Some(1001 + most));
+        assert_eq!(free_count.load(Relaxed), most);
+        assert_eq!(home.free[DIRECT].load(Relaxed), most, "the per-kind count agrees with the vector");
+        // The other kind has a most of its own.
+        assert!(home.keep(COPY, 2000, &free_count).is_none(), "copy allocators: their own most");
+        assert_eq!(free_count.load(Relaxed), most + 1);
+        // What was kept comes out last first; nothing given back is in it.
+        assert_eq!(home.pop(DIRECT, &free_count), Some(most - 1));
+        let mut rest = Vec::new();
+        while let Some(item) = home.pop(DIRECT, &free_count) {
+            rest.push(item);
+        }
+        assert_eq!(rest.len(), most - 1);
+        assert!(rest.iter().all(|&item| item < most), "a dropped allocator came back");
+        assert_eq!(home.free[DIRECT].load(Relaxed), 0);
+        // A place freed by a pop is taken again.
+        assert!(home.keep(DIRECT, 3000, &free_count).is_none());
+        assert_eq!(home.pop(COPY, &free_count), Some(2000));
+        assert_eq!(home.pop(DIRECT, &free_count), Some(3000));
+        assert_eq!(free_count.load(Relaxed), 0);
     }
 }
 
@@ -1896,7 +2026,8 @@ const SHARED: usize = 10;
 const UNSAFE_TO_RESET: usize = 11;
 const KEPT_UNFIT: usize = 12;
 const RETIRED: usize = 13;
-const COUNTS_LEN: usize = 14;
+const DROPPED: usize = 14;
+const COUNTS_LEN: usize = 15;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets **asked for** — a skip
 /// answers `S_OK` too, so this is not a count of pools made clean
@@ -1910,7 +2041,9 @@ const COUNTS_LEN: usize = 14;
 /// the card (a figure expected to be 0); and allocators taken from a thread's
 /// kept stock that could not be claimed (the same, and counted apart because it
 /// is a different event: nothing of that pool is on the card); and, since the
-/// start, allocators released for their age ([`retires`]).
+/// start, allocators released for their age ([`retires`]); and reset
+/// allocators dropped as their thread's pool kept [`HOME_MOST`] of their kind
+/// ([`free`]).
 static COUNTS: [AtomicU64; COUNTS_LEN] = [const { AtomicU64::new(0) }; COUNTS_LEN];
 
 /// The most allocators alive at once — the ceiling's own figure read whole —
@@ -2295,6 +2428,7 @@ pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     let retired = COUNTS[RETIRED].load(Relaxed);
+    let dropped = COUNTS[DROPPED].swap(0, Relaxed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists skipped as untouched (no work or barriers) {:.1}",
@@ -2306,7 +2440,8 @@ pub(crate) fn log(frames: f64) {
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} resets \
          asked (vkd3d answers S_OK to a skip); \
          {}+{} alive of the ceiling's {}+{}, {free} of them free (their reset asked for), {retired} released for their \
-         age since the start; host lists not sent as they held nothing {:.1}{untouched}",
+         age since the start, {:.1} reset and dropped as their thread kept its kind's {}+{} home cap; host lists not \
+         sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
@@ -2315,6 +2450,9 @@ pub(crate) fn log(frames: f64) {
         alive(COPY),
         MOST_ALIVE[DIRECT],
         MOST_ALIVE[COPY],
+        dropped as f64 / frames,
+        HOME_MOST[DIRECT],
+        HOME_MOST[COPY],
         skipped as f64 / frames,
     );
 }
