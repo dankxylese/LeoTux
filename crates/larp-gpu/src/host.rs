@@ -905,6 +905,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod hitch_detail;
 pub(crate) mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -3344,6 +3345,43 @@ pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
+}
+
+/// Per-frame microsecond breakdown slots for hitch diagnostics (`LARP_HITCH_MS`).
+const HITCH_PREP: usize = 2;
+const HITCH_PRE_PREP: usize = 3;
+const HITCH_GPU_WAIT: usize = 4;
+static HITCH_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_hitch_us(slot: usize, us: u64) {
+    if us > 0 && hitch_threshold_us() != 0 {
+        HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// The long-frame threshold in milliseconds (`LARP_HITCH_MS`, default 65;
+/// `0` turns the hitch report and its submission detail off). An unreadable
+/// value keeps the default, as vodka's switch does. In a test binary with
+/// `LARP_HITCH_MS` unset the threshold is 0, so the meter's synthetic
+/// 100 ms frames do not log warnings; a test that wants them sets the
+/// variable.
+fn parse_hitch_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(65)
+}
+
+pub(crate) fn hitch_threshold_us() -> u64 {
+    static THRESH: OnceLock<u64> = OnceLock::new();
+    *THRESH.get_or_init(|| {
+        let value = std::env::var("LARP_HITCH_MS").ok();
+        #[cfg(test)]
+        if value.is_none() {
+            return 0;
+        }
+        parse_hitch_ms(value.as_deref()).saturating_mul(1000)
+    })
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -8780,6 +8818,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    note_hitch_us(HITCH_GPU_WAIT, us);
+    if let Some(t) = hitch_detail::enabled() {
+        t.relay(why, us);
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -13197,12 +13239,23 @@ impl Host {
         // A group of a split submission (`sendprep`) is handed the lock its
         // call's first group took, so other queues cannot insert work between
         // the groups' sends.
+        let detail = hitch_detail::enabled();
+        let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = match submitted {
             Some(guard) => guard,
             None => self.submitted.lock().unwrap_or_else(|e| e.into_inner()),
         };
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        #[cfg(not(feature = "diagnostics"))]
+        let locked = detail.map(|_| std::time::Instant::now());
+        #[cfg(feature = "diagnostics")]
+        let locked_detail = Some(locked);
+        #[cfg(not(feature = "diagnostics"))]
+        let locked_detail = locked;
+        if let (Some(t), Some(begin), Some(locked)) = (detail, waiting, locked_detail) {
+            t.locked(locked - begin);
+        }
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -13273,6 +13326,9 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        if let Some(locked) = locked_detail {
+            note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -13369,6 +13425,7 @@ impl Host {
                 }
             });
         }
+        let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -13503,6 +13560,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
@@ -13622,6 +13680,9 @@ impl Host {
             self.note_copy_value(this_submission, self.copy_sent.load(Ordering::Acquire));
         }
         let prepared = std::time::Instant::now();
+        if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+            t.preparation(started, initial, refreshed, prepared, late);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -13740,6 +13801,9 @@ impl Host {
                 }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if let Some(t) = detail {
+                t.sent(prepared.elapsed());
+            }
             cut_executed.fire();
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -13790,7 +13854,9 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            note_hitch_us(HITCH_PREP, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -13919,8 +13985,15 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        note_hitch_us(HITCH_PREP, prep_us);
+        note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        if let Some(t) = detail {
+            t.synchronous(gpu_us);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -17343,10 +17416,51 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        let hitch_on = hitch_threshold_us() != 0;
+        let h_us = if hitch_on {
+            HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+        } else {
+            [0; 5]
+        };
+        let detail = hitch_detail::enabled().map(|t| t.take());
+        let frame_draws = if hitch_on {
+            let drawn_now = crate::draw::drawn();
+            drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed))
+        } else {
+            0
+        };
         if let Some(before) = self.presented.replace(now) {
             let gap = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(gap);
             self.gap_worst_us = self.gap_worst_us.max(gap);
+            let thresh = hitch_threshold_us();
+            if thresh > 0 && u64::from(gap) >= thresh {
+                tracing::warn!(
+                    dt_ms = format_args!("{:.1}", f64::from(gap) / 1e3),
+                    prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
+                    pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
+                    gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
+                    draws = frame_draws,
+                    making = crate::pipeline::making(),
+                    "hitch: frame interval exceeded threshold"
+                );
+                if let Some(sample) = detail {
+                    let [lock, setup, refresh, send, queue] = sample.phases;
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(gap) / 1e3),
+                        submit_lock_ms = format_args!("{lock:.2}"),
+                        prep_setup_ms = format_args!("{setup:.2}"),
+                        prep_refresh_ms = format_args!("{refresh:.2}"),
+                        prep_send_ms = format_args!("{send:.2}"),
+                        async_submit_ms = format_args!("{queue:.2}"),
+                        sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
+                        relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
+                        top_relay_reason = sample.largest_reason,
+                        top_relay_ms = format_args!("{:.2}", sample.largest_ms),
+                        "submission detail for long frame"
+                    );
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -18447,6 +18561,19 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+    }
+
+    /// The long-frame threshold honours its words: a number (trimmed), the
+    /// default 65 ms when unset or unreadable, and 0 (off) as given.
+    #[test]
+    fn the_hitch_threshold_reads_larp_hitch_ms_and_keeps_the_default() {
+        use super::parse_hitch_ms;
+        assert_eq!(parse_hitch_ms(None), 65);
+        assert_eq!(parse_hitch_ms(Some("35")), 35);
+        assert_eq!(parse_hitch_ms(Some(" 0 ")), 0);
+        assert_eq!(parse_hitch_ms(Some("")), 65);
+        assert_eq!(parse_hitch_ms(Some("fast")), 65);
+        assert_eq!(parse_hitch_ms(Some("-1")), 65);
     }
 
     /// The drain line: what the drains did ahead of submissions since the
