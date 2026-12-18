@@ -4628,6 +4628,10 @@ mod closing {
     }
 
     impl<T> State<T> {
+        /// A close on a list that is already closed or closing (a second
+        /// D3D12 `Close`) is a caller error: `HostList::close_async` checks
+        /// this in a debug build. It says nothing about recording: this tree
+        /// has no seam on the recording path that reads `close_state`.
         #[cfg(debug_assertions)]
         pub(super) fn assert_recording(&self) {
             debug_assert!(matches!(self, Self::Open));
@@ -4772,12 +4776,35 @@ mod closing {
         }
     }
 
+    /// Whether `LARP_ASYNC_CLOSE=1` (trimmed) asks for the closer. Tests may
+    /// override the environment's answer before the closer is first made
+    /// ([`force_for_test`]); the closer itself, once made, stays for the
+    /// process.
+    fn enabled() -> bool {
+        #[cfg(test)]
+        match ON_TEST.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1")
+    }
+
+    /// Tests only: 0 the environment's answer, 1 make the closer, 2 never.
+    #[cfg(test)]
+    static ON_TEST: AtomicU8 = AtomicU8::new(0);
+
+    #[cfg(test)]
+    pub(super) fn force_for_test(on: bool) {
+        ON_TEST.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+    }
+
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER
             .get_or_init(|| {
                 // Opt-in until matched route benchmarks and the visual gate confirm it.
-                let on = std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
+                let on = enabled();
                 tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
                 if !on {
                     return None;
@@ -4808,10 +4835,10 @@ mod closing {
         }
         STATS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if hr < 0 {
-            let e = windows::core::HRESULT(hr);
+            // The same text as `HostList::close_inline`'s failure.
+            let e = windows::core::Error::from_hresult(windows::core::HRESULT(hr));
             fail(format_args!(
-                "a host command list did not close ({:#010x}): a command recorded into it was invalid",
-                e.0 as u32
+                "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
     }
@@ -4919,7 +4946,9 @@ mod closing {
         #[cfg(debug_assertions)]
         #[test]
         #[should_panic]
-        fn recording_after_enqueue_asserts() {
+        fn a_second_close_while_closing_asserts() {
+            // What `close_async`'s debug assert pins: a list already closing
+            // (or closed) is not `Open`, so a second `Close` on it trips.
             State::Closing(Closer::new().enqueue(&()).unwrap()).assert_recording();
         }
 
@@ -4962,17 +4991,39 @@ mod closing {
             assert!(counts.iter().all(|v| v.load(Ordering::Relaxed) == 1));
         }
 
-        #[cfg(windows)]
+        /// A list closed through the closer (`Closing`) joins in
+        /// `HostList::open_side` before the allocator opens it. The ticket is
+        /// made by hand and is not in any closer queue, so only that join can
+        /// finish it: deleting the join leaves it `QUEUED` and the `Close`
+        /// unrecorded, and the asserts below fail. A mock list is used (no
+        /// device needed): the open itself may fail here (no host device) or
+        /// reset the mock (its Reset slot is the mock's unexpected-call
+        /// recorder); either way the join has run first.
         #[test]
-        #[ignore = "requires an isolated D3D12 device"]
         fn open_side_joins_outstanding_close() {
-            let list = host().unwrap().new_list().unwrap();
-            list.close_async();
-            list.finish_pending_close();
-            list.open_side(LEASE_LIST, crate::allocators::Opened::Title, &list.list).unwrap();
-            assert!(matches!(*list.close_state(), closing::State::Open));
-            list.close();
-            list.release();
+            use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+            force_for_test(true);
+            let (mut list, log) = mock_host_list();
+            list.mark_title();
+            let ticket = Arc::new(Ticket {
+                state: AtomicU8::new(QUEUED),
+                hr: AtomicI32::new(UNEXPECTED),
+                list: list.list.clone(),
+            });
+            *list.close_state() = closing::State::Closing(ticket.clone());
+            let opened = list.open_side(LEASE_LIST, crate::allocators::Opened::Title, &list.list);
+            assert_eq!(ticket.state.load(Ordering::Acquire), DONE);
+            assert_eq!(ticket.hr.load(Ordering::Relaxed), 0);
+            assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::Close]);
+            match opened {
+                Ok(()) => assert!(matches!(*list.close_state(), closing::State::Open)),
+                Err(_) => assert!(matches!(*list.close_state(), closing::State::Closed)),
+            }
+            // Put the process's state back for the other tests.
+            force_for_test(false);
+            for v in STATS.each_ref() {
+                v.store(0, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -13734,9 +13785,6 @@ impl Host {
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
-            // `LARP_ASYNC_CLOSE=1`: joins the closer thread's `Close` of this
-            // list before its native list is named to `ExecuteCommandLists`.
-            list.finish_pending_close();
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -13762,6 +13810,10 @@ impl Host {
                     }
                 }
             }
+            // `LARP_ASYNC_CLOSE=1`: joins the closer thread's `Close` of this
+            // list, after the fills' waits and before its native list is named
+            // to `ExecuteCommandLists` (upstream's order).
+            list.finish_pending_close();
             let had_deferred = list.run_deferred(&mut batch);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
@@ -13809,6 +13861,9 @@ impl Host {
                     let _layouts = crate::submitzones::part(crate::submitzones::Place::PreludeLayouts);
                     list.layouts_submitted();
                 }
+                // No list still closing may be named to `ExecuteCommandLists`
+                // (upstream's `debug_assert!` before `send_groups`, here).
+                debug_assert!(!matches!(*list.close_state(), closing::State::Closing(_)));
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -14643,6 +14698,21 @@ impl SeenObjects {
     }
 }
 
+impl Drop for HostList {
+    /// Upstream `f226c2b` (`f5377c8` before it): a title list closed through
+    /// the closer and then dropped (the title's `Release`, or a `List`
+    /// dropped without a submission or reset) joins its close here, before
+    /// the `leases` field drops: otherwise the lease would clear the
+    /// allocator's `recording` while the closer thread is still inside the
+    /// native `Close`, and the allocator could be reset under it, and a
+    /// failed `Close` would go unreported. Upstream also returns the card
+    /// constants to their pool here; this tree's list holds its own buffer,
+    /// dropped with the field.
+    fn drop(&mut self) {
+        self.finish_pending_close();
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -14754,8 +14824,12 @@ impl HostList {
     /// runs here, on the thread that closed the list; with
     /// `LARP_ASYNC_CLOSE=1` the native `Close` goes to the closer thread
     /// ([`closing`]) and [`HostList::finish_pending_close`] joins the ticket
-    /// before the list is sent or opened again. With async off, or no ticket
-    /// taken (queue full, no worker), the close is [`HostList::close_inline`].
+    /// before the list is sent or opened again (or dropped, [`Drop`]). With
+    /// async off, no ticket taken (queue full, no worker), or a list not
+    /// title-owned (the test mocks), the close is [`HostList::close_inline`].
+    /// The debug assert at the entry pins a second `Close` on a list already
+    /// closing or closed (`State::assert_recording`); no recording path reads
+    /// `close_state`.
     pub(crate) fn close_async(&self) {
         let mut state = self.close_state();
         #[cfg(debug_assertions)]
@@ -14766,7 +14840,9 @@ impl HostList {
             return;
         }
         self.record_close();
-        if let Some(ticket) = closing::enqueue(&self.list) {
+        if self.title
+            && let Some(ticket) = closing::enqueue(&self.list)
+        {
             *state = closing::State::Closing(ticket);
             return;
         }
@@ -14841,6 +14917,10 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        // `LARP_ASYNC_CLOSE=1`: the join before `clear()` (as upstream's
+        // `reset`), so the wipe does not run while the closer thread is still
+        // inside the native `Close`.
+        self.finish_pending_close();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
