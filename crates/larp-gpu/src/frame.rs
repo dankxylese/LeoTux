@@ -29,6 +29,61 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Limit the CPU time a single frame wait may spend spinning.
+const MAX_SPIN_US: u64 = 10_000;
+
+/// A switch value with surrounding whitespace and one pair of surrounding
+/// double quotes gone, as a runtime switch reads it: `set LARP_X="0"` stores
+/// `"0"`, read as `0` (`larp_core::switch` has this helper in newer trees).
+fn unquoted(text: &str) -> &str {
+    let value = text.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map_or(value, str::trim)
+}
+
+/// `LARP_FRAME_SPIN_US`: how many microseconds at the end of a blocking frame
+/// wait to spin instead of sleeping, [`MAX_SPIN_US`] at most; `0` (unset, an
+/// empty value or `0`) keeps plain sleep, and anything that is not a number
+/// reads as off with `true` (warned once by [`spin_margin`]).
+fn parse_spin_margin(raw: Option<&str>) -> (Duration, bool) {
+    let Some(text) = raw.map(unquoted).filter(|s| !s.is_empty()) else {
+        return (Duration::ZERO, false);
+    };
+    match text.parse::<u64>() {
+        Ok(us) => (Duration::from_micros(us.min(MAX_SPIN_US)), false),
+        Err(_) => (Duration::ZERO, true),
+    }
+}
+
+/// The spin margin, read once. Off unless `LARP_FRAME_SPIN_US` asks for it:
+/// a configured frame rate can be far above what the frames actually run at,
+/// so spinning is opt-in, and it says once when it is on or unreadable.
+fn spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var_os("LARP_FRAME_SPIN_US");
+        let raw_text = raw.as_ref().and_then(|v| v.to_str());
+        let (margin, invalid) = if raw.is_some() && raw_text.is_none() {
+            (Duration::ZERO, true)
+        } else {
+            parse_spin_margin(raw_text)
+        };
+        if invalid {
+            tracing::warn!(
+                value = ?raw,
+                "LARP_FRAME_SPIN_US: invalid microsecond count, spinning disabled (said once)"
+            );
+        } else if !margin.is_zero() {
+            tracing::info!(
+                spin_us = margin.as_micros() as u64,
+                "frame pacing: LARP_FRAME_SPIN_US set"
+            );
+        }
+        margin
+    })
+}
 
 struct Clock {
     start: Instant,
@@ -294,16 +349,43 @@ fn issues_token(kind: u32, hr: HRESULT, flags: u32) -> bool {
     kind == ORIGIN && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0)
 }
 
+/// Splits a wait into the coarse sleep before its deadline and the tail it
+/// spins: `margin` off the end spins, and a wait no longer than the margin
+/// does not sleep at all. No margin: the whole wait sleeps.
+fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
+    if wait.is_zero() || margin.is_zero() {
+        (wait, Duration::ZERO)
+    } else if wait > margin {
+        (wait - margin, margin)
+    } else {
+        (Duration::ZERO, wait)
+    }
+}
+
+/// The spin margin a wait gets: `margin` only for a blocking wait that
+/// reaches its tick (S_OK); a poll, a time-out, nothing to wait or the
+/// switch unset keeps plain sleep (including the yield of a zero sleep).
+fn spin_for(hr: HRESULT, poll: bool, planned: Duration, margin: Duration) -> Duration {
+    if margin.is_zero() || planned.is_zero() || poll || hr != S_OK {
+        Duration::ZERO
+    } else {
+        margin
+    }
+}
+
 /// Blocks to `deadline` and returns what actually blocked and how late the
-/// wake was past it, a coarse sleep's overshoot included. The clock and the
-/// sleep are passed in so tests can drive preemption and overshoot.
+/// wake was past it, a coarse sleep's overshoot included. `margin` spins
+/// instead of sleeping at the end of the wait ([`sleep_spin_split`]); the
+/// clock and the sleep are passed in so tests can drive preemption and
+/// overshoot.
 fn wait_until(
     deadline: Instant,
+    margin: Duration,
     mut now: impl FnMut() -> Instant,
     sleep: impl FnOnce(Duration),
 ) -> (Duration, Duration) {
     let began = now();
-    let coarse = deadline.saturating_duration_since(began);
+    let (coarse, _tail) = sleep_spin_split(deadline.saturating_duration_since(began), margin);
     if !coarse.is_zero() {
         sleep(coarse);
     }
@@ -400,7 +482,8 @@ pub(crate) extern "system" fn wait(
     let (blocked, _late) = if planned.is_zero() {
         (Duration::ZERO, Duration::ZERO)
     } else if let Some(deadline) = start.checked_add(target) {
-        wait_until(deadline, Instant::now, std::thread::sleep)
+        let margin = spin_for(hr, poll, planned, spin_margin());
+        wait_until(deadline, margin, Instant::now, std::thread::sleep)
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)
@@ -488,13 +571,16 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::{
-        ORIGIN, S_OK, SIXTIETH, TIMEOUT, TOKEN_ON_TIMEOUT, even, issues_token, next_begin, plan,
-        wait_until,
+        ORIGIN, S_OK, SIXTIETH, TIMEOUT, TOKEN_ON_TIMEOUT, even, issues_token, next_begin,
+        parse_spin_margin, plan, sleep_spin_split, spin_for, wait_until,
     };
     use std::time::{Duration, Instant};
 
     /// The 60 fps cap, as the title asks for it.
     const CAP: Duration = SIXTIETH;
+
+    /// The spin margin [`parse_spin_margin`] gives `1500`.
+    const MARGIN: Duration = Duration::from_micros(1_500);
 
     #[test]
     fn deadlines_survive_preemption_and_coarse_overshoot() {
@@ -514,18 +600,100 @@ mod tests {
             // Preempted `delay` past the planned start, then an exact sleep:
             // what blocked is measured from the wake, not from the plan.
             let time = std::cell::Cell::new(epoch + us(8_000 + delay));
-            let (actual, late) =
-                wait_until(epoch + p.target, || time.get(), |d| time.set(time.get() + d));
+            let (actual, late) = wait_until(
+                epoch + p.target,
+                Duration::ZERO,
+                || time.get(),
+                |d| time.set(time.get() + d),
+            );
             assert_eq!(actual, us(blocked));
             assert_eq!(late, us(delay).saturating_sub(p.planned));
         }
         // A coarse sleep that overshoots the deadline by 2 ms is measured as
-        // late: 10 ms blocked for an 8 ms deadline.
+        // late: 10 ms blocked for an 8 ms deadline…
         let time = std::cell::Cell::new(epoch);
         assert_eq!(
-            wait_until(epoch + us(8_000), || time.get(), |d| time.set(epoch + d + us(2_000))),
+            wait_until(
+                epoch + us(8_000),
+                Duration::ZERO,
+                || time.get(),
+                |d| time.set(epoch + d + us(2_000))
+            ),
             (us(10_000), us(2_000))
         );
+        // …and with a spin margin the last 1.5 ms spins instead of sleeping
+        // (a 6.5 ms sleep that wakes at 8.5 ms: 8.5 ms blocked, 0.5 ms late).
+        let time = std::cell::Cell::new(epoch);
+        assert_eq!(
+            wait_until(
+                epoch + us(8_000),
+                MARGIN,
+                || time.get(),
+                |d| time.set(epoch + d + us(2_000))
+            ),
+            (us(8_500), us(500))
+        );
+    }
+
+    #[test]
+    fn sleep_spin_split_keeps_zero_overhead_and_puts_the_tail_at_the_end() {
+        let us = Duration::from_micros;
+        assert_eq!(
+            sleep_spin_split(Duration::ZERO, MARGIN),
+            (Duration::ZERO, Duration::ZERO)
+        );
+        assert_eq!(sleep_spin_split(us(500), MARGIN), (Duration::ZERO, us(500)));
+        assert_eq!(sleep_spin_split(us(1_500), MARGIN), (Duration::ZERO, us(1_500)));
+        assert_eq!(
+            sleep_spin_split(us(1_501), MARGIN),
+            (us(1), us(1_500))
+        );
+        assert_eq!(
+            sleep_spin_split(CAP, MARGIN),
+            (Duration::from_micros(16_667 - 1_500), us(1_500))
+        );
+        // No margin: the whole wait sleeps.
+        assert_eq!(sleep_spin_split(CAP, Duration::ZERO), (CAP, Duration::ZERO));
+    }
+
+    #[test]
+    fn only_a_reaching_blocking_wait_with_a_margin_gets_a_spin_tail() {
+        let wait = Duration::from_millis(2);
+        // Unset and zero disable spinning, so a wait keeps plain sleep.
+        for off in [parse_spin_margin(None).0, parse_spin_margin(Some("0")).0] {
+            assert_eq!(off, Duration::ZERO);
+            assert_eq!(spin_for(S_OK, false, wait, off), Duration::ZERO);
+        }
+        // A poll, a time-out and a wait with nothing to wait for: plain sleep.
+        assert_eq!(spin_for(S_OK, true, wait, MARGIN), Duration::ZERO);
+        assert_eq!(spin_for(TIMEOUT, false, wait, MARGIN), Duration::ZERO);
+        assert_eq!(spin_for(S_OK, false, Duration::ZERO, MARGIN), Duration::ZERO);
+        // A blocking wait that reaches its tick spins its margin.
+        assert_eq!(spin_for(S_OK, false, wait, MARGIN), MARGIN);
+        assert_eq!(
+            spin_for(S_OK, false, Duration::from_micros(500), MARGIN),
+            MARGIN
+        );
+    }
+
+    #[test]
+    fn frame_spin_us_parses_default_zero_clamped_and_invalid() {
+        let default = Duration::ZERO;
+        assert_eq!(parse_spin_margin(None), (default, false));
+        assert_eq!(parse_spin_margin(Some("")), (default, false));
+        assert_eq!(parse_spin_margin(Some("  ")), (default, false));
+        assert_eq!(parse_spin_margin(Some("0")), (Duration::ZERO, false));
+        assert_eq!(parse_spin_margin(Some("\"0\"")), (Duration::ZERO, false));
+        assert_eq!(
+            parse_spin_margin(Some("750")),
+            (Duration::from_micros(750), false)
+        );
+        assert_eq!(
+            parse_spin_margin(Some("25000")),
+            (Duration::from_micros(10_000), false)
+        );
+        assert_eq!(parse_spin_margin(Some("\"1500\"")), (MARGIN, false));
+        assert_eq!(parse_spin_margin(Some("bad")), (default, true));
     }
 
     #[test]

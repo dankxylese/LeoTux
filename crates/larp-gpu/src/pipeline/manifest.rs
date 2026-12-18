@@ -291,6 +291,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COPY_WAIT_SMART",
     "LARP_EVEN_PACING",
     "LARP_FAST_HEAP_TABLES",
+    "LARP_FRAME_SPIN_US",
     "LARP_HEAP_COALESCE",
     "LARP_HEAP_LINE",
     "LARP_HEAP_SMALL_MAX",
@@ -1358,6 +1359,7 @@ mod tests {
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_FRAME_RATE",
+        "LARP_FRAME_SPIN_US",
         "LARP_FSR_AUTO_EXPOSURE",
         "LARP_FSR_PATH",
         "LARP_FSR_PRE_EXPOSURE",
@@ -1672,6 +1674,28 @@ mod tests {
         }
         // The sweep read both scripts, not an empty list of knobs.
         assert!(launcher_exports().len() >= 24, "{:?}", launcher_exports());
+    }
+
+    /// `LARP_FRAME_SPIN_US` chooses how a frame wait blocks and no pipeline's
+    /// description: a run with it set reads the warm manifest written without
+    /// it, entries and all, and the sweep above classifies it as runtime-only.
+    #[test]
+    fn frame_spin_switch_preserves_the_warm_manifest() {
+        let base: &[(&str, &str)] = &[("LARP_SHADER_OPT", "31"), ("LARP_FRAME_RATE", "60")];
+        let mut one = parts();
+        one.env = env_of(base);
+        let file = encode(&one.identity(), vec![(name(1), name(2))]);
+        for value in ["0", "1500"] {
+            let mut tuned = parts();
+            tuned.env = env_of(&[
+                ("LARP_SHADER_OPT", "31"),
+                ("LARP_FRAME_RATE", "60"),
+                ("LARP_FRAME_SPIN_US", value),
+            ]);
+            let entries = decode(&file, &tuned.identity())
+                .unwrap_or_else(|| panic!("LARP_FRAME_SPIN_US={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)), "{value} lost the entry");
+        }
     }
 
     /// The converse: a config differing only by a description input is another
