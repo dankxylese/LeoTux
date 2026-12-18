@@ -283,20 +283,42 @@ pub fn shader_opt() -> u32 {
 /// unless `LARP_SHADER_D2` enables it. The shader cache and warm manifest
 /// use this effective value.
 pub fn shader_d2() -> bool {
+    if shader_opt() & bitcode::opt::LOADS == 0 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_SHADER_D2.with(std::cell::Cell::get) {
+        return on;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    shader_opt() & bitcode::opt::LOADS != 0
-        && *ENABLED.get_or_init(|| match std::env::var("LARP_SHADER_D2") {
-            Err(_) => false,
-            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-                "1" | "on" | "true" | "yes" => true,
-                "" | "0" | "off" | "false" | "no" => false,
-                _ => {
-                    // Unknown words leave it off (no logger in this crate).
-                    let _ = value;
-                    false
-                }
-            },
-        })
+    *ENABLED.get_or_init(|| parse_shader_d2(std::env::var("LARP_SHADER_D2").ok().as_deref()))
+}
+
+/// `LARP_SHADER_D2`'s words: trimmed, case-insensitive; the on words enable it and
+/// every other value (empty, off word, unknown) leaves it off.
+pub(crate) fn parse_shader_d2(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`shader_d2`]'s switch answer, whatever the environment says.
+    static TEST_SHADER_D2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_d2`]'s switch answering `on` on this thread (tests); the
+/// `LOADS` gate still applies.
+#[cfg(test)]
+pub(crate) fn with_shader_d2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_D2.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_D2.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).

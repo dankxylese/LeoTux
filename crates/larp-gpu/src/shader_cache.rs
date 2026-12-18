@@ -95,9 +95,10 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
-            if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2") {
-                // Keyed per program by the rules digest (`emit::rules_for`), not here:
-                // unrelated shaders keep their translations when it changes.
+            if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16") {
+                // Keyed per program by the rules digest (`emit::rules_for`) or hashed
+                // above as the effective state (`native_f16()`, `shader_d2()`): the raw
+                // value is left out here.
                 continue;
             }
             hash.update(name.as_bytes());
@@ -490,4 +491,70 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUILD_PROBE: &str = "TEST_LARP_BUILD_KEY_PROBE";
+
+    /// Child process probe for [`typed_settings_change_the_build_key`]: prints the
+    /// shader-cache build digest for the environment it was started with.
+    #[test]
+    #[ignore = "started by typed_settings_change_the_build_key in a fresh process"]
+    fn build_key_probe() {
+        if std::env::var_os(BUILD_PROBE).is_none() {
+            return;
+        }
+        assert!(crate::host::host_cell().set(None).is_ok());
+        let native16 = std::env::var("TEST_LARP_PROBE_NATIVE16").unwrap_or_default() == "1";
+        larp_shader::emit::set_host_native16(native16);
+        let digest = build();
+        println!("DIGEST:{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+
+    fn build_digest(switches: &[(&str, &str)], native16: bool) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        cmd.args(["--exact", "shader_cache::tests::build_key_probe", "--ignored", "--nocapture"])
+            .env(BUILD_PROBE, "1")
+            .env("TEST_LARP_PROBE_NATIVE16", if native16 { "1" } else { "0" });
+        for name in larp_shader::SWITCHES {
+            cmd.env_remove(name);
+        }
+        for (name, value) in switches {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().expect("run the build-key probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "build-key probe failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("DIGEST:"))
+            .unwrap_or_else(|| panic!("no digest in the probe's output: {stdout}"))
+            .to_owned()
+    }
+
+    /// `native_f16()` and `shader_d2()` enter the build key as typed state; deleting
+    /// either hash must fail this test.
+    #[test]
+    fn typed_settings_change_the_build_key() {
+        let native16_off = build_digest(&[("LARP_SHADER_OPT", "1151")], false);
+        let native16_on = build_digest(&[("LARP_SHADER_OPT", "1151")], true);
+        assert_ne!(
+            native16_off, native16_on,
+            "native_f16() must enter the shader-cache build key"
+        );
+        let d2_off = build_digest(&[("LARP_SHADER_OPT", "127")], false);
+        let d2_on = build_digest(&[("LARP_SHADER_OPT", "127"), ("LARP_SHADER_D2", "1")], false);
+        assert_ne!(d2_off, d2_on, "shader_d2() must enter the shader-cache build key");
+        let no_loads_off = build_digest(&[("LARP_SHADER_OPT", "0")], false);
+        let no_loads_on = build_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
+        assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the build key");
+    }
 }

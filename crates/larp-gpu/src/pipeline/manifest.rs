@@ -893,10 +893,10 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2") {
+        if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2" | "LARP_HOST_NATIVE16") {
             // Scoped per program by the translated code and the rules digest
-            // (`emit::rules_for`), or hashed above as the effective state: the
-            // raw value is left out here.
+            // (`emit::rules_for`), or hashed above as the effective state
+            // (`native_f16()`, `shader_d2()`): the raw value is left out here.
             hash.update(&[0]);
             continue;
         }
@@ -1029,6 +1029,74 @@ mod tests {
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
         }
+    }
+
+    const IDENTITY_PROBE: &str = "TEST_LARP_IDENTITY_PROBE";
+
+    /// Child process probe for [`typed_identity_inputs_change_the_digest`]: prints
+    /// the translation settings' digest for the environment it was started with.
+    #[test]
+    #[ignore = "started by typed_identity_inputs_change_the_digest in a fresh process"]
+    fn translation_identity_probe() {
+        if std::env::var_os(IDENTITY_PROBE).is_none() {
+            return;
+        }
+        // No device in the probe: the view limits take their defaults in every run.
+        assert!(crate::host::host_cell().set(None).is_ok());
+        let native16 = std::env::var("TEST_LARP_PROBE_NATIVE16").unwrap_or_default() == "1";
+        larp_shader::emit::set_host_native16(native16);
+        let digest = translation_settings();
+        println!("DIGEST:{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+
+    fn identity_digest(switches: &[(&str, &str)], native16: bool) -> String {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        cmd.args([
+            "--exact",
+            "pipeline::manifest::tests::translation_identity_probe",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(IDENTITY_PROBE, "1")
+        .env("TEST_LARP_PROBE_NATIVE16", if native16 { "1" } else { "0" });
+        for name in larp_shader::SWITCHES {
+            cmd.env_remove(name);
+        }
+        for (name, value) in switches {
+            cmd.env(name, value);
+        }
+        let out = cmd.output().expect("run the identity probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "identity probe failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("DIGEST:"))
+            .unwrap_or_else(|| panic!("no digest in the probe's output: {stdout}"))
+            .to_owned()
+    }
+
+    /// The typed cache states (`native_f16()`, `shader_d2()`) and the opt mask enter
+    /// the translation identity; deleting any of those inputs must fail this test.
+    #[test]
+    fn typed_identity_inputs_change_the_digest() {
+        let native16_off = identity_digest(&[("LARP_SHADER_OPT", "1151")], false);
+        let native16_on = identity_digest(&[("LARP_SHADER_OPT", "1151")], true);
+        assert_ne!(
+            native16_off, native16_on,
+            "native_f16() must enter the translation settings digest"
+        );
+        let default_mask = identity_digest(&[], false);
+        assert_ne!(default_mask, native16_off, "LARP_SHADER_OPT is part of the digest");
+        let d2_off = identity_digest(&[("LARP_SHADER_OPT", "127")], false);
+        let d2_on = identity_digest(&[("LARP_SHADER_OPT", "127"), ("LARP_SHADER_D2", "1")], false);
+        assert_ne!(d2_off, d2_on, "shader_d2() must enter the translation settings digest");
+        let no_loads_off = identity_digest(&[("LARP_SHADER_OPT", "0")], false);
+        let no_loads_on = identity_digest(&[("LARP_SHADER_OPT", "0"), ("LARP_SHADER_D2", "1")], false);
+        assert_eq!(no_loads_off, no_loads_on, "D2 without LOADS has no effect on the identity");
     }
 
     #[test]

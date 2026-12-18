@@ -242,9 +242,42 @@ mod tests {
     }
 
     #[test]
-    fn d2_stays_off_unless_the_switch_enables_it() {
+    fn shader_d2_needs_loads_and_the_switch() {
+        assert!(crate::emit::parse_shader_d2(Some("1")));
+        assert!(crate::emit::parse_shader_d2(Some(" ON ")));
+        assert!(crate::emit::parse_shader_d2(Some("true")));
+        assert!(!crate::emit::parse_shader_d2(Some("0")));
+        assert!(!crate::emit::parse_shader_d2(Some("")));
+        assert!(!crate::emit::parse_shader_d2(Some("maybe")));
+        assert!(!crate::emit::parse_shader_d2(None));
+        // LOADS on: the switch decides; LOADS off: D2 stays off whatever the switch says.
+        crate::emit::with_shader_opt(crate::emit::bitcode::opt::LOADS, || {
+            crate::emit::with_shader_d2(true, || assert!(crate::emit::shader_d2(), "LOADS and switch on"));
+            crate::emit::with_shader_d2(false, || assert!(!crate::emit::shader_d2(), "LOADS on, switch off"));
+        });
+        crate::emit::with_shader_opt(0, || {
+            crate::emit::with_shader_d2(true, || {
+                assert!(!crate::emit::shader_d2(), "LOADS off gates D2 off");
+            });
+        });
         if std::env::var_os("LARP_SHADER_D2").is_none() {
-            assert!(!crate::emit::shader_d2(), "D2 must remain opt-in by default");
+            assert!(!crate::emit::shader_d2(), "D2 is off by default");
+        }
+    }
+
+    #[test]
+    fn optimise_shader_prunes_mesh_barriers_only_for_mesh_and_d2() {
+        for (mesh, d2, pruned) in [(true, true, true), (true, false, false), (false, true, false)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let ptr = shared(&mut s);
+            let one = s.m.i32(1);
+            s.m.store(b, ptr, one);
+            let bar = barrier(&mut s, 11);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise_shader(crate::emit::bitcode::opt::LOADS, mesh, d2);
+            let kept = s.m.int_k(args(&s.m, bar)[1]) == Some((32, 11));
+            assert_eq!(!kept, pruned, "mesh={mesh} d2={d2}");
         }
     }
 }
