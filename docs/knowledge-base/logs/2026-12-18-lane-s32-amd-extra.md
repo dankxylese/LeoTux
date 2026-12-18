@@ -12,7 +12,7 @@ register and the tracker are untouched; nothing merged or pushed.
 Upstream: larp-amd `refs/remotes/mirror/main` `b6f89491` (4.7.4) and
 `5414ec2` (4.7), plus `patches/larp-amd-1412.diff`. larp-amd at `b6f89491` has
 already deleted the seven ray-walking replacement shaders, so the 1412 patch's
-HLSL hunks were applied with `patch --fuzz=2` against this tree's sources
+HLSL hunks were applied with GNU `patch` with fuzz 2 against this tree's sources
 (every hunk applied; offsets 2-3 lines because this tree's sources carry the
 `view_heap_layout.hlsli` include that larp-amd 4.7.4's did not).
 
@@ -43,7 +43,7 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
     when origin, direction and t min are finite, the direction is not zero or
     all-subnormal, t min >= 0 and t max >= t min.
   - Both replacements (`3592426e3e9142d8`, `b58eb3ca6ee46427`): the include
-    and the 9 guard wraps each, via `patch --fuzz=2`; LF kept.
+    and the 9 guard wraps each, applied with GNU `patch` with fuzz 2; LF kept.
   - `apps/larp/build.rs`: `compile()` takes `define`; a source including
     `ray_guard.hlsli` is compiled again with `-DLARP_RQ_GUARDS=1` under
     `target/shader-replace/rq-guards/`, **mirroring this tree's variant
@@ -58,12 +58,14 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
   - `docs/environment-variables.md` row, `shaders/replace/README.md` section.
 - Deviation from the brief (deliberate): the switch is in
   `pipeline::manifest` **DESCRIPTION_INPUTS** (+ CODE_READS), not
-  RUNTIME_ONLY. This tree's warm-manifest identity carries the replacements
-  (`shader_replace::identity`) and a replacement's bytes are a blob name's
-  `code` part (as `LARP_SHADOW_PS_PROBE`); a runtime-only classification
-  would let a warm manifest pass over a stale blob after the variant
-  switches. Not in the shader cache key (that key never holds a replacement),
-  as the patch notes.
+  RUNTIME_ONLY. A replacement's bytes are a blob name's `code` part, and this
+  tree's identity also hashes them (`shader_replace::identity()` carries the
+  flag and the folder); DESCRIPTION_INPUTS matches `LARP_SHADOW_PS_PROBE`
+  and puts the raw value in the identity's environment part too (verify-1
+  finding 9: the identity would change either way, so the classification is
+  about matching the existing replacement-selecting switches, not about
+  correctness alone). Not in the shader cache key (that key never holds a
+  replacement), as the patch notes.
 - Verified: the Windows build script compiled both guarded variants in both
   variant folders (`target/shader-replace/rq-guards/` and
   `rq-guards/heap-2097152/`, one `.dxil` each) during `cargo check`.
@@ -72,8 +74,10 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
 
 - Taken from `emit/meshexact.rs` (upstream): the mode parsing (adapted:
   unset/`0`/`off` off; `report` on; `1`/`on`/`live`/`verify` are upstream's
-  exact/verify modes and stay off, named by `mesh_exact_setting`), upstream's
-  `plan()` and `reached()` verbatim (single `s_sendmsg` 9 request, `m0`
+  exact/verify modes and stay off, named once on standard error by
+  `mesh_exact_setting`, and key as off: the cache key hashes the effective
+  mode `mesh_exact()`, not the raw value, so only `report` is its own key),
+  upstream's `plan()` and `reached()` verbatim (single `s_sendmsg` 9 request, `m0`
   through copies/`s_or_b32` with one side `s_lshl_b32` by 12, both counts
   outside the request block and not its phis, request not in the entry,
   exports behind the request's dominator, every lane reaches it, not in a
@@ -96,6 +100,10 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
   plan class, not the runtime own counts; those need the host binding of a
   report UAV for mesh pipelines, which is the exact mode's host wiring.
   The switch default is off here (upstream: on) and only `report` is live.
+  `summary()` is taken (and re-exported as `mesh_exact_summary`) but **no
+  caller in this tree prints it** (upstream's export has no caller either):
+  the log carries the per-program `MESH-COUNTS` stderr lines only
+  (verify-1 findings 2, 11).
 - Test taken: the switch parse test (adapted to report-only parsing).
 
 ### Pick 3 — LARP_ALIAS_DIRECT (upstream larp-amd 5414ec2, 4.7 texture.rs)
@@ -126,15 +134,20 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
   factored from `buffer()` (so `crate::clears::placed` counts both),
   `KIND_OF` for a released heap's place/size.
 - Callers: `Host::uav_buffer` tries `zeroed_buffer` first (host.rs); rt.rs's
-  `buffer`/`brief_buffer`/`buffer_in` use `Kind::Brief` for scratch (both
-  sites), decoded inputs and instance arrays — upstream's three
-  `brief_buffer` sites; structures and kept indices stay `Kind::Card`.
+  `buffer`/`brief_buffer`/`buffer_in` use `Kind::Brief` for the blas build's
+  scratch, the decoded inputs and the instance arrays — upstream's three
+  `brief_buffer` sites; structures, kept indices and `make_empty`'s scratch
+  stay `Kind::Card` (round 1 reverted the fourth site to `buffer`, as
+  upstream 5414ec2 has it; verify-1 finding 6).
 - Adapted: heap creation keeps this tree's `residency::set_heap` (Critical
   for Card/Brief, Elevated for Zeroed as CPU-visible VRAM, Low otherwise);
   `zeroed_buffer` drops upstream's `residency::of(pool)` guard (this tree's
   `residency` sets priority per heap/resource, not per pool); upstream's
   spare-heap lifetime (`LARP_HEAP_SPARE_SECS`, `second`) is not in this
   tree's heaps.rs and was not added. `clears.rs`'s "128 MiB" comment updated.
+  `HEAP` stays 128 MiB here (`LARP_ZEROED_HEAP_MB` only sizes the Zeroed
+  heaps); upstream 4.7 also shrank its `HEAP` to 64 MiB on an RX 7700 XT
+  measurement — not in the brief, not taken (verify-1 finding 7).
 - Switches in manifest RUNTIME_ONLY + CODE_READS; three docs rows.
 - Tests (Wine gate): `card_split`/`zeroed_heaps` switch parsing, `Kind`
   indices/`KINDS`.
@@ -164,7 +177,12 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
   (per-group sends with the lock, `order_violations`,
   `sent_with_unsent_dependency`) are not taken; `LARP_SEND_AS_PREPARED`
   defaults **off** here (upstream: live), accepts only `report`, and warns
-  and stays off for any other value.
+  (`tracing::warn!`, round 1) and stays off for any other value. Report mode
+  plans before the submission lock is taken (`submit` takes it), whereas
+  upstream holds `host.submitted` from before `plan_with` and passes the
+  guard into `execute_late_group`: at most a snapshot difference in the
+  reported counters; the submission is the old path byte for byte, and a
+  live split must take the lock before planning (verify-1 finding 5).
 - Switches in manifest RUNTIME_ONLY + CODE_READS; docs row.
 
 ### Pick 6 — retire the seven ray-walking replacements, opt-in (upstream larp-amd b6f89491)
@@ -199,6 +217,12 @@ the gate (the `larp-gpu --tests` arm caught an unused test import).
   does not have.
 - Test (Wine gate): the 16-combination table of `stores_memory_flags`, and
   an untranslated graphics pipeline not lasting because of stores.
+- Coverage edge (verify-1 finding 10): `stores_memory()` reads `translated`,
+  not `quad_translated`; quad variants are made only for non-replaced pixel
+  programs from the same translated program, so the store flags agree in
+  practice. `translated` is normally set when the draw took its bindings;
+  a draw asking for a still-untranslated pipeline answers false (the
+  Wine A/B should confirm the drop-while-making window is covered).
 
 ### Pick 8 — wave32-host rules (upstream larp-amd b6f89491, issue 1148)
 
@@ -222,25 +246,27 @@ Toolchain and env exactly as the brief (cargo-xwin cache, `clang-cl-xwin`,
 once from `worktrees/integ-s31-w1/target` (same base commit) so registry deps
 were warm.
 
-All at HEAD `e011f72f`:
+All at HEAD `e011f72f` (round 0), and re-run at `3e739d8a` (round 1):
 
 - `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`:
-  exit 0, 0 errors, 0 warnings.
-- `… --tests --features diagnostics`: exit 0, 0 errors, 0 warnings.
-- `… -p larp` (bare lib): exit 0, 0 errors, 0 warnings.
+  exit 0, 0 errors, 0 warnings (both rounds).
+- `… --tests --features diagnostics`: exit 0, 0 errors, 0 warnings (both
+  rounds).
+- `… -p larp` (bare lib): exit 0, 0 errors, 0 warnings (both rounds).
 - `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests`:
-  exit 0, 0 errors, 0 warnings (the first run of this arm reported one
-  unused test import in `texture.rs`, fixed in `e011f72f`).
+  exit 0, 0 errors, 0 warnings (round 0 after `e011f72f` dropped an unused
+  test import; round 1 clean).
 - `… -p larp-gpu --tests --features diagnostics`: exit 0, 0 errors, 0
-  warnings.
+  warnings (both rounds).
 - The Windows build script compiled the two `rq-guards` variants in both
   variant folders during the first check (present under
   `target/shader-replace/rq-guards/`).
 - Host `cargo test --locked -p larp-shader --lib`: **143 passed, 0 failed, 4
-  ignored**, no warnings (base record 141 passed / 4 ignored; +2: the
-  `meshexact` parse test and the `sites` retired-programs table test).
+  ignored**, no warnings (both rounds; base record 141 passed / 4 ignored;
+  +2: the `meshexact` parse test and the `sites` retired-programs table
+  test).
 - `for t in tests/test_docs_*.py`: all exit 0; `python3 -I
-  scripts/check_no_game_data.py`: exit 0.
+  scripts/check_no_game_data.py`: exit 0 (both rounds).
 
 Not run (owed to the orchestrator):
 
@@ -252,9 +278,38 @@ Not run (owed to the orchestrator):
 - A/B arms: `LARP_RQ_GUARDS=1` on `3592426e3e9142d8` / `b58eb3ca6ee46427`;
   `LARP_RETIRED_RAY_WALKS=1` (the seven replacements off); `LARP_ALIAS_DIRECT`
   (default on vs `0`); `LARP_ZEROED_HEAPS` / `LARP_CARD_SPLIT` (default on vs
-  `0`); `LARP_MESH_EXACT=report` (look for `MESH-COUNTS` lines and the
-  class tally); `LARP_SEND_AS_PREPARED=report` (look for the 5 s `send as
+  `0`); `LARP_MESH_EXACT=report` (look for the per-program `MESH-COUNTS`
+  stderr lines; the class tally `mesh_exact_summary()` has no caller and is
+  not printed; `LARP_MESH_EXACT=1` should log the unsupported-value line once
+  and key as off); `LARP_SEND_AS_PREPARED=report` (look for the 5 s `send as
   prepared` line).
+- Also under Wine: the two new probe tests in `shader_cache` / `manifest`
+  (`typed_settings_change_the_build_key` and
+  `typed_identity_inputs_change_the_digest`: `LARP_MESH_EXACT=report` changes
+  the key, `1`/`on`/`live`/`verify`/`yes` equals unset).
+
+## 5. Round-1 verification fixes (verify-1.md)
+
+Fresh-context verification round 1 returned FAIL on one substantive finding
+(`heaps.rs`'s `Kind::Brief as usize + 2 == KINDS`, 7 vs 6, which would panic
+under the Wine gate) plus cosmetic findings (2-8) and notes (9-12). Fix
+commits on top of `51e5f686`:
+
+| SHA | What |
+|---|---|
+| `5569bec5` | finding 1: `Kind` index assertion chain (`Shared + 1 == Zeroed`, `Zeroed + 1 == Brief`, `Brief + 1 == KINDS`, `KIND_OF` length/entries) |
+| `53784fb0` | findings 2, 3, 8: `mesh_exact_setting()` names an unsupported value once on stderr; `LARP_MESH_EXACT` keys by the effective mode (`mesh_exact()`) in `shader_cache::build()` and `manifest::translation_settings_for()`, moved from DESCRIPTION_INPUTS to RUNTIME_ONLY, probe tests added; `summary()` doc says no caller prints it; docs rows fixed (MESH_EXACT "standard error" and keys-as-off; RQ_GUARDS `rq-guards/` under the replacements folder, `bin\shader-replace\rq-guards\` in a distribution; ZEROED_HEAPS value column and "measured upstream, not here") |
+| `20101d8b` | findings 4, 5: `sendprep` unsupported value logs at `warn!`; comment on the report-only planning before the submission lock |
+| `3e739d8a` | finding 6: `rt.rs`'s `make_empty` scratch back to `buffer` (Card), giving upstream's three `brief_buffer` sites |
+| (this commit) | record: findings 2-12 dispositions, HEAP 128 MiB not-taken note (finding 7), DESCRIPTION_INPUTS rationale tightened (finding 9), quad-variant coverage edge (finding 10), A/B wording (findings 2, 11); the patch fuzz wording so the docs CLI-flag test passes on the tracked record |
+
+Notes on findings not changed in code: 7 (HEAP stays 128 MiB, documented);
+9 (classification unchanged, rationale tightened); 10 (`stores_memory()`
+reads `translated`, quad variants share the translated program for
+non-replaced pixels — coverage edge noted); 11 (`LARP_MESH_EXACT=report`
+prints declared maxima and plan class, not runtime own counts — unchanged and
+stated); 12 (lasting window depends on prior translation — unchanged,
+stated).
 
 ## 4. Open questions and notes for the orchestrator
 
@@ -264,7 +319,9 @@ Not run (owed to the orchestrator):
   which is not in `sources()`). Run cost only.
 - `LARP_RQ_GUARDS` and `LARP_RETIRED_RAY_WALKS` both re-key the warm manifest
   identity by design (they choose replacement code). `LARP_MESH_EXACT` is in
-  `larp_shader::SWITCHES` (shader cache key) and DESCRIPTION_INPUTS.
+  `larp_shader::SWITCHES` and RUNTIME_ONLY, keyed by its effective mode
+  (`report` or off) in both the shader cache and the manifest; an
+  unsupported value keys as off and logs once on stderr.
 - `LARP_RQ_GUARDS=1` and `LARP_RETIRED_RAY_WALKS=1` both name the two
   `rq-guards` programs; with both on, the guarded files are left out as
   retired (the retirement check runs first).
