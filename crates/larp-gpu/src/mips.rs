@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -545,9 +545,40 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// `LARP_MIP_SEND_MAX`: at most this many whole changes per drain; `None`:
+/// every queued op, as before (the default). Read once, at the first drain.
+fn send_max() -> Option<usize> {
+    static MAX: OnceLock<Option<usize>> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = crate::mipcap::parse(std::env::var("LARP_MIP_SEND_MAX").ok().as_deref());
+        if let Some(max) = max {
+            tracing::info!(
+                max_changes = max,
+                "mip handles: at most this many whole changes sent a submission (LARP_MIP_SEND_MAX); the rest wait for the next"
+            );
+        }
+        max
+    })
+}
+
+/// What waits for the submission about to start, in order, at most
+/// `LARP_MIP_SEND_MAX` whole changes of it when the switch is on: the queue
+/// keeps the rest, in order, for the next drain. A change ends at its
+/// `Shows` (the exchange, one per completed change), so a prefix never takes
+/// an exchange without the uploads and card copies queued before it, and the
+/// queue's lock is held across the split and every exchange.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let max = send_max();
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(max) = max else {
+        return std::mem::take(&mut *queued);
+    };
+    let n = crate::mipcap::prefix(queued.len(), max, |i| matches!(queued[i], Op::Shows { .. }));
+    if n >= queued.len() {
+        std::mem::take(&mut *queued)
+    } else {
+        queued.drain(..n).collect()
+    }
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a

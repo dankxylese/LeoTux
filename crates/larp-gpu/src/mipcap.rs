@@ -16,8 +16,12 @@
 /// changes, or `None` when the switch is off (unset, empty, `0`, or anything
 /// that is not a positive integer).
 pub(crate) fn parse(value: Option<&str>) -> Option<usize> {
-    let _ = value;
-    None
+    let text = value?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let max: usize = text.parse().ok()?;
+    (max > 0).then_some(max)
 }
 
 /// How many items at the front of a queue of `len` make up at most `max`
@@ -25,7 +29,18 @@ pub(crate) fn parse(value: Option<&str>) -> Option<usize> {
 /// (a change's `Shows`). All of them when the queue has `max` or fewer ends.
 /// `max` is a positive cap from [`parse`]; a cap of 0 takes nothing.
 pub(crate) fn prefix(len: usize, max: usize, ends_change: impl Fn(usize) -> bool) -> usize {
-    let _ = (max, ends_change);
+    if max == 0 {
+        return 0;
+    }
+    let mut ends = 0usize;
+    for i in 0..len {
+        if ends_change(i) {
+            ends += 1;
+            if ends == max {
+                return i + 1;
+            }
+        }
+    }
     len
 }
 
