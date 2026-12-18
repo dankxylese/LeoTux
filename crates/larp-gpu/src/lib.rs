@@ -45,6 +45,9 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+/// Buffer objects' and taken buffers' copies in mapped `GPU_UPLOAD` memory,
+/// written in place where the per-copy marks allow (`LARP_INPLACE_OBJECTS`).
+mod inplace;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;

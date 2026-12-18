@@ -128,6 +128,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // arenas and copied up the copy queue (`crate::heapfeed`). The heap's
     // bytes are the same either way; no pipeline is described differently.
     "LARP_FED_GPU_UPLOAD",
+    // Where buffer objects' and taken buffers' copies live and how the CPU
+    // fills them: mapped GPU_UPLOAD memory written in place, or staged
+    // through upload memory and copied up the copy queue (`crate::inplace`).
+    // The copies' bytes are the same either way; no pipeline is described
+    // differently.
+    "LARP_INPLACE_OBJECTS",
     // Presentation: the frame interval, generated frames, the upscaler and its
     // render scale, the output size and the panel. A name holds no size and no
     // interval (viewport and scissor are dynamic state, and the formats are
@@ -1027,7 +1033,7 @@ mod tests {
             "LARP_WORKER_STACK_MB", "LARP_LOG", "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST",
             "LARP_DSTORAGE_WORKERS", "LARP_DSTORAGE_PRIORITY", "LARP_DSTORAGE_COALESCE", "LARP_KEPT_MIPS_MB",
             "LARP_TEX_DEDUPE", "LARP_MEMORY_USED_MB", "LARP_MEMORY_LIMIT_MB", "LARP_FRAME_RATE",
-            "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD",
+            "LARP_COPY_SLAB", "LARP_FED_GPU_UPLOAD", "LARP_INPLACE_OBJECTS",
             "LARP_UPSCALER", "LARP_RESOLUTION", "LARP_RUN_NAME", "LARP_LINUX_LOG", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
             "LARP_DESCRIPTOR_STRIPES", "LARP_COPY_MEMO", "LARP_OPT_SKIP_UNTOUCHED_LISTS",
@@ -1044,6 +1050,8 @@ mod tests {
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
+            ("LARP_INPLACE_OBJECTS", "0"),
+            ("LARP_INPLACE_OBJECTS", "1"),
             // The host-runtime knobs upstream covers in its own analogue of this
             // test: neither side of an A/B of them may invalidate the manifest.
             ("LARP_DESCRIPTOR_STRIPES", "0"),
@@ -1357,6 +1365,7 @@ mod tests {
         "LARP_HUD_SCALE",
         "LARP_IME_DETACH",
         "LARP_INFLATE",
+        "LARP_INPLACE_OBJECTS",
         "LARP_INPUT_SCRIPT",
         "LARP_KEEP_DRAWN_PIPELINES",
         "LARP_KEEP_WORLD_LOAD",
