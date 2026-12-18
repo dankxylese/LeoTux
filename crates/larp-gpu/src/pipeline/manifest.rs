@@ -422,6 +422,10 @@ const DESCRIPTION_INPUTS: &[(&str, &str)] = &[
         "whether the measurement-only replacement for pixel `4a399c417a239bc8` is selected; the replacement is a name's `code` part",
     ),
     (
+        "LARP_MESH_EXACT",
+        "the translator's mesh count mode (`report` here): in `larp_shader::SWITCHES`, hashed by the translation settings",
+    ),
+    (
         "LARP_RETIRED_RAY_WALKS",
         "whether the seven ray-walking replacements upstream larp-amd 4.7.4 retired are left out (the translator's own code runs instead); the code is a name's `code` part",
     ),
@@ -1514,6 +1518,7 @@ mod tests {
         "LARP_MEMORY_ORPHANS",
         "LARP_MEMORY_USED_MB",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_MESH_EXACT",
         "LARP_MFG_UNLOCKER",
         "LARP_MOUSE_CAMERA",
         "LARP_MOUSE_CAMERA_SENS",
