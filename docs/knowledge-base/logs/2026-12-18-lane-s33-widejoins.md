@@ -76,11 +76,11 @@ region still forces the non-uniform fallback" is now true.
 Toolchain and env per AGENTS.md (`cargo-xwin` cache, `scripts/clang-cl-xwin`, `lld-link`,
 `CARGO_BUILD_JOBS=2 nice -n 19`, `rustup run 1.98.1-x86_64-unknown-linux-gnu`), in the worktree:
 
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` — rc 0, 0 warnings, 0 errors.
-- `… --tests --features diagnostics` — rc 0, 0 warnings, 0 errors.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc` — rc 0, 0 warnings, 0 errors.
-- `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` — rc 0, 0 warnings, 0 errors.
-- `… --tests --features diagnostics` — rc 0, 0 warnings, 0 errors.
+- Tests arm: `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` — rc 0, 0 warnings, 0 errors.
+- Diagnostics arm: `… --tests --features diagnostics` — rc 0, 0 warnings, 0 errors.
+- Bare lib arm: `cargo check --locked -p larp --target x86_64-pc-windows-msvc` — rc 0, 0 warnings, 0 errors.
+- GPU tests arm: `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` — rc 0, 0 warnings, 0 errors.
+- GPU diagnostics arm: `… --tests --features diagnostics` — rc 0, 0 warnings, 0 errors.
 - `cargo check --locked -p larp-shader --target x86_64-pc-windows-msvc --tests` — rc 0, 0 warnings, 0 errors.
 - Host `cargo test --locked -p larp-shader --lib`: **152 passed, 0 failed, 4 ignored** (base 149;
   +3 new tests). `cargo test -p larp-shader --tests`: `crates/larp-shader/tests/sources.rs` passes (new file listed once).
