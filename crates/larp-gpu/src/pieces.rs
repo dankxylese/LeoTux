@@ -1835,6 +1835,78 @@ mod upload_tests {
         assert_eq!(Arc::strong_count(&new), 1);
     }
 
+    // LarpCity PR 6855 (larp-amd #1404): a making waiting for room wakes when
+    // another gives its bytes back, giving back signals the waiters, and a
+    // drain keeps the bytes of makings that have not queued their copy yet.
+    // Reconciled against the PENDING split above: "giving bytes back" is a
+    // PreparingGuard dropped without publishing, and a drain takes only
+    // `queued`, never `preparing`.
+    #[test]
+    fn a_making_waiting_for_room_wakes_when_another_gives_its_bytes_back() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, MOST, || unreachable!());
+        let (waiting, ready) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let start = Instant::now();
+                let _next = reserve(&pending, &drained, 1, || waiting.send(()).unwrap());
+                start.elapsed()
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!waiter.is_finished(), "the making did not wait for room");
+            drop(slow);
+            let waited = waiter.join().unwrap();
+            // The wait ends at a second at the latest.
+            assert!(waited < Duration::from_millis(750), "waited {waited:?} for room given back");
+        });
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn giving_bytes_back_signals_the_waiters() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let give_back = reserve(&pending, &drained, MOST - 37, || unreachable!());
+        let kept = reserve(&pending, &drained, 37, || unreachable!());
+        assert_eq!(pending.lock().unwrap().outstanding(), MOST);
+        // Holding the lock until the wait starts, so the signal is not lost.
+        let mut g = pending.lock().unwrap();
+        std::thread::scope(|scope| {
+            let giver = scope.spawn(|| drop(give_back));
+            let until = Instant::now() + Duration::from_secs(5);
+            while g.outstanding() == MOST {
+                let left = until.saturating_duration_since(Instant::now());
+                let (next, result) = drained.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner());
+                g = next;
+                assert!(!result.timed_out(), "giving bytes back did not signal DRAINED");
+            }
+            assert_eq!(g.outstanding(), 37);
+            drop(g);
+            giver.join().unwrap();
+        });
+        drop(kept);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn take_keeps_the_bytes_of_makings_not_yet_queued() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        // Two makings counted their bytes; neither has queued its copy.
+        let a = reserve(&pending, &drained, 37, || unreachable!());
+        let b = reserve(&pending, &drained, 19, || unreachable!());
+        let mut copies = Vec::new();
+        let mut holds = Vec::new();
+        let _ = drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert!(copies.is_empty() && holds.is_empty());
+        assert_eq!(pending.lock().unwrap().outstanding(), 56);
+        drop(b);
+        assert_eq!(pending.lock().unwrap().outstanding(), 37);
+        drop(a);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
 }
 
 #[cfg(test)]
