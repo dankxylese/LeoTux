@@ -746,9 +746,15 @@ mod tests {
             assert!(!zeroed_heaps(off), "LARP_ZEROED_HEAPS={off:?} turns it off");
             assert!(!card_split(off), "LARP_CARD_SPLIT={off:?} turns it off");
         }
-        // `Kind::Brief` asks `heaps()` for its pool; the kinds never alias.
-        assert_eq!(Kind::Brief as usize + 2, super::KINDS);
+        // The two kinds follow `Shared` in order and `KINDS` is one past the
+        // last of them: a further kind added to the enum without `KINDS` (and
+        // `KIND_OF`, its table) fails here.
+        assert_eq!(Kind::Shared as usize + 1, Kind::Zeroed as usize);
         assert_eq!(Kind::Zeroed as usize + 1, Kind::Brief as usize);
+        assert_eq!(Kind::Brief as usize + 1, super::KINDS);
+        assert_eq!(super::KIND_OF.len(), super::KINDS);
+        assert!(super::KIND_OF[Kind::Zeroed as usize] == Kind::Zeroed, "KIND_OF[Zeroed]");
+        assert!(super::KIND_OF[Kind::Brief as usize] == Kind::Brief, "KIND_OF[Brief]");
     }
 
     /// The switch is turned on by the four words that say so and by nothing
