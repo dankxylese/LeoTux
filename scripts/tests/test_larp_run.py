@@ -541,6 +541,21 @@ class ParseRobustness(Harness):
         self.assertEqual(larp_run.excused_by(display_mode(t(4))), "display mode")
         self.assertEqual(larp_run.excused_by(card_memory(t(4))), "card memory")
         self.assertEqual(larp_run.excused_by(copy_queue(t(4))), "copy queue")
+        self.assertEqual(
+            larp_run.excused_by(f"{t(4)}  INFO {HOST}: memory gates: none"),
+            "memory gates")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO {HOST}:   mip handles' textures made ahead since the last line: 3"),
+            "mip ahead")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO {HOST}: native 16-bit translation: on, the host device passed the check (1.0 ms)"),
+            "native 16-bit")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  WARN {HOST}: host device: no native 16-bit shader operations (D3D12_OPTIONS4.Native16BitShaderOpsSupported): the shader replacements"),
+            "native 16-bit")
         # A frame line is not an excuse, and neither is a frame line cut short.
         self.assertIsNone(larp_run.excused_by(window(
             t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)[1]))

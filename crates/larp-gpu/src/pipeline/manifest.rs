@@ -1712,6 +1712,7 @@ mod tests {
         "LARP_HUD_PLACEMENT",
         "LARP_HUD_SCALE",
         "LARP_IME_DETACH",
+        "LARP_INDIRECT_PARTS",
         "LARP_INFLATE",
         "LARP_INPLACE_OBJECTS",
         "LARP_INPUT_SCRIPT",

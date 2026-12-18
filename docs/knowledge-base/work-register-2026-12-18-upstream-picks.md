@@ -45,7 +45,7 @@ with zero errors and warnings; the orchestrator re-ran the merged tree's checks 
 - New switches to arm: `LARP_TEXEVENT_THREADS=1/2` (sharded readers), `LARP_ALLOCATOR_RESETS` (600 default under Wine),
   `LARP_DEPTH_ONLY_WAIT=0` / `LARP_EXP_WINDOW_CULL_ORDER=0`, `LARP_SHADER_OPT=1151` (native FP16, needs passing device probe) /
   `7295` (add bits 2048/4096), `LARP_WIDE_JOINS_ANY_GROUP=1`, `LARP_SHADER_D2=1`, `LARP_HOST_NATIVE16`, `LARP_KEEP_WORLD_LOAD=0` vs default,
-  `LARP_ALLOCATOR_RESETS=0` vs 600, `LARP_CARD_TIMES=1` copy-wait classes, `LARP_INDIRECT_PARTS=6`, `LARP_KEEP_COMPUTE=dispatched`
+  `LARP_ALLOCATOR_RESETS=0` vs 600, `LARP_CARD_TIMES=1` copy-wait classes, `LARP_INDIRECT_PARTS=6` (native-only: `SplitMode::select` forces four parts on Wine), `LARP_KEEP_COMPUTE=dispatched`
   (second run), `LARP_RQ_GUARDS=1`, `LARP_RETIRED_RAY_WALKS=1`, `LARP_ALIAS_DIRECT`, `LARP_ZEROED_HEAPS`, `LARP_CARD_SPLIT`,
   `LARP_MESH_EXACT=report`, `LARP_SEND_AS_PREPARED=report`, `LARP_FRAME_SPIN_US=1500`, `LARP_DENORMALS=flush`, `LARP_TITLE_PRIORITY_MAX=1`,
   `LARP_TEXEVENT_THREADS`, descriptor spin policy A/B (128+yield vs 2048).
@@ -65,6 +65,12 @@ with zero errors and warnings; the orchestrator re-ran the merged tree's checks 
 - vodka: `24c529a` RT host-path batch (400–700 lines), `f226c2b` async close (dig: title CPU not the limit), `2475487` plain-ZLIB store,
   `0e53bc9` non-frame.rs fence parts, `9ae1b88` remainder, `4d323f0` rest, `17b0a51`/`#3472` copy-barrier scoping switch.
 
-*Cross-lane review over the merged batch was done by the orchestrator's merge and gate; a fresh cross-lane interaction review
-(the shared-invariant checklist: shared fields/constants, switch lists and guard coverage, printed lines/counter tables, hand-resolved
-conflicts) has not been run on the 13-lane batch yet — it is the first follow-up for the next session before pushing more code on top.*
+## Cross-lane review (fresh context, read-only, master `1cd142e7`)
+
+Verdict FAIL on two allowlist/parser classification gaps (no cross-lane runtime logic defect):
+`LARP_INDIRECT_PARTS` was missing from `CODE_READS` (now added; also note the switch is native-only — Wine forces four parts);
+the new `larp_gpu::host` INFO/WARN lines (`mip handles' textures made ahead …`, `native 16-bit translation: …`, the native-16-bit
+WARN, `memory gates: …`) were unclassified in `scripts/larp_run.py` `EXCUSED` and counted as malformed (now excused with tests).
+Cosmetic, left: dead `COPY_BEHIND_TILES` naming after the tile route moved to the copy queue; em-dash-only churn in
+`docs/environment-variables.md` from the merge conflict. All other shared-invariant pairs were checked and clean (fields/constants,
+switch lists and guard coverage, printed lines/tables, both hand-resolved conflicts, duplicate mechanisms).

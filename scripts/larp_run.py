@@ -144,6 +144,21 @@ EXCUSED = (
         HOST_PREFIX + r"card memory\b")),
     ("copy queue", re.compile(
         HOST_PREFIX + r"the copy queue per frame: ")),
+    #   memory gates: once a run at startup, `memory gates: …` (`host.rs`).
+    ("memory gates", re.compile(
+        HOST_PREFIX + r"memory gates: ")),
+    #   mip ahead:  every ~5 s in-world, the mip make-ahead figures
+    #               (`mip handles' textures made ahead since the last line: …`),
+    #               only while the make-ahead pool moved something.
+    ("mip ahead", re.compile(
+        HOST_PREFIX + r"\s*mip handles' textures made ahead since the last line: ")),
+    #   native 16-bit: the startup probe's INFO lines and the WARN that says
+    #               the device has no 16-bit shader operations.
+    ("native 16-bit", re.compile(
+        HOST_PREFIX + r"native 16-bit translation: ")),
+    ("native 16-bit", re.compile(
+        r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+WARN\s+larp_gpu::host:\s+"
+        r"host device: no native 16-bit shader operations")),
 )
 # f9d5a35's tail on the frame line, after the counted fields and the dropped
 # ones: the card's busy share, or the wording it uses when no card clock answers
