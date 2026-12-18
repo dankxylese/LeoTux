@@ -1448,6 +1448,27 @@ pub(crate) fn copy_line(frames: f64) {
     }
 }
 
+/// The line of what the mip handles' thread made ahead of its drain and
+/// what was left to the drains, since the last line: in every build, quiet
+/// while nothing was made ahead and none left to them (idle menus stay
+/// quiet). The part of upstream 3bb6c427's drain line this tree has (it has
+/// no drain timing line: the drains are timed by `crate::submitzones` and
+/// `crate::texsend`). The figures are totals since the start that the
+/// caller turns into a since-last difference ([`crate::texevents::AheadStats::since`]).
+fn ahead_line(a: crate::texevents::AheadStats) -> Option<String> {
+    let left = a.no_place.saturating_add(a.no_memory);
+    (a.made > 0 || left > 0).then(|| {
+        let mut line = format!("  mip handles' textures made ahead since the last line: {}", a.made);
+        if left > 0 {
+            line.push_str(&format!(
+                ", {left} left to the drains ({} with no place in the queue, {} the host had no memory for)",
+                a.no_place, a.no_memory
+            ));
+        }
+        line
+    })
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -3305,7 +3326,8 @@ pub fn on_frame_thread(start: fn()) {
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
 /// workers, the texture thread, the detile thread (a loaded texture's
-/// detile, `mips::send_detile`), the frame pacer. The layer's other
+/// detile, `mips::send_detile`), the mip handles' thread that makes their
+/// textures ahead, the frame pacer. The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
@@ -10645,7 +10667,7 @@ impl Host {
             }
             let texture = {
                 let _make = crate::submitzones::part(crate::submitzones::Place::MipsMake);
-                hosted.texture(crate::texevents::Maker::Drain)?.clone()
+                hosted.texture(crate::texevents::Maker::Handles)?.clone()
             };
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
@@ -17424,6 +17446,20 @@ impl Meter {
         // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
         // upload buffers, megabytes copied, slots shown (`crate::texsend`).
         crate::texsend::line(frames);
+        // In every build, quiet while nothing moved: the mip handles' textures
+        // made ahead of the drains and those left to them (`crate::texevents`'
+        // ahead figures; upstream 3bb6c427's drain line's ahead part).
+        {
+            static LAST: std::sync::Mutex<Option<crate::texevents::AheadStats>> = std::sync::Mutex::new(None);
+            let now = crate::texevents::ahead_totals();
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let earlier = last.unwrap_or_default();
+            *last = Some(now);
+            drop(last);
+            if let Some(line) = ahead_line(now.since(earlier)) {
+                tracing::info!("{line}");
+            }
+        }
         // …and what the mip store held and dropped, so a stalled send can be
         // read against a full store (`crate::mipstore`).
         crate::mips::store_line(frames);
@@ -18337,6 +18373,35 @@ mod meter_tests {
             card_memory_line([[mb(10_300), mb(9_012), 1, 2], [mb(15_000), mb(312), 3, 4]]),
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
+        );
+    }
+
+    /// The ahead line: what the mip handles' thread made ahead of its
+    /// drains since the last line, and what was left to them, each reason by
+    /// its count; nothing while nothing was made ahead and none was left.
+    #[test]
+    fn the_ahead_line_says_what_was_made_ahead_and_what_was_left_to_the_drains() {
+        use crate::texevents::AheadStats;
+        assert_eq!(ahead_line(AheadStats::default()), None, "nothing moved: no line");
+        assert_eq!(
+            ahead_line(AheadStats { made: 9, ..AheadStats::default() }).as_deref(),
+            Some("  mip handles' textures made ahead since the last line: 9")
+        );
+        let left = AheadStats { made: 300, no_place: 3, no_memory: 1 };
+        assert_eq!(
+            ahead_line(left).as_deref(),
+            Some(
+                "  mip handles' textures made ahead since the last line: 300, 4 left to the drains (3 with no place \
+                 in the queue, 1 the host had no memory for)"
+            )
+        );
+        let none_ahead = AheadStats { made: 0, no_place: 2, no_memory: 0 };
+        assert_eq!(
+            ahead_line(none_ahead).as_deref(),
+            Some(
+                "  mip handles' textures made ahead since the last line: 0, 2 left to the drains (2 with no place \
+                 in the queue, 0 the host had no memory for)"
+            )
         );
     }
 
