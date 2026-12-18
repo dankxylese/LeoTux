@@ -123,6 +123,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // committed allocation of its own. The copy's bytes are the same either
     // way, and no description holds an address (`crate::ownedslab`).
     "LARP_COPY_SLAB",
+    // How long an idle command allocator is kept before it is released
+    // (`crate::allocators`): the memory a driver keeps for a pool, not what
+    // any pipeline is described as.
+    "LARP_ALLOCATOR_RESETS",
     // Where the fed graphics heap's card buffer lives and how the CPU fills
     // it: mapped GPU_UPLOAD memory written in place, or staged through upload
     // arenas and copied up the copy queue (`crate::heapfeed`). The heap's
@@ -1271,6 +1275,7 @@ mod tests {
         "LARP_AFTERMATH_PATH",
         "LARP_ALIAS_POOL_DUMP",
         "LARP_ALIAS_SHARE",
+        "LARP_ALLOCATOR_RESETS",
         "LARP_ALLOW_NO_RT",
         "LARP_AMD_GLASS_PREPASS",
         "LARP_AMD_SPLIT_JOINS",
