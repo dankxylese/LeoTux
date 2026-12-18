@@ -19,8 +19,17 @@ game unit was active.
 | 3 | `7a5b22d5` | cherry-pick(gpu/pipeline): bounded per-identity warm manifests (upstream a54a203a, #257) |
 | 7 | `bfe1c6cd` | cherry-pick(gpu/pipeline): preload exits non-zero when writes are still pending (upstream 45e647c0, #143) |
 | 6 | `280e9cba` | cherry-pick(gpu/sparse): route geometry tile mappings onto copy_queue (upstream 5bcdd98a, #134) |
+| record | `8912f907` | docs(knowledge-base): lane s32-memory-cache record (round 1) |
+| verify-1 fix 1 | `4ac09801` | fix(gpu/allocators): size the home cap to this tree's per-thread supply |
+| verify-1 fix 2 | `93c38332` | fix(gpu/pipeline): compile the keep_compute tests |
+| verify-1 fix 5 | `504a9a9a` | fix(docs): preload exit status and the KEEP_COMPUTE condition for creation preload |
+| verify-1 fix 3 | `331ce0e7` | fix(gpu/pipeline): the per-identity toggle test toggles a description input |
+| verify-1 fix 4 | `a2072e91` | fix(gpu/descriptor): ShaderHeaps generation snapshots, no Box::leak, teardown slot lookup (vodka 9ae1b88) |
+| verify-1 fix 5 | `9b778564` | fix(gpu/pipeline): LARP_KEEP_COMPUTE in CODE_READS so the guard net covers the read |
+| verify-1 record | this commit | docs(knowledge-base): lane record — verification round 1 fixes, gates, corrected premises |
 
-HEAD `280e9cba224d9b6a1d5c8319835aae6e8660c60c`.
+HEAD at verification round 1 was `8912f907` (code `280e9cba`); the round-1 fixes above sit on top of it, and
+the round-2 verification reads this record's commit as HEAD.
 
 ## 2. Upstream accounting, pick by pick
 
@@ -40,18 +49,27 @@ mark_batch, scoped range eviction in refresh, and all upstream tests). Nothing l
   trailer cannot be taken alone: this cache hands callers a path, their own `decode` requires the exact
   length, and every read of a trailed file would fail. Pulling `15e1720e` + `6499127f` + `92a9e408`'s
   cache hunks is a separate feature port against our divergent `shader_cache.rs`.
-- **1b allocator homes: taken** (`50ec5a8e`). `HOME_MOST = 16` keep cap per thread per kind
+- **1b allocator homes: taken** (`50ec5a8e`, corrected in `4ac09801`). Keep cap per thread per kind
   (`Home::keep`), `DROPPED` counter, report line, `home_keeps_below_its_most` and
-  `home_gives_back_what_it_does_not_keep_per_kind`. NOT taken: the `keep_all` / Intel
-  `keep_command_memory()` exemption — this tree has no `LARP_COMMAND_MEMORY` or `keep_command_memory`;
-  its retirement policy is `LARP_ALLOCATOR_RESETS` under Wine only (`retires()` in `allocators.rs`).
-  Adapted: our `Home` carries a per-kind `free` count that must agree with the vector; `keep` never
-  touches it when it returns the allocator.
-- **1c compile concurrency / blob writer / DXIL eviction: NOT TAKEN, blocked on divergence.** The
-  upstream hunks are 2102 lines in `pipeline/make.rs`, 1592 in `pipeline/blobs.rs`, 367 in `pipeline.rs`,
-  70 in `pipeline/host.rs` on a worker-permit architecture (`PermitState`, `Lane`, `next_paced_in`,
-  `WriterQueue::pace`, `report_writer_warnings`) this tree does not have; our make.rs and blobs.rs
-  worker/writer code is a different design. It is a rewrite, not a hunk port, and cannot be verified here.
+  `home_gives_back_what_it_does_not_keep_per_kind`. Upstream's `HOME_MOST = 16` was **wrong for this
+  tree** (verification round 1, finding 1): one thread's measured frame of direct opens is 588 times
+  three frames in flight = 1,764 (`MOST_ALIVE`), so a 16 cap dropped and remade that thread's pools every
+  frame. `HOME_MOST` is now `[MOST_ALIVE[DIRECT], MOST_ALIVE[COPY]]` = `[1764, 48]`, with a compile-time
+  guard that each is at least the documented supply (`LISTS_A_FRAME * FRAMES_IN_FLIGHT`,
+  `COPIES_A_FRAME * FRAMES_IN_FLIGHT`), and the test
+  `a_threads_measured_frame_of_opens_is_kept_and_reused_not_dropped` runs 588 opens a frame for
+  `FRAMES_IN_FLIGHT + 1` frames and fails if any allocator is dropped or made again. NOT taken: the
+  `keep_all` / Intel `keep_command_memory()` exemption — this tree has no `LARP_COMMAND_MEMORY` or
+  `keep_command_memory`; its retirement policy is `LARP_ALLOCATOR_RESETS` under Wine only (`retires()`
+  in `allocators.rs`). Adapted: our `Home` carries a per-kind `free` count that must agree with the
+  vector; `keep` never touches it when it returns the allocator.
+- **1c compile concurrency / blob writer / DXIL eviction: NOT TAKEN, rewrite-sized.** The upstream diff
+  is 6,552 changed lines over `pipeline/make.rs` (local 5,693 lines vs upstream parent 6,973), 287 over
+  `pipeline/blobs.rs` (local 1,015 vs 1,166), 367 in `pipeline.rs` and 70 in `pipeline/host.rs`, on a
+  worker-permit architecture (`PermitState`, `Lane`, `next_paced_in`, `WriterQueue::pace`,
+  `report_writer_warnings`) this tree does not have; the local inline path (`claim`/`make_here`) is
+  unbounded. A rewrite, not a hunk port; the only small separable candidate would be a minimal inline
+  compile cap around `claim`/`make_here`, not attempted here.
 
 ### Pick 2 — larp `28722094` (#192), taken (`979cab39`)
 
@@ -87,15 +105,17 @@ tests: `per_identity_manifests_survive_config_toggle_round_trip`,
 NOT taken: nothing of the logic; the tests' `ShaderFacts` assertions and `SCOPE` fields do not exist in
 v1 and are omitted.
 
-### Pick 4 — larp `eb32d257` + `e46f0110` (kept-mip ceiling with headroom): NOT TAKEN, blocked
+### Pick 4 — larp `eb32d257` + `e46f0110` (kept-mip ceiling with headroom): NOT TAKEN, feasible as an adaption
 
 Our `crates/larp-gpu/src/mips.rs` `Store` is the older architecture: `limit: Option<u64>`, `trim()` queries
 `cardmem::figures()` once a frame on any keep, and `submission()` is `with_mips(|m| m.store.trim())` with
 no submission-trim gate. Upstream's `eb32d257`/`e46f0110` ride on `trim_with`, `trim_store_for_submission`,
 `SUBMISSION_TRIMMED`, `high_tier`, `MemoryHeadroom` and `cardmem::figures_with_room_look()`, none of which
-exist here, plus `host::physical_memory()` and `host::system_commit()` which this host.rs does not have
-(only `available_physical_ram()` and `available_commit_headroom()`). The port is a rewrite of the trim
-path plus a new host reading; not attempted without a run to verify memory pressure.
+exist here, and `host::physical_memory()`/`host::system_commit()` which this host.rs does not have (only
+`available_physical_ram()` and `available_commit_headroom()`). Not hard-blocked: the host already calls
+`GlobalMemoryStatusEx` and `pipeline/make.rs` already has `SystemCommit::sample()` with `ullTotalPageFile`,
+so the missing readings are a small helper; the bulk is adapting `kept_limit`/the `Store` fields and
+`e46f0110`'s `cardmem` room pairing (about 500 lines). Sized as a follow-up lane, not attempted here.
 
 ### Pick 6 — larp `5bcdd98a` (#134), taken (`280e9cba`)
 
@@ -127,7 +147,7 @@ NOT taken: the `PRELOAD_EXIT` hook call (this tree has no `PRELOAD_EXIT`/`on_pre
 Needs a new `commit_pressure.rs` (461 lines) and 419 lines against a later `texheap.rs` API; conflicts
 throughout. Not attempted.
 
-### Pick 9 — vodka `9ae1b88` (#2886/#2855): descriptor/stage.rs part taken (`44dd3287`)
+### Pick 9 — vodka `9ae1b88` (#2886/#2855): descriptor/stage.rs (`44dd3287`) and descriptor.rs (`a2072e91`) taken
 
 Taken: `FrameSet::drop` empty-set fast drop (counted `EndedSets`, released directly instead of queued
 behind a live list), `Mine::new`, `Mine::idle` (the `4 * SWEEP_FRAMES` grace), `sweep_mines` (unique-owner
@@ -135,16 +155,27 @@ extraction under the registry lock, unused slots recycled outside both locks, `F
 the `sweep()` wiring, and the tests
 `exited_threads_return_unused_slots_once_outside_the_registry_lock` and
 `exited_thread_keeps_the_frame_set_until_idle`.
-NOT taken from that commit: the `descriptor.rs`, `mips.rs`, `blobs.rs`, `make.rs` and `overlay/` parts
-(cache-aware startup shader banner, diagnostic mip footprint gates), the `run_isolated` test refactor,
-and `exited_thread_returns_rollback_before_published_slot_retires` (needs the later shadow/rollback
-staging model).
+`descriptor.rs` (ported in `a2072e91` after verification round 1, finding 4, which corrected this
+record's earlier mislabel as banner/diagnostic work: those hunks are the ShaderHeaps leak and teardown
+fix): `SHADER_HEAPS` becomes `ShaderHeaps { ranges: RwLock<HeapRanges>, generation }`; `SHADER_HEAPS_READ`
+and the per-change `Box::leak(Box::new(heaps.clone()))` are gone; `ShaderHeaps::find`/`refresh` with a
+per-thread `HeapSnapshot` and a thread-local-teardown fallback in `shader_slot`; `HeapDesc::shader_visible()`
+shared by `Heap::host`, `create_heap` and `Heap::drop` (only shader-visible heaps registered/unregistered);
+upstream's five tests (`only_shader_visible_views_and_samplers_enter_the_registry`,
+`refresh_reuses_storage_and_preserves_first_match_and_bounds`,
+`shader_slot_is_available_during_thread_teardown`,
+`readers_keep_stable_ranges_and_refresh_reused_addresses`,
+`saturated_generation_never_reuses_a_stale_address`).
+NOT taken from that commit: the `mips.rs` diagnostic mip footprint gating, `blobs.rs` queued-load
+accounting tests, `make.rs`/`overlay/` startup shader banner (unrelated), the `run_isolated` test
+refactor, and `exited_thread_returns_rollback_before_published_slot_retires` (needs the later
+shadow/rollback staging model).
 
 ### Pick 10 — vodka `2475487` (plain-ZLIB dstorage store): NOT TAKEN, blocked
 
-Our `crates/larp-hle/src/modules/dstorage/store.rs` differs from the commit's parent by 1535 lines; the
-persistence (`inflate_cache.rs`, `larp-deflate` uninit path) is a rewrite, not a port. Revisit-route idea,
-not a current-frame lever; not attempted.
+Our `crates/larp-hle/src/modules/dstorage/store.rs` differs from the commit's parent by about 1,370
+changed lines (and `dstorage/` has no `inflate_cache.rs`, nor `larp-deflate` an uninit path); the
+persistence work is a rewrite, not a port. Revisit-route idea, not a current-frame lever; not attempted.
 
 ## 3. Gates
 
@@ -154,13 +185,18 @@ and `CARGO_BUILD_JOBS=1 nice -n 19 rustup run 1.98.1-x86_64-unknown-linux-gnu`:
 
 | arm | command tail | rc | warnings |
 |---|---|---|---|
-| tests | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | 0 |
-| diagnostics + tests | same with `--features diagnostics` | 0 | 0 |
-| bare | same without `--tests` | 0 | 0 |
+| `larp`, tests | `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | 0 | 0 |
+| `larp`, diagnostics + tests | same with `--features diagnostics` | 0 | 0 |
+| `larp`, bare | same without `--tests` | 0 | 0 |
+| `larp-gpu`, tests | `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | 0 | 0 |
+| `larp-gpu`, diagnostics + tests | same with `--features diagnostics` | 0 | 0 |
 
-The final run at HEAD `280e9cba` was `Finished dev profile in 0.04 s` on all three arms (incremental,
-nothing recompiled since the previous green run at that tree state); the full check of the same tree ran
-green in the previous call (tests 6.80 s, diagnostics 7.91 s, bare 0.66 s after the last edit).
+The first round recorded only the three `-p larp` arms: `-p larp --tests` compiles `larp-gpu` as a
+dependency without `cfg(test)`, so the `larp-gpu` unit-test target (the added and adapted tests) was never
+compiled by that gate. Verification round 1 (finding 2) caught this; the two `-p larp-gpu --tests` arms are
+part of the gate from the fix commits on. After the round-1 fixes (HEAD `9b778564`, record commit on top):
+`larp` tests 15.70 s, diagnostics 10.24 s, bare 1.06 s; `larp-gpu` tests 8.31 s, diagnostics 7.88 s; rc 0
+and 0 warnings on all five. The earlier `larp`-only run at code `280e9cba` was also 0/0.
 
 Docs and no-game-data checks, from the worktree root:
 
@@ -181,17 +217,37 @@ Docs and no-game-data checks, from the worktree root:
 
 Compile-only here; the Windows test binary was not run. Owed at the next Wine gate:
 
-- `larp-gpu`: `pipeline::created::tests` (dispatched keys, atomic save), `pipeline::make::tests` and
-  `ask_tests` (`keep_compute_*`, `preload_succeeds_...`), `pipeline::manifest::tests` (per-identity
-  manifests, legacy fallback, pruning, `LARP_KEEP_COMPUTE` classification guards),
-  `allocators::tests::home_*`, `finals::tests`, `descriptor::stage::tests::exited_thread*`,
+- `larp-gpu`: `pipeline::created::tests` (dispatched keys, atomic save), `pipeline::make::tests`
+  (`keep_compute_*`, `preload_succeeds_...`), `pipeline::manifest::tests` (per-identity manifests,
+  legacy fallback, pruning, `LARP_KEEP_COMPUTE` classification guards),
+  `allocators::tests::home_*` and `a_threads_measured_frame_of_opens_is_kept_and_reused_not_dropped`,
+  `finals::tests`, `descriptor::stage::tests::exited_thread*` and
+  `thread_churn_returns_every_exited_mines_unused_slots_once`, `descriptor::shader_heap_tests::*`,
   `sparse::span_tests::only_geometry_tile_mappings_route_to_copy_queue`.
+- Test coverage caveats: `keep_compute()`'s `OnceLock` env path and `created::save_dispatched`'s
+  cross-process merge are not unit-tested (need a subprocess, as upstream's other cache tests do);
+  `LARP_PRELOAD_ON_CREATION`'s behaviour under `LARP_KEEP_COMPUTE=dispatched` rests on the same
+  `keep_resident` term, not a separate test.
 - The `LARP_KEEP_COMPUTE=dispatched` path has no observed run: first run writes
   `dispatched-pipelines.txt` (empty history falls back to keeping all), second run is the selective arm.
 - Pick 6 needs a measured `behind_copies` / copies-wait read on the next run to confirm the tiles fence is
   gone and the geometry-on-copy-queue ordering holds; the `LARP_TILES_AFTER_COPIES` switch no longer exists.
 
-## 5. Open questions and blockers
+## 5. Verification round 1 and its fixes
+
+Fresh-context verification round 1 returned FAIL with four substantive findings and cosmetic notes; all
+were fixed in the commits listed in section 1: (1) the `HOME_MOST = 16` cap sized to `MOST_ALIVE`
+(`4ac09801`) with a frame-rate reuse test; (2) the `larp-gpu` unit-test target compiled and gated
+(`93c38332`, `4ac09801`): `Home::push` call sites in `a_home_counts_exactly_what_it_holds`, the must_use
+`keep()` in the landing thread, and the `keep_compute` tests moved beside `pending`; (3) the manifest toggle
+test uses a description input, `LARP_SHADER_REPLACE`, instead of runtime-only `LARP_RESOLUTION`
+(`331ce0e7`); (4) vodka `9ae1b88`'s `descriptor.rs` ShaderHeaps leak/teardown fix ported with its five
+tests (`a2072e91`), and this record corrected; (5) the `LARP_PRELOAD` and `LARP_PRELOAD_ON_CREATION` doc
+rows corrected (`504a9a9a`), `LARP_KEEP_COMPUTE` added to `CODE_READS` (`9b778564`), and the pick 1c, 4, 10
+premise wording corrected here. No test was executed on the host (the crate targets Windows); all checks
+are compile-only for `larp-gpu`.
+
+## 6. Open questions and blockers
 
 - Pick 1a: does the fleet want the whole background-persistence chain (`15e1720e` + `6499127f` +
   `92a9e408` cache hunks) ported to `larp-pipeline` and our `shader_cache.rs`? It is a feature port with
