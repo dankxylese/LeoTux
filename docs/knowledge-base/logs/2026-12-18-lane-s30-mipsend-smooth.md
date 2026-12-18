@@ -138,7 +138,7 @@ Ordering and lifetime invariants checked for route (b):
   exchange leaves waiting is the drain's copies.
 - **Slots / hold.** Until the drain that takes a change's `Shows` sends its copies,
   `Hosted::sent` is 0 (`set_sent` only runs for shows this drain takes,
-  `host.rs:10046-10053`). `texevents::handle_shows` puts a texture with `sent == 0`
+  `host.rs:10051-10057`). `texevents::handle_shows` puts a texture with `sent == 0`
   into the handle's `waiting` list **whether or not the handle has an earlier entry**
   (`miphold::exchange_waits`: `sent == 0`), so a first change never becomes the
   handle's entry at exchange. Makings find the creation-null record
@@ -151,7 +151,8 @@ Ordering and lifetime invariants checked for route (b):
   including a slot showing another texture (`SHOWED_OTHER`), made at once only
   from such an entry. `handle_sent` inserts the first entry when the handle has
   none (before the fix it required one); `texevents::release` removes `waiting`
-  entries in the released range too, leaving their `Hosted` holds.
+  entries in the released range too, letting go of their `Hosted` holds
+  (`remove_entry` calls `hosted.leave()`).
 - **Loaded handles.** `hand_out_loaded` queues `Op::Upload` + `Op::Shows`
   (`loaded: true`) together under `OPS`' lock (`mips.rs:2056-2086`); `object_asked`
   hands out the loaded texture in `for_loaded`'s rest state with no
@@ -176,11 +177,12 @@ Ordering and lifetime invariants checked for route (b):
 - **Backlog.** The cap bounds one drain at `n` changes, but the queue drains only
   when capacity `n × submissions/s` exceeds arrival. The entry burst is finite
   (~123 changes in a second; cap 30 with ~9 submissions/s drains it), but interior
-  streaming has run 12–14.4 textures/frame at ~9 submissions/frame
-  (`dense-levers-2`), so a small `n` (1–2) can accumulate and hold upload buffers
-  in `OPS` (`Op::Upload` holds its buffer until sent), growing memory and
-  deferring changes further; pick `n` with headroom and watch `texsend`
-  textures/frame and the `/ make`/`/ copies` rows.
+  streaming has run 0.4–14.4 textures/frame at 9.5 submissions/frame
+  (`dense-levers-2`), so `n = 1` is below the arrival at those averages (capacity
+  ~9.5 < 14.4) and can accumulate and hold upload buffers in `OPS` (`Op::Upload`
+  holds its buffer until sent), growing memory and deferring changes further;
+  `n = 2` (~19 > 14.4) stays above it. Pick `n` with headroom and watch
+  `texsend` textures/frame and the `/ make`/`/ copies` rows.
 
 Switch classification / docs:
 
@@ -205,7 +207,7 @@ Counts read from `git show --stat` at the commits themselves.
 | `e5a4191d` | `docs(knowledge-base)`: the record for lane s30-mipsend-smooth (T30-35) | 1 file, **297 insertions(+)** — this record's first version |
 | `84c9e7a6` | `test(larp-gpu)`: pin the unsent-entry wait and the loaded-change force-drain (T30-35) | 3 files, **59 insertions(+)** — `lib.rs` +1 (`mod miphold`), `mipcap.rs` +20 (`take_len` stub, `+5` assertion, loaded test), `miphold.rs` +38 (module and test) |
 | `f23b04e6` | `fix(larp-gpu)`: hold unsent handle entries back, force-drain loaded changes (T30-35) | 7 files, **75 insertions(+), 46 deletions(-)** — `host.rs` +1/-1 (`Shows { .. }`), `mipcap.rs` +13/-7 (`parse` ASCII digits, `take_len`), `miphold.rs` +1/-2 (`exchange_waits`), `mips.rs` +12/-6 (`Op::Shows::loaded`, take force-drain), `submitzones.rs` +2/-2 (stray-part test doc), `texevents.rs` +45/-27 (wait with no entry, `handle_sent` inserts first entry, `release` drops waiters), `docs/environment-variables.md` +1/-1 (loaded force-drain, first-change wait, backlog note) |
-| this file's commit | `docs(knowledge-base)`: update the record for the verifier's finding (T30-35) | 1 file, this record |
+| `this file's commit` (`512b2e69`) | `docs(knowledge-base)`: update the record for the verifier's finding (T30-35) | 1 file, **137 insertions(+), 42 deletions(-)** — this record |
 
 Note: `70943d62`'s commit message says `RED at deadd0b5`; the test-first commit is
 `dedad0b5` (typo in the message, not rewritten — no history rewrites in a lane).
@@ -374,8 +376,8 @@ Notes addressed:
   leading `+` is off as the docs row says; the test adds `+5` to the off cases.
 - **(b) Backlog.** §1's backlog bullet and the docs row now state that the cap only
   drains the queue when `n × submissions/s` exceeds arrival; interior streaming has run
-  12–14.4 textures/frame at ~9 submissions/frame, so a small `n` (1–2) can accumulate
-  and hold upload buffers in `OPS` — pick `n` with headroom.
+  0.4–14.4 textures/frame at 9.5 submissions/frame, so `n = 1` can accumulate and hold
+  upload buffers in `OPS` (`n = 2` stays above it) — pick `n` with headroom.
 - **(c) Stray-part test doc.** `stage_text_counts_a_stray_part_of_a_part_on_its_own`'s
   doc comment now says the stray part's own `/ other` glue is named (its parts at 0.00)
   and its absent parent's is not.
