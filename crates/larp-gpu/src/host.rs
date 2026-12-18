@@ -16719,6 +16719,22 @@ fn buffers() -> u32 {
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Last successful swap chain size as `(width << 32) | height`, or zero
+/// before creation; a snapshot can lag the render grid of a list being
+/// recorded. Used only as the unconditional prefix estimate for indirect
+/// dispatch splitting ([`output_size`]).
+static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Last successful swap chain size, or `(0, 0)` before creation.
+pub(crate) fn output_size() -> (u32, u32) {
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    ((size >> 32) as u32, size as u32)
+}
+
+fn record_output_size(width: u32, height: u32) {
+    OUTPUT_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
@@ -19576,6 +19592,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    record_output_size(width, height);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -19876,6 +19893,7 @@ impl Host {
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
+            record_output_size(width, height);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
