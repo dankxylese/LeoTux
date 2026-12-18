@@ -1,6 +1,6 @@
 # TODO — the plan to 30 fps in the dense scene (2026-12-17)
 
-The tree: larpcity/larp `645cc19` plus our delta, master `1cd142e7` (2026-12-18: the 13-lane upstream-pick
+The tree: larpcity/larp `645cc19` plus our delta, master `ecc2fdb6` (2026-12-18: the 13-lane upstream-pick
 fleet and the launcher default `LARP_INPLACE_OBJECTS=1`; the 30 fps batch 5 was `18af3314` —
 `LARP_HOST_FLOAT=24`, `LARP_FED_GPU_UPLOAD=1`, `LARP_SUBMIT_AHEAD=1`; `LARP_COPY_WAIT_SMART` stays off),
 Wine gate `larp-gpu` 1070 / 0 / 40 and `larp-hle` 418 / 0 / 10, host `larp-shader` 147 / 0 / 4. The

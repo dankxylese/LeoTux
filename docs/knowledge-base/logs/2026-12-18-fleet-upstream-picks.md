@@ -3,7 +3,7 @@
 The session that worked the 2026-12-18 scout picks ([`2026-12-18-save-levers-inplace-dec16-scouts.md`](2026-12-18-save-levers-inplace-dec16-scouts.md))
 with a parallel fleet while the owner was away: the owner's decisions were `LARP_INPLACE_OBJECTS=1` as a launcher
 default and "all the picks implemented, up to 8 subagents, clean-context verifiers until only cosmetics remain".
-Master at the close: `1cd142e7` (the launcher default `7548613b`; 13 lane merges; the merged-tree PageBits test fix).
+Master at the close: `ecc2fdb6` (the launcher default `7548613b`; 13 lane merges; the merged-tree PageBits test fix).
 Register: [`../work-register-2026-12-18-upstream-picks.md`](../work-register-2026-12-18-upstream-picks.md).
 
 ## What was done
@@ -45,10 +45,10 @@ accounting included). Failures went back to the same lane for one fix round, the
 - Orchestrator fixes on the merged tree: docs conflict combination (`environment-variables.md`), the
   `draw.rs` conflict (`clamp_direct_dispatch` + `split_signature`), the `host.rs` conflict (copy-queue geometry
   tile send kept, old `copies_behind_tiles` dropped per `5bcdd98a`), record corrections, a `LARP_DEPTH_ONLY_WAIT`
-  start line, `LARP_ALLOCATOR_RESETS` doc row, and the merged-tree PageBits test fix (`1cd142e7`: the
+  start line, `LARP_ALLOCATOR_RESETS` doc row, and the merged-tree PageBits test fix (`ecc2fdb6`: the
   `s32-texevents` adaptation probed `usize::MAX - 4 .. usize::MAX` where PageBits caps at `PAGE_LIMIT`).
 
-## Gates on the merged tree (`1cd142e7`)
+## Gates on the merged tree (`ecc2fdb6`)
 
 - `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` (normal / `--features diagnostics` / bare)
   and the same three for `-p larp-gpu` and two for `-p larp-hle`: exit 0, 0 errors, 0 warnings (logs
@@ -57,7 +57,7 @@ accounting included). Failures went back to the same lane for one fix round, the
   **`larp-gpu` 1070 passed / 0 failed / 40 ignored**, **`larp-hle` 418 passed / 0 failed / 10 ignored** (was
   872/0/35 and 413/0/8 before the batch). One pre-fix merged-tree run failed
   `watch::tests::normalize_ahead_and_ahead_covers_match_page_union` (the PageBits boundary adaptation) and was
-  fixed in `1cd142e7`; the failing suite was re-run green.
+  fixed in `ecc2fdb6`; the failing suite was re-run green.
 - Host `larp-shader` 147 passed / 0 failed / 4 ignored (lane gate, 120 before); `larp-core` 115 passed; all
   `tests/test_docs_*.py`, `scripts/check_no_game_data.py`, `play.sh --self-test` green.
 - Wine gate note: `larp-hle`'s window test needs `XAUTHORITY`; without it
@@ -84,7 +84,7 @@ accounting included). Failures went back to the same lane for one fix round, the
 ## Pending runs (owner's next window)
 
 No run was made on this tree. The launcher default is `LARP_INPLACE_OBJECTS=1` now; a dense-spot / reference
-route baseline on `1cd142e7` and the A/B switch list are in the register §"Owed to the owner's next run window".
+route baseline on `ecc2fdb6` and the A/B switch list are in the register §"Owed to the owner's next run window".
 All lanes' records list their new switches, tests and what to read.
 
 ## Decisions
@@ -92,4 +92,4 @@ All lanes' records list their new switches, tests and what to read.
 1. `LARP_INPLACE_OBJECTS=1` is a launcher default; layer default stays off (owner, 2026-12-18).
 2. Clean-context verification for every lane with one fix round and a bounded round-2 fresh verifier — the
    owner's standing expectation; all 13 lanes closed with no substantive findings remaining.
-3. Merged-tree Wine gate is the merge authority: 1070/0/40 and 418/0/10 at `1cd142e7`.
+3. Merged-tree Wine gate is the merge authority: 1070/0/40 and 418/0/10 at `ecc2fdb6`.

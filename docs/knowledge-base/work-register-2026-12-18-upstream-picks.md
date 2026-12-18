@@ -65,7 +65,7 @@ with zero errors and warnings; the orchestrator re-ran the merged tree's checks 
 - vodka: `24c529a` RT host-path batch (400–700 lines), `f226c2b` async close (dig: title CPU not the limit), `2475487` plain-ZLIB store,
   `0e53bc9` non-frame.rs fence parts, `9ae1b88` remainder, `4d323f0` rest, `17b0a51`/`#3472` copy-barrier scoping switch.
 
-## Cross-lane review (fresh context, read-only, master `1cd142e7`)
+## Cross-lane review (fresh context, read-only, master `ecc2fdb6`)
 
 Verdict FAIL on two allowlist/parser classification gaps (no cross-lane runtime logic defect):
 `LARP_INDIRECT_PARTS` was missing from `CODE_READS` (now added; also note the switch is native-only — Wine forces four parts);
