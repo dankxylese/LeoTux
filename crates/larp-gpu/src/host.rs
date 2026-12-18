@@ -4726,6 +4726,36 @@ fn record_plane_pass(
     }
 }
 
+/// Whether a barrier's `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` names every
+/// subresource (`IndexOrFirstMipLevel == u32::MAX` with `NumMipLevels == 0`).
+/// Per the D3D12 Enhanced Barriers specification, the remaining array and
+/// plane fields are ignored when `NumMipLevels == 0`.
+const fn is_all_subresources(sub: [u32; 6]) -> bool {
+    sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0
+}
+
+/// The subresources of a depth plane of `mips` by `slices` that a twin
+/// copy of `sub` (a barrier's range, as the title gave it) names: an
+/// index, every one for `u32::MAX`, or each mip and slice of a range. A
+/// range's count may be `u32::MAX` (all that remain), so its end is
+/// clamped to the shape, not added past it, as in `HostTexture::stated`;
+/// an index or range outside the shape names none.
+fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+    let Some(count) = mips.checked_mul(slices) else {
+        return Vec::new();
+    };
+    if sub[1] == 0 {
+        return match sub[0] {
+            u32::MAX => (0..count).collect(),
+            index if index < count => vec![index],
+            _ => Vec::new(),
+        };
+    }
+    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
+    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
+    (sub[2]..slice_end).flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips)).collect()
+}
+
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -4739,7 +4769,7 @@ fn record_twin_copy(
     sub: [u32; 6],
     colour: bool,
 ) {
-    let whole = sub == crate::barriers::WHOLE;
+    let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
     let (from, to) = if colour {
@@ -4770,14 +4800,9 @@ fn record_twin_copy(
         unsafe {
             if whole {
                 list.CopyResource(to, from);
-            } else if sub[1] == 0 {
-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let index = mip + slice * mips;
-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
-                    }
+                for index in twin_copy_indices(sub, mips, slices) {
+                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                 }
             }
         }
@@ -4821,6 +4846,95 @@ fn record_twin_copy(
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
+    }
+}
+
+#[cfg(test)]
+mod twin_copy_indices_tests {
+    use super::{is_all_subresources, twin_copy_indices};
+    use crate::barriers::WHOLE;
+
+    /// What the copy named before the range was clamped, for a range whose
+    /// sums do not overflow.
+    fn unclamped(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
+        let mut indices = Vec::new();
+        for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+            for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                indices.push(mip + slice * mips);
+            }
+        }
+        indices
+    }
+
+    #[test]
+    fn a_range_inside_the_shape_names_what_it_named_before() {
+        for sub in [[0, 1, 0, 1, 0, 1], [1, 2, 0, 3, 0, 1], [0, 4, 2, 1, 0, 1], [2, 5, 1, 9, 0, 1]] {
+            assert_eq!(twin_copy_indices(sub, 4, 3), unclamped(sub, 4, 3), "{sub:?}");
+        }
+        assert_eq!(twin_copy_indices([1, 2, 1, 2, 0, 1], 4, 3), [5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn all_that_remain_after_a_first_mip_or_slice_is_clamped_to_the_shape() {
+        assert_eq!(twin_copy_indices([1, u32::MAX, 0, 1, 0, 1], 4, 3), [1, 2, 3]);
+        assert_eq!(twin_copy_indices([0, 1, 1, u32::MAX, 0, 1], 4, 3), [4, 8]);
+        assert_eq!(twin_copy_indices([3, u32::MAX, 2, u32::MAX, 0, 1], 4, 3), [11]);
+    }
+
+    #[test]
+    fn an_index_names_itself_inside_the_shape_and_none_outside_it() {
+        assert_eq!(twin_copy_indices([11, 0, 0, 0, 0, 0], 4, 3), [11]);
+        assert!(twin_copy_indices([12, 0, 0, 0, 0, 0], 4, 3).is_empty());
+        assert_eq!(twin_copy_indices([u32::MAX, 0, 0, 0, 0, 0], 2, 2), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_range_starting_past_the_shape_or_of_no_slices_names_none() {
+        assert!(twin_copy_indices([4, 1, 0, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn all_subresources_ignores_trailing_array_and_plane_fields() {
+        assert!(is_all_subresources(WHOLE));
+        assert!(is_all_subresources([u32::MAX, 0, 3, 1, 0, 1]));
+        assert!(is_all_subresources([u32::MAX, 0, u32::MAX, u32::MAX, 1, 1]));
+        assert_eq!(twin_copy_indices([u32::MAX, 0, 3, 1, 0, 1], 2, 2), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn explicit_single_subresource_and_plane_ranges_are_not_all_subresources() {
+        for sub in [
+            [0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0],
+            [1, 0, 3, 1, 0, 1],
+            [1, 0, 0, 0, 1, 1],
+            [0, 1, 0, 1, 0, 1],
+            [0, 1, 0, 1, 1, 1],
+            [0, 1, 0, 1, 0, 2],
+            [0, u32::MAX, 0, u32::MAX, 0, 1],
+            [0, u32::MAX, 0, u32::MAX, 1, 1],
+            [0, u32::MAX, 0, u32::MAX, 0, 2],
+        ] {
+            assert!(!is_all_subresources(sub), "{sub:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_out_of_bounds_ranges_are_not_all_subresources() {
+        for sub in [
+            [u32::MAX, 1, 0, 1, 0, 1],
+            [u32::MAX, u32::MAX, 0, 1, 0, 1],
+            [u32::MAX - 1, 0, 0, 0, 0, 0],
+            [4, 1, 0, 1, 0, 1],
+            [0, 1, 3, 1, 0, 0],
+        ] {
+            assert!(!is_all_subresources(sub), "{sub:?}");
+        }
+        assert!(twin_copy_indices([u32::MAX, 1, 0, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([u32::MAX - 1, 0, 0, 0, 0, 0], 4, 3).is_empty());
     }
 }
 
@@ -14058,7 +14172,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        if twin.through.is_some() && !is_all_subresources(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -14476,24 +14590,12 @@ impl HostList {
         }
         let at = *used;
         *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, *readable);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,

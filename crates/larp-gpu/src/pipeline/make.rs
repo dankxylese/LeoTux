@@ -317,11 +317,17 @@ impl Pending {
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
-    /// results are read by later passes and frames, and the title's
-    /// decoration bake draws its characters' skin once, while it loads.
+    /// results are read by later passes and frames, the title's decoration
+    /// bake draws its characters' skin once, while it loads, and a draw into
+    /// a depth target alone is a shadow caster: the title draws the cascades
+    /// of its static shadow cache once and keeps them, and one drawn without
+    /// a caster stays without its shadow (vodka 08aa0a4: "the shadow cache
+    /// never commits with dropped casters for the first 15-30 s of play";
+    /// `LARP_DEPTH_ONLY_WAIT=0` drops such a draw as before).
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || (depth_only_waits() && self.graphics.as_ref().is_some_and(|g| g.depth_only()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -335,6 +341,13 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// `LARP_DEPTH_ONLY_WAIT` (on; `=0` off): a draw into a depth target alone waits for its
+/// pipeline as a dispatch does ([`Pending::lasting`]).
+fn depth_only_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_DEPTH_ONLY_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and

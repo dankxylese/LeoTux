@@ -162,6 +162,13 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether it draws into a depth target alone, with the depth test on: a
+    /// shadow map, a cascade of the static shadow cache, a depth pass ahead of
+    /// the picture's.
+    pub(crate) fn depth_only(&self) -> bool {
+        self.targets.NumRenderTargets == 0 && self.depth_format != DXGI_FORMAT_UNKNOWN && self.depth.DepthEnable.as_bool()
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen

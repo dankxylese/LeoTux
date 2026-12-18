@@ -285,3 +285,21 @@ fn the_state_subobjects_give_the_pass_line_its_depth_and_raster_fields() {
         }
     );
 }
+
+#[test]
+fn a_pipeline_with_a_depth_target_alone_is_depth_only() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+    let mut g = GraphicsState::default();
+    g.depth.DepthEnable = true.into();
+    g.depth_format = DXGI_FORMAT(40); // D32_FLOAT
+    g.targets.NumRenderTargets = 0;
+    assert!(g.depth_only(), "a shadow map's pipeline");
+    g.targets.NumRenderTargets = 1;
+    assert!(!g.depth_only(), "the picture's geometry");
+    g.targets.NumRenderTargets = 0;
+    g.depth_format = DXGI_FORMAT_UNKNOWN;
+    assert!(!g.depth_only(), "no depth target at all");
+    g.depth_format = DXGI_FORMAT(40);
+    g.depth.DepthEnable = false.into();
+    assert!(!g.depth_only(), "the depth test off");
+}
