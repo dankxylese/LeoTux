@@ -94,8 +94,9 @@ Counts read from `git show --stat` at the commits themselves.
 | sha | subject | files and counts |
 |---|---|---|
 | `cf63c55c` | `test(larp-gpu): pin the in-place decision for buffer objects and taken buffers` | 2 files (`crates/larp-gpu/src/shadow.rs`, `crates/larp-gpu/src/host.rs`), **69 insertions(+)** |
-| `3c885d9d` | `feat(larp-gpu): write buffer objects' and taken buffers' copies in mapped GPU_UPLOAD memory` | 7 files: `crates/larp-gpu/src/inplace.rs` (new, 359), `host.rs` (+95), `shadow.rs` (+238/−26), `lib.rs` (+3), `perf_flags.rs` (+13), `pipeline/manifest.rs` (+11/−1), `docs/environment-variables.md` (+1); **694 insertions(+), 26 deletions(-)** |
-| this file's commit | `docs(knowledge-base): the record for lane s30-inplace-objects` | 1 file, this record |
+| `3c885d9d` | `feat(larp-gpu): write buffer objects' and taken buffers' copies in mapped GPU_UPLOAD memory` | 7 files: `crates/larp-gpu/src/inplace.rs` (new, 359), `host.rs` (+95), `shadow.rs` (+213/−25), `lib.rs` (+3), `perf_flags.rs` (+13), `pipeline/manifest.rs` (+10/−1), `docs/environment-variables.md` (+1); **694 insertions(+), 26 deletions(-)** |
+| `1087afc5` | `docs(knowledge-base): the record for lane s30-inplace-objects` | 1 file, **174 insertions(+)** |
+| this file's commit | `docs(knowledge-base): correct the record's commit counts` | 1 file, this record |
 
 ## 3. The RED
 
