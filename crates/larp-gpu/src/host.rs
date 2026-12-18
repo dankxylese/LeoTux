@@ -715,10 +715,10 @@ const COPY_CLASSES: usize = 4;
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
 /// card's memory. `dest`: the host copy and title range it writes, where
 /// known ([`crate::copywait::Dest`], for [`Host::note_copy_dests`]).
-pub(crate) struct CopyUp {
+pub(crate) struct CopyUp<R = ID3D12Resource> {
     pub(crate) class: CopyClass,
-    pub(crate) to: ID3D12Resource,
-    pub(crate) from: ID3D12Resource,
+    pub(crate) to: R,
+    pub(crate) from: R,
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
@@ -9068,9 +9068,11 @@ impl Host {
         // What waits is gathered and split into the readback objects and the
         // rest (`/ take`): the pieces, the buffer objects' and taken buffers'
         // bytes, and the fed heap — three queues' locks, each taken once.
-        let (pieces, owned, up, heap) = {
+        let (pieces, piece_pins, owned, up, heap) = {
             let _take = crate::submitzones::part(crate::submitzones::Place::SmallTake);
-            let pieces = crate::pieces::take();
+            let mut pieces = Vec::new();
+            let mut piece_pins = Vec::new();
+            crate::pieces::take_into(&mut pieces, &mut piece_pins);
             let owned_all = if crate::shadow::owned_sends_waiting() {
                 crate::shadow::owned_sends(number)
             } else {
@@ -9084,7 +9086,7 @@ impl Host {
             } else {
                 None
             };
-            (pieces, owned, up, heap)
+            (pieces, piece_pins, owned, up, heap)
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |d| d.queued.len());
         if total > 0 {
@@ -9179,8 +9181,8 @@ impl Host {
                         }
                     }
                 }
-                if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                    retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+                if !pieces.is_empty() || !piece_pins.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                    retire_release(retired_bytes, (pieces, piece_pins, retired_up, retired_shadows));
                 }
             }
         }
@@ -9712,26 +9714,39 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
-        if copies.is_empty() {
-            return;
+        thread_local! {
+            static COPIES: std::cell::Cell<Vec<CopyUp>> = const { std::cell::Cell::new(Vec::new()) };
+            static HOLDS: std::cell::Cell<Vec<std::sync::Arc<crate::sparse::Span>>> = const { std::cell::Cell::new(Vec::new()) };
         }
-        crate::sparse::send(self);
-        self.copies_behind_tiles();
-        self.copy_send(number, &copies);
-        crate::pieces::sent(&copies);
-        // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: the upload memory, and the buffer
-        // written (a piece's own buffer is let go when its piece's release
-        // has settled, which can be before the copy has run).
-        if crate::perf_flags::opt_copy_batch() {
-            retire(copies);
-        } else {
-            for c in copies {
+        let mut copies = COPIES.take();
+        let mut holds = HOLDS.take();
+        crate::pieces::take_into(&mut copies, &mut holds);
+        if !copies.is_empty() {
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+            self.copy_send(number, &copies);
+            crate::pieces::sent(&copies);
+            // Until this submission has finished (it is counted started), whose
+            // queue runs behind the copies: the upload memory, the buffer
+            // written (a piece's own buffer is let go when its piece's release
+            // has settled, which can be before the copy has run), and the
+            // sparse mappings the queued copies pinned.
+            for c in copies.drain(..) {
                 retire(c.from);
                 retire(c.to);
             }
         }
+        if !holds.is_empty() {
+            // Keep the publication vector warm. Move its pins to one
+            // right-sized retirement outside the queue lock.
+            let mut pins = Vec::with_capacity(holds.len());
+            pins.append(&mut holds);
+            retire(pins);
+        }
+        copies.shrink_to(65_536);
+        holds.shrink_to(65_536);
+        COPIES.set(copies);
+        HOLDS.set(holds);
     }
 
     /// Ahead of submission `number`'s lists: what waits in
