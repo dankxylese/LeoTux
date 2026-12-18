@@ -568,7 +568,7 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: HashMap<(usize, Site, u8), V>,
+    shifts: HashMap<(usize, Site, u8, bool), V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -9310,7 +9310,7 @@ impl<'a> Lower<'a> {
                 // Not the bytes the host's raw view begins early by
                 // (`view_shift`; a null view counts none).
                 if props.0 & 0xFF == 11
-                    && let Some(shift) = self.view_shift(&src)?
+                    && let Some(shift) = self.view_shift_placing(&src, props.0 & 0x1000 == 0)?
                 {
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
@@ -10151,6 +10151,22 @@ impl<'a> Lower<'a> {
         (in_heap, slot, offset)
     }
 
+    /// Where the bytes of a [`super::shader::BYTES_IN_HEAP`] word `entry`
+    /// begin in the heap view, in the current block: its 16-byte units and
+    /// the steps of 4 bytes of [`super::shader::BYTES_PLACE`].
+    fn heap_bytes(&mut self, entry: V) -> V {
+        // The place's steps land on bits 2..3; the units' shift drops the flag and the place.
+        const PLACE_AT: u32 = super::shader::BYTES_PLACE.trailing_zeros() - 2;
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        let at = self.s.m.i32(PLACE_AT);
+        let high = self.s.m.bin(c, Bin::LShr, entry, at);
+        let mask = self.s.m.i32(super::shader::BYTES_PLACE >> PLACE_AT);
+        let place = self.s.m.bin(c, Bin::And, high, mask);
+        self.s.m.bin(c, Bin::Or, units, place)
+    }
+
     /// Whether a descriptor `src` picks from is loaded through a root
     /// parameter of type `Table` (`all`: every one of them).
     fn through_tables(&self, src: &Source, all: bool) -> bool {
@@ -10526,15 +10542,23 @@ impl<'a> Lower<'a> {
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        self.view_shift_placing(src, true)
+    }
+
+    /// [`Self::view_shift`] with `allow_in_heap`: whether the word of a view
+    /// read through a table's list may name its bytes in the heap view
+    /// ([`super::shader::BYTES_IN_HEAP`]). True for raw SRVs; false for raw
+    /// UAVs (`props` `(11 | 0x1000, 0)`), whose words never do.
+    fn view_shift_placing(&mut self, src: &Source, allow_in_heap: bool) -> Result<Option<V>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.cur, *load, *first, allow_in_heap);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift(src, index, allow_in_heap);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -10544,18 +10568,20 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift(src, index, allow_in_heap)))
     }
 
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
-    /// through a table's list, the offset of its bytes in the heap view
-    /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    /// through a table's list, where its bytes begin in the heap view when
+    /// the word names them there ([`Self::heap_bytes`], raw SRVs alone:
+    /// `allow_in_heap`) or the word's 16-byte units (`in_heap`'s offset),
+    /// as the raw handle of [`Self::listed`] is then the heap view's.
+    fn listed_shift(&mut self, src: &Source, index: V, allow_in_heap: bool) -> V {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        let offset = if allow_in_heap { self.heap_bytes(index) } else { offset };
         let shift = self.shift_at(index);
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
@@ -14710,7 +14736,7 @@ impl<'a> Lower<'a> {
         // no stride the code or the host knows, and stops below.)
         if (!typed || format.is_some())
             && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
+            && let Some(shift) = self.view_shift_placing(src, !uav)?
         {
             off = self.shifted(off, shift);
         }
@@ -17596,7 +17622,7 @@ mod int_image_load_tests {
         words.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
     }
 
-    fn waterfall_program(body: &[u32]) -> NativeProgram {
+    pub(super) fn waterfall_program(body: &[u32]) -> NativeProgram {
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(&s_load_dwordx8(16, 6));
@@ -17666,7 +17692,7 @@ mod int_image_load_tests {
         }
     }
 
-    fn lower_native_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+    pub(super) fn lower_native_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
         let st = structure::structure(p).expect("structure");
         let res = resource::track(p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
@@ -18307,5 +18333,99 @@ mod mad_mac_f16_tests {
                 );
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod heap_bytes_tests {
+    use super::int_image_load_tests::{
+        dxil_pool, dxil_records, lower_native_program, waterfall_program,
+    };
+
+    const FUNCTION_BLOCK: u64 = 12;
+
+    /// SMEM `s_buffer_load_dwordx4`-style load at `sbase`: `op` 0x08 is
+    /// `s_buffer_load_dword`.
+    const fn smem_buf(op: u32, sdata: u8, sbase: u8, offset: u32) -> [u32; 2] {
+        [
+            (0x3Du32 << 26) | (op << 18) | (sdata as u32) << 6 | (sbase as u32 >> 1),
+            (125u32 << 25) | (offset & 0x1F_FFFF),
+        ]
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// The `binop` instructions of the emitted function with an integer
+    /// constant operand: `(opcode, constant, whether the other operand is a
+    /// function value)`. `emit::bitcode::Bin`: shl 7, lshr 8, and 10, or 11.
+    fn binops_with_constants(dxil: &[u8]) -> Vec<(u64, i64, bool)> {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 2 || ops.len() < 3 {
+                return;
+            }
+            for (k, &operand) in ops[..2].iter().enumerate() {
+                let Some(abs) = inst.checked_sub(operand) else {
+                    continue;
+                };
+                let Some(idx) = abs.checked_sub(pool_start) else {
+                    continue;
+                };
+                let Some(Some(constant)) = values.get(idx as usize) else {
+                    continue;
+                };
+                let other = inst
+                    .checked_sub(ops[1 - k])
+                    .is_some_and(|id| id >= first_value);
+                out.push((ops[2], *constant, other));
+            }
+        });
+        out
+    }
+
+    /// A raw SRV read through a table word (`s_buffer_load_dword` on the
+    /// descriptor `s[16:19]` loaded from table 2) computes the view's byte
+    /// offset in the heap view as the 16-byte units with the word's
+    /// [`super::super::shader::BYTES_PLACE`] steps of 4 bytes (bits 28..29)
+    /// ORed in: `(entry << 4) | ((entry >> 26) & 0xC)`.
+    #[test]
+    fn a_raw_srv_table_word_places_its_bytes_at_bits_28_and_29() {
+        let mut body = smem_buf(0x08, 12, 16, 0).to_vec();
+        body.push(vop1(0x001, 0, 12)); // v_mov_b32 v0, s12
+        let native = waterfall_program(&body);
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let dxil = lower_native_program(&native, &p).dxil;
+        let ops = binops_with_constants(&dxil);
+        let has = |op: u64, k: i64| ops.iter().any(|&(o, c, from)| o == op && c == k && from);
+        assert!(has(7, 4), "units = entry << 4: {ops:?}");
+        assert!(has(8, 26), "place = entry >> 26: {ops:?}");
+        assert!(has(10, 12), "place &= 0xC: {ops:?}");
+        let places = ops.iter().filter(|&&(o, c, from)| o == 8 && c == 26 && from).count();
+        let joins = ors_of_values(&dxil);
+        assert_eq!(joins, places, "bytes = units | place: {joins} joins for {places} places");
+        assert!(joins >= 1, "bytes = units | place: {joins} joins");
+    }
+
+    /// The `or` instructions of the emitted function with two function-value
+    /// operands (neither a constant, undef or argument): the `units | place` join.
+    fn ors_of_values(dxil: &[u8]) -> usize {
+        let (pool_start, values) = dxil_pool(dxil);
+        let first_value = pool_start + values.len() as u64;
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, ops, inst| {
+            if blk != Some(FUNCTION_BLOCK) || code != 2 || ops.len() < 3 || ops[2] != 11 {
+                return;
+            }
+            let from_value =
+                |operand: u64| inst.checked_sub(operand).is_some_and(|id| id >= first_value);
+            if from_value(ops[0]) && from_value(ops[1]) {
+                n += 1;
+            }
+        });
+        n
     }
 }

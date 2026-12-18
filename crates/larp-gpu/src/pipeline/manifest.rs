@@ -455,6 +455,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_BUFFERS_PLACED",
     "LARP_CARD_SPLIT",
     "LARP_COPY_WAIT_SMART",
+    "LARP_DENORMALS",
     "LARP_EVEN_PACING",
     "LARP_FAST_HEAP_TABLES",
     "LARP_FRAME_SPIN_US",
@@ -463,6 +464,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HEAP_SMALL_MAX",
     "LARP_MEMORY_ORPHANS",
     "LARP_ONE_QUEUE",
+    "LARP_TITLE_PRIORITY_MAX",
     "LARP_OPT_COPY_BATCH",
     "LARP_OPT_LIST_REUSE",
     "LARP_OPT_RELEASE_HELD",
@@ -1643,6 +1645,7 @@ mod tests {
         "LARP_D3D12_GBV",
         "LARP_DARK_TITLE",
         "LARP_DATA_DIR",
+        "LARP_DENORMALS",
         "LARP_DEPTH_ONLY_WAIT",
         "LARP_DESCRIPTOR_STRIPES",
         "LARP_DISPLAY_MODE",
@@ -1838,6 +1841,7 @@ mod tests {
         "LARP_TEXTURE_DETAIL",
         "LARP_TEX_DEDUPE",
         "LARP_TITLE_MEMORY",
+        "LARP_TITLE_PRIORITY_MAX",
         "LARP_TRACY_FINE",
         "LARP_TRACY_WAIT",
         "LARP_TRAINER",
@@ -2035,6 +2039,29 @@ mod tests {
             let entries = decode(&file, &tuned.identity())
                 .unwrap_or_else(|| panic!("LARP_FRAME_SPIN_US={value} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)), "{value} lost the entry");
+        }
+    }
+
+    /// `LARP_DENORMALS` and `LARP_TITLE_PRIORITY_MAX` choose a title thread's
+    /// float mode and priorities and no pipeline's description: a run with
+    /// either set reads the warm manifest written without it, entries and all.
+    #[test]
+    fn title_scheduler_and_denormal_switches_preserve_the_warm_manifest() {
+        let base: &[(&str, &str)] = &[("LARP_SHADER_OPT", "31"), ("LARP_FRAME_RATE", "60")];
+        let mut one = parts();
+        one.env = env_of(base);
+        let file = encode(&one.identity(), vec![(name(1), name(2))]);
+        for (denormals, prio_max) in [("flush", "0"), ("keep", "off")] {
+            let mut tuned = parts();
+            tuned.env = env_of(&[
+                ("LARP_SHADER_OPT", "31"),
+                ("LARP_FRAME_RATE", "60"),
+                ("LARP_DENORMALS", denormals),
+                ("LARP_TITLE_PRIORITY_MAX", prio_max),
+            ]);
+            let entries = decode(&file, &tuned.identity())
+                .expect("scheduler/denormal switch invalidated the manifest");
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
     }
 
