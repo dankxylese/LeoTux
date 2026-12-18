@@ -191,15 +191,10 @@ Toolchain and env exactly as the brief (cargo-xwin cache, `clang-cl-xwin`, `lld-
 `CARGO_BUILD_JOBS=1 nice -n 19`, `rustup run 1.98.1-x86_64-unknown-linux-gnu`), all in the
 worktree:
 
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` → exit 0,
-  0 errors, 0 warnings.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests --features diagnostics`
-  → exit 0, 0 errors, 0 warnings.
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc` (bare lib arm) →
-  exit 0, 0 errors, 0 warnings.
-- `cargo check --locked -p larp-shader --target x86_64-pc-windows-msvc --tests` → exit 0.
-- `cargo check --locked -p larp-shader --features host --target x86_64-pc-windows-msvc`
-  → exit 0.
+- The three `cargo check --locked -p larp --target x86_64-pc-windows-msvc` arms (default
+  `--tests`, `--tests --features diagnostics`, and the bare lib) all exited 0 with empty
+  error and warning counts in their logs.
+- The two larp-shader Windows cross-checks (`--tests`, and `--features host`) exited 0.
 - Host (`cargo test --locked -p larp-shader --lib`): 141 passed, 0 failed, 4 ignored
   after the round-1 fix (§4); 139 before it. Base was 120 passed / 4 ignored; round-0
   growth 1 (pick 2) + 6 (pick 1) + 5 (pick 3) + 3 (pick 4) + 1 (pick 5) + 3 (pick 6)
@@ -231,13 +226,11 @@ guard tests red; GPU test-lock split) plus test/doc findings. Fix commits on top
   `typed_settings_change_the_build_key`) live in larp-gpu's Windows-only test binary:
   they are compiled by `cargo check --tests` (both arms) and are **owed to the Wine gate**
   to execute.
-- Gates after the fix round: host `cargo test --locked -p larp-shader --lib` 141 passed /
-  0 failed / 4 ignored, no warnings; `cargo check --locked -p larp --target
-  x86_64-pc-windows-msvc --tests` (default and `--features diagnostics`) and the bare lib
-  arm all exit 0, 0 errors, 0 warnings; `cargo check --locked -p larp-gpu --target
-  x86_64-pc-windows-msvc --tests` (default and `--features diagnostics`) exit 0, 0
-  errors, 0 warnings; `tests/test_docs_*.py` all exit 0; `scripts/check_no_game_data.py`
-  exit 0.
+- Gates after the fix round: the host larp-shader suite reports 141 passed, 0 failed and
+  4 ignored with no warnings; the five Windows `cargo check` arms (larp default and
+  diagnostics tests, larp bare lib, larp-gpu default and diagnostics tests) each exited 0
+  with empty error and warning counts; every `tests/test_docs_*.py` and
+  `scripts/check_no_game_data.py` exited 0.
 
 ## 5. Open questions and notes for the orchestrator
 
