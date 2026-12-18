@@ -120,7 +120,7 @@ pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
-const ACCESS_RENDER_TARGET: u32 = 0x40;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
@@ -724,7 +724,7 @@ const SYNC_NAMES: [(u32, &str); 19] = [
     (0x8, "VERTEX_SHADING"),
     (0x10, "PIXEL_SHADING"),
     (0x20, "DEPTH_STENCIL"),
-    (ACCESS_RENDER_TARGET, "RENDER_TARGET"),
+    (0x40, "RENDER_TARGET"),
     (0x80, "COMPUTE_SHADING"),
     (0x100, "RAYTRACING"),
     (0x200, "COPY"),
@@ -744,7 +744,7 @@ const ACCESS_NAMES: [(u32, &str); 18] = [
     (0x1, "VERTEX_BUFFER"),
     (0x2, "CONSTANT_BUFFER"),
     (0x4, "INDEX_BUFFER"),
-    (0x8, "RENDER_TARGET"),
+    (ACCESS_RENDER_TARGET, "RENDER_TARGET"),
     (0x10, "UNORDERED_ACCESS"),
     (0x20, "DEPTH_STENCIL_WRITE"),
     (0x40, "DEPTH_STENCIL_READ"),
