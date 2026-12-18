@@ -4424,6 +4424,16 @@ impl State {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
+        let groups = [x, y, z];
+        let ([x, y, z], cut) = clamp_direct_dispatch(groups, group_base(p).is_some());
+        if cut {
+            once!(
+                asked = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
+                sent = format_args!("{x}x{y}x{z}"),
+                pipeline = %p.name,
+                "dispatch: more than 65,535 groups in a dimension, past D3D12's limit, cut to 65,535"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
@@ -7340,6 +7350,21 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
+/// A direct dispatch's groups cut to D3D12's limit of 65,535 per dimension:
+/// more is undefined on the host (the driver may drop the dispatch or stop
+/// the device), as for mesh dispatches. With a group base `x` is left as
+/// asked, for the caller runs it in parts; `y` and `z` are always cut. Says
+/// whether anything was cut.
+///
+/// Adapted from larp-more-better (`e605cbd`, after larp-frontier), licensed
+/// under GPL-3.0-or-later.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let max = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(max) };
+    let out = [x, groups[1].min(max), groups[2].min(max)];
+    (out, out != groups)
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
@@ -8199,6 +8224,24 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn direct_dispatches_are_cut_to_the_group_limit() {
+        const MAX: u32 = 65_535;
+        // Within the limit nothing changes, with or without a group base.
+        for base in [false, true] {
+            assert_eq!(clamp_direct_dispatch([MAX, MAX, MAX], base), ([MAX, MAX, MAX], false));
+            assert_eq!(clamp_direct_dispatch([1, 1, 1], base), ([1, 1, 1], false));
+        }
+        // Without a group base every dimension is cut.
+        assert_eq!(clamp_direct_dispatch([MAX + 1, 1, 1], false), ([MAX, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([u32::MAX, MAX + 1, 2], false), ([MAX, MAX, 2], true));
+        assert_eq!(clamp_direct_dispatch([1, 1, MAX + 1], false), ([1, 1, MAX], true));
+        // With one, x is left for the caller to run in parts; y and z are cut.
+        assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([131_072, MAX + 1, 2], true), ([131_072, MAX, 2], true));
+        assert_eq!(crate::indirect::PART, MAX, "the limit is D3D12's");
     }
 }
 
