@@ -5098,7 +5098,11 @@ mod closing {
                 Ok(()) => assert!(matches!(*list.close_state(), closing::State::Open)),
                 Err(_) => assert!(matches!(*list.close_state(), closing::State::Closed)),
             }
-            // Put the process's state back for the other tests.
+            // Put the process's state back for the other tests. `open_side`
+            // resets the mock list (its Reset slot counts as an unexpected
+            // vtable call, by design of the mock), so clear the shared counter
+            // it bumped; later tests assert it is zero.
+            crate::host::pix_test_support::UNEXPECTED_MOCK_CALLS.store(0, Ordering::Relaxed);
             force_for_test(false);
             for v in STATS.each_ref() {
                 v.store(0, Ordering::Relaxed);
@@ -22984,7 +22988,7 @@ pub(crate) mod pix_test_support {
         pub(crate) failures: Arc<Mutex<Vec<String>>>,
     }
 
-    static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
 
     impl MockListLog {
         pub(crate) fn assert_no_failures(&self) {
