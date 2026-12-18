@@ -1062,111 +1062,95 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-enum LegacyBarrierHost<T, H> {
-    Null,
-    Owned(This, H),
-    Twin(This, T),
+// Based on mynzjerko's larp f93a07e9 via ByBogdy.
+// Legacy barriers borrow native pointers until execution. Keep the owner
+// of the resource actually named, including on deferred thin-list replay.
+enum LegacyOperand {
+    Global,
+    Copy(std::sync::Arc<crate::resource::HostTexture>),
+    Twin(std::sync::Arc<crate::resource::Twin>),
 }
 
-/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
-/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
-/// only if every non-null resource on the barrier resolves.
-fn resolve_legacy_barrier<T, H>(
-    b: &Barrier,
-    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
-    mut hold_twin: impl FnMut(T),
-    mut hold_owned: impl FnMut(H),
-) -> Option<Barrier> {
-    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
-        match resolved {
-            None => fallback,
-            Some(LegacyBarrierHost::Null) => std::ptr::null(),
-            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
-                hold_owned(owned);
-                ptr
+impl LegacyOperand {
+    fn resolve(resource: This, uav: bool) -> Option<Self> {
+        if resource.is_null() {
+            return Some(Self::Global);
+        }
+        let (copy, twin) = crate::resource::host_side(resource)?;
+        if uav && let Some(twin) = twin {
+            // Preserve the diagnostics census of twins asked for by a UAV.
+            #[cfg(feature = "diagnostics")]
+            let _ = crate::resource::twin_resource(resource);
+            return Some(Self::Twin(twin));
+        }
+        // Ordinary title textures use enhanced barriers. Their legacy
+        // barrier covers all resources, as does an explicit null operand.
+        Some(if copy.rest().is_some() {
+            Self::Copy(copy)
+        } else {
+            Self::Global
+        })
+    }
+
+    fn hold(self, list: &crate::host::HostList) -> This {
+        use windows::core::Interface;
+        match self {
+            Self::Global => std::ptr::null(),
+            Self::Copy(copy) => {
+                let ptr = copy.texture.as_raw();
+                list.hold(Box::new(copy));
+                ptr.cast()
             }
-            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
-                hold_twin(twin);
-                ptr
+            Self::Twin(twin) => {
+                list.holds_twin(&twin);
+                twin.colour.texture.as_raw().cast()
             }
         }
-    };
+    }
+}
+
+fn legacy_barrier<T>(
+    b: &Barrier,
+    resolve: impl Fn(This, bool) -> Option<T>,
+    mut hold: impl FnMut(T) -> This,
+) -> Option<Barrier> {
     match b.kind {
         1 => {
-            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
-            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            // Resolve both operands before committing either to the list.
+            let before = resolve(b.first, false)?;
+            let after = resolve(b.second as This, false)?;
             Some(Barrier {
-                first: commit(first, b.first),
-                second: commit(second, std::ptr::null()) as u64,
+                first: hold(before),
+                second: hold(after) as u64,
                 ..*b
             })
         }
-        2 => {
-            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
-            Some(Barrier {
-                first: commit(first, b.first),
-                ..*b
-            })
-        }
+        2 => Some(Barrier {
+            first: hold(resolve(b.first, true)?),
+            ..*b
+        }),
         _ => None,
     }
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
+/// Transitions are recorded as texture barriers. A failed host lookup
+/// drops the legacy entry, leaving the buffer fallback to the batch.
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
-    use windows::core::Interface;
-    if b.kind == 0 {
-        // A split barrier's first half: its second half transitions.
-        const BEGIN_ONLY: u32 = 1;
-        if b.flags & BEGIN_ONLY != 0 {
-            return None;
+    match b.kind {
+        0 => {
+            // A split barrier's first half: its second half transitions.
+            const BEGIN_ONLY: u32 = 1;
+            if b.flags & BEGIN_ONLY != 0 {
+                return None;
+            }
+            if crate::resource::host_side(b.first).is_some() {
+                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            }
+            None
         }
-        if crate::resource::host_side(b.first).is_some() {
-            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-        }
-        return None;
+        _ => legacy_barrier(b, LegacyOperand::resolve, |operand| operand.hold(list)),
     }
-    // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host. A texture of the layer's own (an object at a
-    // loaded handle) or a depth texture's colour twin is retained on the
-    // host list until reset so the host resource outlives any title release.
-    let resolve = |r: This, prefer_twin: bool| -> Option<
-        LegacyBarrierHost<
-            std::sync::Arc<crate::resource::Twin>,
-            std::sync::Arc<crate::resource::HostTexture>,
-        >,
-    > {
-        let (copy, twin) = crate::resource::host_side(r)?;
-        if prefer_twin
-            && let Some(twin) = twin
-        {
-            #[cfg(feature = "diagnostics")]
-            let _ = crate::resource::twin_resource(r);
-            return Some(LegacyBarrierHost::Twin(
-                twin.colour.texture.as_raw().cast_const().cast(),
-                twin,
-            ));
-        }
-        if copy.rest().is_some() {
-            Some(LegacyBarrierHost::Owned(
-                copy.texture.as_raw().cast_const().cast(),
-                copy,
-            ))
-        } else {
-            Some(LegacyBarrierHost::Null)
-        }
-    };
-    resolve_legacy_barrier(
-        b,
-        resolve,
-        |twin| list.holds_twin(&twin),
-        |copy| list.hold(Box::new(copy)),
-    )
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -3623,159 +3607,205 @@ mod spec_guard_tests {
 }
 
 #[cfg(test)]
-mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+mod legacy_tests {
+    use super::*;
     use std::sync::Arc;
 
     #[test]
-    fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
-        let twin = Arc::new(10u32);
-        let title_depth = 0x1000usize as This;
-        let host_twin_ptr = 0x2000usize as This;
-        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
-
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out = resolve_legacy_barrier(
-            &b,
-            |r, prefer_twin| {
-                assert_eq!(r, title_depth);
-                assert!(prefer_twin);
-                Some(LegacyBarrierHost::Twin(host_twin_ptr, Arc::clone(&twin)))
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("resolved UAV barrier");
-
-        assert_eq!(out.first, host_twin_ptr);
-        assert_eq!(held_twins.len(), 1);
-        assert!(held_owned.is_empty());
-
-        let weak = Arc::downgrade(&twin);
-        drop(twin);
-        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
-        held_twins.clear();
-        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
-    }
-
-    #[test]
-    fn uav_and_aliasing_barriers_on_owned_textures_retain_owners() {
-        let owned_a = Arc::new(1u32);
-        let owned_b = Arc::new(2u32);
-        let title_a = 0x1000usize as This;
-        let title_b = 0x2000usize as This;
-        let host_a = 0xA000usize as This;
-        let host_b = 0xB000usize as This;
-
+    fn alias_resolution_commits_both_owners_or_neither() {
+        let a = Arc::new(1u8);
+        let b = Arc::new(2u8);
+        let weak = [Arc::downgrade(&a), Arc::downgrade(&b)];
         let alias = Barrier {
             kind: 1,
-            flags: 0,
-            first: title_a,
-            second: title_b as u64,
-            last: 0,
+            flags: 3,
+            first: Arc::as_ptr(&a).cast(),
+            second: Arc::as_ptr(&b) as u64,
+            last: 7,
         };
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out_alias = resolve_legacy_barrier(
-            &alias,
-            |r, prefer_twin| {
-                assert!(!prefer_twin);
-                if r == title_a {
-                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
-                } else {
-                    Some(LegacyBarrierHost::Owned(host_b, Arc::clone(&owned_b)))
-                }
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("resolved aliasing barrier");
-
-        assert_eq!(out_alias.first, host_a);
-        assert_eq!(out_alias.second, host_b as u64);
-        assert!(held_twins.is_empty());
-        assert_eq!(held_owned.len(), 2);
-
-        let uav = Barrier { kind: 2, flags: 0, first: title_a, second: 0, last: 0 };
-        let out_uav = resolve_legacy_barrier(
-            &uav,
-            |r, prefer_twin| {
-                assert_eq!(r, title_a);
-                assert!(prefer_twin);
-                Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
-            },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("resolved owned UAV barrier");
-
-        assert_eq!(out_uav.first, host_a);
-        assert_eq!(Arc::strong_count(&owned_a), 3);
-        assert_eq!(Arc::strong_count(&owned_b), 2);
-    }
-
-    #[test]
-    fn aliasing_barrier_rejecting_second_resource_retains_nothing() {
-        let owned_a = Arc::new(1u32);
-        let title_a = 0x1000usize as This;
-        let title_b = 0x2000usize as This;
-        let host_a = 0xA000usize as This;
-        let alias = Barrier {
-            kind: 1,
-            flags: 0,
-            first: title_a,
-            second: title_b as u64,
-            last: 0,
+        let mut held = Vec::new();
+        let mut hold = |owner: Arc<u8>| {
+            let ptr = Arc::as_ptr(&owner).cast();
+            held.push(owner);
+            ptr
         };
-
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out = resolve_legacy_barrier(
+        let missing = |r, _| (r == alias.first).then(|| a.clone());
+        assert!(legacy_barrier(&alias, missing, &mut hold).is_none());
+        assert_eq!(Arc::strong_count(&a), 1);
+        let mapped = legacy_barrier(
             &alias,
-            |r, _| {
-                if r == title_a {
-                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+            |r, uav| {
+                assert!(!uav);
+                Some(if r == alias.first {
+                    a.clone()
                 } else {
-                    None
-                }
+                    b.clone()
+                })
             },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
+            hold,
+        )
+        .unwrap();
+        assert_eq!(
+            (mapped.first, mapped.second, mapped.flags, mapped.last),
+            (alias.first, alias.second, 3, 7)
         );
-
-        assert!(out.is_none());
-        assert!(held_twins.is_empty());
-        assert!(held_owned.is_empty());
-        assert_eq!(Arc::strong_count(&owned_a), 1);
+        drop((a, b));
+        assert!(weak.iter().all(|w| w.strong_count() == 1));
+        drop(held);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
     }
 
     #[test]
-    fn null_and_title_managed_barriers_retain_nothing() {
-        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
-        let mut held_twins: Vec<Arc<u32>> = Vec::new();
-        let mut held_owned: Vec<Arc<u32>> = Vec::new();
-        let out_null = resolve_legacy_barrier(
-            &null_uav,
-            |_, _| -> Option<LegacyBarrierHost<Arc<u32>, Arc<u32>>> {
-                panic!("null barrier should not resolve")
+    fn only_uavs_prefer_the_twin_and_null_operands_stay_global() {
+        let twin = Arc::new(1u8);
+        let weak = Arc::downgrade(&twin);
+        let mut held = None;
+        let uav = Barrier {
+            first: Arc::as_ptr(&twin).cast(),
+            ..UAV_BARRIER
+        };
+        let mapped = legacy_barrier(
+            &uav,
+            |_, prefer| prefer.then(|| twin.clone()),
+            |owner| {
+                let ptr = Arc::as_ptr(&owner).cast();
+                held = Some(owner);
+                ptr
             },
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
         )
-        .expect("null UAV barrier");
-        assert!(out_null.first.is_null());
+        .unwrap();
+        assert_eq!(mapped.first, uav.first);
+        drop(twin);
+        assert_eq!(weak.strong_count(), 1);
+        drop(held);
+        assert!(weak.upgrade().is_none());
+        for kind in [1, 2] {
+            let global = Barrier {
+                kind,
+                ..UAV_BARRIER
+            };
+            let mapped = legacy_barrier(&global, LegacyOperand::resolve, |op| {
+                assert!(matches!(op, LegacyOperand::Global));
+                std::ptr::null()
+            })
+            .unwrap();
+            assert!(mapped.first.is_null() && mapped.second == 0);
+        }
+        assert!(legacy_barrier::<()>(&uav, |_, _| None, |_| unreachable!()).is_none());
+    }
 
-        let title_uav = Barrier { kind: 2, flags: 0, first: 0x3000usize as This, second: 0, last: 0 };
-        let out_title = resolve_legacy_barrier(
-            &title_uav,
-            |_, _| Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Null),
-            |t| held_twins.push(t),
-            |o| held_owned.push(o),
-        )
-        .expect("title-managed UAV barrier");
-        assert!(out_title.first.is_null());
-        assert!(held_twins.is_empty());
-        assert!(held_owned.is_empty());
+    #[test]
+    #[ignore = "requires an isolated D3D12 device with enhanced barriers"]
+    fn depth_uav_retains_only_the_colour_twin_when_the_title_releases_before_submit() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let mut backing = vec![0u8; 65536];
+        // This tree's `create_at_address` reads a `D3D12_RESOURCE_DESC1`
+        // (64 bytes); the upstream test filled the older 48-byte desc.
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_D32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                Width: 0,
+                Height: 0,
+                Depth: 0,
+            },
+        };
+        let mut title = std::ptr::null();
+        assert_eq!(
+            crate::resource::create_at_address(
+                std::ptr::null(),
+                backing.as_mut_ptr() as u64,
+                (&raw const desc).cast(),
+                0,
+                std::ptr::null(),
+                &PAGEABLE_IIDS[0],
+                &mut title,
+            ),
+            S_OK
+        );
+        let (depth, twin) = crate::resource::host_side(title).unwrap();
+        let twin = twin.unwrap();
+        let weak = Arc::downgrade(&twin);
+        let ordinary = Arc::downgrade(&depth);
+        let alias = Barrier {
+            kind: 1,
+            first: title,
+            ..UAV_BARRIER
+        };
+        assert!(host_barrier(&list, &alias).unwrap().first.is_null());
+        assert_eq!(Arc::strong_count(&twin), 2);
+        let uav = Barrier {
+            first: title,
+            ..UAV_BARRIER
+        };
+        let native = host_barrier(&list, &uav).unwrap();
+        assert_eq!(
+            native.first,
+            twin.colour.texture.as_raw().cast_const().cast()
+        );
+        // SAFETY: same borrowed barrier layout as in barrier(), on an open list.
+        // The resource owns a live reference and slot 2 is its Release method.
+        unsafe {
+            list.list
+                .ResourceBarrier(std::slice::from_raw_parts((&raw const native).cast(), 1));
+            let release: extern "system" fn(This) -> u32 =
+                std::mem::transmute(*(*title).table().add(2));
+            assert_eq!(release(title), 0);
+        }
+        drop((depth, twin));
+        assert!(ordinary.upgrade().is_none());
+        assert_eq!(weak.strong_count(), 1);
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(weak.strong_count(), 1);
+        list.reset(crate::allocators::Opened::Title);
+        assert!(weak.upgrade().is_none());
+        list.close();
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter with enhanced barriers"]
+    fn real_list_retains_legacy_resources_until_completed_or_abandoned_reset() {
+        use crate::resource::HostTexture;
+        use windows::core::Interface;
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        for submit in [false, true] {
+            let buffer = host
+                .read_back_buffer(crate::hostmem::Pool::Diagnostics, 256)
+                .unwrap();
+            let raw = buffer.as_raw();
+            let copy = Arc::new(HostTexture::own(buffer, 0));
+            let weak = Arc::downgrade(&copy);
+            assert_eq!(
+                LegacyOperand::Copy(copy).hold(&list),
+                raw.cast_const().cast()
+            );
+            list.close();
+            assert_eq!(weak.strong_count(), 1);
+            if submit {
+                host.execute(&[&list]);
+                assert_eq!(weak.strong_count(), 1);
+            }
+            list.reset(crate::allocators::Opened::Title);
+            assert!(weak.upgrade().is_none());
+        }
+        list.close();
     }
 }
