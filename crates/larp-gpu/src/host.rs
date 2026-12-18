@@ -17781,6 +17781,7 @@ impl Meter {
             if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
                 tracing::info!("{line}");
             }
+            crate::mips::store_release_line(line_frames);
             crate::submitahead::line(line_frames);
             crate::reflex::line();
             // Where a second between a worker taking a pipeline and the

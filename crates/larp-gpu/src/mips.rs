@@ -516,6 +516,13 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     f(g.get_or_insert_with(Mips::default))
 }
 
+/// Reads the state only if a run has already made it: the unconditional 5 s
+/// release line must not start the ahead worker pool just to ask for figures.
+fn existing_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> Option<R> {
+    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_mut().map(f)
+}
+
 /// Buffers registered and not landed: with none, a request's destination
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);
@@ -1966,6 +1973,24 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn store_line(frames: f64) {
     let text = crate::mipstore::line(frames, || {
         with_mips(|m| crate::mipstore::Level {
+            kept: crate::mipstore::Kept(m.store.kept.len() as u64),
+            bytes: crate::mipstore::Bytes(m.store.kept_bytes),
+            limit: m.store.limit,
+        })
+    });
+    if !text.is_empty() {
+        tracing::info!("{text}");
+    }
+}
+
+/// In every build, on the 5 s meter line (`crate::host`): what the store held
+/// at the frame (MiB against its ceiling) and what it dropped for that ceiling
+/// a frame since the last line, so a default arm's dips can be binned by drops
+/// without `LARP_CARD_TIMES` on (`crate::mipstore::release_line`). Reads an
+/// existing store only; quiet until a run has made one.
+pub(crate) fn store_release_line(frames: f64) {
+    let text = crate::mipstore::release_line(frames, || {
+        existing_mips(|m| crate::mipstore::Level {
             kept: crate::mipstore::Kept(m.store.kept.len() as u64),
             bytes: crate::mipstore::Bytes(m.store.kept_bytes),
             limit: m.store.limit,
