@@ -3214,6 +3214,24 @@ fn fed_gpu_upload_line(asked: bool, supported: bool) -> &'static str {
     }
 }
 
+/// The `LARP_INPLACE_OBJECTS` start line's verdict, given the switch and the
+/// device's `GPUUploadHeapSupported`: says the switch is off, on in mapped
+/// memory, or on but falling back to the old copy path when the capability
+/// is false. Pure, so its words are pinned by a test.
+fn inplace_objects_line(asked: bool, supported: bool) -> &'static str {
+    match (asked, supported) {
+        (false, _) => {
+            "LARP_INPLACE_OBJECTS is off: buffer objects' and taken buffers' bytes go up through upload memory and the copy queue"
+        }
+        (true, true) => {
+            "LARP_INPLACE_OBJECTS is on: GPUUploadHeapSupported=true, buffer objects' and taken buffers' copies are made in mapped GPU_UPLOAD memory and written in place where the copy marks allow"
+        }
+        (true, false) => {
+            "LARP_INPLACE_OBJECTS is on but GPUUploadHeapSupported=false: falling back to upload memory and the copy queue for buffer objects' and taken buffers' copies"
+        }
+    }
+}
+
 /// Whether the device runs mesh shaders at shader model 6.6
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
@@ -3878,6 +3896,9 @@ fn create() -> windows::core::Result<Host> {
             "host device: D3D12_OPTIONS16 GPUUploadHeapSupported={upload_heaps}; {}",
             fed_gpu_upload_line(fed_upload, upload_heaps)
         );
+        if crate::perf_flags::inplace_objects() {
+            tracing::info!("host device: {}", inplace_objects_line(true, upload_heaps));
+        }
         // The conditional copy-queue wait (`LARP_COPY_WAIT_SMART`): said only
         // when on; off is master's behaviour and its lines.
         if crate::perf_flags::copy_wait_smart() {
@@ -8645,6 +8666,7 @@ impl CutExecuted {
         if !self.fired {
             self.fired = true;
             crate::heapfeed::executed(self.number);
+            crate::shadow::executed(self.number);
         }
     }
 }
@@ -12256,6 +12278,10 @@ impl Host {
         // `CUT + 1` would stamp the present copy's number and its finish
         // would retire a later cut submission's view (`direct <= finished`).
         crate::heapfeed::cut(number);
+        // `LARP_INPLACE_OBJECTS`: the same cut for buffer objects' and taken
+        // buffers' copies (`crate::inplace`); their marks share the same
+        // submission numbers.
+        crate::shadow::cut(number);
         // P0: close the post-cut window only once the lists are handed over
         // (the drop backstop covers an unwind).
         let mut cut_executed = CutExecuted::executed(number);
@@ -12767,6 +12793,9 @@ impl Host {
         // cut this submission so writes in place decided before it land
         // before the GPU sees it.
         crate::heapfeed::cut(this_submission);
+        // `LARP_INPLACE_OBJECTS`: the same cut for buffer objects' and taken
+        // buffers' copies, past their take in `small_and_heap_send`/`small_send`.
+        crate::shadow::cut(this_submission);
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
@@ -16657,6 +16686,7 @@ impl Meter {
         // sampled check's line is the report's (`feed_line`, below), at the
         // five-second cadence and the report's own frame count.
         crate::heapfeed::line(frames);
+        crate::inplace::line(frames);
         copy_line(frames);
         // With `LARP_SAFECOPY_SPLIT`: the reads in place and through the kernel.
         crate::safecopy::split_line(frames);
@@ -20166,6 +20196,71 @@ impl Host {
             return None;
         }
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+        Some((buffer, heap, data.cast()))
+    }
+
+    /// A buffer as [`Host::uav_buffer_in_heap`]'s of `size` bytes placed at
+    /// byte 0 of a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap of its own, the CPU
+    /// mapping the whole buffer: a buffer object's or a taken buffer's copy
+    /// written in place (`crate::inplace`, `LARP_INPLACE_OBJECTS`) rather
+    /// than staged through upload memory and copied up the copy queue.
+    /// `None` where the switch is off, the device has no GPU upload heaps,
+    /// or the heap or mapping cannot be made: the caller makes the copy in
+    /// the card's memory and feeds it through the copy queue as before.
+    #[track_caller]
+    pub(crate) fn inplace_object_buffer(&self, size: u64) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !crate::perf_flags::inplace_objects() || !crate::heapfeed::mapped_heap_allowed(self.gpu_upload_heaps()) {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        size,
+                        "LARP_INPLACE_OBJECTS: no GPU upload heap for a copy; its bytes are staged and copied up (said once)"
+                    );
+                });
+                return None;
+            }
+        };
+        crate::hostmem::heap(Pool::Copies, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE::default();
+        // SAFETY: a live buffer in a CPU-visible heap; an empty read range
+        // (the CPU only writes through it, and reading write-combined memory
+        // over the bus is what must not happen).
+        let mapped = unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) };
+        if let Err(e) = mapped {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    size,
+                    "LARP_INPLACE_OBJECTS: a copy's buffer could not be mapped; its bytes are staged and copied up (said once)"
+                );
+            });
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        note_buffer("unordered access, over a GPU upload heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
 

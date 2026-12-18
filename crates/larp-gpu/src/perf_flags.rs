@@ -40,6 +40,19 @@ pub(crate) fn fed_gpu_upload() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_FED_GPU_UPLOAD"))
 }
 
+/// `LARP_INPLACE_OBJECTS=1` (opt-in, default off): buffer objects' and taken
+/// buffers' copies are made in CPU-mapped `GPU_UPLOAD` memory and their
+/// bytes written in place where the per-copy marks say that is as safe as
+/// the queued copy (`crate::inplace`), instead of staging through upload
+/// memory and copying up the copy queue. Where the device has no GPU upload
+/// heaps (`GPUUploadHeapSupported` false) or the heap cannot be made, the
+/// copies take the old path.
+#[inline]
+pub(crate) fn inplace_objects() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_INPLACE_OBJECTS"))
+}
+
 /// `LARP_COPY_WAIT_SMART=1` (opt-in, default off): a submission's lists go
 /// behind the copy queue's fence only where they touch bytes a pending copy
 /// writes, or an earlier submission on its queue the card may still run

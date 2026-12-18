@@ -142,6 +142,13 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// Of a copy made in mapped `GPU_UPLOAD` memory for `LARP_INPLACE_OBJECTS`
+    /// (a buffer object's or a taken buffer's, `crate::inplace`): its marks
+    /// and CPU mapping. Unmapped copies keep the queued path.
+    in_place: crate::inplace::Copy,
+    /// The `GPU_UPLOAD` heap `buffer` is placed over, kept while the copy
+    /// stands (dropped after `buffer`).
+    _inplace_heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -1536,6 +1543,8 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // The mapped copy's heap is released with the copy (after `buffer`).
+        let _ = &self._inplace_heap;
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -2066,6 +2075,8 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            in_place: crate::inplace::Copy::unmapped(),
+            _inplace_heap: None,
             held: Default::default(),
             slab: None,
         }
@@ -2108,27 +2119,51 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = taken.then(|| crate::copyback::readbacks::of(start as usize, len as usize)).flatten();
+        // `LARP_INPLACE_OBJECTS`: a taken buffer's copy (not a readback
+        // object's) in mapped `GPU_UPLOAD` memory, written in place where
+        // `crate::inplace` allows. It takes a heap of its own instead of a
+        // range in a shared slab; where the switch is off or the heap cannot
+        // be made it falls through to the paths below.
+        let mut in_place = crate::inplace::Copy::unmapped();
+        let mut in_place_heap = None;
+        let mapped = if crate::perf_flags::inplace_objects() && taken && readback.is_none() {
+            host().and_then(|host| host.inplace_object_buffer(size)).map(|(buffer, heap, data)| {
+                in_place = crate::inplace::Copy::mapped(data);
+                in_place_heap = Some(heap);
+                (buffer, None)
+            })
+        } else {
+            None
+        };
+        let (buffer, slab) = match mapped {
+            Some(made) => made,
+            None => {
+                let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+                    let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                    if buffer.is_none() {
+                        crate::poolheap::refused();
+                    }
+                    buffer
+                });
+                // Else placed with other copies (`crate::ownedslab`), zeroed as a
+                // committed buffer is.
+                let mut slab = None;
+                let pooled = pooled.or_else(|| {
+                    let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                    let buffer = host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    slab = Some(placed);
+                    Some(buffer)
+                });
+                let buffer = match pooled {
+                    Some(buffer) => buffer,
+                    None => host()?.owned_title_buffer(size, None)?,
+                };
+                (buffer, slab)
             }
-            buffer
-        });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
-        let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2138,7 +2173,10 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
+        shadow.readback = readback;
+        shadow.in_place = in_place;
+        shadow._inplace_heap = in_place_heap;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2147,7 +2185,6 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2317,7 +2354,23 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        // `LARP_INPLACE_OBJECTS`: the copy in mapped `GPU_UPLOAD` memory,
+        // written in place where `crate::inplace` allows; where the switch is
+        // off or the heap cannot be made, the card's memory as before.
+        let mut in_place = crate::inplace::Copy::unmapped();
+        let mut in_place_heap = None;
+        let buffer = match if crate::perf_flags::inplace_objects() {
+            host().and_then(|host| host.inplace_object_buffer(size))
+        } else {
+            None
+        } {
+            Some((buffer, heap, data)) => {
+                in_place = crate::inplace::Copy::mapped(data);
+                in_place_heap = Some(heap);
+                buffer
+            }
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2325,6 +2378,8 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.in_place = in_place;
+        shadow._inplace_heap = in_place_heap;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4062,9 +4117,32 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queued = None;
+        if shadow.in_place.is_mapped() {
+            let cut = crate::inplace::cut_now();
+            let decision = shadow.in_place.decide(crate::host::finished(), cut, crate::inplace::post_cut());
+            match decision {
+                crate::inplace::Decision::InPlace => {
+                    crate::inplace::record_in_place(in_place_class(shadow), shadow.len);
+                    shadow.in_place.wrote(cut);
+                    // The memcpy order is taken while [`OWNED_SENDS`] is
+                    // still held (decision order is memcpy order), and the
+                    // epoch is entered under it so the cut waits for these
+                    // bytes (as `heapfeed::direct` does under the feed lock).
+                    let order = crate::inplace::write_order();
+                    let epoch = crate::inplace::writing(1);
+                    let dst = shadow.in_place.dst();
+                    drop(sends);
+                    drop(made);
+                    write_in_place(shadow, why, dst, epoch, order);
+                    return;
+                }
+                crate::inplace::Decision::Queued(reason) => queued = Some(reason),
+            }
+        }
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow, why, queued);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4082,6 +4160,83 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             }
         }
     }
+}
+
+/// Which counter class a copy belongs to: a buffer object's or a taken
+/// buffer's.
+fn in_place_class(shadow: &Shadow) -> crate::inplace::Class {
+    if shadow.uploaded.is_some() {
+        crate::inplace::Class::Object
+    } else {
+        crate::inplace::Class::Taken
+    }
+}
+
+/// `LARP_INPLACE_OBJECTS`: title bytes written into the copy's mapped
+/// `GPU_UPLOAD` memory in place, with the write-order and epoch guards taken
+/// under [`OWNED_SENDS`]'s lock (now let go); the SFENCE and the epoch's
+/// release are [`crate::inplace::written`].
+fn write_in_place(
+    shadow: &Arc<Shadow>,
+    why: Upload,
+    dst: *mut u8,
+    epoch: u64,
+    order: std::sync::MutexGuard<'static, ()>,
+) {
+    let len = shadow.len as usize;
+    let start = shadow.start as *const u8;
+    // SAFETY: `dst` maps `shadow.len` bytes of the copy's card buffer (the
+    // copy was made in a mapped GPU_UPLOAD heap of its size on 64 KiB); the
+    // memory is write-combined, written and never read back.
+    let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    match &shadow.uploaded {
+        Some(object) => {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            // Diagnostics builds' check hashes what goes up: read beside,
+            // not from the mapped memory (write-combined).
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(start, &mut beside) {
+                    beside.fill(0);
+                }
+                crate::bufobj::sent(object, why, &beside);
+                into.copy_from_slice(&beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(start, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, why, into);
+            }
+        }
+        None => {
+            // A taken buffer's copy (readback objects are not mapped, and
+            // keep their own staged path).
+            if let Some(rb) = &shadow.readback {
+                let mut beside = vec![0u8; len];
+                if !crate::host::read_title(start, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::copyback::readbacks::sent_up(rb, &beside);
+            } else if !crate::host::read_title(start, into) {
+                // A page not readable reads as zeros.
+                into.fill(0);
+            }
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(shadow.len, Ordering::Relaxed);
+            }
+        }
+    }
+    crate::inplace::written(epoch, 1);
+    drop(order);
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
@@ -4106,8 +4261,16 @@ fn owned_upload_held(
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    queued: Option<crate::inplace::Queued>,
 ) {
     let len = shadow.len;
+    if shadow.in_place.is_mapped() {
+        crate::inplace::record_decision(
+            crate::inplace::Decision::Queued(queued.unwrap_or(crate::inplace::Queued::CopyPending)),
+            len,
+        );
+        shadow.in_place.queued();
+    }
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
@@ -4178,8 +4341,33 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        send.copy.in_place.sent(number);
     }
     sends
+}
+
+/// Host submission `number` is past its last take of the sends
+/// ([`owned_sends`]), under [`OWNED_SENDS`]: a write in place decided from
+/// here on is first seen by the next submission, and the cut waits for the
+/// bytes of the writes decided before (`crate::inplace`). Nothing with
+/// `LARP_INPLACE_OBJECTS` off or no mapped copy made (one load).
+pub(crate) fn cut(number: u64) {
+    if crate::inplace::in_use() {
+        let epoch = {
+            let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            crate::inplace::cut_locked(number)
+        };
+        crate::inplace::wait_written(epoch);
+    }
+}
+
+/// Submission `number`'s lists were handed to the card ([`cut`]): closes the
+/// post-cut window (`crate::inplace`). Fired on every path past the cut (a
+/// guard in `Host::submit`).
+pub(crate) fn executed(number: u64) {
+    if crate::inplace::in_use() {
+        crate::inplace::executed(number);
+    }
 }
 
 fn insert_entry<S>(
@@ -4826,7 +5014,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First, None),
                 None if first => no_upload(&copy),
                 None => {}
             }
