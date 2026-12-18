@@ -176,7 +176,30 @@ impl Drop for EnteredHash {
 
 /// Makes `hash` ([`hash`]) the current program's on this thread until the result is dropped.
 pub(super) fn enter_hash(hash: u64) -> EnteredHash {
+    #[cfg(test)]
+    let hash = TEST_HASH.with(std::cell::Cell::get).unwrap_or(hash);
     EnteredHash(HASH.replace(hash))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the hash [`enter_hash`] leaves in place, whatever the container
+    /// says (a test program is not one of the game's containers whose hashes the rules name).
+    static TEST_HASH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the program being emitted on this thread known by `hash` (tests).
+#[cfg(test)]
+pub(super) fn with_program_hash<R>(hash: u64, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HASH.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_HASH.with(|c| c.replace(Some(hash)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// The hash of the program being emitted on this thread; 0 outside [`enter_hash`].
