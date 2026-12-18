@@ -582,6 +582,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
+    /// Re-wraps or folds native `half` `Add`/`Sub`/`Mul` and `tertiary.f16` FMad
     /// instructions when folding/constant-propagation turns an operand into `±0.0h`
     /// after lowering.
     fn guard_folded_half_zeros(&mut self) -> bool {
