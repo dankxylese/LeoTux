@@ -1309,6 +1309,35 @@ fn shard_index(address: u64, count: usize) -> usize {
     (x ^ (x >> 31)) as usize % count
 }
 
+/// The one-line startup witness for the reader pool: the effective count,
+/// the host's logical threads, where the setting came from, and how many
+/// shard threads actually arrived (spawned successfully). Pure so the words
+/// can be read without threads.
+fn readers_line(logical: usize, setting: Option<&str>, count: usize, arrived: usize) -> String {
+    let source = match setting {
+        Some(v) if v.trim().parse::<usize>().ok().is_some_and(|n| (1..=8).contains(&n)) => {
+            format!("LARP_TEXEVENT_THREADS={}", v.trim())
+        }
+        Some(v) => format!("LARP_TEXEVENT_THREADS={v:?} invalid, default used"),
+        None => "LARP_TEXEVENT_THREADS unset".to_owned(),
+    };
+    format!(
+        "texture event readers: {count} requested on {logical} logical threads ({source}), {arrived} shards arrived"
+    )
+}
+
+/// Logs the reader pool's effective count and arrived shards once at
+/// startup (`Host::create`), also bringing the pool up there so the start
+/// lines say how many threads the run really has (digs noted the default of
+/// 2 on a 16-logical host had no log witness).
+pub(crate) fn start_line() {
+    let shards = texture_shards();
+    let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let setting = std::env::var("LARP_TEXEVENT_THREADS").ok();
+    let count = texture_threads(logical, setting.as_deref());
+    tracing::info!("{}", readers_line(logical, setting.as_deref(), count, shards.len()));
+}
+
 /// Route only over successful starts. With no readers the drain still
 /// owns every pending upload and reads it inline.
 fn texture_shards() -> &'static [Arc<Shard>] {
@@ -4131,8 +4160,33 @@ pub(crate) fn take() -> Option<Drained> {
         }
     }
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
+    {
+        let drain_ns = elapsed_ns(began);
+        add(DRAIN_US, drain_ns / 1_000);
+        record_drain_ns(drain_ns);
+    }
     Some(Drained { unbind, uploads, mirrors })
+}
+
+/// The nanoseconds since `began`, for the drains' totals ([`DrainStats`]):
+/// whole microseconds would count a sub-microsecond drain as nothing.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn elapsed_ns(began: std::time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Adds `ns` nanoseconds of drain work ahead of a submission
+/// (`Host::mips_send`, [`take`], `Host::texture_drain`) to the totals.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_drain_ns(ns: u64) {
+    DRAIN.drain_ns.fetch_add(ns, Relaxed);
+}
+
+/// Counts one submission that had drain work ahead of its lists
+/// (`Host::mips_send`, [`take`] or both), in diagnostics builds.
+pub(crate) fn record_drain_submission() {
+    #[cfg(feature = "diagnostics")]
+    DRAIN.drains.fetch_add(1, Relaxed);
 }
 
 /// The host state of the registry's textures after a drain.
@@ -4593,43 +4647,72 @@ pub(crate) fn nulled_naming(view: Option<&View>) {
     }
 }
 
-/// The mip handles' textures made ahead of the drains ([`Maker::Ahead`]),
-/// and the targets left to them since the start: the queue of the worker
-/// pool that makes them ahead had no place ([`crate::mips::ahead_no_place`]),
-/// or the host had no memory for the make ahead ([`AHEAD_FAILED`]). What
-/// the ahead line of `crate::host` prints (the part of upstream's drain
-/// line this tree's drains have: their timings are `crate::submitzones`
-/// and `crate::texsend`).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct AheadStats {
+/// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
+/// ahead of submissions since the start: the thread that submits waits for
+/// all of it. A reader keeps the totals it last printed and prints
+/// [`DrainStats::since`] them. The host textures they made are counted in
+/// every build (`MADE_BY`); the submissions and their time only in
+/// diagnostics builds, and stay 0 in the others, which time nothing on this
+/// path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainStats {
+    /// Submissions that had drain work ahead of them (diagnostics builds).
+    pub(crate) drains: u64,
+    /// Nanoseconds in `mips_send`, [`take`] (with the uploads it read and
+    /// detiled itself) and `texture_drain` (diagnostics builds).
+    pub(crate) drain_ns: u64,
+    /// Host textures a texture-event drain ([`take`], `texture_drain`) was
+    /// the first to need, and so made ([`Maker::Drain`]).
+    pub(crate) made: u64,
+    /// Host textures the mip handles' copies were the first to need
+    /// ([`Maker::Handles`]): those not made ahead.
+    pub(crate) made_handles: u64,
     /// Host textures the mip handles' worker pool made ahead of the drain
     /// that sends their copies ([`Maker::Ahead`]).
-    pub(crate) made: u64,
-    /// Textures left to the drain because the workers' queue had no place
-    /// for them (`crate::mips::ahead_no_place`).
-    pub(crate) no_place: u64,
-    /// Textures left to the drain because the host had no memory for the
-    /// make ahead.
-    pub(crate) no_memory: u64,
+    pub(crate) made_ahead: u64,
+    /// Textures left to the drain because the ahead pool's queue had no
+    /// place for them (`crate::mips::ahead_no_place`), and because the host
+    /// had no memory for the make ahead ([`AHEAD_FAILED`]).
+    pub(crate) ahead_no_place: u64,
+    pub(crate) ahead_no_memory: u64,
 }
 
-impl AheadStats {
-    /// The figures since an earlier snapshot: each field its own difference.
-    pub(crate) fn since(self, earlier: AheadStats) -> AheadStats {
-        AheadStats {
+impl DrainStats {
+    /// What was done after `earlier`, a snapshot of the same totals: a
+    /// total read lower than the snapshot (none goes down) counts as 0.
+    pub(crate) fn since(self, earlier: DrainStats) -> DrainStats {
+        DrainStats {
+            drains: self.drains.saturating_sub(earlier.drains),
+            drain_ns: self.drain_ns.saturating_sub(earlier.drain_ns),
             made: self.made.saturating_sub(earlier.made),
-            no_place: self.no_place.saturating_sub(earlier.no_place),
-            no_memory: self.no_memory.saturating_sub(earlier.no_memory),
+            made_handles: self.made_handles.saturating_sub(earlier.made_handles),
+            made_ahead: self.made_ahead.saturating_sub(earlier.made_ahead),
+            ahead_no_place: self.ahead_no_place.saturating_sub(earlier.ahead_no_place),
+            ahead_no_memory: self.ahead_no_memory.saturating_sub(earlier.ahead_no_memory),
         }
     }
 }
 
-/// [`AheadStats`] now.
-pub(crate) fn ahead_totals() -> AheadStats {
-    AheadStats {
-        made: MADE_BY[Maker::Ahead as usize].load(Relaxed),
-        no_place: crate::mips::ahead_no_place(),
-        no_memory: AHEAD_FAILED.load(Relaxed),
+/// [`DrainStats`]' timing counts, on a cache line of their own: written by
+/// the thread that submits, once a drain, in diagnostics builds.
+#[repr(align(64))]
+struct DrainCounts {
+    drains: AtomicU64,
+    drain_ns: AtomicU64,
+}
+
+static DRAIN: DrainCounts = DrainCounts { drains: AtomicU64::new(0), drain_ns: AtomicU64::new(0) };
+
+/// The drains' totals since the start ([`DrainStats`]).
+pub(crate) fn drain_totals() -> DrainStats {
+    DrainStats {
+        drains: DRAIN.drains.load(Relaxed),
+        drain_ns: DRAIN.drain_ns.load(Relaxed),
+        made: MADE_BY[Maker::Drain as usize].load(Relaxed),
+        made_handles: MADE_BY[Maker::Handles as usize].load(Relaxed),
+        made_ahead: MADE_BY[Maker::Ahead as usize].load(Relaxed),
+        ahead_no_place: crate::mips::ahead_no_place(),
+        ahead_no_memory: AHEAD_FAILED.load(Relaxed),
     }
 }
 
@@ -5526,6 +5609,21 @@ mod texture_shard_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texture_threads(12, Some(invalid)), 2);
         }
+        // The startup witness names the effective count, the host's logical
+        // threads, the setting (or its absence / refusal) and arrived shards.
+        assert_eq!(
+            readers_line(16, None, 2, 2),
+            "texture event readers: 2 requested on 16 logical threads (LARP_TEXEVENT_THREADS unset), 2 shards arrived"
+        );
+        assert_eq!(
+            readers_line(32, Some(" 4 "), 4, 3),
+            "texture event readers: 4 requested on 32 logical threads (LARP_TEXEVENT_THREADS=4), 3 shards arrived"
+        );
+        assert_eq!(
+            readers_line(16, Some("9"), 2, 1),
+            "texture event readers: 2 requested on 16 logical threads \
+             (LARP_TEXEVENT_THREADS=\"9\" invalid, default used), 1 shards arrived"
+        );
         assert_eq!(shard_index(u64::MAX, 0), 0);
         assert_eq!(shard_index(u64::MAX, 8), 1);
         for count in 1..=8 {
@@ -5946,15 +6044,48 @@ mod make_ahead_tests {
         assert_eq!(ahead_or_now(&cell, || panic!("made again")), (Some(9), true));
     }
 
-    /// Each field of the ahead figures is its own difference, as the drain
-    /// line's figures were (`AheadStats::since`).
+    /// Each field of the drain totals is its own difference, worked out by
+    /// hand; two readers with their own snapshots see their own intervals.
     #[test]
-    fn ahead_stats_since_an_earlier_snapshot_is_what_came_between() {
-        use super::AheadStats;
-        let earlier = AheadStats { made: 100, no_place: 4, no_memory: 1 };
-        let later = AheadStats { made: 160, no_place: 9, no_memory: 3 };
-        assert_eq!(later.since(earlier), AheadStats { made: 60, no_place: 5, no_memory: 2 });
-        // A snapshot that went backwards (should not happen) saturates.
-        assert_eq!(earlier.since(later), AheadStats::default());
+    fn drain_stats_since_an_earlier_snapshot_is_what_came_between() {
+        use super::DrainStats;
+        let earlier = DrainStats {
+            drains: 10,
+            drain_ns: 4_000_000,
+            made: 2,
+            made_handles: 7,
+            made_ahead: 100,
+            ahead_no_place: 4,
+            ahead_no_memory: 1,
+        };
+        let later = DrainStats {
+            drains: 12,
+            drain_ns: 9_500_000,
+            made: 5,
+            made_handles: 8,
+            made_ahead: 160,
+            ahead_no_place: 9,
+            ahead_no_memory: 3,
+        };
+        assert_eq!(
+            later.since(earlier),
+            DrainStats {
+                drains: 2,
+                drain_ns: 5_500_000,
+                made: 3,
+                made_handles: 1,
+                made_ahead: 60,
+                ahead_no_place: 5,
+                ahead_no_memory: 2,
+            }
+        );
+        // Two readers with their own snapshots each see their own interval.
+        let first = DrainStats { drains: 11, ..earlier };
+        assert_eq!(later.since(first).drains, 1);
+        assert_eq!(later.since(earlier).drains, 2);
+        // Nothing since: all zero; a snapshot taken "after" (out of order)
+        // reads as nothing rather than wrapping to a huge count.
+        assert_eq!(later.since(later), DrainStats::default());
+        assert_eq!(earlier.since(later), DrainStats::default());
     }
 }

@@ -1,15 +1,22 @@
-//! What the mip store held, per frame, in every build with the card's time
-//! summed (`LARP_CARD_TIMES`): the textures it kept and their MiB against its
-//! own ceiling, and what it dropped for that ceiling and their MiB a frame.
+//! What the mip store held, per frame: the textures it kept and their MiB
+//! against its own ceiling, and what it dropped for that ceiling and their MiB
+//! a frame. Two lines read it: the unconditional 5 s release line
+//! ([`release_line`], every build) and the per-second `LARP_CARD_TIMES` line
+//! ([`line`], with the card's time summed).
 //!
 //! The store (`crate::mips`, "Kept textures") is where a stalled send's
 //! question is answered — *was the store full?* — and its four figures already
 //! exist: `Store::kept` and `Store::kept_bytes` are the level, and every drop
-//! is `Store::drop_oldest`. This module carries the drops to the once-a-second
-//! line; the level is read in `crate::mips::store_line`, under the handles'
-//! lock, once a line. The line sits beside the send's counts line
-//! (`crate::texsend`), with that line's shape: "per frame over N frames, to
-//! frame F".
+//! is `Store::drop_oldest`. This module carries the drops to both lines; the
+//! level is read in `crate::mips::store_release_line` and `store_line`, under
+//! the handles' lock, once a line. Each line sits beside the send's counts
+//! line (`crate::texsend`), with that line's shape: "per frame over N frames,
+//! to frame F".
+//!
+//! The drops are counted twice: `DROPS_ALWAYS` in every build for the 5 s
+//! line, and `DROPS` only with `LARP_CARD_TIMES` on for the card-times line,
+//! which takes (zeroes) its own counters every second. The two are separate so
+//! neither line steals the other's figures.
 //!
 //! Two words are looser than they look. "Kept" is a **level at the frame the
 //! line is written**, not a rate — the header's "per frame" is the drops' — so
@@ -27,15 +34,22 @@
 //! line), the kept bytes must compare with it on the line, and the card's own
 //! figures in the release log (the budget, the target, the use) are MiB too.
 //!
-//! With the switch off a drop pays one compare (`cardzones::times`, a
-//! `OnceLock` load) and nothing else; a second that draws no line builds no
-//! string and does not read the store. Nothing here reads a clock: the store's
-//! figures are its own, already computed on the keep path.
+//! A drop always pays two relaxed adds into `DROPS_ALWAYS` (for the 5 s line)
+//! and, while the card-times line wants them, one compare (`cardzones::times`,
+//! a `OnceLock` load) plus two adds into `DROPS`; a second that draws neither
+//! line builds no string and does not read the store. Nothing here reads a
+//! clock: the store's figures are its own, already computed on the keep path.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// A kept texture left the store for its ceiling: counted, and its bytes.
 static DROPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The same drops for the unconditional 5 s release line ([`release_line`]):
+/// counted in every build, so a default run can bin its dips by drops
+/// without `LARP_CARD_TIMES` on. Kept apart from `DROPS` because the card-times
+/// line takes (zeroes) its own counters every second.
+static DROPS_ALWAYS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// MiB, as the line's figures are printed.
 const MIB: f64 = 1_048_576.0;
@@ -121,16 +135,28 @@ fn reset_for_test() {
     for slot in DROPS.each_ref() {
         slot.store(0, Relaxed);
     }
+    for slot in DROPS_ALWAYS.each_ref() {
+        slot.store(0, Relaxed);
+    }
     ON_TEST.store(0, Relaxed);
 }
 
 /// A kept texture left the store for its ceiling, `bytes` of it
-/// (`crate::mips`'s `Store::drop_oldest`): with the switch off, one compare.
+/// (`crate::mips`'s `Store::drop_oldest`): with the switch off, one compare
+/// and the 5 s line's count; with it on, also the card-times line's count.
 pub(crate) fn dropped(bytes: u64) {
+    DROPS_ALWAYS[0].fetch_add(1, Relaxed);
+    DROPS_ALWAYS[1].fetch_add(bytes, Relaxed);
     if on() {
         DROPS[0].fetch_add(1, Relaxed);
         DROPS[1].fetch_add(bytes, Relaxed);
     }
+}
+
+/// The drops since the last call — their count, their bytes — zeroed, for
+/// the unconditional 5 s release line ([`release_line`]).
+pub(crate) fn take_dropped_always() -> (u64, u64) {
+    (DROPS_ALWAYS[0].swap(0, Relaxed), DROPS_ALWAYS[1].swap(0, Relaxed))
 }
 
 /// The drops since the last line — their count, their bytes — zeroed, so each
@@ -157,8 +183,43 @@ pub(crate) fn line(frames: f64, level: impl FnOnce() -> Level) -> String {
     )
 }
 
+/// The unconditional 5 s release line (`crate::host`'s meter): the store's
+/// level against its ceiling and the drops a frame since the last line, in
+/// every build. Quiet only until the store has been touched (no kept texture,
+/// no ceiling yet, no drop): before that there is nothing to say. `level`
+/// returns the figures already read (`None`: no store exists yet).
+pub(crate) fn release_line(frames: f64, level: impl FnOnce() -> Option<Level>) -> String {
+    let Some(Level { kept, bytes, limit }) = level() else {
+        return String::new();
+    };
+    let (dropped, dropped_bytes) = take_dropped_always();
+    let figures = Figures { kept: kept.0, bytes: bytes.0, limit, dropped, dropped_bytes };
+    if figures.kept == 0 && figures.dropped == 0 && figures.limit.is_none() {
+        return String::new();
+    }
+    release_text(frames, crate::frame::current(), &figures)
+}
+
 /// The line [`line`] prints: pure, so the figures can be read without a run.
 pub(crate) fn text(frames: f64, frame: u64, f: &Figures) -> String {
+    let snippet = figures_text(frames, f);
+    format!(
+        "what the mip store held (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: {snippet}"
+    )
+}
+
+/// The unconditional 5 s release line: pure, so its figures can be read
+/// without a run. No switch in its label; the frame count is the meter's
+/// frames since its last 5 s line.
+pub(crate) fn release_text(frames: f64, frame: u64, f: &Figures) -> String {
+    let snippet = figures_text(frames, f);
+    format!("  mip store since the last line, per frame over {frames:.0} frames, to frame {frame}: {snippet}")
+}
+
+/// The figures alone, shared by the card-times line and the unconditional
+/// 5 s release line: kept at the frame against the ceiling, and the drops a
+/// frame since the last line.
+fn figures_text(frames: f64, f: &Figures) -> String {
     let mib = |bytes: u64| bytes >> 20;
     let dropped_a_frame = f.dropped as f64 / frames;
     let dropped_mib_a_frame = f.dropped_bytes as f64 / frames / MIB;
@@ -170,8 +231,7 @@ pub(crate) fn text(frames: f64, frame: u64, f: &Figures) -> String {
         None => ", no ceiling yet".to_owned(),
     };
     format!(
-        "what the mip store held (LARP_CARD_TIMES), per frame over {frames:.0} frames, to frame {frame}: \
-         {} kept at the frame ({} MiB{ceiling}), {dropped_a_frame:.2} dropped a frame \
+        "{} kept at the frame ({} MiB{ceiling}), {dropped_a_frame:.2} dropped a frame \
          ({dropped_mib_a_frame:.2} MiB a frame)",
         f.kept,
         mib(f.bytes),
@@ -297,5 +357,48 @@ mod tests {
         assert_eq!(take_dropped(), (0, 0), "a line takes the drops it printed, so the next counts its own");
         dropped(2 << 20);
         assert_eq!(take_dropped(), (1, 2 << 20), "the drops are counted with the switch on");
+    }
+
+    /// The unconditional 5 s release line carries the same figures without
+    /// `LARP_CARD_TIMES`: a drop is counted with the switch off, the line
+    /// prints MiB against the ceiling and drops a frame, and nothing is said
+    /// before the store exists or has been touched.
+    #[test]
+    fn the_release_line_reports_the_store_in_every_build_and_only_once_touched() {
+        let _clean = Clean::take();
+        set_on_for_test(Some(false));
+        let untouched = || Some(Level { kept: Kept(0), bytes: Bytes(0), limit: None });
+        assert_eq!(release_line(50.0, || None), "", "no store yet: no line");
+        assert_eq!(release_line(50.0, untouched), "", "untouched store: no line");
+
+        dropped(1 << 20);
+        dropped(3 << 20);
+        assert_eq!(take_dropped(), (0, 0), "the card-times counters stay off with the switch off");
+        let full = || Some(Level { kept: Kept(16_972), bytes: Bytes(1_938 << 20), limit: Some(2_048 << 20) });
+        let text = release_line(50.0, full);
+        assert!(
+            text.starts_with("  mip store since the last line, per frame over 50 frames, to frame ")
+                && text.ends_with(
+                    ": 16972 kept at the frame (1938 MiB of a 2048 MiB ceiling), 0.04 dropped a frame (0.08 MiB a frame)"
+                ),
+            "{text}"
+        );
+        assert!(!text.contains("LARP_CARD_TIMES"), "the release line names no switch: {text}");
+        assert_eq!(
+            release_line(50.0, full).contains("0.00 dropped a frame"),
+            true,
+            "a line takes the drops it printed, so the next counts its own"
+        );
+        // A store at its ceiling with no drop in the window still says so.
+        let still = release_text(
+            50.0,
+            123,
+            &Figures { kept: 16_972, bytes: 1_972 << 20, limit: Some(2_048 << 20), dropped: 0, dropped_bytes: 0 },
+        );
+        assert!(
+            still.starts_with("  mip store since the last line, per frame over 50 frames, to frame 123: ")
+                && still.contains("16972 kept at the frame (1972 MiB of a 2048 MiB ceiling), 0.00 dropped a frame"),
+            "{still}"
+        );
     }
 }

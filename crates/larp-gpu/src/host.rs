@@ -907,6 +907,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod hitch_detail;
 pub(crate) mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -1444,21 +1445,37 @@ pub(crate) fn copy_line(frames: f64) {
     }
 }
 
-/// The line of what the mip handles' worker pool made ahead of its drain and
-/// what was left to the drains, since the last line: in every build, quiet
-/// while nothing was made ahead and none left to them (idle menus stay
-/// quiet). The part of upstream 3bb6c427's drain line this tree has (it has
-/// no drain timing line: the drains are timed by `crate::submitzones` and
-/// `crate::texsend`). The figures are totals since the start that the
-/// caller turns into a since-last difference ([`crate::texevents::AheadStats::since`]).
-fn ahead_line(a: crate::texevents::AheadStats) -> Option<String> {
-    let left = a.no_place.saturating_add(a.no_memory);
-    (a.made > 0 || left > 0).then(|| {
-        let mut line = format!("  mip handles' textures made ahead since the last line: {}", a.made);
+/// The line after the frame line, indented as its continuation, while the
+/// drains (`Host::mips_send`, `crate::texevents::take`, `Host::texture_drain`)
+/// did anything since the last line (`d`: [`crate::texevents::DrainStats::since`]
+/// the totals it last printed): what the submitting thread waited for ahead of
+/// its submissions. The host textures they made, in every build; before them,
+/// in diagnostics builds (the others time nothing there), how many submissions
+/// had a drain ahead and the time those took. Then the mip handles' textures
+/// made ahead of the drains, and those left to them: what says whether the
+/// worker pool that makes them ahead kept up. Nothing while the drains made
+/// nothing, none took counted time, and none was made ahead or left to them
+/// (idle menus stay quiet).
+fn drain_line(d: crate::texevents::DrainStats) -> Option<String> {
+    let made = d.made.saturating_add(d.made_handles);
+    let timed = d.drains > 0 && d.drain_ns > 0;
+    let left = d.ahead_no_place.saturating_add(d.ahead_no_memory);
+    (timed || made > 0 || d.made_ahead > 0 || left > 0).then(|| {
+        let mut line = String::from("  texture drains since the last line: ");
+        if d.drains > 0 {
+            line.push_str(&format!("{} ahead of submissions, {:.1} ms; ", d.drains, d.drain_ns as f64 / 1e6));
+        }
+        line.push_str(&format!("{made} host textures made by them"));
+        if d.made_handles > 0 {
+            line.push_str(&format!(" ({} of them for mip handles)", d.made_handles));
+        }
+        if d.made_ahead > 0 || left > 0 {
+            line.push_str(&format!("; {} made ahead for mip handles", d.made_ahead));
+        }
         if left > 0 {
             line.push_str(&format!(
                 ", {left} left to the drains ({} with no place in the queue, {} the host had no memory for)",
-                a.no_place, a.no_memory
+                d.ahead_no_place, d.ahead_no_memory
             ));
         }
         line
@@ -3332,6 +3349,43 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Per-frame microsecond breakdown slots for hitch diagnostics (`LARP_HITCH_MS`).
+const HITCH_PREP: usize = 2;
+const HITCH_PRE_PREP: usize = 3;
+const HITCH_GPU_WAIT: usize = 4;
+static HITCH_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_hitch_us(slot: usize, us: u64) {
+    if us > 0 && hitch_threshold_us() != 0 {
+        HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// The long-frame threshold in milliseconds (`LARP_HITCH_MS`, default 65;
+/// `0` turns the hitch report and its submission detail off). An unreadable
+/// value keeps the default, as vodka's switch does. In a test binary with
+/// `LARP_HITCH_MS` unset the threshold is 0, so the meter's synthetic
+/// 100 ms frames do not log warnings; a test that wants them sets the
+/// variable.
+fn parse_hitch_ms(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(65)
+}
+
+pub(crate) fn hitch_threshold_us() -> u64 {
+    static THRESH: OnceLock<u64> = OnceLock::new();
+    *THRESH.get_or_init(|| {
+        let value = std::env::var("LARP_HITCH_MS").ok();
+        #[cfg(test)]
+        if value.is_none() {
+            return 0;
+        }
+        parse_hitch_ms(value.as_deref()).saturating_mul(1000)
+    })
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -4326,6 +4380,9 @@ fn create() -> windows::core::Result<Host> {
         // and its own `ERR` only prints with `VKD3D_DEBUG=err`
         // (`crate::allocators::start`).
         crate::allocators::start();
+        // The texture-event reader pool: starts its shards here and says the
+        // effective count and how many arrived, once at startup.
+        crate::texevents::start_line();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -8783,6 +8840,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    note_hitch_us(HITCH_GPU_WAIT, us);
+    if let Some(t) = hitch_detail::enabled() {
+        t.relay(why, us);
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -10463,16 +10524,22 @@ impl Host {
         let made_before = crate::texsend::made();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        let did_mips = self.mips_send(number);
         // Its gather is the queue's lock held and a read of every waiting
         // upload; it has its own part so a stall there is not the drain's.
         let drained = {
             let _part = crate::submitzones::part(crate::submitzones::Place::TextureTake);
             crate::texevents::take()
         };
-        if let Some(drained) = drained {
+        let did_events = if let Some(drained) = drained {
             let _part = crate::submitzones::part(crate::submitzones::Place::TextureDrain);
             self.texture_drain(number, drained);
+            true
+        } else {
+            false
+        };
+        if did_mips || did_events {
+            crate::texevents::record_drain_submission();
         }
         // The held slots' lock held, and a walk of them; the flips below are
         // the work it finds.
@@ -10516,6 +10583,8 @@ impl Host {
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -10629,6 +10698,8 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -10644,8 +10715,8 @@ impl Host {
     /// exchanged while no drain had sent it), and the slots
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
-    /// list that can read it).
-    fn mips_send(&self, number: u64) {
+    /// list that can read it). Whether there was anything to send.
+    fn mips_send(&self, number: u64) -> bool {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         let _part = crate::submitzones::part(crate::submitzones::Place::TextureMips);
@@ -10660,8 +10731,10 @@ impl Host {
         let send = crate::submitzones::part(crate::submitzones::Place::MipsSend);
         let ops = crate::mips::take();
         if ops.is_empty() {
-            return;
+            return false;
         }
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -10904,6 +10977,9 @@ impl Host {
                 }
             });
         }
+        #[cfg(feature = "diagnostics")]
+        crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));
+        true
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -13185,12 +13261,26 @@ impl Host {
         // A group of a split submission (`sendprep`) is handed the lock its
         // call's first group took, so other queues cannot insert work between
         // the groups' sends.
+        let detail = hitch_detail::enabled();
+        let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = match submitted {
             Some(guard) => guard,
             None => self.submitted.lock().unwrap_or_else(|e| e.into_inner()),
         };
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        // In release, take the lock clock whenever the hitch report is on
+        // (`LARP_HITCH_MS != 0`, default 65), not only under the detail switch:
+        // `pre_prep_ms` is on the ordinary hitch line as well.
+        #[cfg(not(feature = "diagnostics"))]
+        let locked = (hitch_threshold_us() != 0).then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let locked_detail = Some(locked);
+        #[cfg(not(feature = "diagnostics"))]
+        let locked_detail = locked;
+        if let (Some(t), Some(begin), Some(locked)) = (detail, waiting, locked_detail) {
+            t.locked(locked - begin);
+        }
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -13261,6 +13351,9 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        if let Some(locked) = locked_detail {
+            note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -13357,6 +13450,7 @@ impl Host {
                 }
             });
         }
+        let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -13491,6 +13585,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
@@ -13610,6 +13705,9 @@ impl Host {
             self.note_copy_value(this_submission, self.copy_sent.load(Ordering::Acquire));
         }
         let prepared = std::time::Instant::now();
+        if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+            t.preparation(started, initial, refreshed, prepared, late);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -13728,6 +13826,9 @@ impl Host {
                 }
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if let Some(t) = detail {
+                t.sent(prepared.elapsed());
+            }
             cut_executed.fire();
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -13778,7 +13879,9 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            note_hitch_us(HITCH_PREP, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -13907,8 +14010,15 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        note_hitch_us(HITCH_PREP, prep_us);
+        note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        if let Some(t) = detail {
+            t.synchronous(gpu_us);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -17225,6 +17335,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// The drains' totals the last logged line printed from ([`drain_line`]).
+    drains_at_line: crate::texevents::DrainStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -17277,6 +17389,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            drains_at_line: crate::texevents::drain_totals(),
             caption: None,
             plots: Plots::new(),
             worst: None,
@@ -17328,10 +17441,51 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        let hitch_on = hitch_threshold_us() != 0;
+        let h_us = if hitch_on {
+            HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+        } else {
+            [0; 5]
+        };
+        let detail = hitch_detail::enabled().map(|t| t.take());
+        let frame_draws = if hitch_on {
+            let drawn_now = crate::draw::drawn();
+            drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed))
+        } else {
+            0
+        };
         if let Some(before) = self.presented.replace(now) {
             let gap = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(gap);
             self.gap_worst_us = self.gap_worst_us.max(gap);
+            let thresh = hitch_threshold_us();
+            if thresh > 0 && u64::from(gap) >= thresh {
+                tracing::warn!(
+                    dt_ms = format_args!("{:.1}", f64::from(gap) / 1e3),
+                    prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
+                    pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
+                    gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
+                    draws = frame_draws,
+                    making = crate::pipeline::making(),
+                    "hitch: frame interval exceeded threshold"
+                );
+                if let Some(sample) = detail {
+                    let [lock, setup, refresh, send, queue] = sample.phases;
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(gap) / 1e3),
+                        submit_lock_ms = format_args!("{lock:.2}"),
+                        prep_setup_ms = format_args!("{setup:.2}"),
+                        prep_refresh_ms = format_args!("{refresh:.2}"),
+                        prep_send_ms = format_args!("{send:.2}"),
+                        async_submit_ms = format_args!("{queue:.2}"),
+                        sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
+                        relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
+                        top_relay_reason = sample.largest_reason,
+                        top_relay_ms = format_args!("{:.2}", sample.largest_ms),
+                        "submission detail for long frame"
+                    );
+                }
+            }
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -17513,20 +17667,6 @@ impl Meter {
         // With `LARP_CARD_TIMES`, beside them: what the sends made — textures,
         // upload buffers, megabytes copied, slots shown (`crate::texsend`).
         crate::texsend::line(frames);
-        // In every build, quiet while nothing moved: the mip handles' textures
-        // made ahead of the drains and those left to them (`crate::texevents`'
-        // ahead figures; upstream 3bb6c427's drain line's ahead part).
-        {
-            static LAST: std::sync::Mutex<Option<crate::texevents::AheadStats>> = std::sync::Mutex::new(None);
-            let now = crate::texevents::ahead_totals();
-            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            let earlier = last.unwrap_or_default();
-            *last = Some(now);
-            drop(last);
-            if let Some(line) = ahead_line(now.since(earlier)) {
-                tracing::info!("{line}");
-            }
-        }
         // …and what the mip store held and dropped, so a stalled send can be
         // read against a full store (`crate::mipstore`).
         crate::mips::store_line(frames);
@@ -17779,6 +17919,11 @@ impl Meter {
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
+            let drains = crate::texevents::drain_totals();
+            if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
+                tracing::info!("{line}");
+            }
+            crate::mips::store_release_line(line_frames);
             crate::submitahead::line(line_frames);
             crate::reflex::line();
             // Where a second between a worker taking a pipeline and the
@@ -18446,31 +18591,93 @@ mod meter_tests {
         );
     }
 
-    /// The ahead line: what the mip handles' thread made ahead of its
-    /// drains since the last line, and what was left to them, each reason by
-    /// its count; nothing while nothing was made ahead and none was left.
+    /// The long-frame threshold honours its words: a number (trimmed), the
+    /// default 65 ms when unset or unreadable, and 0 (off) as given.
     #[test]
-    fn the_ahead_line_says_what_was_made_ahead_and_what_was_left_to_the_drains() {
-        use crate::texevents::AheadStats;
-        assert_eq!(ahead_line(AheadStats::default()), None, "nothing moved: no line");
+    fn the_hitch_threshold_reads_larp_hitch_ms_and_keeps_the_default() {
+        use super::parse_hitch_ms;
+        assert_eq!(parse_hitch_ms(None), 65);
+        assert_eq!(parse_hitch_ms(Some("35")), 35);
+        assert_eq!(parse_hitch_ms(Some(" 0 ")), 0);
+        assert_eq!(parse_hitch_ms(Some("")), 65);
+        assert_eq!(parse_hitch_ms(Some("fast")), 65);
+        assert_eq!(parse_hitch_ms(Some("-1")), 65);
+    }
+
+    /// The drain line: what the drains did ahead of submissions since the
+    /// last line and the textures they made, folded with the mip handles'
+    /// textures made ahead of them and those left to them, each reason by
+    /// its count; nothing while nothing moved.
+    #[test]
+    fn the_drain_line_says_what_the_drains_did_and_nothing_while_idle() {
+        use crate::texevents::DrainStats;
+        // A diagnostics build's line: 12 drains, 45.6 ms; 2 made by the
+        // texture-event drains and none for mip handles.
+        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, ..DrainStats::default() };
         assert_eq!(
-            ahead_line(AheadStats { made: 9, ..AheadStats::default() }).as_deref(),
-            Some("  mip handles' textures made ahead since the last line: 9")
+            drain_line(busy).as_deref(),
+            Some("  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 2 host textures made by them")
         );
-        let left = AheadStats { made: 300, no_place: 3, no_memory: 1 };
+        // Made by both: the total, then the mip handles' share of it.
+        let both = DrainStats { made: 2, made_handles: 5, ..busy };
+        assert!(
+            drain_line(both).is_some_and(|l| l.ends_with("; 7 host textures made by them (5 of them for mip handles)")),
+            "{:?}",
+            drain_line(both)
+        );
+        // Quiet: nothing ran, or what ran took no counted time and made nothing.
+        assert_eq!(drain_line(DrainStats::default()), None, "no drain");
+        assert_eq!(drain_line(DrainStats { drains: 40, ..DrainStats::default() }), None, "idle drains");
+        // A drain with no counted time that made a texture, by either, still says so.
+        let made_only = DrainStats { drains: 1, made: 1, ..DrainStats::default() };
+        assert!(drain_line(made_only).is_some_and(|l| l.ends_with("; 1 host textures made by them")));
+        let handles_only = DrainStats { drains: 1, made_handles: 1, ..DrainStats::default() };
+        assert!(
+            drain_line(handles_only)
+                .is_some_and(|l| l.ends_with("; 1 host textures made by them (1 of them for mip handles)")),
+            "{:?}",
+            drain_line(handles_only)
+        );
+        // The ahead figures folded in: made ahead, and what was left to the
+        // drains, each reason by its count; still quiet when only those moved
+        // and they are zero.
+        let ahead = DrainStats { made_handles: 5, made_ahead: 300, ahead_no_place: 3, ahead_no_memory: 1, ..busy };
         assert_eq!(
-            ahead_line(left).as_deref(),
+            drain_line(ahead).as_deref(),
             Some(
-                "  mip handles' textures made ahead since the last line: 300, 4 left to the drains (3 with no place \
+                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 7 host textures made by them \
+                 (5 of them for mip handles); 300 made ahead for mip handles, 4 left to the drains (3 with no place \
                  in the queue, 1 the host had no memory for)"
             )
         );
-        let none_ahead = AheadStats { made: 0, no_place: 2, no_memory: 0 };
+        let none_ahead = DrainStats { made_handles: 5, ahead_no_place: 2, ..busy };
+        assert!(
+            drain_line(none_ahead).is_some_and(|l| l.ends_with(
+                "; 0 made ahead for mip handles, 2 left to the drains (2 with no place in the queue, 0 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(none_ahead)
+        );
+        // A build that does not time the drains (no drain counted, no
+        // time): the textures alone, and nothing while none was made.
+        let untimed = DrainStats { made: 2, made_handles: 5, ..DrainStats::default() };
         assert_eq!(
-            ahead_line(none_ahead).as_deref(),
+            drain_line(untimed).as_deref(),
+            Some("  texture drains since the last line: 7 host textures made by them (5 of them for mip handles)")
+        );
+        assert_eq!(drain_line(DrainStats { drain_ns: 9_000, ..DrainStats::default() }), None, "time, no drain");
+        let ahead_only = DrainStats { made_ahead: 9, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(ahead_only).as_deref(),
+            Some("  texture drains since the last line: 0 host textures made by them; 9 made ahead for mip handles")
+        );
+        let left_only = DrainStats { ahead_no_place: 2, ahead_no_memory: 1, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(left_only).as_deref(),
             Some(
-                "  mip handles' textures made ahead since the last line: 0, 2 left to the drains (2 with no place \
-                 in the queue, 0 the host had no memory for)"
+                "  texture drains since the last line: 0 host textures made by them; 0 made ahead for mip handles, \
+                 3 left to the drains (2 with no place in the queue, 1 the host had no memory for)"
             )
         );
     }
