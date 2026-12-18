@@ -83,6 +83,9 @@ fn build() -> &'static [u8; 32] {
         // device probe's answer (`LARP_HOST_NATIVE16`) is no environment
         // variable of the translation's, so it is hashed as the state itself.
         hash.update(&[u8::from(larp_shader::emit::native_f16())]);
+        // And whether the opt-in D2 mesh fence pruning is in use: its raw
+        // switch follows the same rule as the manifest's settings.
+        hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
         // And whether a scalar descriptor joined after a per-lane skip keeps each
         // lane's own handle (`split_joins_per_lane`: the Windows AMD host bit,
         // which is no switch, and `LARP_AMD_SPLIT_JOINS`): the widened form and
@@ -92,7 +95,7 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
-            if *name == "LARP_WIDE_JOINS_ANY_GROUP" {
+            if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2") {
                 // Keyed per program by the rules digest (`emit::rules_for`), not here:
                 // unrelated shaders keep their translations when it changes.
                 continue;

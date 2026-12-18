@@ -379,6 +379,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Scoped per program by the translated code and the rules digest
     // (`larp_shader::emit::rules_for`), not a description input of every pipeline.
     "LARP_WIDE_JOINS_ANY_GROUP",
+    // Effective state (`shader_d2()`) is hashed by the translation settings;
+    // the raw value alone changes nothing.
+    "LARP_SHADER_D2",
 ];
 /// Nor do those with these prefixes: the preload run's own knobs, the log's,
 /// and the launcher's host-side configuration — `LARP_LINUX_*` is read by
@@ -882,15 +885,18 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // Whether native SM 6.2 16-bit float code is in use: the device probe's
     // answer is no environment variable, so it is named here.
     hash.update(&[u8::from(larp_shader::emit::native_f16())]);
+    // Whether the opt-in D2 mesh fence pruning is in use (LOADS and
+    // `LARP_SHADER_D2`), hashed as the effective state.
+    hash.update(&[u8::from(larp_shader::emit::shader_d2())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
-        if *name == "LARP_WIDE_JOINS_ANY_GROUP" {
+        if matches!(*name, "LARP_WIDE_JOINS_ANY_GROUP" | "LARP_SHADER_D2") {
             // Scoped per program by the translated code and the rules digest
-            // (`emit::rules_for`): the global settings leave it out so
-            // unrelated pipelines keep their identity.
+            // (`emit::rules_for`), or hashed above as the effective state: the
+            // raw value is left out here.
             hash.update(&[0]);
             continue;
         }
@@ -1472,6 +1478,7 @@ mod tests {
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
         "LARP_SDL_PATH",
+        "LARP_SHADER_D2",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_NAMES",
         "LARP_SHADER_OPT",

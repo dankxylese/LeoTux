@@ -279,6 +279,26 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether mesh fence pruning runs. Requires LOADS and defaults to off
+/// unless `LARP_SHADER_D2` enables it. The shader cache and warm manifest
+/// use this effective value.
+pub fn shader_d2() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    shader_opt() & bitcode::opt::LOADS != 0
+        && *ENABLED.get_or_init(|| match std::env::var("LARP_SHADER_D2") {
+            Err(_) => false,
+            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => true,
+                "" | "0" | "off" | "false" | "no" => false,
+                _ => {
+                    // Unknown words leave it off (no logger in this crate).
+                    let _ = value;
+                    false
+                }
+            },
+        })
+}
+
 /// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
 pub fn native_f16_asked() -> bool {
     shader_opt() & bitcode::opt::NATIVE_F16 != 0

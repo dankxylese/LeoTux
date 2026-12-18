@@ -42,12 +42,15 @@
 
 use std::hash::{Hash, Hasher};
 
+#[path = "d2.rs"]
+mod d2;
+
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, PACKED_HALF_STEPS,
     Term, Ty, TypeDef, V, for_each_operand, pred, successors,
 };
 use crate::emit::lower::f16_to_f32_bits;
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -952,7 +955,14 @@ impl Module {
 
 
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    #[cfg(test)]
+    fn optimise(&mut self, passes: u32) {
+        self.optimise_shader(passes, false, false);
+    }
+
+    /// Run the selected passes, then the optional D2 mesh fence pruning
+    /// before the final removal of dead instructions and declarations.
+    pub(crate) fn optimise_shader(&mut self, passes: u32, mesh: bool, d2: bool) {
         let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -1001,6 +1011,19 @@ impl Module {
                 }
             }
         }
+        if d2 && passes & LOADS != 0 {
+            // Segment at the original barriers, even redundant ones. The
+            // same-block raw SRV widening half of upstream d77e3a67 is not
+            // ported (it needs the coalesce_raw_loads machinery this tree
+            // does not have); only mesh fence pruning runs here.
+            let pruned = mesh && self.pass_barrier();
+            if pruned {
+                dead_clean = false;
+                if passes & DEAD == 0 {
+                    self.drop_unused_functions();
+                }
+            }
+        }
         if passes & DEAD != 0 {
             if !dead_clean {
                 let effects = effects.as_deref().expect("effects computed");
@@ -1014,6 +1037,58 @@ impl Module {
         }
         if passes & SINK != 0 {
             self.sink_to_lca();
+        }
+    }
+
+    /// Whether `h` is a handle of a view the program cannot write through
+    /// (a shader resource or constant buffer view), and not one of the
+    /// title's memory (`SLOT_MEMORY`).
+    fn read_only_handle(&self, h: V) -> bool {
+        let V::Inst(id) = h else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        let field = |c: V, n: usize| match c {
+            V::Const(c) => match &self.consts[c as usize].1 {
+                Const::Aggregate(fields) => {
+                    fields.get(n).and_then(|&x| self.int_k(V::Const(x))).map(|(_, x)| x)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            // Resource properties: the kind in bits 0-7 (1-13: textures,
+            // buffers, constant buffers), bits 12-14 a view written through.
+            "dx.op.annotateHandle" => {
+                let (Some(&inner), Some(&props)) = (args.get(1), args.get(2)) else {
+                    return false;
+                };
+                if !field(props, 0).is_some_and(|k| k & 0x7000 == 0 && (1..=13).contains(&(k & 0xff))) {
+                    return false;
+                }
+                match inner {
+                    V::Inst(i) if matches!(&self.insts[i as usize].op, Op::Call(g, _)
+                        if self.funcs[*g as usize].name == "dx.op.createHandleFromBinding") =>
+                    {
+                        self.read_only_handle(inner)
+                    }
+                    // Reject heap handles (`createHandleFromHeap`) and other dynamic
+                    // sources conservatively: a heap SRV can alias a writable UAV.
+                    _ => false,
+                }
+            }
+            // The binding: (first, last, space, class), class 0 an SRV and 2
+            // a CBV.
+            "dx.op.createHandleFromBinding" => {
+                let Some(&bind) = args.get(1) else { return false };
+                let memory = u64::from(SLOT_MEMORY);
+                matches!(field(bind, 3), Some(0 | 2))
+                    && !(field(bind, 2) == Some(u64::from(ROOT_CBV_SPACE))
+                        && field(bind, 0).is_some_and(|first| first <= memory)
+                        && field(bind, 1).is_some_and(|last| memory <= last))
+            }
+            _ => false,
         }
     }
 

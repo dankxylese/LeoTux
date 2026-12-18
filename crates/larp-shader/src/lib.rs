@@ -52,6 +52,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
@@ -108,6 +109,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_NO_LIVE_QUADS",
     "LARP_REFUSED_WRITE_REPORT",
     "LARP_SHADER_LOOP_LIMIT",
+    "LARP_SHADER_D2",
     "LARP_SHADER_OPT",
     "LARP_WIDE_JOINS_ANY_GROUP",
 ];
