@@ -86,14 +86,20 @@ Why `LARP_MIP_SEND_MAX` over `LARP_MIP_SEND_HOLD`, and why whole changes:
   the Nth `Shows` is the first N whole changes: it never takes an exchange without the
   uploads and card copies ahead of it, never splits a change's order across the
   boundary, and never skips an earlier op.
-- `mipcap.rs` is pure `std` and host-testable: `parse(Option<&str>)` (positive decimal
-  trimmed, else `None`) and `prefix(len, max, ends_change)` (the index after the max-th
-  `ends_change(i)`, or `len` when there are fewer; `max == 0` takes nothing).
-- `mips::take` reads the switch (outside `OPS`' lock), takes `OPS`' lock, and either
-  drains all or drains that prefix with `drain(..n)`; the remainder stays in `OPS` in
-  order. `mips::queue` and `mips::exchange` (`handle_shows` + ops under the same lock)
-  still run under `OPS`' lock, so the split is atomic with every exchange and with the
-  registry's entry.
+- `mipcap.rs` is pure `std` and host-testable: `parse(Option<&str>)` (positive
+  decimal ASCII digits only, trimmed, a leading `+` rejected, else `None`),
+  `prefix(len, max, ends_change)` (the index after the max-th `ends_change(i)`,
+  or `len` when there are fewer; `max == 0` takes nothing), and
+  `take_len(len, max, loaded, ends_change)` (all `len` when the queue holds a
+  loaded handle's change, else `prefix`; the verifier's loaded-handle fix).
+- `mips::take` reads the switch (outside `OPS`' lock), takes `OPS`' lock, and
+  takes all, or `take_len`'s prefix with `drain(..n)`; the remainder stays in
+  `OPS` in order. A loaded change (`Op::Shows { loaded: true, .. }`, set by
+  `hand_out_loaded`) makes `take_len` take the whole queue, so the cap never
+  holds back a loaded `Upload`+`Shows` (its texture is handed out by
+  `object_asked` before any drain). `mips::queue` and `mips::exchange`
+  (`handle_shows` + ops under the same lock) still run under `OPS`' lock, so
+  the split is atomic with every exchange and with the registry's entry.
 
 Why route (a) was not taken (research in this tree, for the record and the next lane):
 
@@ -130,33 +136,51 @@ Ordering and lifetime invariants checked for route (b):
   not delay `reads_pending` turning false, and does not delay its `handle_shows`
   registry exchange (also on the worker, under the `OPS` lock). What a deferred
   exchange leaves waiting is the drain's copies.
-- **Slots / hold.** Until the drain that takes the `Shows` sends its copies,
-  `Hosted::sent` stays 0 (`set_sent`, `texevents::handle_sent` and the slots remade
-  only run for `shows` taken by this drain, `host.rs:10046-10103`). A texture whose
-  copies no drain has sent waits behind the handle's entry (`texevents::handle_shows`
-  `waiting`), and every slot made showing the handle is held on its old texture until
-  `copied_before_any_reader` (`texevents::hold`, `Hosted::copied_before_any_reader`:
-  `sent != 0 && finished() + 1 >= sent`). So a deferred change shows the old texture
-  until the drain that sends it; no list reads an unfilled in-copy-state texture.
-- **Loaded handles.** `hand_out_loaded` queues `Op::Upload` + `Op::Shows` together
-  under `OPS`' lock (`mips.rs:2056-2086`), so a cap ending at `Shows` never separates
-  their upload from their exchange, and `mips::sent`/`level_image`'s `unsent` state
-  stays coherent until the drain that takes them.
-- **Release before a deferred send.** `release` can free a handle's record and
-  `handle_released` removes its registry entry while its `Shows` is still in `OPS`
-  (widened by the cap, but the same window exists today between an exchange on the
-  worker and the next drain). When the deferred `Shows` is later drained: `find` may
+- **Slots / hold.** Until the drain that takes a change's `Shows` sends its copies,
+  `Hosted::sent` is 0 (`set_sent` only runs for shows this drain takes,
+  `host.rs:10046-10053`). `texevents::handle_shows` puts a texture with `sent == 0`
+  into the handle's `waiting` list **whether or not the handle has an earlier entry**
+  (`miphold::exchange_waits`: `sent == 0`), so a first change never becomes the
+  handle's entry at exchange. Makings find the creation-null record
+  (`Miss::Creation`) for a first change, or the old entry for a later one, and
+  `hold` keeps slots on the old/none texture until `copied_before_any_reader`
+  (`texevents::hold`, `Hosted::copied_before_any_reader`: `sent != 0 &&
+  finished() + 1 >= sent`). An entry exists only after `texevents::handle_sent`
+  ran from a drain that took the `Op::Shows` and had set `sent` for that
+  submission, whose copy is ahead of every list sent after the write —
+  including a slot showing another texture (`SHOWED_OTHER`), made at once only
+  from such an entry. `handle_sent` inserts the first entry when the handle has
+  none (before the fix it required one); `texevents::release` removes `waiting`
+  entries in the released range too, leaving their `Hosted` holds.
+- **Loaded handles.** `hand_out_loaded` queues `Op::Upload` + `Op::Shows`
+  (`loaded: true`) together under `OPS`' lock (`mips.rs:2056-2086`); `object_asked`
+  hands out the loaded texture in `for_loaded`'s rest state with no
+  `sent`/`ready` check (`mips.rs:2221-2224`), relying on the next submission's
+  `mips_send` folding its upload ahead of the lists that name it. `mipcap::take_len`
+  therefore takes the whole queue when any loaded change waits in it, so the cap
+  never defers a loaded `Upload`+`Shows` and that pre-cap guarantee holds. A
+  submission with a loaded change in its queue is not bounded by the cap (loaded
+  placements are the world-load path, not the streaming burst); `mips::sent` and
+  `level_image`'s `unsent` state stay coherent too.
+- **Release before a deferred send.** `texevents::release` drops entries in the
+  released range and now also `waiting` entries there (their `Hosted` hold
+  released), so a first change whose handle is released before its drain leaves
+  no waiter behind. If its deferred `Op::Shows` is later drained: `find` may
   create its host texture (then it is dropped with the op's `Arc`), `set_sent` is
-  harmless, `handle_sent` finds no entry/waiter, and `mips::sent` finds no record and
+  harmless, `handle_sent` finds no waiter, and `mips::sent` finds no record and
   returns silently. No stale slot is remade because none shows the handle.
 - **Uploads of incomplete changes.** An `Op::Upload` whose change has not completed
   sits in `OPS` ahead of later completed changes' `Shows`; any prefix that reaches a
   later `Shows` includes it. That upload is sent before its `Shows`, which is the
   order it would have had; taking it alone across a boundary is safe.
-- **Backlog.** The cap is finite (`n` changes a submission); the burst is finite
-  (~123 changes in a second) and drains at `n × submissions/s`, so the queue drains
-  rather than growing without bound. A backlog is what the next run's `texsend`
-  textures/frame and `mips / send / make`/`/ copies` rows will show.
+- **Backlog.** The cap bounds one drain at `n` changes, but the queue drains only
+  when capacity `n × submissions/s` exceeds arrival. The entry burst is finite
+  (~123 changes in a second; cap 30 with ~9 submissions/s drains it), but interior
+  streaming has run 12–14.4 textures/frame at ~9 submissions/frame
+  (`dense-levers-2`), so a small `n` (1–2) can accumulate and hold upload buffers
+  in `OPS` (`Op::Upload` holds its buffer until sent), growing memory and
+  deferring changes further; pick `n` with headroom and watch `texsend`
+  textures/frame and the `/ make`/`/ copies` rows.
 
 Switch classification / docs:
 
@@ -177,8 +201,11 @@ Counts read from `git show --stat` at the commits themselves.
 | `dedad0b5` | `test(larp-gpu): pin the mips send split rows, make and copies (T30-35)` | 2 files, **63 insertions(+)** — `host.rs` +22 (the stall-line test), `submitzones.rs` +41 (the table tests) |
 | `70943d62` | `feat(larp-gpu): split mips / send into make and copies rows (T30-35)` | 2 files, **29 insertions(+), 2 deletions(-)** — `host.rs` +6/-1 (the two `part()` guards), `submitzones.rs` +23/-1 (variants, `ALL`/`part_of`/`name`/`of`, `MIPS_SEND_PARTS`, glue table, stray-part test update) |
 | `1072cfc8` | `test(larp-gpu): pin the mip send cap's parse and whole-change prefix (T30-35)` | 2 files, **73 insertions(+)** — `lib.rs` +1 (`mod mipcap`), `mipcap.rs` +72 (stubs and 2 tests) |
-| `bf9cfe8f` | `feat(larp-gpu): cap mip sends per submission behind LARP_MIP_SEND_MAX (T30-35)` | 4 files, **56 insertions(+), 7 deletions(-)** — `mipcap.rs` +18/-3 (implementations), `mips.rs` +34/-3 (`send_max`, `take` cap, `OnceLock`), `pipeline/manifest.rs` +3/-1 (`RUNTIME_ONLY`, `CODE_READS`, env test list), `docs/environment-variables.md` +1 (the row) |
-| this file's commit | `docs(knowledge-base): the record for lane s30-mipsend-smooth (T30-35)` | 1 file, this record |
+| `bf9cfe8f` | `feat(larp-gpu)`: cap mip sends per submission behind LARP_MIP_SEND_MAX (T30-35) | 4 files, **56 insertions(+), 7 deletions(-)** — `mipcap.rs` +18/-3 (implementations), `mips.rs` +34/-3 (`send_max`, `take` cap, `OnceLock`), `pipeline/manifest.rs` +3/-1 (`RUNTIME_ONLY`, `CODE_READS`, env test list), `docs/environment-variables.md` +1 (the row) |
+| `e5a4191d` | `docs(knowledge-base)`: the record for lane s30-mipsend-smooth (T30-35) | 1 file, **297 insertions(+)** — this record's first version |
+| `84c9e7a6` | `test(larp-gpu)`: pin the unsent-entry wait and the loaded-change force-drain (T30-35) | 3 files, **59 insertions(+)** — `lib.rs` +1 (`mod miphold`), `mipcap.rs` +20 (`take_len` stub, `+5` assertion, loaded test), `miphold.rs` +38 (module and test) |
+| `f23b04e6` | `fix(larp-gpu)`: hold unsent handle entries back, force-drain loaded changes (T30-35) | 7 files, **75 insertions(+), 46 deletions(-)** — `host.rs` +1/-1 (`Shows { .. }`), `mipcap.rs` +13/-7 (`parse` ASCII digits, `take_len`), `miphold.rs` +1/-2 (`exchange_waits`), `mips.rs` +12/-6 (`Op::Shows::loaded`, take force-drain), `submitzones.rs` +2/-2 (stray-part test doc), `texevents.rs` +45/-27 (wait with no entry, `handle_sent` inserts first entry, `release` drops waiters), `docs/environment-variables.md` +1/-1 (loaded force-drain, first-change wait, backlog note) |
+| this file's commit | `docs(knowledge-base)`: update the record for the verifier's finding (T30-35) | 1 file, this record |
 
 Note: `70943d62`'s commit message says `RED at deadd0b5`; the test-first commit is
 `dedad0b5` (typo in the message, not rewritten — no history rewrites in a lane).
@@ -199,7 +226,14 @@ outside the tree:
 - **`mipcap.rs` host probe** (same toolchain, `rustc` test harness on the file alone).
   At `1072cfc8` (stubs): **0 passed, 2 failed** — `parse(Some("30"))` returned `None`
   where `Some(30)` was asked, and `prefix(7, 1, ...)` returned `7` where `2` was asked.
-  At `bf9cfe8f` and at head: **2 passed, 0 failed**.
+  At `bf9cfe8f`: **2 passed, 0 failed**. At `84c9e7a6` (the verifier fix's test-first
+  commit, `take_len` stub and `+5` assertion): **1 passed, 2 failed** — `parse` still
+  needed the `+5` rejection and `take_len(7, 1, true, ...)` returned `2` where `7` was
+  asked (the loaded-change force-drain). At `f23b04e6` and at head: **3 passed, 0
+  failed**.
+- **`miphold.rs` host probe** (same toolchain, file alone). At `84c9e7a6` (stub):
+  **0 passed, 1 failed** (`exchange_waits(0)` returned `false` where `true` was asked).
+  At `f23b04e6` and at head: **1 passed, 0 failed**.
 
 The `host.rs` test `submitting_line_names_the_part_of_mips_send` and the `submitzones`
 tests are compiled into `larp-gpu`'s Windows test binary, which a lane may not run;
@@ -214,12 +248,13 @@ Environment exactly as the common brief (`x86_64-pc-windows-msvc`, `clang-cl-xwi
 
 | gate | result |
 |---|---|
-| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0 at head `bf9cfe8f`: `Finished dev profile ... in 4m 10s` (cold); 0 warnings (`grep -c '^warning'` = 0) |
-| same with `--features diagnostics` | exit 0 at head `bf9cfe8f`: `Finished dev profile ... in 30.43s`; 0 warnings (`grep -c '^warning'` = 0) |
-| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0 at head `bf9cfe8f`: `Finished dev profile ... in 51.74s`; 0 warnings (`grep -c '^warning'` = 0) |
-| same with `--features diagnostics` | exit 0 at head `bf9cfe8f`: `Finished dev profile ... in 30.13s`; 0 warnings (`grep -c '^warning'` = 0) |
+| `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` | exit 0 at first head `bf9cfe8f`: `Finished dev profile ... in 4m 10s` (cold); rerun at fix head `f23b04e6`: `in 4.44s`; 0 warnings (`grep -c '^warning'` = 0) |
+| same with `--features diagnostics` | exit 0 at `bf9cfe8f`: `in 30.43s`; rerun at `f23b04e6`: `in 4.97s`; 0 warnings (`grep -c '^warning'` = 0) |
+| `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests` | exit 0 at `bf9cfe8f`: `in 51.74s`; rerun at `f23b04e6`: `in 5.88s`; 0 warnings (`grep -c '^warning'` = 0) |
+| same with `--features diagnostics` | exit 0 at `bf9cfe8f`: `in 30.13s`; rerun at `f23b04e6`: `in 8.12s`; 0 warnings (`grep -c '^warning'` = 0) |
 | host `submitzones.rs` probe | 37 passed, 0 failed at `70943d62` and head (RED `dedad0b5`: 13 errors) |
-| host `mipcap.rs` probe | 2 passed, 0 failed at `bf9cfe8f` and head (RED `1072cfc8`: 0 passed, 2 failed) |
+| host `mipcap.rs` probe | 3 passed, 0 failed at `f23b04e6` and head (RED `1072cfc8`: 0/2; RED `84c9e7a6`: 1/2) |
+| host `miphold.rs` probe | 1 passed, 0 failed at `f23b04e6` and head (RED `84c9e7a6`: 0/1) |
 | docs: `for t in tests/test_*.py; do python3 -I "$t"; done` | 11 files, all OK (`test_check_no_game_data` 8, `test_docs_cli_flags` 4, `test_docs_design_rows` 4, `test_docs_links` 7, `test_docs_list_items` 3, `test_docs_pr_template` 2, `test_docs_repeated_lines` 2, `test_docs_repo_paths` 3, `test_docs_table_ids` 2, `test_docs_table_rows` 2, `test_run_log` 14) |
 | `python3 -I scripts/check_no_game_data.py` | exit 0 at head |
 | manifest classification check (python over `pipeline/manifest.rs`) | `CODE_READS` 240 names, sorted, repeat-free, contains `LARP_MIP_SEND_MAX` once; `RUNTIME_ONLY` 222 names, contains it once, no duplicates |
@@ -229,8 +264,8 @@ tests, including the new `the_mips_send_split_names_make_and_copies_and_the_send
 the updated `a_part_of_a_part_is_named_with_its_whole_path` /
 `every_part_of_a_stage_is_in_that_stages_glue_list` /
 `stage_text_counts_a_stray_part_of_a_part_on_its_own`, the new
-`submitting_line_names_the_part_of_mips_send`, and the `mipcap` tests as compiled into
-the crate; the manifest guard tests `every_switch_the_crates_read_is_classified`,
+`submitting_line_names_the_part_of_mips_send`, and the `mipcap`/`miphold` tests as
+compiled into the crate; the manifest guard tests `every_switch_the_crates_read_is_classified`,
 `the_code_side_list_names_the_known_reads` and `the_environment_leaves_out_runtime_knobs`;
 no Windows test binary was run, and no game run was possible, so every timing below is
 **owed**.
@@ -289,9 +324,69 @@ Same route and defaults as `dense-levers-2` with `LARP_CARD_TIMES=1 LARP_STALL_S
 - **Switch/docs:** confirm `LARP_MIP_SEND_MAX` is in `RUNTIME_ONLY` and `CODE_READS`
   (sorted, no repeats) and the env-test list, and its `docs/environment-variables.md`
   row has no bare flag token; the `the_environment_leaves_out_runtime_knobs` list in
-  `manifest.rs` was updated with it. `mipcap.rs` is pure `std`; its probe proves parse
-  and prefix but not the `mips::take` wiring (no host `Host` without a D3D12 device),
-  which is checked by reading the diff and the Wine gate's Windows tests.
+  `manifest.rs` was updated with it. `mipcap.rs` and `miphold.rs` are pure `std`; their
+  probes prove parse, prefix, `take_len` and `exchange_waits` but not the `mips::take`
+  wiring, the `handle_shows`/`handle_sent` registry flow or the loaded force-drain in
+  `Op::Shows` (no host `Host` without a D3D12 device), which are checked by reading the
+  diff and the Wine gate's Windows tests.
 - **Open items / owed:** the Windows test binaries and timings above; the commit
   message typo (`deadd0b5` for `dedad0b5`) left as-is per no-history-rewrite; the
   default stays off until a run measures the arm.
+
+## 7. Verifier finding and fix (commit `f23b04e6`, test first in `84c9e7a6`)
+
+The fresh-context verifier returned FAIL on the first head (`e5a4191d`) with one
+substantive finding: a held-back change could expose an unsent texture to the title
+before its copies were queued. The "old texture stays until the drain" guarantee only
+held when the handle already had a registry entry.
+
+1. **First change of a handle.** `handle_shows` used
+   `waits = sent == 0 && entries.contains_key(&handle)`, so a first change (or one whose
+   entry had been removed) inserted its unsent texture as the entry at once. A slot made
+   at once (`SHOWED_OTHER`, `hold`'s `keep` only covers `SHOWED_IN_PLACE | SHOWED_MOVED
+   | SHOWED_NOTHING`) then named that unfilled, never-drained texture; its justification
+   ("every list sent after the write is ordered after the copy") relied on the drain
+   taking the `Shows` in the same submission, which the cap can defer. **Fix:**
+   `handle_shows` waits whenever `sent == 0`, with or without an earlier entry
+   (`miphold::exchange_waits`), and `handle_sent` inserts the first entry when the
+   handle has none (it previously bailed out and released the entry's hold). A first
+   change's makings now see `Miss::Creation` (the creation-null record) until the drain
+   that takes its `Shows` makes it the entry. `texevents::release` also removes
+   `waiting` entries in the released range, so a first change released before its drain
+   leaves no waiter (its `Hosted` hold is let go there).
+2. **Loaded handles.** `hand_out_loaded` set `record.shown` and queued `Upload`+`Shows`
+   before any drain, and `object_asked` returns `AtHandle::Loaded(texture, hosted.rest())`
+   with no `sent`/`ready` check; if the cap deferred that `Shows`, the title's lists
+   read the unfilled texture in the legal shader-read state (`level_image` has a CPU
+   `unsent` fallback, `object_asked` has none). **Fix:** `Op::Shows` carries `loaded`
+   (true in `hand_out_loaded`, false in `exchange`); `mipcap::take_len` returns the whole
+   queue when a loaded change waits in it, so the cap never holds back a loaded
+   `Upload`+`Shows` and the pre-cap "next submission drains its upload ahead of the
+   lists that name it" guarantee holds. A submission with a loaded change in its queue
+   is not bounded by the cap (loaded placements are the world-load path).
+3. **Record claims corrected** in §1 above (slots/hold, loaded handles, release, backlog)
+   — the first version overstated the invariant for first-change handles and omitted
+   that loaded hand-out is not gated on `sent`.
+
+Notes addressed:
+
+- **(a) `+5`.** `mipcap::parse` now requires ASCII digits only (after trimming), so a
+  leading `+` is off as the docs row says; the test adds `+5` to the off cases.
+- **(b) Backlog.** §1's backlog bullet and the docs row now state that the cap only
+  drains the queue when `n × submissions/s` exceeds arrival; interior streaming has run
+  12–14.4 textures/frame at ~9 submissions/frame, so a small `n` (1–2) can accumulate
+  and hold upload buffers in `OPS` — pick `n` with headroom.
+- **(c) Stray-part test doc.** `stage_text_counts_a_stray_part_of_a_part_on_its_own`'s
+  doc comment now says the stray part's own `/ other` glue is named (its parts at 0.00)
+  and its absent parent's is not.
+
+Re-verification: the two new pure probes are `miphold.rs` (1 test) and the extended
+`mipcap.rs` (3 tests), both green at `f23b04e6`; the submitzones probe stays at 37
+passed; both cargo arms and both diagnostics arms of `larp` and `larp-gpu` exited 0
+with 0 warnings at `f23b04e6`; docs tests and `check_no_game_data` were re-run on the
+tracked tree at this update. The re-verifier should check: `handle_shows` waits for
+`sent == 0` unconditionally, `handle_sent` inserts a first entry and `release` clears
+waiting-only addresses; `Op::Shows::loaded` is set only by `hand_out_loaded` and
+`take_len` takes the whole queue (so `object_asked` cannot be exposed); the two
+corrected §1 bullets; and the parse rejection of `+5`. Windows test binaries and
+timings remain owed to the Wine gate, as above.
