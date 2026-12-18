@@ -461,7 +461,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_POSITIONS_MB",
     "LARP_RT_WHOLE",
     "LARP_TEXTURE_AT_CACHE",
-    "LARP_TILES_AFTER_COPIES",
     "LARP_WINE_NO_SPARSE",
     // Presentation's other names: HDR10 output, the window's borderless and
     // tearing modes, the theme and the overlay's parts, the upscalers' and
@@ -1782,7 +1781,6 @@ mod tests {
         "LARP_TEXTURE_AT_CACHE",
         "LARP_TEXTURE_DETAIL",
         "LARP_TEX_DEDUPE",
-        "LARP_TILES_AFTER_COPIES",
         "LARP_TITLE_MEMORY",
         "LARP_TRACY_FINE",
         "LARP_TRACY_WAIT",
