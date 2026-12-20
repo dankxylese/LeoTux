@@ -574,6 +574,10 @@ class ParseRobustness(Harness):
             "async close")
         self.assertEqual(
             larp_run.excused_by(
+                f"{t(4)}  INFO larp_gpu::host::closing: closes a frame: async 4.00, stolen 0.00, waited 0.00, join 0.4 us"),
+            "async close")
+        self.assertEqual(
+            larp_run.excused_by(
                 f"{t(4)}  WARN {HOST}: hitch: frame interval exceeded threshold dt_ms=67.2 prep_ms=2.5 pre_prep_ms=0.2 gpu_wait_ms=0.0 draws=1 making=50322"),
             "hitch")
         self.assertEqual(

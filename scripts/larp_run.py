@@ -172,7 +172,7 @@ EXCUSED = (
     #   async close: the once-a-run LARP_ASYNC_CLOSE state line (target larp_gpu::host::closing).
     ("async close", re.compile(
         r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+INFO\s+larp_gpu::host::closing:\s+"
-        r"perf: async command-list close worker \(LARP_ASYNC_CLOSE\)")),
+        r"(?:perf: async command-list close worker \(LARP_ASYNC_CLOSE\)|closes a frame: )")),
     #   hitch:      the WARN long-frame report (`hitch: frame interval exceeded threshold ...`)
     #               and its detail (`submission detail for long frame ...`) at the host target.
     ("hitch", re.compile(
