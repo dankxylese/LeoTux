@@ -564,6 +564,22 @@ class ParseRobustness(Harness):
             larp_run.excused_by(
                 f"{t(4)}  INFO larp_gpu::host::sendprep: send as prepared (LARP_SEND_AS_PREPARED=report, report only) at exit: frames=1"),
             "send as prepared")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO {HOST}:   texture drains since the last line: 1 host textures made by them (1 of them for mip handles); 366 made ahead for mip handles"),
+            "texture drains")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  INFO larp_gpu::host::closing: perf: async command-list close worker (LARP_ASYNC_CLOSE) on=false"),
+            "async close")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  WARN {HOST}: hitch: frame interval exceeded threshold dt_ms=67.2 prep_ms=2.5 pre_prep_ms=0.2 gpu_wait_ms=0.0 draws=1 making=50322"),
+            "hitch")
+        self.assertEqual(
+            larp_run.excused_by(
+                f"{t(4)}  WARN {HOST}: submission detail for long frame: waited for memory 12.3 ms"),
+            "hitch")
         # A frame line is not an excuse, and neither is a frame line cut short.
         self.assertIsNone(larp_run.excused_by(window(
             t(5), 33.2, 30.1, 3000, longest=45.0, presents=150)[1]))

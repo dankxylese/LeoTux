@@ -165,6 +165,19 @@ EXCUSED = (
     ("send as prepared", re.compile(
         r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+INFO\s+larp_gpu::host::sendprep:\s+"
         r"send as prepared")),
+    #   texture drains: the 5 s line of the drains since the last line
+    #               (`  texture drains since the last line: ...`), at the host target.
+    ("texture drains", re.compile(
+        HOST_PREFIX + r"\s*texture drains since the last line: ")),
+    #   async close: the once-a-run LARP_ASYNC_CLOSE state line (target larp_gpu::host::closing).
+    ("async close", re.compile(
+        r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+INFO\s+larp_gpu::host::closing:\s+"
+        r"perf: async command-list close worker \(LARP_ASYNC_CLOSE\)")),
+    #   hitch:      the WARN long-frame report (`hitch: frame interval exceeded threshold ...`)
+    #               and its detail (`submission detail for long frame ...`) at the host target.
+    ("hitch", re.compile(
+        r"^(?P<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?)\s+WARN\s+larp_gpu::host:\s+"
+        r"(?:hitch: frame interval exceeded threshold|submission detail for long frame)")),
 )
 # f9d5a35's tail on the frame line, after the counted fields and the dropped
 # ones: the card's busy share, or the wording it uses when no card clock answers
