@@ -32,14 +32,17 @@
 #
 # The defaults are the reference configuration — run `tenlanes-1`, the best
 # measured run (docs/knowledge-base/run-performance-tracker.md): four dstorage
-# workers at below priority, the mip cache at 2,048 MiB, coalescing on. Texture
-# dedupe is off (it measured inert, and a mistake in it is a stale level rather
-# than a slow frame); the best run had it on, so `--set dedupe=1` is that arm.
-# `auto` on workers, priority and mips exports nothing, so
-# `linux/run.sh` and its environment file (~/.config/larp/linux.env) decide —
-# this box's env file sets the mip ceiling, and the card-derived 128-512 MiB
-# applies only when neither does. Coalesce and dedupe take 0/1 only; both were
-# measured inert on this title.
+# workers at below priority, coalescing on, and the mip cache at 3,072 MiB
+# (the `s33-mips3072` arm: median 32.90 ms, buckets 31.9/34.9/40.2 against
+# 33.7/38.0/44.7, dropped 0.00 a frame against 89.9 at 2,048; owner: no
+# pop-in). Texture dedupe is off (it measured inert, and a mistake in it is a
+# stale level rather than a slow frame); the best run had it on, so
+# `--set dedupe=1` is that arm. `auto` on workers, priority and mips exports
+# nothing, so `linux/run.sh` and its environment file
+# (~/.config/larp/linux.env) decide — run.sh defaults the mip ceiling to
+# 3,072 MiB too, the env file wins over that, and the card-derived 128-512 MiB
+# applies only to a start that sets neither. Coalesce and dedupe take 0/1
+# only; both were measured inert on this title.
 #
 # The three dense-scene switches from the 2026-12-17 batch-4 arms are on too:
 # LARP_HOST_FLOAT=24 (bits 3+4: the plain legacy_mul product and the f16 NaN
@@ -47,10 +50,14 @@
 # fed heap written in place where the device supports it, staging otherwise)
 # and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread); with them
 # LARP_INPLACE_OBJECTS=1 (buffer objects and taken buffers written in place in
-# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). A
-# value in the environment or ~/.config/larp/linux.env wins;
-# LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0, LARP_SUBMIT_AHEAD=0 and
-# LARP_INPLACE_OBJECTS=0 turn them off.
+# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). The
+# shader optimiser mask is on at LARP_SHADER_OPT=6271 (the `s33-opt6271` arm:
+# median 32.75 ms, buckets 29.9/34.6/40.5; owner: felt good) — the established
+# passes (127) plus bits 2048 and 4096; the native-16 bit 1024 is NOT part of
+# it (its device probe fails on this host). A value in the environment or
+# ~/.config/larp/linux.env wins; LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0,
+# LARP_SUBMIT_AHEAD=0, LARP_INPLACE_OBJECTS=0 and LARP_SHADER_OPT=127 turn
+# each back off.
 # LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
 # mode is a race.
 #
@@ -94,9 +101,11 @@ declare -A CFG=(
   [preload]=""
   [budget]=8
   # The reference run's arms (tenlanes-1, the best measured): see the header.
+  # mips is the s33-mips3072 arm (32.90 ms, 0.00 dropped a frame), not
+  # tenlanes-1's 2,048.
   [workers]=4
   [priority]=below
-  [mips]=2048
+  [mips]=3072
   [coalesce]=1
   # Off by default: measured inert on this title, and its failure mode is a stale
   # level on the card rather than a slow frame. The best run had it on; the
@@ -364,11 +373,14 @@ compose() {
   case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
   ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
   # The dense-scene switches are the launcher's defaults now (T30-27; the
-  # in-place objects switch joined them after `dense-inplace-1`).
+  # in-place objects switch joined them after `dense-inplace-1`), and the
+  # shader optimiser mask joined them after `s33-opt6271` (127 + bits
+  # 2048/4096; bit 1024, native-16, is opt-in and its probe fails on this
+  # host).
   # The caller's environment wins, then linux.env, then the default;
   # linux/run.sh repeats the same defaults for a direct launch.
   local sw name val
-  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1; do
+  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1 LARP_SHADER_OPT=6271; do
     name="${sw%%=*}"; val="${!name:-}"
     [ -n "$val" ] || val="$(linux_env_value "$name")"
     ENVV+=( "$name=${val:-${sw#*=}}" )
@@ -444,7 +456,7 @@ show() {
     *)    printf 'priority    %s (LARP_DSTORAGE_PRIORITY, the pool'"'"'s workers)\n' "${CFG[priority]}" ;;
   esac
   case "${CFG[mips]}" in
-    auto) printf 'kept mips   auto (nothing exported: run.sh and ~/.config/larp/linux.env decide; the card-derived 128-512 MiB only when neither sets it)\n' ;;
+    auto) printf 'kept mips   auto (nothing exported: run.sh and ~/.config/larp/linux.env decide; run.sh defaults 3072 MiB, the env file wins over that, and the card-derived 128-512 MiB applies only when neither sets it)\n' ;;
     *)    printf 'kept mips   %s MiB (LARP_KEPT_MIPS_MB)\n' "${CFG[mips]}" ;;
   esac
   printf 'coalesce    %s (LARP_DSTORAGE_COALESCE; measured inert on this title)\n' "${CFG[coalesce]}"
@@ -826,10 +838,11 @@ self_test() {
   # best measured run) exported these five arms, and a run started from the
   # launcher must be the run the tracker's best row measured. Each is a setting
   # so an arm is one --set away, and `auto` hands the choice back to run.sh/the
-  # layer.
+  # layer. mips is the later `s33-mips3072` arm (32.90 ms, 0.00 dropped a
+  # frame, owner: no pop-in) rather than tenlanes-1's 2,048.
   expect_word   workers_default  "LARP_DSTORAGE_WORKERS=4" --print
   expect_word   priority_default "LARP_DSTORAGE_PRIORITY=below" --print
-  expect_word   mips_default     "LARP_KEPT_MIPS_MB=2048" --print
+  expect_word   mips_default     "LARP_KEPT_MIPS_MB=3072" --print
   expect_word   coalesce_default "LARP_DSTORAGE_COALESCE=1" --print
   expect_word   dedupe_default   "LARP_TEX_DEDUPE=0" --print
   expect_absent workers_auto     "LARP_DSTORAGE_WORKERS" --set workers=auto --print
@@ -841,7 +854,7 @@ self_test() {
   expect_word   coalesce_off     "LARP_DSTORAGE_COALESCE=0" --set coalesce=0 --print
   expect_word   dedupe_on        "LARP_TEX_DEDUPE=1" --set dedupe=1 --print
   expect        show_workers     "workers     4 (LARP_DSTORAGE_WORKERS" --show
-  expect        show_mips        "kept mips   2048 MiB (LARP_KEPT_MIPS_MB" --show
+  expect        show_mips        "kept mips   3072 MiB (LARP_KEPT_MIPS_MB" --show
   refuse bad_workers workers --set workers=0 --print
   refuse bad_priority priority --set priority=high --print
   refuse bad_mips mips --set mips=lots --print
@@ -855,25 +868,31 @@ self_test() {
 
   # T30-27: the three dense-scene switches are the launcher's defaults now
   # (2026-12-17 batch-4 arms), and a value from the environment or linux.env
-  # still wins over the default.
+  # still wins over the default. The shader optimiser mask joined them after
+  # `s33-opt6271` (127 + bits 2048/4096; bit 1024 is opt-in and its probe
+  # fails on this host).
   expect_word host_float_default   "LARP_HOST_FLOAT=24" --print
   expect_word fed_upload_default   "LARP_FED_GPU_UPLOAD=1" --print
   expect_word submit_ahead_default "LARP_SUBMIT_AHEAD=1" --print
   expect_word inplace_default      "LARP_INPLACE_OBJECTS=1" --print
-  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 LARP_INPLACE_OBJECTS=0 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_word shader_opt_default   "LARP_SHADER_OPT=6271" --print
+  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 LARP_INPLACE_OBJECTS=0 LARP_SHADER_OPT=127 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_wins
   expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_wins
   expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_wins
   expect_sub "$out" "LARP_INPLACE_OBJECTS=0" inplace_env_wins
+  expect_sub "$out" "LARP_SHADER_OPT=127" shader_opt_env_wins
   mkdir -p "$tmp/larp"
-  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\nLARP_INPLACE_OBJECTS=0\n' > "$tmp/larp/linux.env"
+  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\nLARP_INPLACE_OBJECTS=0\nLARP_SHADER_OPT=127\n' > "$tmp/larp/linux.env"
   out="$(LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_file_wins
   expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_file_wins
   expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_file_wins
   expect_sub "$out" "LARP_INPLACE_OBJECTS=0" inplace_env_file_wins
-  out="$(LARP_HOST_FLOAT=8 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  expect_sub "$out" "LARP_SHADER_OPT=127" shader_opt_env_file_wins
+  out="$(LARP_HOST_FLOAT=8 LARP_SHADER_OPT=1151 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=8" host_float_shell_beats_env_file
+  expect_sub "$out" "LARP_SHADER_OPT=1151" shader_opt_shell_beats_env_file
   rm -f "$tmp/larp/linux.env"
 
   # N4: a named run hands the name on, so the log run.sh writes is `<name>.play.log`

@@ -35,18 +35,23 @@ The best reference-route run on this fork is still `tenlanes-1`, master `a03ab27
 samples, dstorage at four workers at `below` priority — the branch `best-run` now points at the
 current master instead (the dense-scene work below); `tenlanes-1`'s own record is its commit.
 **That run's arms are the
-launcher's defaults** (`play.sh`: `workers=4`, `priority=below`, `mips=2048`, `coalesce=1`,
+launcher's defaults** (`play.sh`: `workers=4`, `priority=below`, `coalesce=1`,
 `dedupe=0` — texture dedupe was on in the run but measured inert, and a mistake in it is a stale level
 on the card rather than a slow frame, so it is off unless asked for (`--set dedupe=1` is the run's arm);
 each is a `--set` away, and `auto` on the first three exports nothing so
-`run.sh` and its environment file choose), and the 2026-12-17 dense-scene batch's three switches are
+`run.sh` and its environment file choose), with the mip cache ceiling now at
+**3,072 MiB** instead of `tenlanes-1`'s 2,048 (the s33 arm: 32.90 ms median, 0.00 mips dropped a
+frame against 89.9 at 2,048; owner: no pop-in), and the 2026-12-17 dense-scene batch's three switches are
 on by default as well — `LARP_HOST_FLOAT=24` (bits 3+4: the plain `legacy_mul` product and the f16 NaN
 arm dropped, a documented fast-math divergence from the console), `LARP_FED_GPU_UPLOAD=1` (the fed heap
 written in place, staging when the device reports `GPUUploadHeapSupported=false`) and
 `LARP_SUBMIT_AHEAD=1` (title queue calls on their own thread); `play.sh` and `linux/run.sh` both default
 them, and `LARP_HOST_FLOAT=0`, `LARP_FED_GPU_UPLOAD=0` and `LARP_SUBMIT_AHEAD=0` in the environment or
 `linux.env` turn each back off (`LARP_COPY_WAIT_SMART` stays off: 0 skips in the dense scene, and its
-failure mode is a race) — so a run started from the launcher
+failure mode is a race). The shader optimiser mask is a launcher default too — `LARP_SHADER_OPT=6271`,
+the established passes (`127`) plus bits `2048`/`4096` (the s33 arm: 32.75 ms median; owner: felt good;
+bit `1024`, native-16, is not in it and its device probe fails on this host) — and `LARP_INPLACE_OBJECTS=1`
+(buffer objects and taken buffers written in place, the 30 fps dense-spot arm) — so a run started from the launcher
 carries this row's configuration apart from texture dedupe — the uncapped scope and the instruments
 stay the run harness's:
 
