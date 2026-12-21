@@ -95,3 +95,11 @@ some models rendered black and the frame was worse (owner report). So only the `
 default stays in this lane; the `LARP_SHADER_OPT=6271` launcher default is deferred pending a shader-opt
 correctness investigation, and this lane's play.sh / linux/run.sh / docs / self-test edits for it were reverted
 in the follow-up commit on this branch. The layer's own LARP_SHADER_OPT default remains 127.
+
+
+## Verifier round-1 fixes (orchestrator, before merge)
+
+Verifier FAIL on leftovers after the deferral: README.md still claimed `LARP_SHADER_OPT=6271` as a launcher
+default (removed; `auto` antecedent fixed), dangling "The" in play.sh's comment fixed, the env-table row for
+`LARP_KEPT_MIPS_MB` no longer says "not a setting", and AGENTS.md's two launcher-default mentions updated from
+2048 to 3072 (orchestrator edit of the protected file).

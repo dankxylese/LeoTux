@@ -50,8 +50,8 @@
 # fed heap written in place where the device supports it, staging otherwise)
 # and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread); with them
 # LARP_INPLACE_OBJECTS=1 (buffer objects and taken buffers written in place in
-# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). The
-# A value in the environment or ~/.config/larp/linux.env wins;
+# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). A
+# value in the environment or ~/.config/larp/linux.env wins;
 # LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0, LARP_SUBMIT_AHEAD=0 and
 # LARP_INPLACE_OBJECTS=0 turn them off.
 # LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
