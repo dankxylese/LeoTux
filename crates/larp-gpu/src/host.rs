@@ -4493,7 +4493,7 @@ fn create() -> windows::core::Result<Host> {
                 "shader translation: a descriptor joined after a per-lane skip keeps each lane's own handle (LARP_AMD_SPLIT_JOINS)"
             );
         }
-        Ok(Host {
+        let host = Host {
             raytracing_tier: raytracing_tier(&device),
             device,
             queues: [queue, compute],
@@ -4515,7 +4515,12 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
-        })
+        };
+        // The mesh count report's binder (`LARP_MESH_EXACT`): made here, with
+        // the device, before anything translates — the switch's effective
+        // mode is part of the cache's key (`crate::meshreport`).
+        crate::meshreport::attach(&host);
+        Ok(host)
     }
 }
 
@@ -18357,6 +18362,10 @@ impl Meter {
             // (`crate::undeclared`, `LARP_UNDECLARED`): at INFO, in a release
             // build too.
             crate::undeclared::line(line_frames);
+            // The mesh count report and the translator's tally
+            // (`LARP_MESH_EXACT`, every mode): at INFO in a release build
+            // too, one line a period while the mode is on.
+            crate::meshreport::report();
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
             {

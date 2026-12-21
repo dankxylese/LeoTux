@@ -35,9 +35,14 @@
 //! A program's counts clamped to the declared maxima, and the culls that
 //! keep vertices and primitives past the counts out of the host's view, are
 //! the lowering's side (`emit::lower`'s `meshcounts` child module). The
-//! host-side report buffer is not bound by this tree's `larp-gpu` (upstream
-//! 5414ec2 has the shader side of the buffer and no host reader for it
-//! either): where the slot is null, the adds do nothing.
+//! host-side report buffer is bound by this tree's `larp-gpu` (`meshreport`):
+//! a buffer of `MESH_REPORT_BUCKETS * MESH_REPORT_DWORDS` dwords shown at
+//! [`super::shader::mesh_report_slot`] in the view heap, read and cleared
+//! every report period (`emit::meshreport` is the layout and reader). A host
+//! that cannot bind it says so ([`set_mesh_report_binder`]) and every
+//! mesh-exact mode acts as off ([`mesh_exact`]): a translation never runs
+//! the lowering without the host's side of the switch (the fail-safe; never
+//! silent black textures).
 //!
 //! The plan's conditions are conservative: a program whose counts it cannot
 //! prove must keep the maxima, since a wrong count is missing geometry.
@@ -45,7 +50,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use super::container::SigElement;
 use crate::gfx10::{Fields, Operand};
@@ -113,6 +118,62 @@ pub fn mesh_exact_setting() -> (MeshExact, Option<&'static str>) {
     })
 }
 
+/// Whether the host can show the mesh count report's buffer at
+/// [`super::shader::mesh_report_slot`] (`larp-gpu`'s `meshreport` says once,
+/// when its device is made and before any translation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshReportBinder {
+    /// No host has said: the mode stands, as the crate's own tests and an
+    /// offline translation have it.
+    Unknown,
+    /// The host made the buffer and shows it in its view heap.
+    Bound,
+    /// The host could not bind the buffer: every mesh-exact mode acts as
+    /// off ([`mesh_exact`]), so a translation never runs the lowering with
+    /// report atomics into a null slot or without the host's side of the
+    /// switch (the fail-safe: off, named once by the host, never silent).
+    Missing,
+}
+
+const BINDER_UNKNOWN: u8 = 0;
+const BINDER_BOUND: u8 = 1;
+const BINDER_MISSING: u8 = 2;
+/// The host's binder state (`set_mesh_report_binder`).
+static BINDER: AtomicU8 = AtomicU8::new(BINDER_UNKNOWN);
+
+/// The host's binder state.
+pub fn mesh_report_binder() -> MeshReportBinder {
+    match BINDER.load(Relaxed) {
+        BINDER_BOUND => MeshReportBinder::Bound,
+        BINDER_MISSING => MeshReportBinder::Missing,
+        _ => MeshReportBinder::Unknown,
+    }
+}
+
+/// Says whether the host can bind the mesh count report's buffer
+/// (`LARP_MESH_EXACT=report|verify|1`: `larp-gpu`'s `meshreport::attach`).
+/// Called once, when the device is made and before any translation.
+pub fn set_mesh_report_binder(binder: MeshReportBinder) {
+    BINDER.store(
+        match binder {
+            MeshReportBinder::Unknown => BINDER_UNKNOWN,
+            MeshReportBinder::Bound => BINDER_BOUND,
+            MeshReportBinder::Missing => BINDER_MISSING,
+        },
+        Relaxed,
+    );
+}
+
+/// The mode a lowering runs in for switch `mode` with `binder`: a missing
+/// binder makes any mode off.
+fn effective(mode: MeshExact, binder: MeshReportBinder) -> MeshExact {
+    if binder == MeshReportBinder::Missing {
+        MeshExact::Off
+    } else {
+        mode
+    }
+}
+
 thread_local! {
     /// The mode a lowering on this thread runs in, over the switch ([`with_mode`]).
     static FORCE: Cell<Option<MeshExact>> = const { Cell::new(None) };
@@ -120,9 +181,10 @@ thread_local! {
 
 /// The mode translations run in: `LARP_MESH_EXACT` (part of the shader
 /// cache's key, `crate::SWITCHES`, as the effective mode this returns: the
-/// raw value does not key), or the one [`with_mode`] sets.
+/// raw value does not key), the host's binder (`set_mesh_report_binder`: a
+/// missing binder makes any mode off), or the one [`with_mode`] sets.
 pub fn mesh_exact() -> MeshExact {
-    FORCE.get().unwrap_or_else(|| mesh_exact_setting().0)
+    FORCE.get().unwrap_or_else(|| effective(mesh_exact_setting().0, mesh_report_binder()))
 }
 
 /// Whether a lowering on this thread runs under [`with_mode`].
@@ -354,15 +416,14 @@ pub(super) fn reported(hash: u64, class: &'static str, max: (u32, u32), plan: Op
     }
 }
 
-/// The translation-time tally as one line (`None` with the switch off): mesh
-/// programs lowered this run (a translation served from the shader cache is
-/// not lowered and not counted) by class, and in verify the comparisons of
-/// the two forms. Upstream's export as well; **no caller in this tree prints
-/// it** (no caller there either): the log carries the per-program
-/// `MESH-COUNTS` lines in report mode, and a caller of this helper gets the
-/// tally.
+/// The translation-time tally as one line (`None` with the effective mode
+/// off: the switch unset, or its binder missing), mesh programs lowered this
+/// run (a translation served from the shader cache is not lowered and not
+/// counted) by class, and in verify the comparisons of the two forms. The
+/// host prints it at INFO when it changes (`larp-gpu`'s `meshreport`); the
+/// log also carries the per-program `MESH-COUNTS` lines in report mode.
 pub fn summary() -> Option<String> {
-    let mode = mesh_exact_setting().0;
+    let mode = mesh_exact();
     if mode == MeshExact::Off {
         return None;
     }
@@ -422,5 +483,29 @@ mod tests {
         assert_eq!(refused_write_slot(), loop_report_slot() + 1);
         assert_eq!(mesh_report_slot(), refused_write_slot() + 1);
         assert_ne!(mesh_report_slot(), refused_write_slot());
+    }
+
+    /// A missing binder fails the switch closed: every mode reads as off
+    /// (the fail-safe), while a bound binder or no host having said keeps
+    /// the mode as the switch set it.
+    #[test]
+    fn a_missing_binder_fails_the_switch_closed() {
+        use super::{MeshExact, MeshReportBinder, effective};
+        for mode in [MeshExact::Off, MeshExact::Report, MeshExact::Verify, MeshExact::Live] {
+            assert_eq!(effective(mode, MeshReportBinder::Missing), MeshExact::Off, "{mode:?} with a missing binder");
+            assert_eq!(effective(mode, MeshReportBinder::Bound), mode, "{mode:?} with the binder bound");
+            assert_eq!(effective(mode, MeshReportBinder::Unknown), mode, "{mode:?} with no host having said");
+        }
+    }
+
+    #[test]
+    fn the_binder_state_round_trips() {
+        use super::{MeshReportBinder, mesh_report_binder, set_mesh_report_binder};
+        set_mesh_report_binder(MeshReportBinder::Missing);
+        assert_eq!(mesh_report_binder(), MeshReportBinder::Missing);
+        set_mesh_report_binder(MeshReportBinder::Bound);
+        assert_eq!(mesh_report_binder(), MeshReportBinder::Bound);
+        set_mesh_report_binder(MeshReportBinder::Unknown);
+        assert_eq!(mesh_report_binder(), MeshReportBinder::Unknown);
     }
 }

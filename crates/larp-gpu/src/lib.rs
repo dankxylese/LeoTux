@@ -115,6 +115,8 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+/// The mesh count report's host binder and reader (`LARP_MESH_EXACT`, every build).
+mod meshreport;
 #[cfg(feature = "diagnostics")]
 mod refusedwrite;
 pub mod object;
