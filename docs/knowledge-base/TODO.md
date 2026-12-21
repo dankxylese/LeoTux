@@ -1,10 +1,8 @@
 # TODO — the plan to 30 fps in the dense scene (2026-12-17)
 
-The tree: larpcity/larp `645cc19` plus our delta, master `1919c9c8` (2026-12-18: the 13-lane upstream-pick
-fleet, the launcher default `LARP_INPLACE_OBJECTS=1`, and the s33 follow-up fleet — wide-joins fix,
-D2 and KEEP_COMPUTE fail-safes, async-close, scoped copy barrier, MESH_EXACT exact lowering, instruments;
-the 30 fps batch 5 was `18af3314`), Wine gate `larp-gpu` 1087 / 0 / 41 and `larp-hle` 418 / 0 / 10, host
-`larp-shader` 154 / 0 / 4. The
+The tree: larpcity/larp `645cc19` plus our delta, master `1067d0bf` (2026-12-21: s34 — meshreport host binder, `mips=3072` launcher default; on top of the
+2026-12-18 13-lane fleet, `LARP_INPLACE_OBJECTS=1`, and the s33 follow-up fleet), Wine gate `larp-gpu`
+1089 / 0 / 41 and `larp-hle` 418 / 0 / 10, host `larp-shader` 163 / 0 / 4. The
 checklists are [`work-register-2026-12-18-upstream-picks.md`](work-register-2026-12-18-upstream-picks.md)
 (the 2026-12-18 fleet, P1..P13) and [`work-register-2026-12-17-30fps.md`](work-register-2026-12-17-30fps.md)
 (T30-*); this page is the narrative — the measurements the plan rests on and what would falsify

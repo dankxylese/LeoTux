@@ -134,3 +134,29 @@ visually fine. `s33-gap-bundle` ~baseline high draws, `s33-off2` slight gain, `s
 the wait on ≥60 ms frames. `LARP_MESH_EXACT=1` VOID (black textures; needs the host `meshreport` binder).
 Day drift: old 8b4d3fe2 binary read 34.65 today (was 31.70 on Dec 18). Next: combined mips=3072 + shader_opt
 6271 arm; launcher default decisions; meshreport binder lane; optional wide-joins-guard bisect for +2-3 ms at >=6k.
+
+
+## s34 (2026-12-21, master 1067d0bf): meshreport binder, mips=3072 default, guard-cost audit, 6271 audit
+
+- `s34-meshreport` (merged): host mesh-report binder+reader (4 KiB diagnostic buffer bound at the mesh-report
+  slot, INFO/line output, `Missing -> Off` fail-safe); shader-side counts proven in-shader (buffer diagnostic
+  only); 9 host tests; verified PASS WITH NOTES. `LARP_MESH_EXACT=1` can be re-tested (owed run).
+- `s34-launcher-defaults` (merged): `mips` 2048 -> 3072 launcher default only (play.sh, linux/run.sh, self-test,
+  docs, AGENTS.md, README); the `LARP_SHADER_OPT=6271` launcher default was deferred after the combined arm's
+  black models (follow-up commit; README/AGENTS leftovers fixed after verifier FAIL).
+- `s34-guardcost` dig: default-config translations byte-identical (19,548/19,548) between 8b4d3fe2 and 9b82a749;
+  guard unreachable on default; the +2-3 ms at >=6k was day/harness scatter; instruments ~0.5-1.5 us/frame.
+- `s34-opt6271-audit` dig: bits 2048/4096 sound (whitelist, dominance-checked, upstream-identical, no later
+  upstream fix); combined run served identical DXIL to 6271-alone; its log is a stall signature (117 hitches,
+  card-busy lower), only env difference mips=3072. Not blacklisted; re-run combined clean; split 2175 before 4223
+  only if needed.
+- Merged gate: larp-gpu 1089/0/41, larp-hle 418/0/10, host larp-shader 163/0/4, larp-core 116; all check arms clean.
+
+### Next run window (owner decides)
+1. Default repeat on 1067d0bf watching cash registers/counters (meshreport adds shader source -> first launch
+   re-translates once); if they go black again, old-binary same-location control.
+2. `LARP_MESH_EXACT=1` re-test (binder now; expect `mesh count report: buffer made ...` line; visual + frame) and
+   `LARP_MESH_EXACT=verify` (expect shape_mismatch 0 / verify clean).
+3. Combined `mips=3072` + `LARP_SHADER_OPT=6271` clean repeat (falsifier: 0 cache writes, <=~34 ms, <=~20 hitches,
+   clean picture); split 2175/4223 only if 6271 implicated.
+4. Optional: `LARP_HITCH_MS=60 LARP_LOG_HITCH_DETAIL=1` arm for readable hitch detail.
