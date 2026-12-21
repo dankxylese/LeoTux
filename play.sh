@@ -32,14 +32,17 @@
 #
 # The defaults are the reference configuration — run `tenlanes-1`, the best
 # measured run (docs/knowledge-base/run-performance-tracker.md): four dstorage
-# workers at below priority, the mip cache at 2,048 MiB, coalescing on. Texture
-# dedupe is off (it measured inert, and a mistake in it is a stale level rather
-# than a slow frame); the best run had it on, so `--set dedupe=1` is that arm.
-# `auto` on workers, priority and mips exports nothing, so
-# `linux/run.sh` and its environment file (~/.config/larp/linux.env) decide —
-# this box's env file sets the mip ceiling, and the card-derived 128-512 MiB
-# applies only when neither does. Coalesce and dedupe take 0/1 only; both were
-# measured inert on this title.
+# workers at below priority, coalescing on, and the mip cache at 3,072 MiB
+# (the `s33-mips3072` arm: median 32.90 ms, buckets 31.9/34.9/40.2 against
+# 33.7/38.0/44.7, dropped 0.00 a frame against 89.9 at 2,048; owner: no
+# pop-in). Texture dedupe is off (it measured inert, and a mistake in it is a
+# stale level rather than a slow frame); the best run had it on, so
+# `--set dedupe=1` is that arm. `auto` on workers, priority and mips exports
+# nothing, so `linux/run.sh` and its environment file
+# (~/.config/larp/linux.env) decide — run.sh defaults the mip ceiling to
+# 3,072 MiB too, the env file wins over that, and the card-derived 128-512 MiB
+# applies only to a start that sets neither. Coalesce and dedupe take 0/1
+# only; both were measured inert on this title.
 #
 # The three dense-scene switches from the 2026-12-17 batch-4 arms are on too:
 # LARP_HOST_FLOAT=24 (bits 3+4: the plain legacy_mul product and the f16 NaN
@@ -94,9 +97,11 @@ declare -A CFG=(
   [preload]=""
   [budget]=8
   # The reference run's arms (tenlanes-1, the best measured): see the header.
+  # mips is the s33-mips3072 arm (32.90 ms, 0.00 dropped a frame), not
+  # tenlanes-1's 2,048.
   [workers]=4
   [priority]=below
-  [mips]=2048
+  [mips]=3072
   [coalesce]=1
   # Off by default: measured inert on this title, and its failure mode is a stale
   # level on the card rather than a slow frame. The best run had it on; the
@@ -444,7 +449,7 @@ show() {
     *)    printf 'priority    %s (LARP_DSTORAGE_PRIORITY, the pool'"'"'s workers)\n' "${CFG[priority]}" ;;
   esac
   case "${CFG[mips]}" in
-    auto) printf 'kept mips   auto (nothing exported: run.sh and ~/.config/larp/linux.env decide; the card-derived 128-512 MiB only when neither sets it)\n' ;;
+    auto) printf 'kept mips   auto (nothing exported: run.sh and ~/.config/larp/linux.env decide; run.sh defaults 3072 MiB, the env file wins over that, and the card-derived 128-512 MiB applies only when neither sets it)\n' ;;
     *)    printf 'kept mips   %s MiB (LARP_KEPT_MIPS_MB)\n' "${CFG[mips]}" ;;
   esac
   printf 'coalesce    %s (LARP_DSTORAGE_COALESCE; measured inert on this title)\n' "${CFG[coalesce]}"
@@ -826,10 +831,11 @@ self_test() {
   # best measured run) exported these five arms, and a run started from the
   # launcher must be the run the tracker's best row measured. Each is a setting
   # so an arm is one --set away, and `auto` hands the choice back to run.sh/the
-  # layer.
+  # layer. mips is the later `s33-mips3072` arm (32.90 ms, 0.00 dropped a
+  # frame, owner: no pop-in) rather than tenlanes-1's 2,048.
   expect_word   workers_default  "LARP_DSTORAGE_WORKERS=4" --print
   expect_word   priority_default "LARP_DSTORAGE_PRIORITY=below" --print
-  expect_word   mips_default     "LARP_KEPT_MIPS_MB=2048" --print
+  expect_word   mips_default     "LARP_KEPT_MIPS_MB=3072" --print
   expect_word   coalesce_default "LARP_DSTORAGE_COALESCE=1" --print
   expect_word   dedupe_default   "LARP_TEX_DEDUPE=0" --print
   expect_absent workers_auto     "LARP_DSTORAGE_WORKERS" --set workers=auto --print
@@ -841,7 +847,7 @@ self_test() {
   expect_word   coalesce_off     "LARP_DSTORAGE_COALESCE=0" --set coalesce=0 --print
   expect_word   dedupe_on        "LARP_TEX_DEDUPE=1" --set dedupe=1 --print
   expect        show_workers     "workers     4 (LARP_DSTORAGE_WORKERS" --show
-  expect        show_mips        "kept mips   2048 MiB (LARP_KEPT_MIPS_MB" --show
+  expect        show_mips        "kept mips   3072 MiB (LARP_KEPT_MIPS_MB" --show
   refuse bad_workers workers --set workers=0 --print
   refuse bad_priority priority --set priority=high --print
   refuse bad_mips mips --set mips=lots --print

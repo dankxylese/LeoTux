@@ -227,6 +227,9 @@ export LARP_HOST_FLOAT="${LARP_HOST_FLOAT:-24}"
 export LARP_FED_GPU_UPLOAD="${LARP_FED_GPU_UPLOAD:-1}"
 export LARP_SUBMIT_AHEAD="${LARP_SUBMIT_AHEAD:-1}"
 export LARP_INPLACE_OBJECTS="${LARP_INPLACE_OBJECTS:-1}"
+# The mip cache ceiling default is 3072 MiB (the s33-mips3072 arm: 0.00 mips
+# dropped a frame against 89.9 at 2048); the environment or linux.env wins.
+export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-3072}"
 # The dump's device, asked here because the guest cannot: Wine refuses the
 # volume's seek-penalty ioctl, so `LARP_DSTORAGE_SEEK_PENALTY=auto` has no
 # answer inside the prefix. This is the same fact read off
@@ -370,6 +373,7 @@ LARP_HOST_FLOAT:              $LARP_HOST_FLOAT
 LARP_FED_GPU_UPLOAD:          $LARP_FED_GPU_UPLOAD
 LARP_SUBMIT_AHEAD:            $LARP_SUBMIT_AHEAD
 LARP_INPLACE_OBJECTS:         $LARP_INPLACE_OBJECTS
+LARP_KEPT_MIPS_MB:            $LARP_KEPT_MIPS_MB
 LARP_MEMORY_LIMIT_MB:         ${LARP_MEMORY_LIMIT_MB:-}
 LARP_MEMORY_USED_MB:          ${LARP_MEMORY_USED_MB:-}
 LARP_MEMORY_CGROUP_DIR:       ${LARP_MEMORY_CGROUP_DIR:-}
