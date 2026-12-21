@@ -51,13 +51,9 @@
 # and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread); with them
 # LARP_INPLACE_OBJECTS=1 (buffer objects and taken buffers written in place in
 # mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). The
-# shader optimiser mask is on at LARP_SHADER_OPT=6271 (the `s33-opt6271` arm:
-# median 32.75 ms, buckets 29.9/34.6/40.5; owner: felt good) — the established
-# passes (127) plus bits 2048 and 4096; the native-16 bit 1024 is NOT part of
-# it (its device probe fails on this host). A value in the environment or
-# ~/.config/larp/linux.env wins; LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0,
-# LARP_SUBMIT_AHEAD=0, LARP_INPLACE_OBJECTS=0 and LARP_SHADER_OPT=127 turn
-# each back off.
+# A value in the environment or ~/.config/larp/linux.env wins;
+# LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0, LARP_SUBMIT_AHEAD=0 and
+# LARP_INPLACE_OBJECTS=0 turn them off.
 # LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
 # mode is a race.
 #
@@ -373,14 +369,11 @@ compose() {
   case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
   ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
   # The dense-scene switches are the launcher's defaults now (T30-27; the
-  # in-place objects switch joined them after `dense-inplace-1`), and the
-  # shader optimiser mask joined them after `s33-opt6271` (127 + bits
-  # 2048/4096; bit 1024, native-16, is opt-in and its probe fails on this
-  # host).
+  # in-place objects switch joined them after `dense-inplace-1`).
   # The caller's environment wins, then linux.env, then the default;
   # linux/run.sh repeats the same defaults for a direct launch.
   local sw name val
-  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1 LARP_SHADER_OPT=6271; do
+  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1; do
     name="${sw%%=*}"; val="${!name:-}"
     [ -n "$val" ] || val="$(linux_env_value "$name")"
     ENVV+=( "$name=${val:-${sw#*=}}" )
@@ -868,31 +861,25 @@ self_test() {
 
   # T30-27: the three dense-scene switches are the launcher's defaults now
   # (2026-12-17 batch-4 arms), and a value from the environment or linux.env
-  # still wins over the default. The shader optimiser mask joined them after
-  # `s33-opt6271` (127 + bits 2048/4096; bit 1024 is opt-in and its probe
-  # fails on this host).
+  # still wins over the default.
   expect_word host_float_default   "LARP_HOST_FLOAT=24" --print
   expect_word fed_upload_default   "LARP_FED_GPU_UPLOAD=1" --print
   expect_word submit_ahead_default "LARP_SUBMIT_AHEAD=1" --print
   expect_word inplace_default      "LARP_INPLACE_OBJECTS=1" --print
-  expect_word shader_opt_default   "LARP_SHADER_OPT=6271" --print
-  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 LARP_INPLACE_OBJECTS=0 LARP_SHADER_OPT=127 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  out="$(LARP_HOST_FLOAT=0 LARP_FED_GPU_UPLOAD=0 LARP_SUBMIT_AHEAD=0 LARP_INPLACE_OBJECTS=0 XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_wins
   expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_wins
   expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_wins
   expect_sub "$out" "LARP_INPLACE_OBJECTS=0" inplace_env_wins
-  expect_sub "$out" "LARP_SHADER_OPT=127" shader_opt_env_wins
   mkdir -p "$tmp/larp"
-  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\nLARP_INPLACE_OBJECTS=0\nLARP_SHADER_OPT=127\n' > "$tmp/larp/linux.env"
+  printf 'LARP_HOST_FLOAT=0\nLARP_FED_GPU_UPLOAD=0\nLARP_SUBMIT_AHEAD=0\nLARP_INPLACE_OBJECTS=0\n' > "$tmp/larp/linux.env"
   out="$(LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=0" host_float_env_file_wins
   expect_sub "$out" "LARP_FED_GPU_UPLOAD=0" fed_upload_env_file_wins
   expect_sub "$out" "LARP_SUBMIT_AHEAD=0" submit_ahead_env_file_wins
   expect_sub "$out" "LARP_INPLACE_OBJECTS=0" inplace_env_file_wins
-  expect_sub "$out" "LARP_SHADER_OPT=127" shader_opt_env_file_wins
-  out="$(LARP_HOST_FLOAT=8 LARP_SHADER_OPT=1151 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
+  out="$(LARP_HOST_FLOAT=8 LARP_LINUX_CONFIG="$tmp/larp/linux.env" XDG_CONFIG_HOME="$tmp" "$SELF" --print 2>/dev/null)"
   expect_sub "$out" "LARP_HOST_FLOAT=8" host_float_shell_beats_env_file
-  expect_sub "$out" "LARP_SHADER_OPT=1151" shader_opt_shell_beats_env_file
   rm -f "$tmp/larp/linux.env"
 
   # N4: a named run hands the name on, so the log run.sh writes is `<name>.play.log`

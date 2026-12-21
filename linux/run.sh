@@ -227,12 +227,8 @@ export LARP_HOST_FLOAT="${LARP_HOST_FLOAT:-24}"
 export LARP_FED_GPU_UPLOAD="${LARP_FED_GPU_UPLOAD:-1}"
 export LARP_SUBMIT_AHEAD="${LARP_SUBMIT_AHEAD:-1}"
 export LARP_INPLACE_OBJECTS="${LARP_INPLACE_OBJECTS:-1}"
-# The two positive s33 levers are launcher defaults too (owner, 2026-12-21):
-# the shader optimiser mask at 127 + bits 2048/4096 (6271; bit 1024,
-# native-16, is opt-in and its device probe fails on this host) and the mip
-# cache ceiling at 3072 MiB (0.00 mips dropped a frame against 89.9 at 2048).
-# A value from the environment or linux.env wins, as for the switches above.
-export LARP_SHADER_OPT="${LARP_SHADER_OPT:-6271}"
+# The mip cache ceiling default is 3072 MiB (the s33-mips3072 arm: 0.00 mips
+# dropped a frame against 89.9 at 2048); the environment or linux.env wins.
 export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-3072}"
 # The dump's device, asked here because the guest cannot: Wine refuses the
 # volume's seek-penalty ioctl, so `LARP_DSTORAGE_SEEK_PENALTY=auto` has no
@@ -377,7 +373,6 @@ LARP_HOST_FLOAT:              $LARP_HOST_FLOAT
 LARP_FED_GPU_UPLOAD:          $LARP_FED_GPU_UPLOAD
 LARP_SUBMIT_AHEAD:            $LARP_SUBMIT_AHEAD
 LARP_INPLACE_OBJECTS:         $LARP_INPLACE_OBJECTS
-LARP_SHADER_OPT:              $LARP_SHADER_OPT
 LARP_KEPT_MIPS_MB:            $LARP_KEPT_MIPS_MB
 LARP_MEMORY_LIMIT_MB:         ${LARP_MEMORY_LIMIT_MB:-}
 LARP_MEMORY_USED_MB:          ${LARP_MEMORY_USED_MB:-}

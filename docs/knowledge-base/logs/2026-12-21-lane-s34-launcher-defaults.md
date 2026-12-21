@@ -87,3 +87,11 @@ Windows test binary / Wine gate).
 - `LARP_SHADER_OPT=6271` is a new translation key for any cache made with the previous default
   (127): the first launch after this lands re-describes/re-translates the shader set once, as the
   `LARP_HOST_FLOAT=24` default did when it landed.
+
+## Orchestrator amendment (2026-12-21, before merge)
+
+The combined arm run `s33-mips3072-opt6271` (mips=3072 + LARP_SHADER_OPT=6271) was voided by the owner:
+some models rendered black and the frame was worse (owner report). So only the `mips` 2048→3072 launcher
+default stays in this lane; the `LARP_SHADER_OPT=6271` launcher default is deferred pending a shader-opt
+correctness investigation, and this lane's play.sh / linux/run.sh / docs / self-test edits for it were reverted
+in the follow-up commit on this branch. The layer's own LARP_SHADER_OPT default remains 127.
