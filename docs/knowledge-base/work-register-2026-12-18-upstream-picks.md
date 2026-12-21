@@ -123,3 +123,14 @@ host `larp-shader` 154 / 0 / 4, `larp-core` 116; all check arms clean). Records:
 6. Split the `fleet-2` bundle: `LARP_TEXEVENT_THREADS=1`, `LARP_ALLOCATOR_RESETS=0`, `LARP_DEPTH_ONLY_WAIT=0`
    (dig: 5 vs 9 dips, −0.6..−1.1 ms); confirm `LARP_SHADER_OPT=6271`.
 7. Diagnostics-build capped pair if the framewait `planned_us/blocked_us/late_us` fields are wanted.
+
+
+## s33 runs (2026-12-20/21, master 9b82a749, binary 9b7c160d)
+
+See [`logs/2026-12-20-s33-runs.md`](logs/2026-12-20-s33-runs.md). **Positive:** `LARP_KEPT_MIPS_MB=3072`
+(median 32.90 vs 36.85; buckets 31.9/34.9/40.2; 0 drops at the 3072 ceiling; no pop-in) and
+`LARP_SHADER_OPT=6271` (32.75; buckets 29.9/34.6/40.5; owner felt good). `s33-widejoins` re-test verified
+visually fine. `s33-gap-bundle` ~baseline high draws, `s33-off2` slight gain, `s33-hitch` named `prep_send` as
+the wait on ≥60 ms frames. `LARP_MESH_EXACT=1` VOID (black textures; needs the host `meshreport` binder).
+Day drift: old 8b4d3fe2 binary read 34.65 today (was 31.70 on Dec 18). Next: combined mips=3072 + shader_opt
+6271 arm; launcher default decisions; meshreport binder lane; optional wide-joins-guard bisect for +2-3 ms at >=6k.
