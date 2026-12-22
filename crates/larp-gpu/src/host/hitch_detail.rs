@@ -1,19 +1,35 @@
 //! Optional breakdown of long frames. Like HITCH_US, sample all submissions
 //! between presents. Different workers can contribute to the same interval.
+//!
+//! The send's phase (`phases[3]`, `prep_send_ms`) is also split at the
+//! boundaries `Host::submit` marks inside it (`crate::sendparts`): the send's
+//! named parts and the glue between them (`send_other_ms`), so a long frame's
+//! send says which part of it the seconds were in. The parts and the glue add
+//! up to the send by construction.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::sendparts::SEND_PARTS;
+
 #[derive(Default)]
 pub(super) struct Totals {
     phases: [AtomicU64; 5],
+    /// The send's named parts, by [`Send::id`], from [`Totals::preparation`].
+    send: [AtomicU64; SEND_PARTS],
+    /// The send's glue: its whole less its parts ([`crate::sendparts::other`]).
+    send_other: AtomicU64,
     synchronous_us: AtomicU64,
     relay_us: [AtomicU64; 11],
 }
 
 pub(super) struct Sample {
     pub phases: [f64; 5],
+    /// The send's named parts and the glue between them, ms: the parts and
+    /// `send_other_ms` add up to `phases[3]` (`prep_send_ms`).
+    pub send: [f64; SEND_PARTS],
+    pub send_other_ms: f64,
     pub synchronous_ms: f64,
     pub relay_ms: f64,
     pub largest_reason: &'static str,
@@ -36,18 +52,28 @@ impl Totals {
 
     // Both checkpoints carry the cumulative time spent settling earlier
     // flights. Only asynchronous submissions subtract it from prep_ms.
+    // `send` is the send's named parts (`crate::sendparts::Clock`), in
+    // nanoseconds, charged between `refresh` and `ready`; what they do not
+    // cover is the send's glue, so the parts and the glue are the send.
     pub(super) fn preparation(
         &self,
         start: Instant,
         (setup, first): (Instant, Duration),
         (refresh, total): (Instant, Duration),
+        send: [u64; SEND_PARTS],
         ready: Instant,
         late: bool,
     ) {
         let (first, total) = if late { (first, total) } else { (Duration::ZERO, Duration::ZERO) };
         self.add(1, (setup - start).saturating_sub(first));
         self.add(2, (refresh - setup).saturating_sub(total.saturating_sub(first)));
-        self.add(3, ready - refresh);
+        let sent = ready - refresh;
+        self.add(3, sent);
+        for (slot, ns) in self.send.iter().zip(send) {
+            slot.fetch_add(ns, Ordering::Relaxed);
+        }
+        let glue = crate::sendparts::other(sent.as_nanos() as u64, &send);
+        self.send_other.fetch_add(glue, Ordering::Relaxed);
     }
 
     // Time on the CPU from preparation through the asynchronous queue call.
@@ -85,6 +111,8 @@ impl Totals {
         };
         Sample {
             phases: self.phases.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
+            send: self.send.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6),
+            send_other_ms: self.send_other.swap(0, Ordering::Relaxed) as f64 / 1e6,
             synchronous_ms: self.synchronous_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
             relay_ms: waits.iter().map(|&v| v as f64).sum::<f64>() / 1e3,
             largest_reason: reason,
@@ -122,12 +150,49 @@ mod tests {
         let refresh = (start + ms(30), ms(8));
         let ready = start + ms(34);
         sample.locked(ms(5));
-        sample.preparation(start, setup, refresh, ready, true);
+        sample.preparation(start, setup, refresh, [0; SEND_PARTS], ready, true);
         sample.sent(ms(6));
         assert_eq!(sample.take().phases, [5., 7., 15., 4., 6.]);
         assert_eq!(sample.take().phases, [0.; 5]);
-        sample.preparation(start, setup, refresh, ready, false);
-        sample.preparation(start, setup, refresh, ready, true);
+        sample.preparation(start, setup, refresh, [0; SEND_PARTS], ready, false);
+        sample.preparation(start, setup, refresh, [0; SEND_PARTS], ready, true);
         assert_eq!(sample.take().phases, [0., 17., 35., 8., 0.]);
+    }
+
+    /// The send's named parts and its glue are the send: `prep_send_ms` is
+    /// `phases[3]`, the parts show what the send was spent on, and the glue
+    /// is the rest of it — never a separate figure that could disagree.
+    #[test]
+    fn the_sends_parts_and_glue_add_up_to_the_send() {
+        use crate::sendparts::Send as Part;
+        let sample = Totals::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let setup = (start + ms(10), Duration::ZERO);
+        let refresh = (start + ms(20), Duration::ZERO);
+        let ready = start + ms(30);
+        let mut send = [0u64; SEND_PARTS];
+        send[Part::Texture.id()] = 7_000_000;
+        send[Part::Small.id()] = 2_000_000;
+        sample.preparation(start, setup, refresh, send, ready, true);
+        let taken = sample.take();
+        assert_eq!(taken.phases[3], 10.0, "the send is refreshed..prepared");
+        assert_eq!(taken.send[Part::Texture.id()], 7.0);
+        assert_eq!(taken.send[Part::Small.id()], 2.0);
+        assert_eq!(taken.send[Part::Pieces.id()], 0.0, "a part never marked is zero");
+        assert_eq!(taken.send_other_ms, 1.0, "10 ms send less the 9 ms marked");
+        assert_eq!(
+            taken.send.iter().sum::<f64>() + taken.send_other_ms,
+            taken.phases[3],
+            "the parts and the glue are the send, in ms: {:?}",
+            taken.send
+        );
+        let empty = sample.take();
+        assert_eq!(empty.send, [0.0; SEND_PARTS], "the parts are taken and zeroed");
+        assert_eq!(empty.send_other_ms, 0.0);
+        // A send with no parts marked at all is all glue.
+        sample.preparation(start, setup, refresh, [0; SEND_PARTS], ready, true);
+        let unmarked = sample.take();
+        assert_eq!((unmarked.send_other_ms, unmarked.phases[3]), (10.0, 10.0));
     }
 }
