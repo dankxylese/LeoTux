@@ -80,9 +80,11 @@ VKD3D_CONFIG=ignore_shared_fence DISPLAY=:0 \
 wine target/x86_64-pc-windows-msvc/debug/deps/<crate>-<hash>.exe --test-threads=1
 ```
 
-  `larp-hle` needs `DISPLAY` (one window test fails without it). Current totals at the gate (the s34
-  merge, code `1067d0bf`): `larp-gpu` 1089 passed / 0 failed / 41 ignored, `larp-hle` 418 / 0 / 10; host
-  `larp-shader` 163 / 0 / 4, `larp-core` 116 passed.
+  `larp-hle` needs `DISPLAY` (one window test fails without it) and, on this box, `XAUTHORITY`
+  (point it at `/run/user/1000/xauth_*`: without it the same window test fails with
+  `CreateWindowExA failed`, os error 0). Current totals at the gate (the s35 merge, code
+  `1067d0bf` + the four s35 lanes): `larp-gpu` 1093 passed / 0 failed / 41 ignored, `larp-hle`
+  418 / 0 / 10; host `larp-shader` 166 / 0 / 4, `larp-core` 116 passed.
 
 Checks that need no game, from the repository root:
 
@@ -177,8 +179,10 @@ A run is a measurement with a protocol; none of it happens by accident:
 - Caches live outside the prefix: `~/.cache/larp`, or `$LARP_HOME/cache` (`linux/common.sh`), exported by
   `linux/run.sh` as `LARP_CACHE_DIR`; `play.log` and the Wine prefix sit under the data dir
   (`~/.local/share/larp`, or `$LARP_HOME`). `LARP_HOME`/`LARP_CACHE_DIR` move them.
-- The launcher (`play.sh`) sets `LARP_DSTORAGE_WORKERS=4`, `LARP_DSTORAGE_PRIORITY=below` and
-  `LARP_KEPT_MIPS_MB=3072` (`mips=3072`, the s33-mips3072 arm — supersedes `tenlanes-1`'s 2048); `linux/run.sh` separately sets
+- The launcher (`play.sh`) sets `LARP_DSTORAGE_WORKERS=4`, `LARP_DSTORAGE_PRIORITY=below`,
+  `LARP_KEPT_MIPS_MB=3072` (`mips=3072`, the s33-mips3072 arm — supersedes `tenlanes-1`'s 2048) and
+  `LARP_SHADER_OPT=6271` (the s33-opt6271 arm — 127 + bits 2048/4096; bit 1024, native-16, is opt-in
+  and its probe fails on this host); `linux/run.sh` separately sets
   `LARP_DSTORAGE_STAGING_MB=128`, and on its own gets two thirds of the cores clamped 4–16 and the
   layer's `normal` priority. The layer's default for staging is the title's 32, so an arm that
   believes it is comparing 32 against 128 through `linux/run.sh` is comparing 128 against 128. The pool

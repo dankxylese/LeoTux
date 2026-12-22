@@ -26,6 +26,22 @@ reports (`run-dirs/fleet/2026-12-22-scout-*.md`) and these lanes; the registers 
 below are history. Last run batch (s34, master 1067d0bf): defaults 33.15 ms, combined 32.35 ms,
 mesh-exact VOID.
 
+## Next session (owner, 2026-12-22)
+
+- **Scripted benchmark pickup — all four lanes approved to go forward next session**: L1 static
+  RVA/prologue verification of PengVIn's `script_call` natives against our image + hooks-table draft (no
+  run); L2 `LARP_INPUT_SCRIPT` extensions (loop + mouse motion) with one pad-only route run; L3 read-only
+  `script_call` tick prototype; L4 actuator natives/route port, then the optional camera flight. Dig:
+  `run-dirs/fleet/2026-12-22-benchmark-pickup-dig.md`.
+- **PengVIn comparison (2026-12-22)**: page `run-dirs/fleet/2026-12-22-pengvin-comparison.md` — on our own
+  route (owner-driven, 74 x 5 s samples) PengVIn reads 40.11 ms median (buckets flat, 37.6/40.2/40.1/42.2)
+  against LeoTux `s34-combined-1` 32.35 ms (27.2/31.2/33.3/41.1); their Rush hour flights 25.0-25.1 fps
+  (3 exports, one the landing-screen shortcut). Setup, patched build and captures under
+  `run-dirs/pengvin-comparison/` (local 600 s light-ring patch `light-ring-600s.patch`).
+- **Pending s35 runs** (rebuild the binary from 853bb6ca first): `s35-default-1` (defaults now carry
+  6271), `s35-meshexact-1` (read `fallback F [counts not uniform=K]`), `s35-hitch` (the nine `send_*_ms`).
+- **Scout picks triage** (larp `3f9b8d5c`, vodka `e71f45ab`) still awaiting the owner.
+
 **The lanes returned 2026-12-22:** `s35-meshexact-fix` (`c662d7c6` — exact count plan fails closed
 unless the counts are group-uniform; a lane-derived count cone under the host wave32 was the defect),
 `s35-prepsend` (`aad12d20` — dig: the long frame is `Host::submit`'s send span; the hitch detail line
