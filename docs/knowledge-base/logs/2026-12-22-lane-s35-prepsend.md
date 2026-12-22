@@ -82,7 +82,7 @@ Counts read from `git show --stat` at the commits themselves.
 |---|---|---|
 | `1e3a934e` | `test(gpu/diag): pin the send's named parts for the hitch detail line` | 2 files, **190 insertions(+)** — `crates/larp-gpu/src/lib.rs` +3 (`mod sendparts`), `crates/larp-gpu/src/sendparts.rs` +187 (module, stubs, 3 tests) |
 | `6755c9ce` | `feat(gpu/diag): split prep_send into named parts on the hitch detail line` | 4 files, **139 insertions(+), 18 deletions(-)** — `host.rs` +47/-2, `host/hitch_detail.rs` +73/-2, `sendparts.rs` +35/-10, `docs/environment-variables.md` +2/-2 |
-| this record's commit | `docs(knowledge-base): lane s35-prepsend record — prep_send dig and the detail line's send split` | 1 file, this record |
+| `a6fcb2ff` | `docs(knowledge-base): lane s35-prepsend record — prep_send dig and the detail line's send split` | 1 file, **216 insertions(+)** — this record |
 
 ## 3. The RED, and the test correction
 
