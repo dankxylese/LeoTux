@@ -164,7 +164,9 @@ exact E, fallback F [counts not uniform=K ...]`. `K > 0` confirms the shape
 was in the title and those programs now keep the maxima form; `K == 0` with the
 black texture still present falsifies this hypothesis (then the next read is
 `LARP_MESH_EXACT=verify` / `report` for the per-program classes, or a report
-buffer compare, and the switch stays off).
+buffer compare, and the switch stays off). `larp-shader` sources changed, so
+the shader cache's translator source digest changes and the first launch on
+this branch re-translates once (warm cache kept).
 
 ## 6. Open questions
 
