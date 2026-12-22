@@ -100,6 +100,39 @@ pub fn selected<'a>(asked: bool, hook: Option<&'a ScriptHook>) -> Option<&'a Scr
     hook
 }
 
+/// The title's `script_call` as its caller calls it (its Win64 ABI): `rcx`
+/// is the script thread, `rdx`, `r8d` and `r9` are the next three, and two
+/// arguments ride the stack — `[rsp+28h]` (a pointer: the output copy's
+/// destination) and `[rsp+30h]` (a 32-bit count: the copy's capacity in
+/// cells, read as `mov 0x98(%rsp), %edx`). Verified in the retail body
+/// (`0x3de1f10..0x3de20ce` per `.pdata`): `[entry_rsp+0x28]` is read at
+/// `0x3de1fc5` (`mov 0x90(%rsp), %rdi`) and `[entry_rsp+0x30]` at
+/// `0x3de2071`; the body reads no third stack argument (after the 7 pushes
+/// and `sub rsp, 30h`, entry+0x38 would be `0xa0(%rsp)`, never read).
+pub type ScriptCall = unsafe extern "system" fn(usize, usize, u32, usize, usize, u32) -> usize;
+
+/// Calls the moved `script_call` prologue at `original` with every argument
+/// the title passed, unchanged: `rcx`, `rdx`, `r8d`, `r9`, `[rsp+28h]` and
+/// `[rsp+30h]`.
+///
+/// # Safety
+/// `original` is the address `larp_loader::detour` stored for `script_call`,
+/// and the arguments are the six the title's caller passed.
+pub unsafe fn forward(
+    original: usize,
+    thread: usize,
+    a: usize,
+    b: u32,
+    c: usize,
+    d: usize,
+    e: u32,
+) -> usize {
+    // SAFETY: the caller's contract; the title's own signature.
+    let original: ScriptCall = unsafe { std::mem::transmute(original) };
+    // SAFETY: forwarded from the caller.
+    unsafe { original(thread, a, b, c, d, e) }
+}
+
 /// A native handler's argument block, the reference's exact layout:
 /// `{ args, ret, argc, retc }` (24 bytes, 8-byte aligned).
 #[repr(C)]

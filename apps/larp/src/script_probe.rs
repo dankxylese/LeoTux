@@ -18,7 +18,8 @@ use larp_game::hooks::{
     hooks,
 };
 use larp_game::script_probe::{
-    Gate, Skip, call, decide, find_handlers, pdata_functions, selected, unpack, verify_handlers,
+    Gate, Skip, call, decide, find_handlers, forward, pdata_functions, selected, unpack,
+    verify_handlers,
 };
 
 /// The switch that asks for the probe.
@@ -238,13 +239,16 @@ impl Drop for Ticking {
 
 /// In place of `script_call`'s displaced prologue: counts the call, ticks
 /// the probe when the gate passes, then runs the function as it was with
-/// every argument the title passed (`rcx`, `rdx`, `r8d`, `r9`, `[rsp+28h]`).
+/// every argument the title passed: six in all — `rcx`, `rdx`, `r8d`, `r9`,
+/// `[rsp+28h]` (the output copy's destination) and `[rsp+30h]` (its 32-bit
+/// capacity, read as `mov 0x98(%rsp), %edx` at `title+0x3de_2071`).
 unsafe extern "system" fn script_call_hook(
     thread: usize,
     a: usize,
     b: u32,
     c: usize,
     d: usize,
+    e: u32,
 ) -> usize {
     CALLS.fetch_add(1, Ordering::Relaxed);
     if let Some(probe) = PROBE.get() {
@@ -263,10 +267,8 @@ unsafe extern "system" fn script_call_hook(
         return 0;
     }
     // SAFETY: the address the detour stored, of the function's moved start;
-    // the title's calling convention and arguments.
-    let original: unsafe extern "system" fn(usize, usize, u32, usize, usize) -> usize =
-        unsafe { std::mem::transmute(original) };
-    unsafe { original(thread, a, b, c, d) }
+    // the title's calling convention and every argument it passed.
+    unsafe { forward(original, thread, a, b, c, d, e) }
 }
 
 /// One detour entry: the gate, then the three getters and the log lines.
