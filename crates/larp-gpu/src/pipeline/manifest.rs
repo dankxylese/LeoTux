@@ -256,6 +256,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STALL_S",
     "LARP_STALL_STACKS",
     "LARP_SAFECOPY_SPLIT",
+    // The read-only script probe (`apps/larp` `script_probe`): detours
+    // `script_call` to call three getter natives and log them; no pipeline
+    // is described differently.
+    "LARP_SCRIPT_PROBE",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
     // Storage and streaming: threads, priorities, the device's answer, read
@@ -1836,6 +1840,7 @@ mod tests {
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
         "LARP_SCOPED_COPY_BARRIER",
+        "LARP_SCRIPT_PROBE",
         "LARP_SDL_PATH",
         "LARP_SEND_AS_PREPARED",
         "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
