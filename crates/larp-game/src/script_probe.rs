@@ -472,6 +472,58 @@ mod tests {
         assert_eq!(unpack([packed, f(33.0)]), [1.5, -2.25, 33.0]);
     }
 
+    static SEEN_FIFTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SEEN_SIXTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    extern "system" fn probe_six(a: usize, b: usize, c: u32, d: usize, e: usize, f: u32) -> usize {
+        SEEN_FIFTH.store(e, std::sync::atomic::Ordering::Relaxed);
+        SEEN_SIXTH.store(f, std::sync::atomic::Ordering::Relaxed);
+        a ^ b ^ c as usize ^ d ^ e ^ f as usize
+    }
+
+    #[test]
+    fn forward_passes_all_six_script_call_arguments() {
+        let original = probe_six as *const () as usize;
+        // SAFETY: the fake callee has `ScriptCall`'s shape and only records its arguments.
+        let ret = unsafe { forward(original, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66) };
+        assert_eq!(
+            SEEN_FIFTH.load(std::sync::atomic::Ordering::Relaxed),
+            0x55,
+            "5th argument ([rsp+28h] under Win64)"
+        );
+        assert_eq!(
+            SEEN_SIXTH.load(std::sync::atomic::Ordering::Relaxed),
+            0x66,
+            "6th argument ([rsp+30h] under Win64, read as 32-bit edx)"
+        );
+        assert_eq!(ret, 0x11 ^ 0x22 ^ 0x33 ^ 0x44 ^ 0x55 ^ 0x66);
+    }
+
+    static SEEN_WIN64_FIFTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static SEEN_WIN64_SIXTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[test]
+    fn a_win64_six_argument_callee_reads_the_last_two_from_the_stack() {
+        unsafe extern "win64" fn probe(
+            a: usize,
+            b: usize,
+            c: u32,
+            d: usize,
+            e: usize,
+            f: u32,
+        ) -> usize {
+            SEEN_WIN64_FIFTH.store(e, std::sync::atomic::Ordering::Relaxed);
+            SEEN_WIN64_SIXTH.store(f, std::sync::atomic::Ordering::Relaxed);
+            a ^ b ^ c as usize ^ d ^ e ^ f as usize
+        }
+        let original: unsafe extern "win64" fn(usize, usize, u32, usize, usize, u32) -> usize = probe;
+        // SAFETY: the probe is a six-argument Win64 function, the title's shape.
+        let ret = unsafe { original(0x11, 0x22, 0x33, 0x44, 0x5555, 0x6666) };
+        assert_eq!(SEEN_WIN64_FIFTH.load(std::sync::atomic::Ordering::Relaxed), 0x5555);
+        assert_eq!(SEEN_WIN64_SIXTH.load(std::sync::atomic::Ordering::Relaxed), 0x6666);
+        assert_eq!(ret, 0x11 ^ 0x22 ^ 0x33 ^ 0x44 ^ 0x5555 ^ 0x6666);
+    }
+
     const ID: u64 = 0x0123_4567_89AB_CDEF;
     const START: usize = 0x1000;
     const SITE: usize = 0x1012;

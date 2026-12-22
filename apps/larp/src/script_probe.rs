@@ -470,4 +470,11 @@ mod tests {
         assert!(probe_asked_from(Some(" on ")));
         assert!(!probe_asked_from(Some("maybe")), "an unknown word keeps the default off");
     }
+
+    #[test]
+    fn the_hook_has_the_title_script_call_signature() {
+        // Compiles only when `script_call_hook` takes all six of the title
+        // `script_call`'s parameters: rcx, rdx, r8d, r9, [rsp+28h], [rsp+30h].
+        let _: larp_game::script_probe::ScriptCall = super::script_call_hook;
+    }
 }
