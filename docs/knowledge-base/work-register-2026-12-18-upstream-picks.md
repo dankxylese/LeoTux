@@ -70,8 +70,15 @@ the scout passes (the 2026-12-22 pass is the first) and the four lanes below.
   `lane/s35-shaderopt-default` (`LARP_SHADER_OPT=6271` launcher default).
 - Owner dropped: F1 (frame generation), F2 (RT parity), async compute, the 2175/4223 splits, the
   optional `LARP_HITCH_MS=60` arm, and every other item of the closed queue.
-- Scout pass 2026-12-22: three read-only scouts (larp forge `68c00690..`, larp-amd mirror `b6f89491..`,
-  vodka `6a4f304..`), reports `run-dirs/fleet/2026-12-22-scout-*.md`.
+- Scout pass 2026-12-22: three read-only scouts + the rival PengVIn (first scan), reports
+  `run-dirs/fleet/2026-12-22-scout-{larp,larp-amd,vodka,pengvin}.md`; last-scouted commits in the
+  tracker's Upstream watch table (larp `3f9b8d5c`, larp-amd `b6f89491` unchanged, vodka `e71f45ab`,
+  PengVIn `2aba0df3`).
+- Lane results (2026-12-22): `s35-meshexact-fix` `c662d7c6` (counts must be group-uniform; a
+  lane-derived cone under host wave32 was the black-texture defect); `s35-prepsend` `aad12d20`
+  (send-part split on the hitch detail line); `s35-shaderopt-default` `00aa8d93` (6271 launcher
+  default; AGENTS.md line awaits the owner); `s35-pieces-wait` closed (#1404 already in the base,
+  `a6e99156`). Verify → merge → Wine gate next; scout picks await the owner's triage.
 
 ## Cross-lane review (fresh context, read-only, master `ecc2fdb6`)
 

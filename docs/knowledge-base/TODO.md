@@ -26,6 +26,14 @@ reports (`run-dirs/fleet/2026-12-22-scout-*.md`) and these lanes; the registers 
 below are history. Last run batch (s34, master 1067d0bf): defaults 33.15 ms, combined 32.35 ms,
 mesh-exact VOID.
 
+**The lanes returned 2026-12-22:** `s35-meshexact-fix` (`c662d7c6` — exact count plan fails closed
+unless the counts are group-uniform; a lane-derived count cone under the host wave32 was the defect),
+`s35-prepsend` (`aad12d20` — dig: the long frame is `Host::submit`'s send span; the hitch detail line
+now splits `prep_send` into `send_pieces/texture/bufobj/small/cuts/signal/tiles/card/other_ms`),
+`s35-shaderopt-default` (`00aa8d93` — `LARP_SHADER_OPT=6271` launcher default; the AGENTS.md line
+awaits the owner), `s35-pieces-wait` (closed — #1404 was already in the base, `a6e99156`).
+Verification, merge and the Wine gate are next; the scout reports' picks await the owner's triage.
+
 ## Where the time goes (the measurements the plan rests on)
 
 - Reference route: `tenlanes-1` 31.1 ms / 32.2 fps median, 4,777 draws, zero over 60 ms. The four
