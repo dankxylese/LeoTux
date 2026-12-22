@@ -50,10 +50,15 @@
 # fed heap written in place where the device supports it, staging otherwise)
 # and LARP_SUBMIT_AHEAD=1 (title queue calls on their own thread); with them
 # LARP_INPLACE_OBJECTS=1 (buffer objects and taken buffers written in place in
-# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). A
-# value in the environment or ~/.config/larp/linux.env wins;
-# LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0, LARP_SUBMIT_AHEAD=0 and
-# LARP_INPLACE_OBJECTS=0 turn them off.
+# mapped GPU_UPLOAD heaps — the 30 fps dense-spot arm, `dense-inplace-1`). The
+# shader optimiser mask is on at LARP_SHADER_OPT=6271 (the `s33-opt6271` arm:
+# median 32.75 ms, buckets 29.9/34.6/40.5; owner: felt good; the combined
+# `s34-combined-1` repeat read 32.35 ms against 33.15) — the established
+# passes (127) plus bits 2048 and 4096; the native-16 bit 1024 is NOT part of
+# it (its device probe fails on this host). A value in the environment or
+# ~/.config/larp/linux.env wins; LARP_HOST_FLOAT=0, LARP_FED_GPU_UPLOAD=0,
+# LARP_SUBMIT_AHEAD=0, LARP_INPLACE_OBJECTS=0 and LARP_SHADER_OPT=127 turn
+# each back off.
 # LARP_COPY_WAIT_SMART stays off: 0 skips in the dense scene and its failure
 # mode is a race.
 #
@@ -369,11 +374,14 @@ compose() {
   case "${CFG[mips]}"     in auto) ;; *) ENVV+=( "LARP_KEPT_MIPS_MB=${CFG[mips]}" ) ;; esac
   ENVV+=( "LARP_DSTORAGE_COALESCE=${CFG[coalesce]}" "LARP_TEX_DEDUPE=${CFG[dedupe]}" )
   # The dense-scene switches are the launcher's defaults now (T30-27; the
-  # in-place objects switch joined them after `dense-inplace-1`).
+  # in-place objects switch joined them after `dense-inplace-1`), and the
+  # shader optimiser mask joined them after `s33-opt6271` (127 + bits
+  # 2048/4096; bit 1024, native-16, is opt-in and its probe fails on this
+  # host).
   # The caller's environment wins, then linux.env, then the default;
   # linux/run.sh repeats the same defaults for a direct launch.
   local sw name val
-  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1; do
+  for sw in LARP_HOST_FLOAT=24 LARP_FED_GPU_UPLOAD=1 LARP_SUBMIT_AHEAD=1 LARP_INPLACE_OBJECTS=1 LARP_SHADER_OPT=6271; do
     name="${sw%%=*}"; val="${!name:-}"
     [ -n "$val" ] || val="$(linux_env_value "$name")"
     ENVV+=( "$name=${val:-${sw#*=}}" )
