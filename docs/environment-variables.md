@@ -76,13 +76,13 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | Form | Meaning |
 |---|---|
 | `<when> <what>` | One step at `<when>`: `<seconds>s` since process start or `f<frame>` (frames begun). |
-| `<when> every <period> until <until> <what>` | Repeats at `<when>`, `<when> + <period>`, ... while `<= <until>`; the three times must use the same unit (`s` or `f`) and the period must be positive. |
+| `<when> every <period> until <until> <what>` | Repeats at `<when>`, `<when> + <period>`, ... while `<= <until>`; the three times must use the same unit (`s` or `f`), the period must be positive, and `<until>` must be at or after `<when>`. |
 | `press <button> [<ms>]`, `down <button>`, `up <button>` | Pad button press (held `<ms>`, default 150), held, released. Buttons: `A`, `B`, `X`, `Y`, `MENU`, `VIEW`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `LEFT_SHOULDER`, `RIGHT_SHOULDER`, `LEFT_STICK`, `RIGHT_STICK` (any case). |
 | `stick <l\|r> <x> <y>`, `trigger <l\|r> <v>` | Stick (-1 to 1, up positive) or trigger (0 to 1), held until the next such step; zero hands it back to the host. |
 | `key press <key> [<ms>]`, `key down <key>`, `key up <key>` | Keyboard key press (held `<ms>`, default 150), held, released. Keys: `A`-`Z`, `0`-`9`, `SPACE`, `ENTER`, `ESCAPE`, `TAB`, `BACKSPACE`, and the arrows `UP`, `DOWN`, `LEFT`, `RIGHT` (any case). Script-held keys appear even while the title's window lacks focus. |
-| `mouse <dx> <dy>` | Held mouse turn rate in counts per second (decimals and signs allowed), sent to the direct mouse camera hook; `mouse 0 0` stops and hands the camera back. |
+| `mouse <dx> <dy>` | Held mouse turn rate in counts per second (decimals and signs allowed), sent to the direct mouse camera hook; `mouse 0 0` stops and hands the camera back. A repeating `mouse` step keeps its rate after its last occurrence until the next `mouse` step. |
 
-Steps run in the input poll thread: each happens at the first poll at or after its moment, steps due at the same poll happen in file order, and a key's latest step decides when it goes up, like a pad button. Mouse turn rates accrue only while the direct camera is live (`LARP_MOUSE_CAMERA=direct`), at most 100 ms of elapsed time a poll, so menus, lost focus or a stall do not become one large jump. Example:
+Keywords (`every`, `until`, `press`, `down`, `up`, `stick`, `trigger`, `key`, `mouse`) are lowercase only; pad button and key names ignore case. Steps run in the input poll thread: each happens at the first poll at or after its moment, steps due at the same poll happen in file order, and a key's latest step decides when it goes up, like a pad button. Mouse turn rates accrue only while the direct camera is live (`LARP_MOUSE_CAMERA=direct`), at most 100 ms of elapsed time a poll, so menus, lost focus or a stall do not become one large jump. Example:
 
 ```text
 # hold X to skip cutscenes from 20 s to 45 s while tapping A at a menu

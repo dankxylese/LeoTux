@@ -116,3 +116,40 @@ Docs / no-game-data checks (run before the record commit):
   existing keyboard-to-pad fallback while no pad is connected; that matches a physically held key.
 - The pre-existing `test_docs_cli_flags.py` / `test_docs_links.py` failures from master `e69f75d0`
   remain; they are in the previous session's record, not this lane's to edit.
+
+## 7. Verifier round-1 fixes (follow-up commit)
+
+Master `751ffb58` (docs-gate fix for the previous session's record) was merged into this lane as
+merge commit `cd67f3e5`; no conflicts. After that merge the whole docs loop is 11/11 OK.
+
+- **Blocker fixed (tests only):** `MouseTurn::step` caps each call at `MOUSE_MAX_STEP` (100 ms), so
+  the two mouse tests that assumed a 125 ms step was uncapped would have failed at the Wine gate.
+  The cap stays in `step`; the tests now use capped deltas and pin the cap explicitly:
+  `MouseTurn` 100 ms increments at 4 counts/s take three polls to reach 1 count; 125 ms at 8/s is
+  `None` (0.8, not the uncapped 1), the next 125 ms poll yields `Some((1, 0))`, and a 30 s stall at
+  100 counts/s yields `Some((10, -5))`, not 3000. The `Scripted` mouse test now checks `None` at
+  +125 ms, `Some((1, 0))` at +250 ms, no accrual while not live at +375 ms, and `Some((1, -1))`
+  at +1 s before the `1s mouse 0 0` step stops the rate (then inactive and `None` at +1125 ms).
+- **Doc notes closed:** module doc and `docs/environment-variables.md` now say `<until>` must be
+  at or after `<when>`, keywords are lowercase only, and a repeating `mouse` step keeps its rate
+  after its last occurrence until the next `mouse` step. `Source::keys`'s doc in `gameinput.rs`
+  now says the host's own keys are none while the title's window lacks focus (script keys are not
+  gated that way).
+- **Record correction, forward:** §3 above originally said the RED test commit `f7ff4d2b` covered
+  "bad key/hold/mouse-rate lines, repeat bounds (`period`, `until` before first, malformed repeat,
+  mixed units) and bad-line numbers". That was slightly overstated: the frame repeat-bound cases
+  (`"f1 every f0 until f10 press A"`, `"f10 every f1 until f5 press A"`) and the bad-line-number
+  assert were added in the feat commit `66e58917` (as were the value/code checks and the direct
+  mouse/repeat/key tests); `f7ff4d2b` holds the 42-line parser test with the valid new lines, BOM
+  with new words, unknown key, bad hold, bad mouse rates, zero period, seconds `until` before
+  first, malformed repeat and mixed units. The production change in `66e58917` is unchanged.
+- **Gates after this round** (merge `cd67f3e5` + working tree, no `leotux*` unit active):
+  - `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests` -> rc 0, 0 warnings,
+    `Finished dev profile ... in 2.52s`.
+  - same with `--features diagnostics` -> rc 0, 0 warnings,
+    `Finished dev profile ... in 1.92s`.
+  - `for t in tests/test_*.py; do python3 -I "$t"; done` -> 11/11 OK (master `751ffb58` fixed the
+    previous session's record).
+  - `python3 -I scripts/check_no_game_data.py` -> rc 0, no output.
+- Tests are still claims until the Wine gate runs them; the arithmetic above was checked by hand
+  against the capped `step`.

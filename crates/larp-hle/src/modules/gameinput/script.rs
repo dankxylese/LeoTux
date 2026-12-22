@@ -27,15 +27,18 @@
 //! Pad buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT,
 //! LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK.
 //! Keys: A-Z, 0-9, SPACE, ENTER, ESCAPE, TAB, BACKSPACE, UP, DOWN, LEFT,
-//! RIGHT (any case). Each step happens once, at the first poll at or after
-//! its moment; steps due at the same poll happen in file order. A repeating
-//! step fires at first, first + period, ... while <= until; a key's latest
-//! step decides when it goes up, like a pad button. Script-held keys appear
-//! in the title's keyboard even while its window lacks focus. Mouse turn
-//! rates accrue at each poll while the direct mouse camera is live
-//! (`LARP_MOUSE_CAMERA=direct`), capped at 100 ms a poll, so time in menus,
-//! without focus or in a stall does not become one large turn when the
-//! camera comes back. A bad line refuses the whole script.
+//! RIGHT (any case). Keywords (`every`, `until`, `press`, `down`, `up`,
+//! `stick`, `trigger`, `key`, `mouse`) are lowercase only. Each step happens
+//! once, at the first poll at or after its moment; steps due at the same poll
+//! happen in file order. A repeating step fires at first, first + period, ...
+//! while <= until, with `<until>` at or after `<when>`; a repeating `mouse`
+//! step keeps its rate after its last occurrence until the next `mouse` step.
+//! A key's latest step decides when it goes up, like a pad button.
+//! Script-held keys appear in the title's keyboard even while its window
+//! lacks focus. Mouse turn rates accrue at each poll while the direct mouse
+//! camera is live (`LARP_MOUSE_CAMERA=direct`), capped at 100 ms a poll, so
+//! time in menus, without focus or in a stall does not become one large turn
+//! when the camera comes back. A bad line refuses the whole script.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -905,16 +908,26 @@ mod tests {
     fn mouse_turn_rate_accrues_fractionally_and_only_while_camera_is_live() {
         let mut m = MouseTurn::default();
         m.set(4.0, -4.0);
-        // 125 ms at 4 counts/s is 0.5 counts each: stays under one count first.
-        assert_eq!(m.step(Duration::from_millis(125), true), None);
-        assert_eq!(m.step(Duration::from_millis(125), true), Some((1, -1)));
+        // 100 ms at 4 counts/s is 0.4 counts each: two polls stay under one
+        // count, the third carries 1.2 -> 1 and keeps 0.2 for the next poll.
+        assert_eq!(m.step(Duration::from_millis(100), true), None);
+        assert_eq!(m.step(Duration::from_millis(100), true), None);
+        assert_eq!(m.step(Duration::from_millis(100), true), Some((1, -1)));
         // Menus, wheels: not live, nothing accrues.
-        assert_eq!(m.step(Duration::from_millis(125), false), None);
-        assert_eq!(m.step(Duration::from_millis(125), true), None);
-        assert_eq!(m.step(Duration::from_millis(125), true), Some((1, -1)));
-        // A long gap while live is capped at 100 ms a poll.
-        m.set(100.0, -50.0);
-        assert_eq!(m.step(Duration::from_secs(30), true), Some((10, -5)));
+        assert_eq!(m.step(Duration::from_millis(100), false), None);
+        assert_eq!(m.step(Duration::from_millis(100), true), None);
+        assert_eq!(m.step(Duration::from_millis(100), true), Some((1, -1)));
+        // The per-poll cap: 125 ms at 8 counts/s is capped to 100 ms (0.8
+        // counts), not the uncapped 1 count.
+        let mut capped = MouseTurn::default();
+        capped.set(8.0, -4.0);
+        assert_eq!(capped.step(Duration::from_millis(125), true), None);
+        assert_eq!(capped.step(Duration::from_millis(125), true), Some((1, 0)));
+        // A long gap while live is capped at 100 ms a poll: 30 s at 100
+        // counts/s turns 10 counts, not 3000.
+        let mut stalled = MouseTurn::default();
+        stalled.set(100.0, -50.0);
+        assert_eq!(stalled.step(Duration::from_secs(30), true), Some((10, -5)));
         // 0 0 stops and hands the camera back.
         m.set(0.0, 0.0);
         assert!(!m.active());
@@ -927,17 +940,28 @@ mod tests {
         let mut s = scripted_at("0s mouse 8 -4\n1s mouse 0 0", t0);
         // The first poll sets the rate; it turns from the next poll on.
         assert_eq!(s.advance_at(t0, 0, true), None);
+        // 125 ms since the last poll is capped to 100 ms: 8/s turns 0.8, still
+        // under one count (uncapped would be 1).
         assert_eq!(
             s.advance_at(t0 + Duration::from_millis(125), 0, true),
+            None
+        );
+        // Another capped poll carries 1.6 counts -> 1, keeping 0.6 on x.
+        assert_eq!(
+            s.advance_at(t0 + Duration::from_millis(250), 0, true),
             Some((1, 0))
         );
         // Not live: elapsed time is still consumed, no counts accrue.
         assert_eq!(
-            s.advance_at(t0 + Duration::from_millis(250), 0, false),
+            s.advance_at(t0 + Duration::from_millis(375), 0, false),
             None
         );
-        // At 1 s the 0 0 step stops the rate (the poll turns 0.8/0.4, under one).
-        assert_eq!(s.advance_at(t0 + Duration::from_secs(1), 0, true), None);
+        // At 1 s the poll turns the capped interval before the 0 0 step fires:
+        // 0.6 + 0.8 = 1.4 -> 1 on x, -0.8 + -0.4 = -1.2 -> -1 on y.
+        assert_eq!(
+            s.advance_at(t0 + Duration::from_secs(1), 0, true),
+            Some((1, -1))
+        );
         assert!(!s.mouse.active());
         assert_eq!(
             s.advance_at(t0 + Duration::from_millis(1125), 0, true),
