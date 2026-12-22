@@ -52,12 +52,14 @@ pub(crate) enum Send {
     Card,
 }
 
-/// How many parts the send has: the length of [`Send::ALL`] and of the clock's
-/// figures.
+/// How many parts the send has: the length of the clock's and the sample's
+/// figures, and of the test's table (`Send::ALL`).
 pub(crate) const SEND_PARTS: usize = 8;
 
 impl Send {
-    /// Every part, in the order the line prints them.
+    /// Every part, in the order the line prints them: the table a test walks
+    /// to hold [`Send::id`] and the line's fields in step with the variants.
+    #[cfg(test)]
     pub(crate) const ALL: [Send; SEND_PARTS] = [
         Send::Pieces,
         Send::Texture,
@@ -79,7 +81,14 @@ impl Send {
     #[cfg(test)]
     pub(crate) fn field(self) -> &'static str {
         match self {
-            _ => "?",
+            Send::Pieces => "send_pieces_ms",
+            Send::Texture => "send_texture_ms",
+            Send::BufObj => "send_bufobj_ms",
+            Send::Small => "send_small_ms",
+            Send::Cuts => "send_cuts_ms",
+            Send::Signal => "send_signal_ms",
+            Send::Tiles => "send_tiles_ms",
+            Send::Card => "send_card_ms",
         }
     }
 }
@@ -87,7 +96,7 @@ impl Send {
 /// The send's clock: the moment of the last mark, and what each part has been
 /// charged since [`Clock::begin`]. One read of the clock a mark.
 pub(crate) struct Clock {
-    last: Option<Instant>,
+    last: Instant,
     parts: [u64; SEND_PARTS],
 }
 
@@ -96,8 +105,7 @@ impl Clock {
     /// send's own figure share one base. No time is charged until the first
     /// mark, which charges everything since `at`.
     pub(crate) fn begin(at: Instant) -> Clock {
-        let _ = at;
-        Clock { last: None, parts: [0; SEND_PARTS] }
+        Clock { last: at, parts: [0; SEND_PARTS] }
     }
 
     /// Charges `part` the time since the last mark, and starts the next part.
@@ -108,7 +116,10 @@ impl Clock {
     /// [`Clock::mark`] at `now` (nanoseconds since the last mark are added to
     /// `part`), so the arithmetic can be read without a clock.
     pub(crate) fn mark_at(&mut self, part: Send, now: Instant) {
-        let _ = (part, now);
+        let spend = now.saturating_duration_since(self.last).as_nanos() as u64;
+        let slot = part.id();
+        self.parts[slot] = self.parts[slot].saturating_add(spend);
+        self.last = now;
     }
 
     /// What each part has been charged so far, in nanoseconds, by [`Send::id`].
@@ -121,8 +132,8 @@ impl Clock {
 /// what its parts were charged, saturating at none. A part charged more than
 /// the send (a clock read out of order, never in a submission) is no debt.
 pub(crate) fn other(send_ns: u64, parts: &[u64; SEND_PARTS]) -> u64 {
-    let _ = parts;
-    send_ns
+    let marked = parts.iter().fold(0u64, |sum, ns| sum.saturating_add(*ns));
+    send_ns.saturating_sub(marked)
 }
 
 #[cfg(test)]
@@ -167,8 +178,8 @@ mod tests {
                 assert_eq!(parts[part.id()], 0, "{part:?} was never marked: {parts:?}");
             }
         }
-        // 10 ms send: 4 ms marked in the parts, 6 ms the glue of the send.
-        assert_eq!(other(10_000_000, &parts), 6_000_000, "the glue is the send less its parts");
+        // 10 ms send: 5 ms marked in the parts (2 + 1 + 2), 5 ms the glue.
+        assert_eq!(other(10_000_000, &parts), 5_000_000, "the glue is the send less its parts");
     }
 
     /// The glue is the send less its parts, never a debt: nothing marked is
