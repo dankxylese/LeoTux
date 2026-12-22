@@ -90,7 +90,7 @@ all four `ok`.
 - `bash -n linux/run.sh` — rc 0. run.sh itself was not run (rule).
 - `env -u WINEDLLOVERRIDES -u WINEPREFIX ./play.sh --self-test` — `self-test: ok`, rc 0 (the four
   `ok   shader_opt_*` lines present).
-- `for t in tests/test_*.py; do python3 -I "$t"; done` — 11 tests (10 docs + `test_run_log`), all rc 0:
+- `for t in tests/test_*.py; do python3 -I "$t"; done` — 11 tests (9 `test_docs_*` + `test_check_no_game_data.py` + `test_run_log.py`), all rc 0:
   `test_check_no_game_data.py`, `test_docs_cli_flags.py`, `test_docs_design_rows.py`,
   `test_docs_links.py`, `test_docs_list_items.py`, `test_docs_pr_template.py`,
   `test_docs_repeated_lines.py`, `test_docs_repo_paths.py`, `test_docs_table_ids.py`,
