@@ -3149,7 +3149,15 @@ impl<'a> Lower<'a> {
             mesh_mode = super::mesh_exact();
             if mesh_mode != MeshExact::Off {
                 let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
-                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+                let uniformity = super::meshexact::Uniformity {
+                    params: &fixed.params,
+                    inputs: &x.io.inputs,
+                    masks: &x.st.masks,
+                    highs: &x.st.highs,
+                    bools: &x.st.bools,
+                    guards: &x.st.guards,
+                };
+                match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ, &uniformity) {
                     Ok(plan) => {
                         mesh_plan = Some(plan);
                         mesh_class = Some("exact");

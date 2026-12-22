@@ -258,3 +258,92 @@ fn a_mesh_program_whose_counts_depend_on_the_lane_keeps_the_maxima_form() {
     let read = ops.iter().position(|o| o == "waveReadLaneFirst.i32").expect("the count read");
     assert!(call < read, "the maxima call is made in the prologue, before the program: {ops:?}");
 }
+
+/// A second shape: a wave32 mesh program of 128 threads whose allocation request
+/// is guarded by the wave index (`MergedWaveInfo >> 24 == 0`), counts in user
+/// data (`s8`, `s9`) or from the merged-wave info (`s3`). User-data counts are
+/// uniform; a count taken from `s3` differs per console wave and is not.
+fn simple_mesh(verts: u8, prims: u8) -> NativeProgram {
+    let words: &[u32] = &[
+        sop2(0x20, 10, 3, 128 + 24), // s_lshr_b32 s10, s3, 24 (the wave index)
+        sopc(0x06, 10, 128), // s_cmp_eq_u32 s10, 0
+        sopp(0x04, 4), // s_cbranch_scc0: waves 1..3 skip the request
+        sop2(0x1E, 11, prims, 128 + 12), // s_lshl_b32 s11, s<prims>, 12
+        sop2(0x10, 11, 11, verts), // s_or_b32 s11, s11, s<verts>
+        sop1(0x03, 124, 11), // s_mov_b32 m0, s11
+        sopp(0x10, 9), // s_sendmsg GS_ALLOC_REQ (9)
+        vop1(0x001, 0, 128), // v_mov_b32 v0, 0 (primitive indices)
+        vop1(0x001, 1, 242), // v_mov_b32 v1, 1.0 (position)
+        0xF800_0141, 0x0000_0000, // exp prim v0, off, off, off
+        0xF800_08CF, 0x0101_0101, // exp pos0 v1, v1, v1, v1, done
+        S_ENDPGM,
+    ];
+    NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Ms(MeshIo {
+            outputs: Vec::new(),
+            clip_cntl: 0,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn lowered_simple(verts: u8, prims: u8) -> lower::Lowered {
+    let native = simple_mesh(verts, prims);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let raised: io::Io = io::raise(&p, &native).expect("io::raise");
+    let pos = SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    super::meshexact::with_mode(super::MeshExact::Live, || {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &raised,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![pos],
+            prims: Vec::new(),
+            mesh_stride: 128,
+        })
+        .expect("lower the simple mesh")
+    })
+}
+
+#[test]
+fn user_data_counts_are_exact_and_a_merged_wave_info_count_is_not() {
+    assert_eq!(lowered_simple(8, 9).mesh_class, Some("exact"), "user-data counts are uniform");
+    assert_eq!(
+        lowered_simple(3, 9).mesh_class,
+        Some("counts not uniform"),
+        "a count from the merged-wave info differs per console wave"
+    );
+}
