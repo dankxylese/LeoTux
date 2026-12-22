@@ -634,6 +634,17 @@ class ParseRobustness(Harness):
         log = self.write("run.log", WORLD_LOG[2:4] + [other])
         self.assertEqual(self.parse(log)["source"]["malformed_lines"], 0)
 
+    def test_parse_ignores_the_script_probe_lines(self):
+        """`LARP_SCRIPT_PROBE=1` logs `script probe:` at `larp::script_probe`, not the host target."""
+        probe = [
+            f"{t(5)}  INFO larp::script_probe: script probe: first tick frame=10 "
+            "player_ped=0x0 thread_calls=0 instance_id=7 script_id=7 tls_block=0x1234",
+            f"{t(5)}  INFO larp::script_probe: script probe: tick frame=70 "
+            "ped=0x1:0x0 coords=(1.00, 2.00, 3.00) vehicle=0x0:0x0",
+        ]
+        log = self.write("run.log", WORLD_LOG[2:4] + probe)
+        self.assertEqual(self.parse(log)["source"]["malformed_lines"], 0)
+
 
 class ParseEras(Harness):
     """What one printed line covers: v1.1.8's second, or the tip's ~5 s aggregate."""
