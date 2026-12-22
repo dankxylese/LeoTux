@@ -14,6 +14,18 @@ history). Runs are in [`run-performance-tracker.md`](run-performance-tracker.md)
 [`logs/2026-12-18-fleet-upstream-picks.md`](logs/2026-12-18-fleet-upstream-picks.md) and
 [`logs/2026-12-17-remaining-items-lanes-and-runs.md`](logs/2026-12-17-remaining-items-lanes-and-runs.md).
 
+## Status (2026-12-22): the queue is closed
+
+The owner closed the remaining queue on 2026-12-22 — everything not in flight was dropped as not worth
+taking (the upstream-pick backlog, F1/F2, async compute, the 2175/4223 splits, the optional hitch
+arm). In flight: four s35 lanes — `lane/s35-prepsend` (the `prep_send` long-frame stage: dig → fix or
+split), `lane/s35-meshexact-fix` (the `LARP_MESH_EXACT=1` black texture), `lane/s35-pieces-wait`
+(larp-amd #1404 pieces wait fix), `lane/s35-shaderopt-default` (`LARP_SHADER_OPT=6271` launcher
+default) — and the 2026-12-22 scout pass over the three upstreams. New work comes only from the scout
+reports (`run-dirs/fleet/2026-12-22-scout-*.md`) and these lanes; the registers and the narrative
+below are history. Last run batch (s34, master 1067d0bf): defaults 33.15 ms, combined 32.35 ms,
+mesh-exact VOID.
+
 ## Where the time goes (the measurements the plan rests on)
 
 - Reference route: `tenlanes-1` 31.1 ms / 32.2 fps median, 4,777 draws, zero over 60 ms. The four

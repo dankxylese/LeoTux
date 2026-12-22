@@ -508,12 +508,14 @@ take. **2026-12-18 — the three upstreams were read again.** GitHub blocks both
 
 `../NOTES.md` carries the same last-scouted rows.
 
-## Pending
+## Closed queue (2026-12-22)
 
+- **Dropped by the owner (2026-12-22): F1 — frame generation and F2 — RT parity**, with the rest of the
+  old queue: not worth taking. New work comes only from the scout passes (starting 2026-12-22) and
+  the four s35 lanes (`TODO.md` §Status).
 - **S1 — closed at the variable level (2026-12-06).** Three runs at the reference spot (50/53/47
   samples) each show 0 samples over 60 ms; what remains is one frame of 0.5–1.1 s, varying run to
   run. `LARP_PIPELINE_WAIT_MS=8` cut it 739 → 475 ms for ~1 ms of frame-weighted mean;
   `LARP_DSTORAGE_STAGING_MB=128` had the worst tail of the three (1,108 ms). Defaults stayed then; the pipeline
 wait budget's launcher default became 8 ms with the 2026-12-12 pipeline-wait lane. The
   remaining first-use events are S2/S3 work, not an environment variable.
-- **F1 — frame generation** and **F2 — RT parity** (there is no `LARP_RT` switch: RT is inherent to the series-x profile; F2 compares the base against `709b8be`, below), each stating the switch state.

@@ -51,19 +51,27 @@ with zero errors and warnings; the orchestrator re-ran the merged tree's checks 
   `LARP_TEXEVENT_THREADS`, descriptor spin policy A/B (128+yield vs 2048).
 - Wine gate tests are green on the merged tree; per-lane records list their new tests and what to read.
 
-## Still queued / not in a lane (the remaining scout picks and ideas)
+## Still queued / not in a lane — DROPPED (owner, 2026-12-22)
 
-- larp: `81733f2f` slot-upkeep worker (large), `3d4ebb94` (19/21 hunks apply), `e6a95615` RT update revalidation (44 hunks),
-  `#4910` dense heap partial scan (`5d358114` + branch commits), `#4136` heap-pass unchanged slot, `#3900` dirty-span buffer-object
-  uploads, `#771` scoped copy barriers, `#2411` map/phone stalls, `#4550`/`#4871` ray TMin clamps, `#1049` replay PSOs, `#2689`/`#5549`
-  pool-empty, `0761c8d9` per-list draw counters, `998ef26a` drain accounting diagnostics, `25f5fdf8` (blocked seams), `#6456` drain line,
-  FG stack backport (needed for `7e525d66`/`7a13e445`/`3e602471`), alias/streamed-arena memory (`01c1a913`/`337f8646`/`b994ce6f`),
-  `eb32d257` + `e46f0110` kept-mip ceiling adaptation, `d659cb9a` full submission join, `a89c9146`/`85e4df3c` rest.
-- larp-amd: `LARP_MESH_EXACT` exact/verify lowering, `LARP_SEND_AS_PREPARED` live split, `LARP_COMPACT_TEXTURES`,
-  `TEXHEAP_FAST_SEARCH`, `LARP_DROP_UNBUILT_RT`, present pacing #1227, #1340/#1407/#1173 streaming pressure, #1295, #1440 RT tops async
-  (needs async compute), `LARP_ASYNC_COMPUTE` (own lane, ordering risk).
-- vodka: `24c529a` RT host-path batch (400–700 lines), `f226c2b` async close (dig: title CPU not the limit), `2475487` plain-ZLIB store,
-  `0e53bc9` non-frame.rs fence parts, `9ae1b88` remainder, `4d323f0` rest, `17b0a51`/`#3472` copy-barrier scoping switch.
+The remaining queue (the upstream picks and ideas that sat in this section) is closed: none of it is
+worth taking now. The list is in git history (before commit `604aed13`). New candidates come only from
+the scout passes (the 2026-12-22 pass is the first) and the four lanes below.
+
+## s35 (2026-12-22) — the queue closed, four lanes, a new scout pass
+
+- Runs on 1067d0bf (binary `e1e5c261…`, s34 batch, scripts at
+  `run-dirs/fleet/2026-12-22-s34-runs-page.md`): `s34-default-1` valid 33.15 ms (owner: textures clean);
+  `s34-meshexact-1` **VOID** (one black texture at the end of the run; binder fired, mesh exact 6,694
+  100.0 %, fallback 0 → the defect is the exact lowering); `s34-combined-1` valid 32.35 ms (6271 clean,
+  owner: picture looked good).
+- Lanes in flight (worktrees `worktrees/s35-*`, briefs `run-dirs/fleet/s35/`):
+  `lane/s35-prepsend` (dig the `prep_send` long-frame stage → fix or split it), `lane/s35-meshexact-fix`
+  (the exact-lowering black texture), `lane/s35-pieces-wait` (larp-amd #1404 pieces wait fix),
+  `lane/s35-shaderopt-default` (`LARP_SHADER_OPT=6271` launcher default).
+- Owner dropped: F1 (frame generation), F2 (RT parity), async compute, the 2175/4223 splits, the
+  optional `LARP_HITCH_MS=60` arm, and every other item of the closed queue.
+- Scout pass 2026-12-22: three read-only scouts (larp forge `68c00690..`, larp-amd mirror `b6f89491..`,
+  vodka `6a4f304..`), reports `run-dirs/fleet/2026-12-22-scout-*.md`.
 
 ## Cross-lane review (fresh context, read-only, master `ecc2fdb6`)
 
