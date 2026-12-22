@@ -32,7 +32,11 @@ unless the counts are group-uniform; a lane-derived count cone under the host wa
 now splits `prep_send` into `send_pieces/texture/bufobj/small/cuts/signal/tiles/card/other_ms`),
 `s35-shaderopt-default` (`00aa8d93` — `LARP_SHADER_OPT=6271` launcher default; the AGENTS.md line
 awaits the owner), `s35-pieces-wait` (closed — #1404 was already in the base, `a6e99156`).
-Verification, merge and the Wine gate are next; the scout reports' picks await the owner's triage.
+Verified (three PASS WITH NOTES; one verify FAIL on record formatting, fixed) and merged to
+`integ/s35` (4d6cd9cf) and master `853bb6ca`; gate larp-gpu 1093/0/41, larp-hle 418/0/10, host
+larp-shader 166, larp-core 116. Pending runs (rebuild first): `s35-default-1` (defaults now carry
+6271), `s35-meshexact-1` (read `fallback F [counts not uniform=K]`), `s35-hitch` (the nine
+`send_*_ms` parts). The scout reports' picks await the owner's triage.
 
 ## Where the time goes (the measurements the plan rests on)
 

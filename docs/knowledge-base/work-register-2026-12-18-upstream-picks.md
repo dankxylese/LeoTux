@@ -78,7 +78,10 @@ the scout passes (the 2026-12-22 pass is the first) and the four lanes below.
   lane-derived cone under host wave32 was the black-texture defect); `s35-prepsend` `aad12d20`
   (send-part split on the hitch detail line); `s35-shaderopt-default` `00aa8d93` (6271 launcher
   default; AGENTS.md line awaits the owner); `s35-pieces-wait` closed (#1404 already in the base,
-  `a6e99156`). Verify → merge → Wine gate next; scout picks await the owner's triage.
+  `a6e99156`). Verified (PASS WITH NOTES; one docs-gate FAIL on a record fixed), merged to
+  `integ/s35` (4d6cd9cf) -> master `853bb6ca`; gate larp-gpu 1093/0/41, larp-hle 418/0/10, host
+  larp-shader 166, larp-core 116; worktrees removed. Pending runs: `s35-default-1`,
+  `s35-meshexact-1`, `s35-hitch`. Scout picks await the owner's triage.
 
 ## Cross-lane review (fresh context, read-only, master `ecc2fdb6`)
 
