@@ -1408,14 +1408,20 @@ pub struct Hooks {
     pub constant_alignments: &'static [usize],
 }
 
+/// The read-only probe's three getters, as `SCRIPT_HOOK_NATIVES` ids:
+/// `PLAYER_PED_ID`, `GET_ENTITY_COORDS` and `GET_VEHICLE_PED_IS_USING`.
+pub const NATIVE_PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
+pub const NATIVE_GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+pub const NATIVE_GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+
 /// The script hook's first verified native handlers: the read-only probe's
 /// calls and the setup, density, vehicle and weapon natives its prepare
 /// flow uses. Every id occurs once as `mov rcx, id` in `.text`, inside a
 /// `.pdata` function that starts at `rva` with the handler shape.
 const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
-    NativeHandler { id: 0x6471F11FF69D8A77, rva: 0x4504480 }, // PLAYER_PED_ID
-    NativeHandler { id: 0x6C660BB25792A0F9, rva: 0x3C09D00 }, // GET_ENTITY_COORDS
-    NativeHandler { id: 0xE5D157829F6B52FE, rva: 0x4BF5050 }, // GET_VEHICLE_PED_IS_USING
+    NativeHandler { id: NATIVE_PLAYER_PED_ID, rva: 0x4504480 }, // PLAYER_PED_ID
+    NativeHandler { id: NATIVE_GET_ENTITY_COORDS, rva: 0x3C09D00 }, // GET_ENTITY_COORDS
+    NativeHandler { id: NATIVE_GET_VEHICLE_PED_IS_USING, rva: 0x4BF5050 }, // GET_VEHICLE_PED_IS_USING
     NativeHandler { id: 0x45F06CF45EEF51DA, rva: 0x3CD7460 }, // SET_FOLLOW_PED_CAM_VIEW_MODE
     NativeHandler { id: 0xBCEC04005EA61048, rva: 0x3CD43A0 }, // _IS_IN_GAMEPLAY_CAM_VIEW_MODE
     NativeHandler { id: 0x94C7B901D0D198CD, rva: 0x3CCE2B0 }, // _CLEAR_FOLLOW_PED_CAM_VIEW_MODE

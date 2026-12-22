@@ -2,9 +2,309 @@
 //! tick gate, the native handler scan (`find_handlers` ported from the
 //! reference) and the native call's `Context` feeder.
 //!
-//! Nothing here touches title memory or the Windows API: the
-//! `apps/larp` `script_probe` module reads the mapped image and the title's
-//! globals and calls these.
+//! Nothing here touches title memory or the Windows API: the `apps/larp`
+//! `script_probe` module reads the mapped image and the title's globals and
+//! calls these.
+
+use std::ops::Range;
+
+use crate::hooks::ScriptHook;
+
+/// Why a `script_call` entry does not tick the probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+    /// `script_call` was entered with `rcx == 0` (no script thread).
+    NullThread,
+    /// The calling thread has no title TLS block.
+    NoTlsBlock,
+    /// The title's TLS VM-ready byte (`TLS_VM_READY`) is zero.
+    VmNotReady,
+    /// A `script_call` is under way on this thread or on the TLS current
+    /// thread: a nested call, not the outermost one.
+    Nested,
+    /// The script thread's instance pointer (`thread + thread_instance`) is
+    /// null.
+    NoInstance,
+    /// The instance's script id (`instance + instance_id`) is zero.
+    NoScript,
+    /// `FRAME_NUMBER` is the frame last ticked: one tick per world frame.
+    SameFrame,
+}
+
+/// The inputs of the tick gate at a `script_call` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    /// `rcx` of `script_call`: the script thread.
+    pub thread: usize,
+    /// Whether the calling thread has a title TLS block.
+    pub tls_block: bool,
+    /// `*(block + TLS_VM_READY) != 0`.
+    pub vm_ready: bool,
+    /// `*(thread + thread_instance)`.
+    pub instance: usize,
+    /// `*(thread + thread_calls)`: calls under way on this thread.
+    pub thread_calls: u32,
+    /// `*(block + TLS_SCRIPT_THREAD)`: the title's current script thread.
+    pub tls_thread: usize,
+    /// `*(tls_thread + thread_calls)`, zero when `tls_thread` is null.
+    pub tls_thread_calls: u32,
+    /// `*(instance + instance_id)`: the script's id.
+    pub script_id: u32,
+    /// `FRAME_NUMBER` (raw, the title's world frame counter).
+    pub frame: u32,
+    /// The frame last ticked (`u32::MAX` before the first).
+    pub last_frame: u32,
+}
+
+/// The tick gate, faithful to the reference's `tick()` at the `script_call`
+/// site: the reference's `!running(thread) && !running(was)` branch (the form
+/// it uses where the hook sits on `script_call`; its `THREAD_CALLS == 1`
+/// form is the `script_interpret` site, where `script_call` has already run
+/// `incl 0x60(%rsi)` at `script_call+0xd2`). At this site the displaced
+/// prologue runs before that `incl`, so the outermost call reads
+/// `THREAD_CALLS == 0` and the check is "no `script_call` under way on
+/// `thread` or on the TLS current thread".
+pub fn decide(g: &Gate) -> Result<(), Skip> {
+    if g.thread == 0 {
+        return Err(Skip::NullThread);
+    }
+    if !g.tls_block {
+        return Err(Skip::NoTlsBlock);
+    }
+    if !g.vm_ready {
+        return Err(Skip::VmNotReady);
+    }
+    let running_thread = g.thread_calls != 0;
+    let running_tls = g.tls_thread != 0 && g.tls_thread_calls != 0;
+    if running_thread || running_tls {
+        return Err(Skip::Nested);
+    }
+    if g.instance == 0 {
+        return Err(Skip::NoInstance);
+    }
+    if g.script_id == 0 {
+        return Err(Skip::NoScript);
+    }
+    if g.frame == g.last_frame {
+        return Err(Skip::SameFrame);
+    }
+    Ok(())
+}
+
+/// What the probe installs: the build's table only when the switch is on.
+/// `None` means nothing is installed at all: no image scan and no detour.
+pub fn selected<'a>(asked: bool, hook: Option<&'a ScriptHook>) -> Option<&'a ScriptHook> {
+    if !asked {
+        return None;
+    }
+    hook
+}
+
+/// A native handler's argument block, the reference's exact layout:
+/// `{ args, ret, argc, retc }` (24 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug)]
+pub struct Context {
+    pub args: *mut u64,
+    pub ret: *mut u64,
+    pub argc: i32,
+    pub retc: u32,
+}
+
+/// The reference's 16-cell argument/result storage, 16-byte aligned: some
+/// handlers write vector or structure results past the four ABI cells.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct Cells(pub [u64; 16]);
+
+impl Cells {
+    /// All sixteen cells zero.
+    pub fn zeros() -> Self {
+        Self([0; 16])
+    }
+
+    /// `route::cells`: the values in the first cells, the rest zero.
+    pub fn of(values: &[u64]) -> Self {
+        let mut cells = Self::zeros();
+        assert!(values.len() <= cells.0.len(), "more than 16 argument cells");
+        cells.0[..values.len()].copy_from_slice(values);
+        cells
+    }
+}
+
+/// Calls `handler` as the reference's `Natives::call` does: `handler(context)`
+/// with `args` in 16-cell storage, `argc = args.len()`, and `retc` result
+/// cells (`ret` is null when `retc == 0`). Returns the 16 result cells.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers` (shape
+/// `fn(*mut Context)` in the title's Win64 ABI), called on the script thread
+/// with the arguments its body reads.
+pub unsafe fn call(handler: usize, args: &[u64], retc: usize) -> Cells {
+    let mut cells = Cells::of(args);
+    let mut ret = Cells::zeros();
+    assert!(retc <= ret.0.len(), "more than 16 result cells");
+    let mut context = Context {
+        args: cells.0.as_mut_ptr(),
+        ret: if retc == 0 {
+            std::ptr::null_mut()
+        } else {
+            ret.0.as_mut_ptr()
+        },
+        argc: args.len() as i32,
+        retc: retc as u32,
+    };
+    // SAFETY: the caller's contract; the same transmute as the reference's
+    // `Natives::call`.
+    let f: extern "win64" fn(*mut Context) = unsafe { std::mem::transmute(handler) };
+    f(&mut context);
+    ret
+}
+
+/// The reference's `f`: an `f32` bit pattern in a cell.
+pub const fn f(value: f32) -> u64 {
+    value.to_bits() as u64
+}
+
+/// The reference's `route::unpack`: a two-cell vector result (`x`, `y` in
+/// the first cell's low and high halves, `z` in the second).
+pub fn unpack([xy, z]: [u64; 2]) -> [f32; 3] {
+    [
+        f32::from_bits(xy as u32),
+        f32::from_bits((xy >> 32) as u32),
+        f32::from_bits(z as u32),
+    ]
+}
+
+/// The offsets `i` in `code` where `48 B9 <8-byte id>` (`mov rcx, id`) starts,
+/// in order (the reference's `mov_rcx_id_sites`).
+fn mov_rcx_id_sites(code: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    // A candidate at `i` needs 8 more bytes: the search ends 8 bytes before
+    // the end of `code`.
+    let searched = &code[..code.len().saturating_sub(8)];
+    memchr::memmem::find_iter(searched, &[0x48, 0xB9])
+}
+
+/// `.pdata` runtime function entries as `(begin, end)` RVAs, sorted by
+/// begin: the first two dwords of each 12-byte entry, zero and
+/// non-increasing entries left out (the reference's `functions`).
+pub fn pdata_functions(pdata: &[u8]) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = pdata
+        .chunks_exact(12)
+        .map(|entry| {
+            (
+                u32::from_le_bytes(entry[0..4].try_into().unwrap_or_default()),
+                u32::from_le_bytes(entry[4..8].try_into().unwrap_or_default()),
+            )
+        })
+        .filter(|&(begin, end)| begin != 0 && end > begin)
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// An id counts when `48 B9 <id>` (`mov rcx, id`) is in `.text` exactly once,
+/// in a function that starts with the handlers' shape: the reference's
+/// `find_handlers`, ported as is (its error texts too).
+pub fn find_handlers(
+    image: &[u8],
+    text: Range<usize>,
+    functions: &[(u32, u32)],
+    ids: &[u64],
+) -> Vec<Result<usize, String>> {
+    let mut hits: Vec<Vec<usize>> = vec![Vec::new(); ids.len()];
+    if let Some(code) = image.get(text.clone()) {
+        for i in mov_rcx_id_sites(code) {
+            let value = u64::from_le_bytes(code[i + 2..i + 10].try_into().unwrap_or_default());
+            if let Some(n) = ids.iter().position(|&id| id == value) {
+                hits[n].push(text.start + i);
+            }
+        }
+    }
+    hits.into_iter()
+        .zip(ids)
+        .map(|(sites, id)| {
+            let [site] = sites[..] else {
+                return Err(format!(
+                    "id {id:#018x}: `mov rcx, id` found {} times, not once",
+                    sites.len()
+                ));
+            };
+            let at = functions.partition_point(|&(begin, _)| begin as usize <= site);
+            let Some(&(begin, end)) = at.checked_sub(1).and_then(|k| functions.get(k)) else {
+                return Err(format!("id {id:#018x} at +{site:#x}: in no function of .pdata"));
+            };
+            if site >= end as usize {
+                return Err(format!("id {id:#018x} at +{site:#x}: in no function of .pdata"));
+            }
+            let start = begin as usize;
+            if handler_shape(image, start, site) {
+                Ok(start)
+            } else {
+                Err(format!(
+                    "id {id:#018x} at +{site:#x}: its function +{start:#x} does not start as a native's handler"
+                ))
+            }
+        })
+        .collect()
+}
+
+/// `mov r, rcx` (`48 89 C8+r`) is absent in STOP_PLAYER_TELEPORT; the `js`
+/// goes to the `mov rax, [r]` (`48 8B`) 3 bytes before `site`.
+fn handler_shape(image: &[u8], start: usize, site: usize) -> bool {
+    let Some(head) = start.checked_add(40).and_then(|end| image.get(start..end)) else {
+        return false;
+    };
+    (0..24).any(|k| {
+        if head[k..k + 4] != [0x83, 0x79, 0x10, 0x00] {
+            return false;
+        }
+        let j = if head[k + 4] == 0x48 && head[k + 5] == 0x89 && head[k + 6] & 0xF8 == 0xC8 {
+            k + 7
+        } else {
+            k + 4
+        };
+        let target = match head[j] {
+            0x78 => (start + j + 2).wrapping_add_signed(isize::from(head[j + 1] as i8)),
+            0x0F if head[j + 1] == 0x88 => {
+                let rel = i32::from_le_bytes(head[j + 2..j + 6].try_into().unwrap_or_default());
+                (start + j + 6).wrapping_add_signed(rel as isize)
+            }
+            _ => return false,
+        };
+        target.checked_add(3) == Some(site) && image.get(target..target + 2) == Some(&[0x48, 0x8B][..])
+    })
+}
+
+/// Checks `find_handlers`' results against the expected `(id, rva)` pairs of
+/// `SCRIPT_HOOK_NATIVES`: every one must be `Ok(rva)` at its expected RVA.
+/// Returns the RVAs in order, or every difference as a message.
+pub fn verify_handlers(
+    expected: &[(u64, usize)],
+    found: &[Result<usize, String>],
+) -> Result<Vec<usize>, Vec<String>> {
+    if expected.len() != found.len() {
+        return Err(vec![format!(
+            "{} expected handlers, {} search results",
+            expected.len(),
+            found.len()
+        )]);
+    }
+    let mut rvas = Vec::with_capacity(expected.len());
+    let mut bad = Vec::new();
+    for (&(id, rva), found) in expected.iter().zip(found) {
+        match found {
+            Ok(at) if *at == rva => rvas.push(*at),
+            Ok(at) => bad.push(format!("id {id:#018x}: found at +{at:#x}, expected +{rva:#x}")),
+            Err(why) => bad.push(format!("id {id:#018x}: {why}")),
+        }
+    }
+    if bad.is_empty() {
+        Ok(rvas)
+    } else {
+        Err(bad)
+    }
+}
 
 #[cfg(test)]
 mod tests {
