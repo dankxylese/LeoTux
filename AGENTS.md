@@ -80,8 +80,9 @@ VKD3D_CONFIG=ignore_shared_fence DISPLAY=:0 \
 wine target/x86_64-pc-windows-msvc/debug/deps/<crate>-<hash>.exe --test-threads=1
 ```
 
-  `larp-hle` needs `DISPLAY` (one window test fails without it). Current totals at the gate: `larp-gpu`
-  771 passed / 0 failed / 35 ignored, `larp-hle` 408 / 0 / 8 (master `ed8fa207`).
+  `larp-hle` needs `DISPLAY` (one window test fails without it). Current totals at the gate (the s34
+  merge, code `1067d0bf`): `larp-gpu` 1089 passed / 0 failed / 41 ignored, `larp-hle` 418 / 0 / 10; host
+  `larp-shader` 163 / 0 / 4, `larp-core` 116 passed.
 
 Checks that need no game, from the repository root:
 
