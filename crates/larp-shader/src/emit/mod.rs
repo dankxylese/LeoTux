@@ -118,6 +118,9 @@ mod split_joins_tests;
 /// wave-wide retry (upstream `5abd782a`, #5980).
 #[cfg(test)]
 mod wide_joins_tests;
+/// `LARP_MESH_EXACT=1`: the exact count plan's group-uniformity (title mesh shape).
+#[cfg(test)]
+mod mesh_exact_tests;
 /// Whether UAV heap handles are marked globally coherent in a compute program across
 /// `s_barrier` (`LARP_COHERENT_VIEWS`).
 #[cfg(test)]
