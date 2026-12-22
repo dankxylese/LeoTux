@@ -30,7 +30,13 @@
 //!   form is lowered as well and compared with the live one
 //!   (`shape_mismatch`).
 //! - `1`/`on`: live exact counts, no report buffer. A program without a
-//!   plan keeps the maxima, counted by reason.
+//!   plan keeps the maxima, counted by reason. The plan requires the two
+//!   count values to be provably the same number in every lane of the group
+//!   ([`counts_uniform`]): `setMeshOutputCounts` takes the same values in
+//!   every thread and the exact culls are gated by them. A count cone that
+//!   touches a per-lane value (a `v_readfirstlane_b32` of `flat`-derived
+//!   data, say) is not group-uniform on the host, since a mesh program never
+//!   exchanges host waves here, and keeps the maxima (`counts not uniform`).
 //!
 //! A program's counts clamped to the declared maxima, and the culls that
 //! keep vertices and primitives past the counts out of the host's view, are
@@ -53,8 +59,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use super::container::SigElement;
-use crate::gfx10::{Fields, Operand};
-use crate::ir::{Exit, M0, Program, Reg, Value};
+use crate::gfx10::{Fields, NULL, Operand};
+use crate::io::Input;
+use crate::ir::{EXEC, Exit, M0, PARKED, Program, Reg, VCC, Value};
+use crate::structure::{Atom, Bool, Bools};
 
 /// The mode of [`mesh_exact`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,10 +219,39 @@ pub(super) struct Plan {
 }
 
 const SHAPE: &str = "m0 shape";
+/// The plan's fallback class for count values the lowering cannot prove the
+/// same in every lane of the group.
+const NOT_UNIFORM: &str = "counts not uniform";
+
+/// What the group-uniformity check of a count plan reads from the rest of the
+/// translation: the user-data parameters, the hardware inputs, and the
+/// structured form's mask and lane-guard tables.
+///
+/// See [`counts_uniform`].
+pub(super) struct Uniformity<'a> {
+    /// User-data (root constant) values: the same number in every lane.
+    pub params: &'a HashMap<Value, (usize, u32)>,
+    /// The hardware-loaded inputs, by the value that holds them.
+    pub inputs: &'a [(Value, Input)],
+    /// The lane bit of each lane-mask value (`Structured::masks`).
+    pub masks: &'a HashMap<Value, Bool>,
+    /// The high dwords of wave64 masks (`Structured::highs`).
+    pub highs: &'a HashMap<Value, Value>,
+    /// The Bool DAG those bits are nodes of.
+    pub bools: &'a Bools,
+    /// Per block and instruction: the lane guard a vector instruction runs
+    /// under (`Structured::guards`).
+    pub guards: &'a [Vec<Option<Bool>>],
+}
 
 /// The count plan of mesh program `p` whose exports lie in `export_blocks`,
 /// or why there is none (the fallback class the maxima form is tallied by).
-pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) -> Result<Plan, &'static str> {
+pub(super) fn plan(
+    p: &Program,
+    export_blocks: &HashSet<usize>,
+    alloc_req: u16,
+    uniformity: &Uniformity,
+) -> Result<Plan, &'static str> {
     let requests: Vec<(usize, usize)> = p
         .blocks
         .iter()
@@ -311,6 +348,13 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
             stack.extend(p.blocks[b].exit.successors());
         }
     }
+    // The exact path calls `setMeshOutputCounts` with these two values in every
+    // lane and gates its vertex and primitive culls with them: they must be the
+    // same number in every lane of the group. What cannot be proven so keeps
+    // the maxima form.
+    if !counts_uniform(p, &def, [vertices, primitives], uniformity) {
+        return Err(NOT_UNIFORM);
+    }
     Ok(Plan { block: d, vertices, primitives })
 }
 
@@ -332,6 +376,198 @@ fn reached(p: &Program, from: usize, avoid: usize) -> Vec<bool> {
         }
     }
     seen
+}
+
+/// Whether `values` are the same number in every lane of the group: the exact
+/// path passes them to `setMeshOutputCounts` in every lane (DXIL wants one
+/// call with the same arguments in every thread of the group) and gates its
+/// vertex and primitive culls with them.
+///
+/// The proof is conservative; anything not proven group-uniform keeps the
+/// maxima form (the fail-safe: a wrong count is missing or stray geometry).
+/// Proven group-uniform:
+///
+/// - constants, user-data (`params`) values, and the hardware inputs
+///   `GroupId`/`MeshGroup` (never `MergedWaveInfo`, which differs per console
+///   wave, nor any other live-in);
+/// - an unguarded scalar ALU instruction whose scalar reads are all uniform
+///   (a lane mask read as a number is not);
+/// - `v_readfirstlane_b32`/`v_readlane_b32` of a uniform value (any lane holds
+///   it, so the read is the value);
+/// - `v_cndmask_b32` over two uniform values whose mask operand is a lane mask
+///   whose bit is the same in every lane (`Structured::masks` + `Bools` over
+///   `Atom::Uniform` atoms only: the Xbox DXC count idiom's mask);
+/// - `v_mov_b32` of a uniform value.
+///
+/// Never: a lane mask or its high dword as a number, a join, a guarded write,
+/// a value derived from a lane (a per-lane compare, `v_mbcnt`, a VALU
+/// arithmetic op, a masked load), or a memory load (conservative: the title's
+/// count cone is user data + `MeshGroup`).
+fn counts_uniform(
+    p: &Program,
+    def: &HashMap<Value, (usize, usize)>,
+    values: [Value; 2],
+    u: &Uniformity,
+) -> bool {
+    let mut check = UniformityCheck {
+        p,
+        def,
+        u,
+        live_in: p.inputs.iter().map(|&(_, v)| v).collect(),
+        inputs: u.inputs.iter().copied().collect(),
+        memo: HashMap::new(),
+        visiting: HashSet::new(),
+    };
+    values.iter().all(|&v| check.value(v))
+}
+
+struct UniformityCheck<'a, 'b> {
+    p: &'a Program,
+    def: &'a HashMap<Value, (usize, usize)>,
+    u: &'a Uniformity<'b>,
+    /// Every value the program reads before writing (hardware inputs,
+    /// parameters, undefined registers).
+    live_in: HashSet<Value>,
+    inputs: HashMap<Value, Input>,
+    memo: HashMap<Value, bool>,
+    visiting: HashSet<Value>,
+}
+
+impl UniformityCheck<'_, '_> {
+    fn value(&mut self, v: Value) -> bool {
+        if let Some(&ok) = self.memo.get(&v) {
+            return ok;
+        }
+        if !self.visiting.insert(v) {
+            return false;
+        }
+        let ok = self.value_inner(v);
+        self.visiting.remove(&v);
+        self.memo.insert(v, ok);
+        ok
+    }
+
+    fn value_inner(&mut self, v: Value) -> bool {
+        let u = self.u;
+        // a lane mask (or a high dword of one) read as a number
+        if u.masks.contains_key(&v) || u.highs.contains_key(&v) {
+            return false;
+        }
+        if u.params.contains_key(&v) {
+            return true;
+        }
+        if let Some(&input) = self.inputs.get(&v) {
+            // the group id and MeshGroup (v5) are the same in every lane; the
+            // merged-wave info (s3) and every other input are not
+            return matches!(input, Input::GroupId(_) | Input::MeshGroup);
+        }
+        // any other live-in: an input this check does not know (MergedWaveInfo,
+        // an undefined register, EXEC...)
+        if self.live_in.contains(&v) {
+            return false;
+        }
+        // a join: either arm can arrive with another number
+        let Some(&(b, i)) = self.def.get(&v) else { return false };
+        let p = self.p;
+        let Some(inst) = p.blocks.get(b).and_then(|blk| blk.insts.get(i)) else {
+            return false;
+        };
+        // a guarded write runs in some lanes only: the others keep their old value
+        if u.guards.get(b).and_then(|g| g.get(i)).is_some_and(|g| g.is_some()) {
+            return false;
+        }
+        match &inst.fields {
+            Fields::Sop { src, .. } => {
+                if matches!(inst.name(), "s_getreg_b32" | "s_memtime" | "s_memrealtime" | "s_getpc_b64") {
+                    return false;
+                }
+                if src.iter().any(|o| matches!(*o, Operand::Const(251 | 252))) {
+                    // vccz / execz as numbers
+                    return false;
+                }
+                let reads = &inst.reads;
+                for &(reg, rv) in reads {
+                    let lane = match reg {
+                        Reg::V(_) => true,
+                        Reg::S(c) => c == EXEC || c == EXEC + 1 || c == VCC || c == VCC + 1 || c >= PARKED,
+                        _ => false,
+                    };
+                    if lane || !self.value(rv) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Fields::Valu(valu) => {
+                if valu.dpp.is_some() || valu.sdwa.is_some() {
+                    return false;
+                }
+                match inst.name() {
+                    // the first lane's (a constant lane's) value of a uniform value
+                    "v_readfirstlane_b32" | "v_readlane_b32" => {
+                        valu.src.first().is_some_and(|op| self.operand(inst, op))
+                    }
+                    // two uniform values picked by a mask whose bit is the same
+                    // in every lane
+                    "v_cndmask_b32" => {
+                        valu.src.len() >= 3
+                            && self.operand(inst, &valu.src[0])
+                            && self.operand(inst, &valu.src[1])
+                            && self.mask(inst, &valu.src[2])
+                    }
+                    "v_mov_b32" => valu.src.first().is_some_and(|op| self.operand(inst, op)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the value `op` reads is group-uniform.
+    fn operand(&mut self, inst: &crate::ir::Inst, op: &Operand) -> bool {
+        match *op {
+            // VCCZ / EXECZ as numbers
+            Operand::Const(251 | 252) => false,
+            // SCC: uniform when its compare was
+            Operand::Const(253) => inst.read(Reg::Scc).is_some_and(|scc| self.value(scc)),
+            Operand::Const(_) | Operand::Literal(_) => true,
+            Operand::Scalar { code: NULL, .. } => true,
+            Operand::Scalar { code, dwords } => {
+                if code == EXEC || code == EXEC + 1 || code == VCC || code == VCC + 1 || code >= PARKED {
+                    return false;
+                }
+                (0..dwords).all(|k| inst.read(Reg::S(code + k)).is_some_and(|x| self.value(x)))
+            }
+            Operand::Vector { reg, dwords } => {
+                (0..dwords).all(|k| inst.read(Reg::V(reg + k)).is_some_and(|x| self.value(x)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the mask operand `op` of a select has the same bit in every lane
+    /// of the group.
+    fn mask(&mut self, inst: &crate::ir::Inst, op: &Operand) -> bool {
+        match *op {
+            Operand::Scalar { code: NULL, .. } => true,
+            Operand::Scalar { code, .. } => {
+                let Some(mv) = inst.read(Reg::S(code)) else { return false };
+                let Some(&mb) = self.u.masks.get(&mv) else { return false };
+                self.bool_uniform(mb)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the lane bit `b` is the same in every lane: only `Atom::Uniform`
+    /// atoms (a scalar compare of uniform values) and whole-mask constants.
+    fn bool_uniform(&mut self, b: Bool) -> bool {
+        self.u.bools.support(b).into_iter().all(|atom| match atom {
+            Atom::Uniform(v) => self.value(v),
+            Atom::Constant(k) => k == 0 || k == u64::MAX,
+            _ => false,
+        })
+    }
 }
 
 /// Whether host block `dom` dominates every block of `blocks` in the graph

@@ -14043,16 +14043,27 @@ impl Host {
             settled += settling.elapsed();
         }
         let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
+        // The send's named parts, for the detail line (`LARP_LOG_HITCH_DETAIL`):
+        // one clock read at each boundary of the send, only with the switch on.
+        // `refreshed` is the send's start (`prep_send` is `prepared` less it),
+        // so the parts and the send's own figure share one base.
+        let mut send = refreshed.map(|(at, _)| crate::sendparts::Clock::begin(at));
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Pieces);
+        }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Texture);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame. Its own stage (`/ bufobj uses`),
@@ -14100,6 +14111,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::BufObj);
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -14117,6 +14131,9 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Small);
+        }
         // `LARP_FED_GPU_UPLOAD`: past the last take of queued heap copies,
         // cut this submission so writes in place decided before it land
         // before the GPU sees it.
@@ -14124,6 +14141,9 @@ impl Host {
         // `LARP_INPLACE_OBJECTS`: the same cut for buffer objects' and taken
         // buffers' copies, past their take in `small_and_heap_send`/`small_send`.
         crate::shadow::cut(this_submission);
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Cuts);
+        }
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
@@ -14134,6 +14154,9 @@ impl Host {
             let _signal = crate::submitzones::part(crate::submitzones::Place::SmallSignal);
             self.signal_copies();
         }
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Signal);
+        }
         // Tile mappings of reserved buffers (`crate::sparse`, `/ tiles`): the
         // memory of what the lists of this submission and later ones use.
         // Non-geometry classes go out on the graphics queue ahead of this
@@ -14142,11 +14165,17 @@ impl Host {
             let _tiles = crate::submitzones::part(crate::submitzones::Place::SmallTiles);
             crate::sparse::send(self);
         }
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Tiles);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Card);
         }
         // With ahead lists folded in front of this submission's lists, the
         // earliest fence behind those sends is the submission's own fence
@@ -14161,9 +14190,13 @@ impl Host {
         if late && crate::perf_flags::copy_wait_smart() {
             self.note_copy_value(this_submission, self.copy_sent.load(Ordering::Acquire));
         }
+        if let Some(clock) = send.as_mut() {
+            clock.mark(crate::sendparts::Send::Signal);
+        }
         let prepared = std::time::Instant::now();
         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
-            t.preparation(started, initial, refreshed, prepared, late);
+            let parts = send.map_or([0; crate::sendparts::SEND_PARTS], |clock| clock.parts());
+            t.preparation(started, initial, refreshed, parts, prepared, late);
         }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -18033,12 +18066,24 @@ impl Meter {
                 );
                 if let Some(sample) = detail {
                     let [lock, setup, refresh, send, queue] = sample.phases;
+                    // The send's named parts and the glue between them, in the
+                    // order `crate::sendparts::Send` lists them (`send_*_ms`).
+                    let [pieces, texture, bufobj, small, cuts, signal, tiles, card] = sample.send;
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", f64::from(gap) / 1e3),
                         submit_lock_ms = format_args!("{lock:.2}"),
                         prep_setup_ms = format_args!("{setup:.2}"),
                         prep_refresh_ms = format_args!("{refresh:.2}"),
                         prep_send_ms = format_args!("{send:.2}"),
+                        send_pieces_ms = format_args!("{pieces:.2}"),
+                        send_texture_ms = format_args!("{texture:.2}"),
+                        send_bufobj_ms = format_args!("{bufobj:.2}"),
+                        send_small_ms = format_args!("{small:.2}"),
+                        send_cuts_ms = format_args!("{cuts:.2}"),
+                        send_signal_ms = format_args!("{signal:.2}"),
+                        send_tiles_ms = format_args!("{tiles:.2}"),
+                        send_card_ms = format_args!("{card:.2}"),
+                        send_other_ms = format_args!("{:.2}", sample.send_other_ms),
                         async_submit_ms = format_args!("{queue:.2}"),
                         sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
                         relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
