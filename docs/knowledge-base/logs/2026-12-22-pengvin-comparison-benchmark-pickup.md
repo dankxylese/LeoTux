@@ -1,7 +1,7 @@
 # 2026-12-22 (evening) — PengVIn on our save: the comparison, the scripted-benchmark dig, AGENTS.md
 
 Master at the close: `853bb6ca` (+ the s35 docs `ef6c6b2e`; this session's docs commit on top).
-Page: [`run-dirs/fleet/2026-12-22-pengvin-comparison.md`](../../../run-dirs/fleet/2026-12-22-pengvin-comparison.md)
+Page: `run-dirs/fleet/2026-12-22-pengvin-comparison.md` under the project directory
 (not in the repo); dig: `run-dirs/fleet/2026-12-22-benchmark-pickup-dig.md`.
 
 ## What was done
@@ -16,7 +16,7 @@ Page: [`run-dirs/fleet/2026-12-22-pengvin-comparison.md`](../../../run-dirs/flee
   mean, median frame 39.4–39.6 ms, p99 54.4–56.0, 1% low 15.7–16.8, 0.1% low 11.1–13.8, 14–20 frames
   > 60 ms per 150 s; draws median 7,392–7,447; GPU busy 37.6 ms of a 39.6 ms frame. Cold shader
   precompile 57,415 jobs, 23,231 compiled + 25,577 cached, 0 failed, 440 s; `urgent_compiles = 0`.
-- **Driven run over our own route** — PengVIn `run --light` with a local patch keeping a 600 s
+- **Driven run over our own route** — PengVIn `run` in its light-capture mode with a local patch keeping a 600 s
   light-capture ring instead of 60 s (`light-ring-600s.patch`), HUD off (our overlay=0 parity); owner
   drove the scripted route; capture `play-20261222-183549-3073444-0.pvlight` (12,816 frames / 414 s;
   in-world 9,636 frames / 369 s; 74 five-second windows, per-frame `interval_ns` + `timing.draws`):
