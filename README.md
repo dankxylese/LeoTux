@@ -48,7 +48,11 @@ written in place, staging when the device reports `GPUUploadHeapSupported=false`
 `LARP_SUBMIT_AHEAD=1` (title queue calls on their own thread); `play.sh` and `linux/run.sh` both default
 them, and `LARP_HOST_FLOAT=0`, `LARP_FED_GPU_UPLOAD=0` and `LARP_SUBMIT_AHEAD=0` in the environment or
 `linux.env` turn each back off (`LARP_COPY_WAIT_SMART` stays off: 0 skips in the dense scene, and its
-failure mode is a race) — and `LARP_INPLACE_OBJECTS=1`
+failure mode is a race). The shader optimiser mask is a launcher default too — `LARP_SHADER_OPT=6271`,
+the established passes (`127`) plus bits `2048`/`4096` (the s33 arm: 32.75 ms median; the combined
+`s34-combined-1` repeat: 32.35 ms against 33.15; owner: felt good; bit `1024`, native-16, is not in it
+and its device probe fails on this host; `LARP_SHADER_OPT=127` turns the two extra bits off) — and
+`LARP_INPLACE_OBJECTS=1`
 (buffer objects and taken buffers written in place, the 30 fps dense-spot arm) — so a run started from the launcher
 carries this row's configuration apart from texture dedupe — the uncapped scope and the instruments
 stay the run harness's:
