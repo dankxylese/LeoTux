@@ -1254,6 +1254,53 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// A native handler the script hook calls: its 64-bit id and the offset in
+/// the image of the function whose `mov rcx, id` PengVIn's `find_handlers`
+/// locates. The handler is called as `fn(*mut Context)` with the title's
+/// own calling convention; only the id-to-handler pairing is recorded here.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeHandler {
+    pub id: u64,
+    pub rva: usize,
+}
+
+/// The title's script interpreter entry and the gate its hook reads, with
+/// the first verified native handlers (`larp_hle` script hook draft; static
+/// verification only, nothing installed yet). Offsets are for the same
+/// executable as [`Hooks`].
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptHook {
+    /// `script_call`: its first 14 bytes are replaced by a 14-byte
+    /// `jmp [rip+0]; dq stub`; the entry is that whole prologue, with no
+    /// RIP-relative operand.
+    pub script_call: Function,
+    /// `script_interpret`: the recursive interpreter entry, the hook site
+    /// of the variants that must not tick inside a nested call. Verified
+    /// here, unused by this draft.
+    pub script_interpret: Function,
+    /// `this_script_id() -> id`: writes the current script's id (0 when
+    /// the title does not find the script thread).
+    pub this_script: Function,
+    /// Offset in the image of the world frame counter (a u32).
+    pub frame_number: usize,
+    /// Offset in the image of the local player ped handle (a qword).
+    pub player_ped: usize,
+    /// Offsets in the calling thread's title TLS block: the current script
+    /// thread, the current script id (a u32) and the VM-ready byte.
+    pub tls_script_thread: usize,
+    pub tls_script_id: usize,
+    pub tls_vm_ready: usize,
+    /// Offsets in a script thread: its instance pointer; in the instance,
+    /// its id (a u32); and in the thread, the calls under way (a u32).
+    pub thread_instance: usize,
+    pub thread_calls: usize,
+    pub instance_id: usize,
+    /// Native handlers verified against the image: `mov rcx, id` occurs
+    /// once in `.text` in a `.pdata` function at `rva` with the handler
+    /// prologue.
+    pub natives: &'static [NativeHandler],
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1342,6 +1389,10 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// The script interpreter hook sites and native handlers the scripted
+    /// benchmark lane needs, verified statically against the build (no
+    /// detour installed by this table alone).
+    pub script_hook: Option<ScriptHook>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1356,6 +1407,70 @@ pub struct Hooks {
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
 }
+
+/// The script hook's first verified native handlers: the read-only probe's
+/// calls and the setup, density, vehicle and weapon natives its prepare
+/// flow uses. Every id occurs once as `mov rcx, id` in `.text`, inside a
+/// `.pdata` function that starts at `rva` with the handler shape.
+const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
+    NativeHandler { id: 0x6471F11FF69D8A77, rva: 0x4504480 }, // PLAYER_PED_ID
+    NativeHandler { id: 0x6C660BB25792A0F9, rva: 0x3C09D00 }, // GET_ENTITY_COORDS
+    NativeHandler { id: 0xE5D157829F6B52FE, rva: 0x4BF5050 }, // GET_VEHICLE_PED_IS_USING
+    NativeHandler { id: 0x45F06CF45EEF51DA, rva: 0x3CD7460 }, // SET_FOLLOW_PED_CAM_VIEW_MODE
+    NativeHandler { id: 0xBCEC04005EA61048, rva: 0x3CD43A0 }, // _IS_IN_GAMEPLAY_CAM_VIEW_MODE
+    NativeHandler { id: 0x94C7B901D0D198CD, rva: 0x3CCE2B0 }, // _CLEAR_FOLLOW_PED_CAM_VIEW_MODE
+    NativeHandler { id: 0x04D21127C5AD3A60, rva: 0x3CD69A0 }, // SET_CLOCK_TIME
+    NativeHandler { id: 0x3D4E6E6637D30DF7, rva: 0x3CD0E10 }, // GET_CLOCK_HOURS
+    NativeHandler { id: 0x47DC2440B1E9DDCE, rva: 0x3CD0E60 }, // GET_CLOCK_MINUTES
+    NativeHandler { id: 0x01F6A4A5A6E8B0E5, rva: 0x3E920D0 }, // SET_WEATHER_TYPE
+    NativeHandler { id: 0x09D5557CAEFDE2C9, rva: 0x3E86810 }, // GET_NEXT_WEATHER_TYPE_HASH_NAME
+    NativeHandler { id: 0x11DC91E6D75B42D3, rva: 0x3E90B70 }, // SET_MAX_WANTED_LEVEL
+    NativeHandler { id: 0x3BD903475A3C78C9, rva: 0x3C14370 }, // SET_ENTITY_INVINCIBLE
+    NativeHandler { id: 0x9D5FCC36F5C8DF0E, rva: 0x4469E80 }, // REQUEST_COLLISION_AT_COORD
+    NativeHandler { id: 0x15882A4EC477D569, rva: 0x3E82F40 }, // CLEAR_AREA
+    NativeHandler { id: 0x13EF4B1E67AE2185, rva: 0x4BC77D0 }, // CLEAR_AREA_OF_PEDS
+    NativeHandler { id: 0xAA022C2DAAC91D0E, rva: 0x44FD090 }, // _CLEAR_AMBIENT_ROAD_POPULATION
+    NativeHandler { id: 0x20E10293D13ADD21, rva: 0x4BD8960 }, // SET_PED_DENSITY_MULTIPLIER_THIS_FRAME
+    NativeHandler { id: 0x5E3FC76785AA9EBC, rva: 0x4BDB5E0 }, // SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME
+    NativeHandler { id: 0x03D84ECC9F9C8B14, rva: 0x4A92990 }, // SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+    NativeHandler { id: 0x6F1E15F3E06E2BBB, rva: 0x4A90FD0 }, // SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+    NativeHandler { id: 0xC729E2B501205689, rva: 0x4A908C0 }, // SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME
+    NativeHandler { id: 0xE964952958DEF7B3, rva: 0x4A80260 }, // VI_CREATE_VEHICLE_ASYNC
+    NativeHandler { id: 0x61E3F9C208A4F29D, rva: 0x4BF8EA0 }, // SET_PED_INTO_VEHICLE
+    NativeHandler { id: 0x91692E90E3664484, rva: 0x3C14F10 }, // SET_ENTITY_VELOCITY
+    NativeHandler { id: 0x6C024422F1CAC1EA, rva: 0x3C12E90 }, // SET_ENTITY_ANGULAR_VELOCITY
+    NativeHandler { id: 0xBA3B9AE430D463F9, rva: 0x3C13B80 }, // SET_ENTITY_HEADING
+    NativeHandler { id: 0x91D0AAF83DCF226A, rva: 0x3C09ED0 }, // GET_ENTITY_HEADING
+    NativeHandler { id: 0x27306B56B7FA2D4E, rva: 0x3C0AAB0 }, // GET_ENTITY_VELOCITY
+    NativeHandler { id: 0x53E25C7ADC65CCAE, rva: 0x3C136D0 }, // SET_ENTITY_COORDS_NO_OFFSET
+    NativeHandler { id: 0x8A3BB2FCB3507760, rva: 0x3CD7220 }, // _SET_ENTITY_COORDS_NO_OFFSET_DEFERRED
+    NativeHandler { id: 0x294E68AB82610485, rva: 0x3C08A00 }, // FREEZE_ENTITY_POSITION
+    NativeHandler { id: 0xA12259A42077DD3A, rva: 0x4509330 }, // START_PLAYER_TELEPORT
+    NativeHandler { id: 0x8D34043E3C6231B9, rva: 0x450AC70 }, // UPDATE_PLAYER_TELEPORT
+    NativeHandler { id: 0x787C014AF7A11514, rva: 0x4503460 }, // IS_PLAYER_TELEPORT_ACTIVE
+    NativeHandler { id: 0xB99FE417F7A7479E, rva: 0x45093D0 }, // STOP_PLAYER_TELEPORT
+    NativeHandler { id: 0xD97CF029E6C203FA, rva: 0x3E913F0 }, // SET_RAIN
+    NativeHandler { id: 0xAF7AB7A9697D509F, rva: 0x3E91720 }, // SET_TIME_SCALE
+    NativeHandler { id: 0x23FB56602FF3D27D, rva: 0x3E921A0 }, // SET_WIND_SPEED
+    NativeHandler { id: 0xF6B90B9A3B4F8493, rva: 0x4A87F20 }, // _GIVE_WEAPON_TO_PED_WITH_OPTIONS
+    NativeHandler { id: 0xAB6883F352096D4D, rva: 0x4A8ECA0 }, // SET_CURRENT_PED_WEAPON
+    NativeHandler { id: 0x465FE2ABC5781BB4, rva: 0x4A82950 }, // GET_CURRENT_PED_WEAPON
+    NativeHandler { id: 0x2BD74AAD0D65E791, rva: 0x4A892B0 }, // IS_PED_CARRYING_WEAPON
+    NativeHandler { id: 0xCD94608B80152C74, rva: 0x4A84FB0 }, // GET_PED_AMMO_TYPE_FROM_WEAPON
+    NativeHandler { id: 0xEE189281A02E1E0F, rva: 0x4A90910 }, // SET_PED_AMMO_BY_TYPE
+    NativeHandler { id: 0xAA86B93EC62DDFCE, rva: 0x4A84F50 }, // GET_PED_AMMO_BY_TYPE
+    NativeHandler { id: 0x767F0AE99870FF7A, rva: 0x4A81CC0 }, // GET_AMMO_IN_CLIP_BY_INVENTORY_UID
+    NativeHandler { id: 0x29A34B68232D56CB, rva: 0x4A8E1C0 }, // SET_AMMO_IN_CLIP
+    NativeHandler { id: 0x6E7EEB7AAE3C48EA, rva: 0x4A8D3D0 }, // _REMOVE_WEAPON_FROM_PED_BY_GUID
+    NativeHandler { id: 0x494358BE0455E1F9, rva: 0x4A90C30 }, // _SET_PED_INFINITE_AMMO_CLIP
+    NativeHandler { id: 0x770BD74372134FD0, rva: 0x4A881D0 }, // HAS_PED_GOT_WEAPON
+    NativeHandler { id: 0xC498B5E24B6DE1D7, rva: 0x4A828E0 }, // _GET_CURRENT_PED_WEAPON_GUID
+    NativeHandler { id: 0xAD4630A3414E9FF6, rva: 0x3C0CE60 }, // HAS_COLLISION_LOADED_AROUND_ENTITY
+    NativeHandler { id: 0x9CE61954D5D63565, rva: 0x3E85910 }, // GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD
+    NativeHandler { id: 0x9DE5429C2D9AB686, rva: 0x3CCDBD0 }, // _0x9DE5429C2D9AB686 (camera heading, pitch, rate)
+    NativeHandler { id: 0xF6BAC47309907DF6, rva: 0x3C134D0 }, // SET_ENTITY_COLLISION
+    NativeHandler { id: 0x6DEF2C9A2589560C, rva: 0x3C0A460 }, // GET_ENTITY_MODEL
+];
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
@@ -2075,6 +2190,38 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+    }),
+    script_hook: Some(ScriptHook {
+        // push r15, r14, r12, rsi, rdi, rbp, rbx; sub rsp, 30h.
+        script_call: Function {
+            rva: 0x3DE_1F10,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30],
+            rip_relative: &[],
+        },
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 4D8h.
+        script_interpret: Function {
+            rva: 0x3DE_2550,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+                0xEC, 0xD8, 0x04, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 30h; lea rdi, [rsp+2Ch]; mov rsi, rcx.
+        this_script: Function {
+            rva: 0x4F6_1E80,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x7C, 0x24, 0x2C, 0x48, 0x89, 0xCE],
+            rip_relative: &[],
+        },
+        frame_number: 0xA94_37AC,
+        player_ped: 0xAB5_6E38,
+        tls_script_thread: 0x1478,
+        tls_script_id: 0xF38,
+        tls_vm_ready: 0xF48,
+        thread_instance: 0x8,
+        thread_calls: 0x60,
+        instance_id: 0x348,
+        natives: SCRIPT_HOOK_NATIVES,
     }),
 }];
 
