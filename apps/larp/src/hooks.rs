@@ -1846,21 +1846,10 @@ extern "system" fn upscaler_mode_picked() -> u32 {
 /// The title's viewport records, as addresses ([`camera_source`]).
 static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
 
-/// The calling thread's block of the title's static thread-local data.
-/// The title's code reads it as slot 0 of the thread's TLS array (it was
-/// built as the process's executable); the loader maps the title as a
-/// library with a TLS index of its own and redirects those loads
-/// (`larp_loader::title_tls_index`), so code of ours that does what a
-/// title function does takes the block from that index. Slot 0 is another
-/// module's block: a write at a title offset there lands past its end, in
-/// whatever the heap put behind it.
+/// The calling thread's block of the title's static thread-local data
+/// (`larp_loader::title_tls_block`), zero when the thread has none.
 pub(crate) fn title_tls_block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    let index = larp_loader::title_tls_index().unwrap_or(0) as usize;
-    // SAFETY: the array has a slot for every TLS index of the process.
-    unsafe { ((array + index * 8) as *const usize).read() }
+    larp_loader::title_tls_block().unwrap_or(0)
 }
 
 /// The camera of the frame the calling thread draws, from the title's
