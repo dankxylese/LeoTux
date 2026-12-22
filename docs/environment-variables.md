@@ -52,6 +52,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
 | `LARP_SDL_PATH` | Folder containing `SDL3.dll` | Folder containing `larp.exe` | Sets where the optional SDL controller backend looks for its DLL. See the [controller guide](controls-and-input.md) for SDL and native DualSense support. |
 | `LARP_CONTROLS_INI` | `<path>` | unset (searched) | Explicit `controls.ini` to load. Unset, it is searched at the Larp root and in `data\7952987A\`, beside `larp.exe`, then in the working directory. |
+| `LARP_INPUT_SCRIPT` | `<path>` to a script file | unset | Plays timed pad, keyboard and mouse steps on host pad slot 0 for unattended runs; slot 0 is connected while the script is present. The format (pad buttons, held keys, repeating steps, mouse turn rates) is the section below and `crates/larp-hle/src/modules/gameinput/script.rs`. A bad line refuses the whole script and logs the line number. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
@@ -67,6 +68,30 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+
+### Scripted input (`LARP_INPUT_SCRIPT`)
+
+`LARP_INPUT_SCRIPT=<path>` plays a plain-text script on host pad slot 0. One step a line, `#` starts a comment, and a UTF-8 byte order mark is skipped. A bad line refuses the whole script (the log names the line).
+
+| Form | Meaning |
+|---|---|
+| `<when> <what>` | One step at `<when>`: `<seconds>s` since process start or `f<frame>` (frames begun). |
+| `<when> every <period> until <until> <what>` | Repeats at `<when>`, `<when> + <period>`, ... while `<= <until>`; the three times must use the same unit (`s` or `f`), the period must be positive, and `<until>` must be at or after `<when>`. |
+| `press <button> [<ms>]`, `down <button>`, `up <button>` | Pad button press (held `<ms>`, default 150), held, released. Buttons: `A`, `B`, `X`, `Y`, `MENU`, `VIEW`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `LEFT_SHOULDER`, `RIGHT_SHOULDER`, `LEFT_STICK`, `RIGHT_STICK` (any case). |
+| `stick <l\|r> <x> <y>`, `trigger <l\|r> <v>` | Stick (-1 to 1, up positive) or trigger (0 to 1), held until the next such step; zero hands it back to the host. |
+| `key press <key> [<ms>]`, `key down <key>`, `key up <key>` | Keyboard key press (held `<ms>`, default 150), held, released. Keys: `A`-`Z`, `0`-`9`, `SPACE`, `ENTER`, `ESCAPE`, `TAB`, `BACKSPACE`, and the arrows `UP`, `DOWN`, `LEFT`, `RIGHT` (any case). Script-held keys appear even while the title's window lacks focus. |
+| `mouse <dx> <dy>` | Held mouse turn rate in counts per second (decimals and signs allowed), sent to the direct mouse camera hook; `mouse 0 0` stops and hands the camera back. A repeating `mouse` step keeps its rate after its last occurrence until the next `mouse` step. |
+
+Keywords (`every`, `until`, `press`, `down`, `up`, `stick`, `trigger`, `key`, `mouse`) are lowercase only; pad button and key names ignore case. Steps run in the input poll thread: each happens at the first poll at or after its moment, steps due at the same poll happen in file order, and a key's latest step decides when it goes up, like a pad button. Mouse turn rates accrue only while the direct camera is live (`LARP_MOUSE_CAMERA=direct`), at most 100 ms of elapsed time a poll, so menus, lost focus or a stall do not become one large jump. Example:
+
+```text
+# hold X to skip cutscenes from 20 s to 45 s while tapping A at a menu
+20s key down X
+45s key up X
+5s every 1s until 60s press A 100
+30s mouse 120 0
+40s mouse 0 0
+```
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
