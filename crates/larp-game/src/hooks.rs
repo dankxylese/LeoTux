@@ -2167,4 +2167,95 @@ mod tests {
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
+
+    #[test]
+    fn script_hook_prologues_meet_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.script_hook else { continue };
+            for f in [s.script_call, s.script_interpret, s.this_script] {
+                assert!(
+                    (5..=19).contains(&f.entry.len()),
+                    "script hook prologue length must be in 5..=19, got {}",
+                    f.entry.len()
+                );
+                assert!(
+                    f.rip_relative.is_empty(),
+                    "script hook prologues have no RIP-relative operands"
+                );
+                assert_ne!(f.rva, 0, "script hook prologue RVA must be non-zero");
+            }
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.script_hook)
+            .expect("the build's script hook entry");
+        assert_eq!(s.script_call.rva, 0x3DE_1F10);
+        assert_eq!(
+            s.script_call.entry,
+            &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30]
+        );
+        assert_eq!(s.script_interpret.rva, 0x3DE_2550);
+        assert_eq!(
+            s.script_interpret.entry,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+                0xEC, 0xD8, 0x04, 0x00, 0x00,
+            ]
+        );
+        assert_eq!(s.this_script.rva, 0x4F6_1E80);
+        assert_eq!(
+            s.this_script.entry,
+            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x7C, 0x24, 0x2C, 0x48, 0x89, 0xCE]
+        );
+    }
+
+    #[test]
+    fn script_hook_offsets_match_the_verified_image() {
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.script_hook)
+            .expect("the build's script hook entry");
+        assert_eq!(s.frame_number, 0xA94_37AC);
+        assert_eq!(s.player_ped, 0xAB5_6E38);
+        assert_eq!(s.tls_script_thread, 0x1478);
+        assert_eq!(s.tls_script_id, 0xF38);
+        assert_eq!(s.tls_vm_ready, 0xF48);
+        assert_eq!(s.thread_instance, 0x8);
+        assert_eq!(s.thread_calls, 0x60);
+        assert_eq!(s.instance_id, 0x348);
+    }
+
+    #[test]
+    fn script_hook_natives_are_unique_and_cover_the_first_batch() {
+        for h in HOOKS {
+            let Some(s) = h.script_hook else { continue };
+            assert!(
+                !s.natives.is_empty(),
+                "the script hook's native table must not be empty"
+            );
+            let mut ids = std::collections::HashSet::new();
+            let mut rvas = std::collections::HashSet::new();
+            for n in s.natives {
+                assert_ne!(n.id, 0, "native id must be non-zero");
+                assert_ne!(n.rva, 0, "handler RVA must be non-zero");
+                assert!(ids.insert(n.id), "duplicate native id {:#x}", n.id);
+                assert!(rvas.insert(n.rva), "duplicate handler RVA {:#x}", n.rva);
+            }
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.script_hook)
+            .expect("the build's script hook entry");
+        assert_eq!(s.natives.len(), 57);
+        let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
+        assert_eq!(at(0x6471_F11F_F69D_8A77), Some(0x450_4480)); // PLAYER_PED_ID
+        assert_eq!(at(0x6C66_0BB2_5792_A0F9), Some(0x3C0_9D00)); // GET_ENTITY_COORDS
+        assert_eq!(at(0xE5D1_5782_9F6B_52FE), Some(0x4BF_5050)); // GET_VEHICLE_PED_IS_USING
+        assert_eq!(at(0x45F0_6CF4_5EEF_51DA), Some(0x3CD_7460)); // SET_FOLLOW_PED_CAM_VIEW_MODE
+        assert_eq!(at(0x94C7_B901_D0D1_98CD), Some(0x3CC_E2B0)); // _CLEAR_FOLLOW_PED_CAM_VIEW_MODE
+        assert_eq!(at(0x20E1_0293_D13A_DD21), Some(0x4BD_8960)); // SET_PED_DENSITY_MULTIPLIER_THIS_FRAME
+        assert_eq!(at(0x1588_2A4E_C477_D569), Some(0x3E8_2F40)); // CLEAR_AREA
+        assert_eq!(at(0xE964_9529_58DE_F7B3), Some(0x4A8_0260)); // VI_CREATE_VEHICLE_ASYNC
+        assert_eq!(at(0x61E3_F9C2_08A4_F29D), Some(0x4BF_8EA0)); // SET_PED_INTO_VEHICLE
+        assert_eq!(at(0x9169_2E90_E366_4484), Some(0x3C1_4F10)); // SET_ENTITY_VELOCITY
+        assert_eq!(at(0xBA3B_9AE4_30D4_63F9), Some(0x3C1_3B80)); // SET_ENTITY_HEADING
+        assert_eq!(at(0xF6B9_0B9A_3B4F_8493), Some(0x4A8_7F20)); // _GIVE_WEAPON_TO_PED_WITH_OPTIONS
+    }
 }
