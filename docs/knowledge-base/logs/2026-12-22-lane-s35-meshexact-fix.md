@@ -67,6 +67,8 @@ fallback export) in a uniform and a `flat`-derived variant.
 |---|---|---|
 | `80d10040` | `test(shader): exact mesh count plan fails closed on a lane-derived count cone` | `crates/larp-shader/src/emit/mesh_exact_tests.rs` +260, `crates/larp-shader/src/emit/mod.rs` +3 (263 insertions) |
 | `52b54624` | `fix(shader): LARP_MESH_EXACT count plan fails closed unless the counts are group-uniform` | `crates/larp-shader/src/emit/lower.rs` +9/-1, `crates/larp-shader/src/emit/mesh_exact_tests.rs` +89, `crates/larp-shader/src/emit/meshexact.rs` +240/-4, `docs/environment-variables.md` +1/-1 (4 files, 339 insertions, 6 deletions) |
+| `50f4cddb` | `docs(knowledge-base): lane s35-meshexact-fix record — exact count plan fails closed on non-uniform counts` | `docs/knowledge-base/logs/2026-12-22-lane-s35-meshexact-fix.md` +184 (1 file, 184 insertions) |
+| `c662d7c6` | `docs(knowledge-base): lane s35 record — note the translator source digest rekey` | `docs/knowledge-base/logs/2026-12-22-lane-s35-meshexact-fix.md` +3/-1 (1 file, 3 insertions, 1 deletion) |
 
 ## 3. What changed
 
@@ -122,10 +124,12 @@ production change stashed:
 - `a_mesh_program_whose_counts_depend_on_the_lane_keeps_the_maxima_form`:
   `left: Some("exact") right: Some("counts not uniform")` (at commit `80d10040`).
 - `user_data_counts_are_exact_and_a_merged_wave_info_count_is_not`:
-  `left: Some("exact") right: Some("counts not uniform")` (same run, before
-  `52b54624`).
-- `the_title_mesh_program_keeps_the_exact_call`: passes before and after (the
-  title's uniform cone must stay exact).
+  the same mismatch message (same run, before `52b54624`): `Some("exact")`
+  where the test wants `Some("counts not uniform")`.
+- `the_title_mesh_program_keeps_the_exact_call`: added in `52b54624`; it passes
+  before and after (the title's uniform cone must stay exact; its RED at
+  `80d10040`'s production code is the recorded `Some("exact")` vs
+  `Some("counts not uniform")` of the two tests above).
 
 After `52b54624`: 3 passed.
 
@@ -143,12 +147,12 @@ Windows cross checks (env as AGENTS.md / the common brief; `rustup run
 
 - `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: exit
   0, 0 errors, 0 warnings (Finished in 2m 53s).
-- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests
-  --features diagnostics`: exit 0, 0 errors, 0 warnings (Finished in 29.83s).
+- the same arm with `--features diagnostics`: exit 0, 0 errors, 0 warnings
+  (Finished in 29.83s).
 - `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests`:
   exit 0, 0 errors, 0 warnings (Finished in 1m 02s).
-- `cargo check --locked -p larp-gpu --target x86_64-pc-windows-msvc --tests
-  --features diagnostics`: exit 0, 0 errors, 0 warnings (Finished in 39.88s).
+- the larp-gpu arm plus `--features diagnostics`: exit 0, 0 errors, 0 warnings
+  (Finished in 39.88s).
 
 Docs and no-game-data checks: `for t in tests/test_*.py; do python3 -I "$t";
 done` — all 11 files exit 0 (check_no_game_data 8 tests, cli_flags 4, design_rows
