@@ -185,6 +185,48 @@ mod parse_tests {
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
     }
+
+    #[test]
+    fn new_words_parse_and_bad_lines_keep_their_line() {
+        let good = [
+            "1s key down X",
+            "1s key up x",
+            "1s key press ENTER",
+            "1s key press SPACE 300",
+            "1s key down 7",
+            "1s key down UP",
+            "1s key down DOWN",
+            "1s key down LEFT",
+            "1s key down RIGHT",
+            "1s key down ESCAPE",
+            "1s key down TAB",
+            "1s key down BACKSPACE",
+            "1s mouse 12.5 -3.25",
+            "1s mouse 0 0",
+            "5s every 1s until 60s press A",
+            "f60 every f30 until f600 down X",
+            "5s every 0.5s until 10s key down X",
+        ];
+        for line in good {
+            assert!(parse(line).is_ok(), "{line}: {:?}", parse(line));
+        }
+        assert!(parse("\u{FEFF}1s key down X\r\n").is_ok());
+        let bad = [
+            ("1s key down NOPE", "unknown key"),
+            ("1s key press X 0", "hold in milliseconds"),
+            ("1s mouse NaN 0", "rate"),
+            ("1s mouse 0 inf", "rate"),
+            ("1s every 0s until 10s press A", "period"),
+            ("1s every 1s until 0.5s press A", "before"),
+            ("1s every 1s until 10s", "repeat"),
+            ("1s every 1s press A", "repeat"),
+            ("1s every f30 until 10s press A", "same unit"),
+        ];
+        for (line, want) in bad {
+            let err = parse(line).unwrap_err().1;
+            assert!(err.contains(want), "{line}: {err}");
+        }
+    }
 }
 
 /// The host's input with the script's pad on host slot 0.
