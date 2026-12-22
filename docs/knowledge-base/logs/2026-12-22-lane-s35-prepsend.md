@@ -40,7 +40,7 @@ The dig over the logs (read-only, ANSI stripped):
 - `s33-hitch` (`LARP_LOG_HITCH_DETAIL=1 LARP_HITCH_MS=30`, 7,002 pairs): all
   7,002 lines have `dt_ms >= 30` (threshold below the 28–35 ms driving frame),
   so they are not only the >= 60 ms frames. All: `prep_send` median 2.56 ms,
-  p90 7.41, max 99.72. The 62 frames >= 60 ms: median 16.23, p90 47.9, max
+  p90 7.41, max 99.72. The 62 frames >= 60 ms: median 16.70, p90 47.9, max
   99.72 (`prep_refresh` 1.56, `prep_setup` 0.04, `async_submit` 0.14, lock /
   sync / relay 0.0). On the worst frames `prep_ms` = `prep_send` to 0.1 ms (dt
   101.1 / prep 99.7; dt 52.3 / prep 48.59; dt 50.0 / prep 38.54) — the long
@@ -81,7 +81,8 @@ Counts read from `git show --stat` at the commits themselves.
 | sha | subject | files and counts |
 |---|---|---|
 | `1e3a934e` | `test(gpu/diag): pin the send's named parts for the hitch detail line` | 2 files, **190 insertions(+)** — `crates/larp-gpu/src/lib.rs` +3 (`mod sendparts`), `crates/larp-gpu/src/sendparts.rs` +187 (module, stubs, 3 tests) |
-| `6755c9ce` | `feat(gpu/diag): split prep_send into named parts on the hitch detail line` | 4 files, **139 insertions(+), 18 deletions(-)** — `host.rs` +47/-2, `host/hitch_detail.rs` +73/-2, `sendparts.rs` +35/-10, `docs/environment-variables.md` +2/-2 |
+| `6755c9ce` | `feat(gpu/diag): split prep_send into named parts on the hitch detail line` | 4 files, **139 insertions(+), 18 deletions(-)** — `host.rs` +46/-1, `host/hitch_detail.rs` +69/-4, `sendparts.rs` +23/-12, `docs/environment-variables.md` +1/-1 |
+| `aad12d20` | `docs(knowledge-base): lane s35-prepsend record — the record commit's own counts` | 1 file, **1 insertion(+), 1 deletion(-)** — this record |
 | `a6fcb2ff` | `docs(knowledge-base): lane s35-prepsend record — prep_send dig and the detail line's send split` | 1 file, **216 insertions(+)** — this record |
 
 ## 3. The RED, and the test correction
