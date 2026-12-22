@@ -1840,7 +1840,6 @@ mod tests {
         "LARP_RT_WHOLE",
         "LARP_SAFECOPY_SPLIT",
         "LARP_SCOPED_COPY_BARRIER",
-        "LARP_SCRIPT_PROBE",
         "LARP_SDL_PATH",
         "LARP_SEND_AS_PREPARED",
         "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
