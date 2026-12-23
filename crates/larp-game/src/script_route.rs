@@ -330,12 +330,25 @@ mod tests {
             CSV_HEADER,
             "frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,vehicle,\
              vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,vehicle_vy,vehicle_vz,\
-             vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg"
+             vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg,pad_buttons,pad_lt,pad_rt"
         );
         let columns: Vec<&str> = CSV_HEADER.split(',').collect();
-        assert_eq!(columns.len(), 23);
+        assert_eq!(columns.len(), 26);
         let unique: std::collections::HashSet<&str> = columns.iter().copied().collect();
-        assert_eq!(unique.len(), 23, "every column name is unique");
+        assert_eq!(unique.len(), 26, "every column name is unique");
+        // The first 23 columns are the legacy header's, unchanged: the
+        // evidence recorded before the pad columns still parses.
+        assert_eq!(
+            CSV_HEADER,
+            format!("{LEGACY_CSV_HEADER},pad_buttons,pad_lt,pad_rt")
+        );
+        assert_eq!(LEGACY_CSV_HEADER.split(',').count(), 23);
+        assert_eq!(
+            LEGACY_CSV_HEADER,
+            "frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,vehicle,\
+             vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,vehicle_vy,vehicle_vz,\
+             vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg"
+        );
     }
 
     #[test]
@@ -354,14 +367,18 @@ mod tests {
                 velocity: [3.0, 4.0, 0.0],
             }),
             camera: Some(Camera { coords: [-1.0, 2.0, 3.0], yaw_deg: 180.0, pitch_deg: -12.5 }),
+            pad_buttons: 0x10,
+            pad_lt: 0.25,
+            pad_rt: 1.0,
         };
         let row = sample.row();
         assert_eq!(
             row,
             "1234,12.346,7,0x1:0x0,1.5000,-2.2500,3.0000,90.0000,1,0x2:0x0,10.0000,20.0000,\
-             30.0000,45.5000,3.0000,4.0000,0.0000,5.0000,-1.0000,2.0000,3.0000,180.0000,-12.5000"
+             30.0000,45.5000,3.0000,4.0000,0.0000,5.0000,-1.0000,2.0000,3.0000,180.0000,-12.5000,\
+             16,0.2500,1.0000"
         );
-        assert_eq!(row.split(',').count(), 23, "one row has every column");
+        assert_eq!(row.split(',').count(), 26, "one row has every column");
     }
 
     #[test]
@@ -375,14 +392,17 @@ mod tests {
             ped_heading: 0.0,
             vehicle: None,
             camera: None,
+            pad_buttons: 0,
+            pad_lt: 0.0,
+            pad_rt: 0.0,
         };
         let row = sample.row();
         assert_eq!(
             row,
             "10,0.000,0,0x0:0x0,0.0000,0.0000,0.0000,0.0000,0,0x0:0x0,0.0000,0.0000,0.0000,\
-             0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000"
+             0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0,0.0000,0.0000"
         );
-        assert_eq!(row.split(',').count(), 23);
+        assert_eq!(row.split(',').count(), 26);
     }
 
     #[test]

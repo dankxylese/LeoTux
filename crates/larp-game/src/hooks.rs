@@ -2464,7 +2464,7 @@ mod tests {
         let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.script_hook)
             .expect("the build's script hook entry");
-        assert_eq!(s.natives.len(), 76);
+        assert_eq!(s.natives.len(), 77);
         let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
         assert_eq!(at(0x6471_F11F_F69D_8A77), Some(0x450_4480)); // PLAYER_PED_ID
         assert_eq!(at(0x6C66_0BB2_5792_A0F9), Some(0x3C0_9D00)); // GET_ENTITY_COORDS
@@ -2473,6 +2473,8 @@ mod tests {
         assert_eq!(at(0x94C7_B901_D0D1_98CD), Some(0x3CC_E2B0)); // _CLEAR_FOLLOW_PED_CAM_VIEW_MODE
         assert_eq!(at(0x20E1_0293_D13A_DD21), Some(0x4BD_8960)); // SET_PED_DENSITY_MULTIPLIER_THIS_FRAME
         assert_eq!(at(0x1588_2A4E_C477_D569), Some(0x3E8_2F40)); // CLEAR_AREA
+        assert_eq!(at(NATIVE_SET_MAX_WANTED_LEVEL), Some(0x3E9_0B70)); // SET_MAX_WANTED_LEVEL
+        assert_eq!(at(NATIVE_CLEAR_PLAYER_WANTED_LEVEL), Some(0x3E8_3400)); // CLEAR_PLAYER_WANTED_LEVEL
         assert_eq!(at(0xE964_9529_58DE_F7B3), Some(0x4A8_0260)); // VI_CREATE_VEHICLE_ASYNC
         assert_eq!(at(0x61E3_F9C2_08A4_F29D), Some(0x4BF_8EA0)); // SET_PED_INTO_VEHICLE
         assert_eq!(at(0x9169_2E90_E366_4484), Some(0x3C1_4F10)); // SET_ENTITY_VELOCITY
@@ -2524,6 +2526,8 @@ mod tests {
             (NATIVE_SET_VEHICLE_NEEDS_KEYS, 0x4A9_3EA0),
             (NATIVE_SET_VEHICLE_NEVER_UNLOCKS, 0x4A9_3F00),
             (NATIVE_DOES_ENTITY_EXIST, 0x3C0_7510),
+            (NATIVE_SET_MAX_WANTED_LEVEL, 0x3E9_0B70),
+            (NATIVE_CLEAR_PLAYER_WANTED_LEVEL, 0x3E8_3400),
             (NATIVE_GET_PLAYERS_LAST_VEHICLE, 0x450_1530),
             (NATIVE_GET_ENTITY_POPULATION_TYPE, 0x3C0_A5A0),
             (NATIVE_GET_VEHICLE_MAX_PASSENGERS, 0x4A8_4370),

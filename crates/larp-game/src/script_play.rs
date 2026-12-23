@@ -1041,7 +1041,8 @@ mod tests {
         format!("{CSV_HEADER}\n")
     }
 
-    /// One CSV row from the columns playback reads; the rest are zeros.
+    /// One CSV row from the columns playback reads plus the recorded pad
+    /// columns (zero buttons, triggers at rest); the rest are zeros.
     fn row(
         seconds: f64,
         ped: [f32; 3],
@@ -1051,9 +1052,24 @@ mod tests {
         vehicle_heading: f32,
         velocity: [f32; 3],
     ) -> String {
+        row_with_buttons(seconds, ped, ped_heading, in_vehicle, vehicle, vehicle_heading, velocity, 0)
+    }
+
+    /// As [`row`], with `buttons` in the `pad_buttons` column.
+    #[allow(clippy::too_many_arguments)]
+    fn row_with_buttons(
+        seconds: f64,
+        ped: [f32; 3],
+        ped_heading: f32,
+        in_vehicle: bool,
+        vehicle: [f32; 3],
+        vehicle_heading: f32,
+        velocity: [f32; 3],
+        buttons: u32,
+    ) -> String {
         let speed = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
         format!(
-            "0,{seconds:.3},7,0x1:0x0,{:.4},{:.4},{:.4},{ped_heading:.4},{},0x2:0x0,{:.4},{:.4},{:.4},{vehicle_heading:.4},{:.4},{:.4},{:.4},{speed:.4},0,0,0,0,0",
+            "0,{seconds:.3},7,0x1:0x0,{:.4},{:.4},{:.4},{ped_heading:.4},{},0x2:0x0,{:.4},{:.4},{:.4},{vehicle_heading:.4},{:.4},{:.4},{:.4},{speed:.4},0,0,0,0,0,{buttons},0.0000,0.0000",
             ped[0], ped[1], ped[2],
             u8::from(in_vehicle),
             vehicle[0], vehicle[1], vehicle[2],
@@ -1112,7 +1128,7 @@ mod tests {
         let mut short = header();
         short += &good.replace(",0,0,0,0,0", "");
         short += "\n";
-        assert!(Track::parse(&short).unwrap_err().contains("not 23"));
+        assert!(Track::parse(&short).unwrap_err().contains("not 26"));
         // One row only.
         let mut one = header();
         one += &good;
@@ -1129,7 +1145,7 @@ mod tests {
         let mut text = header();
         text += &good;
         text += "\nnot,a,route\n";
-        assert!(Track::parse(&text).unwrap_err().contains("not 23"));
+        assert!(Track::parse(&text).unwrap_err().contains("not 26"));
         // Time going backwards.
         let mut text = header();
         text += &row(1.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
@@ -1260,6 +1276,9 @@ mod tests {
             vehicle_heading: 0.0,
             vehicle_velocity: [10.0, 0.0, 0.0],
             vehicle_speed: 10.0,
+            pad_buttons: 0,
+            pad_lt: 0.0,
+            pad_rt: 0.0,
         };
         let mut b = a;
         b.seconds = 1.0;
@@ -1451,9 +1470,13 @@ mod tests {
         assert_eq!(UNPIN_RVA, 0x205_D410);
         assert_eq!(TEMPESTA, 0xC5DF_EB18_0225_A12A);
         assert_eq!(ENTER_RADIUS_M, 10.0);
-        assert_eq!(PLAY_NATIVES.len(), 36);
+        assert_eq!(PLAY_NATIVES.len(), 38);
         let unique: std::collections::HashSet<u64> = PLAY_NATIVES.iter().copied().collect();
-        assert_eq!(unique.len(), 36, "every playback native id is unique");
+        assert_eq!(unique.len(), 38, "every playback native id is unique");
+        // The wanted-level pair: the reference's per-tick max (0) and its
+        // clear with the ped handle.
+        assert!(PLAY_NATIVES.contains(&NATIVE_SET_MAX_WANTED_LEVEL));
+        assert!(PLAY_NATIVES.contains(&NATIVE_CLEAR_PLAYER_WANTED_LEVEL));
         // No street/area clear native: the playback keeps the save's cars (the reference's
         // per-tick density only; a 300 m clear faulted a worker thread).
         for id in [
@@ -1726,5 +1749,143 @@ mod tests {
         assert_eq!(tracked_entity(false, true), Tracked::Ped);
         assert_eq!(tracked_position(false, true, car, ped), ped);
         assert_eq!(tracked_position(false, false, car, ped), ped);
+    }
+
+    #[test]
+    fn a_legacy_23_column_csv_parses_with_no_recorded_buttons() {
+        use crate::script_route::LEGACY_CSV_HEADER;
+        let legacy_row = |seconds: f64, x: f32| {
+            format!(
+                "0,{seconds:.3},7,0x1:0x0,{x:.4},0.0000,0.0000,0.0000,0,0x0:0x0,0.0000,0.0000,\
+                 0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0,0,0,0,0"
+            )
+        };
+        let mut text = format!("{LEGACY_CSV_HEADER}\n");
+        text += &legacy_row(0.0, 0.0);
+        text += "\n";
+        text += &legacy_row(1.0, 5.0);
+        text += "\n";
+        let track = Track::parse(&text).expect("the legacy header still parses");
+        assert_eq!(track.len(), 2);
+        assert_eq!(track.rows()[1].ped[0], 5.0);
+        assert_eq!(track.rows()[1].pad_buttons, 0, "no pad column: no buttons");
+        assert_eq!(track.buttons_at(0.5), 0);
+        // The pad columns are the new header's alone: 23 cells under it are
+        // refused, as are 26 cells under the legacy header.
+        let mut text = header();
+        text += &legacy_row(0.0, 0.0);
+        text += "\n";
+        text += &legacy_row(1.0, 1.0);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("not 26"));
+        let mut text = format!("{LEGACY_CSV_HEADER}\n");
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [1.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("not 23"));
+    }
+
+    #[test]
+    fn the_recorded_pad_buttons_column_is_read_and_replayed_at_the_nearest_row() {
+        // Three rows at 0, 1 and 2 s; A pressed on the 1 s row, X on the 2 s.
+        let mut text = header();
+        text += &row_with_buttons(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3], 0);
+        text += "\n";
+        text += &row_with_buttons(1.0, [1.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3], 0x4);
+        text += "\n";
+        text += &row_with_buttons(2.0, [2.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3], 0x10);
+        text += "\n";
+        let track = Track::parse(&text).expect("the pad columns parse");
+        assert_eq!(track.rows()[1].pad_buttons, 0x4);
+        assert_eq!(track.rows()[2].pad_buttons, 0x10);
+        // Nearest row wins; a tie (0.5 s) lands on the earlier row.
+        assert_eq!(track.buttons_at(-5.0), 0, "before the first row: the first row");
+        assert_eq!(track.buttons_at(0.4), 0, "0.4 from the 0 s row, 0.6 from the 1 s row");
+        assert_eq!(track.buttons_at(0.5), 0x4, "a tie lands on the earlier row");
+        assert_eq!(track.buttons_at(0.9), 0x4);
+        assert_eq!(track.buttons_at(1.4), 0x4, "0.4 from the 1 s row, 0.6 from the 2 s row");
+        assert_eq!(track.buttons_at(1.5), 0x4, "a tie lands on the earlier row");
+        assert_eq!(track.buttons_at(1.6), 0x10, "0.4 from the 2 s row, 0.6 from the 1 s row");
+        assert_eq!(track.buttons_at(99.0), 0x10, "after the last row: the last row");
+        // The pad columns are numbers: a bad button or trigger is refused.
+        let mut text = header();
+        text += &row_with_buttons(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3], 0)
+            .replace(",0,0.0000,0.0000", ",not-a-bitmask,0.0000,0.0000");
+        text += "\n";
+        text += &row(1.0, [1.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("pad_buttons"));
+        let mut text = header();
+        text += &row_with_buttons(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3], 0)
+            .replace(",0,0.0000,0.0000", ",0,NaN,0.0000");
+        text += "\n";
+        text += &row(1.0, [1.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("pad_lt"));
+    }
+
+    #[test]
+    fn the_traffic_switch_words_parse_and_moving_is_the_default() {
+        assert_eq!(TRAFFIC_WORDS, ["off", "density", "moving"]);
+        assert_eq!(Traffic::default(), Traffic::Moving);
+        assert_eq!(Traffic::from_word("off"), Some(Traffic::Off));
+        assert_eq!(Traffic::from_word(" density "), Some(Traffic::Density));
+        assert_eq!(Traffic::from_word("DENSITY"), Some(Traffic::Density));
+        assert_eq!(Traffic::from_word("Moving"), Some(Traffic::Moving));
+        assert_eq!(Traffic::from_word("parked"), None, "an unknown word is not a mode");
+        assert_eq!(Traffic::from_word(""), None);
+        assert_eq!(Traffic::Off.name(), "off");
+        assert_eq!(Traffic::Density.name(), "density");
+        assert_eq!(Traffic::Moving.name(), "moving");
+        assert!(!Traffic::Off.clears_density() && !Traffic::Off.clears_lane());
+        assert!(Traffic::Density.clears_density());
+        assert!(!Traffic::Density.clears_lane(), "density writes no lane");
+        assert!(Traffic::Moving.clears_density());
+        assert!(Traffic::Moving.clears_lane());
+        assert_eq!(MOVING_MPS, 1.0);
+        assert_eq!(LANE_AHEAD_M, 20.0);
+    }
+
+    #[test]
+    fn the_moving_traffic_mode_clears_only_moving_cars_ahead_while_in_a_car() {
+        let moving = [3.0, 4.0, 0.0]; // 5 m/s
+        let parked = [0.4, 0.3, 0.0]; // 0.5 m/s
+        let edge = [1.0, 0.0, 0.0]; // exactly the threshold: not above it
+        assert!(is_moving(moving));
+        assert!(!is_moving(parked));
+        assert!(!is_moving(edge));
+        // In a car, the car moving, within the corridor: cleared.
+        assert!(lane_may_defer(Traffic::Moving, true, moving, 10.0));
+        // The corridor's edge is 20 m: at it in, a hair beyond out.
+        assert!(lane_may_defer(Traffic::Moving, true, moving, LANE_AHEAD_M));
+        assert!(!lane_may_defer(Traffic::Moving, true, moving, LANE_AHEAD_M + 0.1));
+        // Parked/stationary cars are never touched, however close.
+        assert!(!lane_may_defer(Traffic::Moving, true, parked, 0.0));
+        // On foot: never.
+        assert!(!lane_may_defer(Traffic::Moving, false, moving, 0.0));
+        // off and density never defer at all.
+        assert!(!lane_may_defer(Traffic::Off, true, moving, 0.0));
+        assert!(!lane_may_defer(Traffic::Density, true, moving, 0.0));
+    }
+
+    #[test]
+    fn the_small_corridor_ahead_is_the_points_within_the_fixed_distance() {
+        // Points 2 m apart along +y: 0..=50 m.
+        let points: Vec<CorridorPoint> = (0..LANE_SAMPLES)
+            .map(|i| CorridorPoint { at: [0.0, i as f32 * 2.0, 0.0], velocity: [0.0, 2.0] })
+            .collect();
+        let ahead = corridor_ahead(&points);
+        assert_eq!(ahead.len(), 11, "0..=20 m in 2 m steps");
+        assert_eq!(ahead.last().expect("kept").at[1], 20.0);
+        assert_eq!(corridor_ahead(&points[..1]).len(), 1, "always at least the first point");
+        assert!(corridor_ahead(&[]).is_empty());
+        // A point off the path between kept ones is dropped.
+        let mut with_gap = points[..3].to_vec();
+        with_gap[1].at = [0.0, 2.0, 50.0];
+        let kept = corridor_ahead(&with_gap);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].at[1], 0.0);
+        assert_eq!(kept[1].at[1], 4.0);
     }
 }
