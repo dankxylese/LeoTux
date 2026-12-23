@@ -17,6 +17,8 @@
 //! `cam_yaw_deg` and `cam_pitch_deg` (degrees). A null entity or camera
 //! writes zeros; every row has all 23 columns.
 
+use std::path::Path;
+
 use crate::hooks::{
     NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_VELOCITY,
     NATIVE_GET_FINAL_RENDERED_CAM_COORD, NATIVE_GET_FINAL_RENDERED_CAM_ROT,
@@ -235,6 +237,38 @@ pub fn rate_hz(samples: u64, seconds: f64) -> f64 {
 /// one header.
 pub fn header_needed(existing_len: u64) -> bool {
     existing_len == 0
+}
+
+/// Why a route CSV output path is refused: the recorder must never write
+/// game-derived data into a source tree, and a relative path would resolve
+/// against wherever the process was started.
+#[derive(Debug)]
+pub enum PathRefusal {
+    /// The path is not absolute.
+    Relative,
+    /// `larp_core::ensure_outside_repo` refused the path.
+    InsideRepo(larp_core::PolicyError),
+}
+
+impl std::fmt::Display for PathRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Relative => write!(f, "the path is not absolute"),
+            Self::InsideRepo(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Checks a route CSV output path before anything opens it: it must be
+/// absolute and outside every source tree, the same
+/// `larp_core::ensure_outside_repo` rule `LARP_LOG_FILE` follows (rule #1:
+/// game-derived data never lands in the repo). `Ok(())` means the path may
+/// be created or appended; `Err` gives the reason to warn with.
+pub fn check_output_path(path: &Path) -> Result<(), PathRefusal> {
+    if !path.is_absolute() {
+        return Err(PathRefusal::Relative);
+    }
+    larp_core::ensure_outside_repo(path).map_err(PathRefusal::InsideRepo)
 }
 
 #[cfg(test)]

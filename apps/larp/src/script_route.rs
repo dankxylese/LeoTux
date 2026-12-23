@@ -42,8 +42,8 @@ use std::time::Instant;
 
 use larp_game::script_route::{
     CSV_HEADER, Camera, ROUTE_NATIVES, SAMPLES_PER_LOG, Sample, Vehicle, camera_coords_of,
-    camera_rot_of, camera_yaw_pitch_deg, coords_of, handle, header_needed, heading_of, rate_hz,
-    speed, velocity_of,
+    camera_rot_of, camera_yaw_pitch_deg, check_output_path, coords_of, handle, header_needed,
+    heading_of, rate_hz, speed, velocity_of,
 };
 
 /// The environment variable that asks for a recording and names its file.
@@ -54,18 +54,26 @@ const FLUSH_EVERY: u64 = 60;
 /// The path in `LARP_SCRIPT_ROUTE_RECORD` from a value already read: unset,
 /// empty or all whitespace is off (`None`); otherwise the path, with one
 /// pair of surrounding double quotes and surrounding whitespace stripped as
-/// the runtime switches do.
+/// the runtime switches do. A path that is not absolute or lies inside a
+/// source tree (`larp_core::ensure_outside_repo`, the rule `LARP_LOG_FILE`
+/// follows) is refused with one warning and records nothing.
 pub fn route_path_from(value: Option<&OsStr>) -> Option<PathBuf> {
     let raw = value?;
     let Some(text) = raw.to_str() else {
         tracing::warn!("{SWITCH}: the value is not Unicode text; recording nothing");
         return None;
     };
-    let path = larp_core::switch::unquoted(text);
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
+    let text = larp_core::switch::unquoted(text);
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    match check_output_path(&path) {
+        Ok(()) => Some(path),
+        Err(refusal) => {
+            tracing::warn!("{SWITCH}: {}: {refusal}; recording nothing", path.display());
+            None
+        }
     }
 }
 
@@ -107,8 +115,14 @@ fn warn_once(message: &str) {
 
 /// Opens `path` for append, writing the CSV header first when the file is
 /// empty. `None` after one warning when the path cannot be opened or
-/// written.
+/// written; a path that is not absolute or lies inside a source tree is
+/// refused before any file is created (the policy `route_path_from` already
+/// applies).
 pub fn open(path: &Path) -> Option<File> {
+    if let Err(refusal) = check_output_path(path) {
+        warn_once(&format!("script route: {}: {refusal}; recording nothing", path.display()));
+        return None;
+    }
     let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(path) {
         Ok(file) => file,
         Err(error) => {
