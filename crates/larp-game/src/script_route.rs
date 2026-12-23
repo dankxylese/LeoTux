@@ -615,7 +615,13 @@ mod tests {
         );
         assert!(PathRefusal::Relative.to_string().contains("absolute"));
 
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("route.csv");
+        // A tree marked with `.larp-root` under the temp dir: refused on every
+        // platform (the compiled workspace root is a POSIX path when the
+        // Windows tests run under Wine, where it is not an absolute path).
+        let scratch = std::env::temp_dir().join(format!("larp-route-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("scratch directory");
+        std::fs::write(scratch.join(larp_core::policy::ROOT_MARKER), b"").expect("root marker");
+        let inside = scratch.join("crates").join("route.csv");
         match check_output_path(&inside) {
             Err(PathRefusal::InsideRepo(error)) => {
                 let text = error.to_string();
@@ -623,14 +629,7 @@ mod tests {
             }
             other => panic!("expected InsideRepo for {inside:?}, got {other:?}"),
         }
-        let root_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("route.csv");
-        assert!(
-            matches!(check_output_path(&root_file), Err(PathRefusal::InsideRepo(_))),
-            "{root_file:?} is inside the repository"
-        );
+        let _ = std::fs::remove_dir_all(&scratch);
 
         let outside = std::env::temp_dir().join("s36-l4a-route.csv");
         assert!(
