@@ -5,6 +5,7 @@
 pub mod hooks;
 pub mod mips;
 pub mod prompts;
+pub mod script_play;
 pub mod script_probe;
 pub mod script_route;
 pub mod settings;

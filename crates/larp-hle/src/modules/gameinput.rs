@@ -30,6 +30,7 @@ mod taps;
 mod playstation;
 mod ps5_trigger;
 mod script;
+mod route;
 mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
@@ -39,6 +40,8 @@ mod touchpad;
 pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
+
+pub use route::{RoutePad, buttons, set_route_pad};
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` camera hooks installed even under `LARP_CONTROLS=pad`.
