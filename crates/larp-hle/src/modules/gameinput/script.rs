@@ -496,7 +496,8 @@ impl Scripted {
         let frame = larp_gpu::frame::current();
         let camera_live = crate::mousehook::camera_live();
         if let Some((dx, dy)) = self.advance_at(now, frame, camera_live) {
-            crate::mousehook::add_motion(dx, dy);
+            tracing::debug!("input script: frame {frame}: mouse {dx} {dy} to the camera");
+            crate::mousehook::add_scripted_motion(dx, dy);
         }
     }
 

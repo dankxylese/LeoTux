@@ -161,6 +161,20 @@ pub fn clear_motion() {
     CAM_DY.store(0, Ordering::Relaxed);
 }
 
+/// Scripted mouse motion (counts), from `LARP_INPUT_SCRIPT`'s `mouse` step.
+/// The script's camera intent: applied at the look hook even when the host
+/// mouse is not captured, so an automated run needs no click in the window.
+static SCRIPT_DX: AtomicI32 = AtomicI32::new(0);
+static SCRIPT_DY: AtomicI32 = AtomicI32::new(0);
+
+/// Adds scripted mouse motion (counts, from `LARP_INPUT_SCRIPT`).
+pub fn add_scripted_motion(dx: i32, dy: i32) {
+    if BASE.load(Ordering::Relaxed) != 0 {
+        SCRIPT_DX.fetch_add(dx, Ordering::Relaxed);
+        SCRIPT_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+}
+
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
@@ -208,9 +222,15 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // The script's motion is its camera intent (`LARP_INPUT_SCRIPT` `mouse`):
+    // taken whatever the host mouse's capture state is.
+    let sdx = SCRIPT_DX.swap(0, Ordering::Relaxed);
+    let sdy = SCRIPT_DY.swap(0, Ordering::Relaxed);
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        // SAFETY: `block` is the live LookInputBlock of this call.
+        unsafe { apply_look(block, sdx, sdy) };
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
@@ -218,6 +238,17 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
+    // SAFETY: `block` is the live LookInputBlock of this call.
+    unsafe { apply_look(block, dx + sdx, dy + sdy) };
+}
+
+/// Adds `dx`, `dy` counts to the look block's heading and pitch, with the
+/// title's zoom scale and the sensitivity.
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` whose callee just filled
+/// `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+unsafe fn apply_look(block: u64, dx: i32, dy: i32) {
     if dx == 0 && dy == 0 {
         return;
     }
