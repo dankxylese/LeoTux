@@ -21,6 +21,7 @@ use larp_game::script_probe::{
     Gate, Skip, call, decide, find_handlers, forward, pdata_functions, selected, unpack,
     verify_handlers,
 };
+use larp_game::script_route::ROUTE_NATIVES;
 
 /// The switch that asks for the probe.
 const SWITCH: &str = "LARP_SCRIPT_PROBE";
@@ -46,6 +47,9 @@ fn probe_asked() -> bool {
 /// The parts of the title the probe reads, fixed once the detour is placed.
 struct Probe {
     base: usize,
+    /// Whether `LARP_SCRIPT_PROBE` asked too: its log lines and counts only
+    /// appear when it did. The detour is the same for both switches.
+    asked: bool,
     frame_number: usize,
     player_ped: usize,
     tls_script_thread: usize,
@@ -99,43 +103,64 @@ fn sections_of(info: &larp_pe::ImageInfo) -> Sections {
     Sections { text: find(".text"), pdata: find(".pdata") }
 }
 
-/// Installs the probe when `LARP_SCRIPT_PROBE` asks for it: off by default,
-/// so nothing is scanned and no detour is placed. On, the image must pass
-/// the `find_handlers` scan at the table's RVAs or nothing is installed.
+/// Installs the probe when `LARP_SCRIPT_PROBE` asks for it, and the route
+/// recorder when `LARP_SCRIPT_ROUTE_RECORD` asks for it: both off by
+/// default, so nothing is scanned and no detour is placed. One switch is
+/// enough for either; one detour serves both when both ask. On, the image
+/// must pass the `find_handlers` scan at the table's RVAs (the probe's three
+/// getters, or the recorder's seven when it asks) or nothing is installed;
+/// an unwritable CSV path warns once and installs nothing.
 /// Returns whether the `script_call` detour was placed.
 pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) -> bool {
     let asked = probe_asked();
+    let route = crate::script_route::asked();
+    let asked_any = asked || route.is_some();
     let hook = hooks(blake3_hex).and_then(|h| h.script_hook);
-    let Some(hook) = selected(asked, hook.as_ref()) else {
+    let Some(hook) = selected(asked_any, hook.as_ref()) else {
         if asked && hook.is_none() {
             tracing::warn!("script probe: none for this build");
+        }
+        if route.is_some() && hook.is_none() {
+            tracing::warn!("script route: none for this build");
         }
         return false;
     };
     // SAFETY: the image is mapped at `base` to the end of `.text`; no title
     // thread runs yet.
-    unsafe { place(hook, base, sections_of(info)) }
+    unsafe { place(hook, base, sections_of(info), asked, route.as_deref()) }
 }
 
-/// Scans the mapped image, checks the three getters against the table and
-/// places the `script_call` detour. Warns and installs nothing on any
-/// mismatch.
+/// Scans the mapped image, checks the getters against the table and places
+/// the `script_call` detour. Warns and installs nothing on any mismatch, and
+/// warns once if the route recorder's CSV path cannot be opened.
 ///
 /// # Safety
 /// `base` is the mapped image `sections` describes, and no title thread runs.
-unsafe fn place(hook: &ScriptHook, base: usize, sections: Sections) -> bool {
+unsafe fn place(
+    hook: &ScriptHook,
+    base: usize,
+    sections: Sections,
+    asked: bool,
+    route: Option<&std::path::Path>,
+) -> bool {
+    let who = if asked { "script probe" } else { "script route" };
     let (Some((text_rva, text_len)), Some((pdata_rva, pdata_len))) = (sections.text, sections.pdata)
     else {
-        tracing::warn!("script probe: the image has no .text or .pdata section; nothing installed");
+        tracing::warn!("{who}: the image has no .text or .pdata section; nothing installed");
         return false;
     };
-    let mut expected = Vec::with_capacity(3);
-    for id in [NATIVE_PLAYER_PED_ID, NATIVE_GET_ENTITY_COORDS, NATIVE_GET_VEHICLE_PED_IS_USING] {
+    let ids: Vec<u64> = if route.is_some() {
+        ROUTE_NATIVES.to_vec()
+    } else {
+        vec![NATIVE_PLAYER_PED_ID, NATIVE_GET_ENTITY_COORDS, NATIVE_GET_VEHICLE_PED_IS_USING]
+    };
+    let mut expected = Vec::with_capacity(ids.len());
+    for id in ids {
         match hook.natives.iter().find(|n| n.id == id) {
             Some(n) => expected.push((id, n.rva)),
             None => {
                 tracing::warn!(
-                    "script probe: the build's native table has no {id:#x}; nothing installed"
+                    "{who}: the build's native table has no {id:#x}; nothing installed"
                 );
                 return false;
             }
@@ -157,14 +182,22 @@ unsafe fn place(hook: &ScriptHook, base: usize, sections: Sections) -> bool {
         Ok(handlers) => handlers,
         Err(bad) => {
             tracing::warn!(
-                "script probe: handlers not as expected; nothing installed: {}",
+                "{who}: handlers not as expected; nothing installed: {}",
                 bad.join("; ")
             );
             return false;
         }
     };
+    let route_file = match route {
+        Some(path) => match crate::script_route::open(path) {
+            Some(file) => Some((path, file)),
+            None => return false,
+        },
+        None => None,
+    };
     let probe = Probe {
         base,
+        asked,
         frame_number: hook.frame_number,
         player_ped: hook.player_ped,
         tls_script_thread: hook.tls_script_thread,
@@ -194,17 +227,26 @@ unsafe fn place(hook: &ScriptHook, base: usize, sections: Sections) -> bool {
                 tracing::warn!("script probe: already installed; the new detour is not used");
                 return false;
             }
-            tracing::info!(
-                site = format_args!("{:#x}", f.rva),
-                player_ped_id = format_args!("{:#x}", base + handlers[0]),
-                get_entity_coords = format_args!("{:#x}", base + handlers[1]),
-                get_vehicle_ped_is_using = format_args!("{:#x}", base + handlers[2]),
-                "script probe: script_call hooked; the three getters resolved to the table's RVAs"
-            );
+            if asked {
+                tracing::info!(
+                    site = format_args!("{:#x}", f.rva),
+                    player_ped_id = format_args!("{:#x}", base + handlers[0]),
+                    get_entity_coords = format_args!("{:#x}", base + handlers[1]),
+                    get_vehicle_ped_is_using = format_args!("{:#x}", base + handlers[2]),
+                    "script probe: script_call hooked; the three getters resolved to the table's RVAs"
+                );
+            }
+            if let Some((path, file)) = route_file {
+                let mut addresses = [0usize; 7];
+                for (slot, rva) in addresses.iter_mut().zip(&handlers) {
+                    *slot = base + rva;
+                }
+                crate::script_route::start(path, file, crate::script_route::Handlers(addresses));
+            }
             true
         }
         Err(e) => {
-            tracing::warn!("script probe: script_call at title+{:#x} not placed: {e}", f.rva);
+            tracing::warn!("{who}: script_call at title+{:#x} not placed: {e}", f.rva);
             false
         }
     }
@@ -373,29 +415,36 @@ unsafe fn tick(probe: &Probe, thread: usize) {
             let vehicle = call(probe.handlers[2], &[ped[0], ped[1], 0], 2);
             Some((coords, [vehicle.0[0], vehicle.0[1]]))
         };
-        if ticks == 1 {
-            tracing::info!(
-                frame,
-                player_ped = format_args!("{:#x}", player_ped),
-                thread_calls,
-                instance_id,
-                script_id,
-                tls_block = format_args!("{:#x}", block),
-                "script probe: first tick"
-            );
-            LAST_LOG_FRAME.store(frame, Ordering::Relaxed);
-        } else {
-            let last = LAST_LOG_FRAME.load(Ordering::Relaxed);
-            if frame.wrapping_sub(last) >= LOG_EVERY_FRAMES
-                && LAST_LOG_FRAME
-                    .compare_exchange(last, frame, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                tick_line(frame, ped, world);
-            }
+        if crate::script_route::recording() {
+            // SAFETY: the route recorder's handlers were verified at install
+            // and this is the script thread; its getters write nothing.
+            crate::script_route::sample(frame, script_id, ped, world);
         }
-        if ticks == SUMMARY_TICKS {
-            summary("at 600 ticks");
+        if probe.asked {
+            if ticks == 1 {
+                tracing::info!(
+                    frame,
+                    player_ped = format_args!("{:#x}", player_ped),
+                    thread_calls,
+                    instance_id,
+                    script_id,
+                    tls_block = format_args!("{:#x}", block),
+                    "script probe: first tick"
+                );
+                LAST_LOG_FRAME.store(frame, Ordering::Relaxed);
+            } else {
+                let last = LAST_LOG_FRAME.load(Ordering::Relaxed);
+                if frame.wrapping_sub(last) >= LOG_EVERY_FRAMES
+                    && LAST_LOG_FRAME
+                        .compare_exchange(last, frame, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tick_line(frame, ped, world);
+                }
+            }
+            if ticks == SUMMARY_TICKS {
+                summary("at 600 ticks");
+            }
         }
     }
 }
@@ -451,12 +500,14 @@ fn summary(when: &str) {
 }
 
 /// Logs the probe's counters when the title exits, if the probe was
-/// installed.
+/// installed and asked for.
 pub fn report() {
     if ORIGINAL.load(Ordering::Relaxed) == 0 {
         return;
     }
-    summary("at exit");
+    if PROBE.get().is_some_and(|probe| probe.asked) {
+        summary("at exit");
+    }
 }
 
 #[cfg(test)]
