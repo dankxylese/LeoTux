@@ -1119,11 +1119,93 @@ mod tests {
         assert_eq!(PIN_RVA, 0x381_A110);
         assert_eq!(UNPIN_RVA, 0x205_D410);
         assert_eq!(TEMPESTA, 0xC5DF_EB18_0225_A12A);
-        assert_eq!(CLEAR_STREETS_RADIUS, 300.0);
-        assert_eq!(CLEAR_PEDS_RADIUS, 40.0);
-        assert_eq!(PLAY_NATIVES.len(), 39);
+        assert_eq!(ENTER_RADIUS_M, 10.0);
+        assert_eq!(PLAY_NATIVES.len(), 36);
         let unique: std::collections::HashSet<u64> = PLAY_NATIVES.iter().copied().collect();
-        assert_eq!(unique.len(), 39, "every playback native id is unique");
+        assert_eq!(unique.len(), 36, "every playback native id is unique");
+        // No street/area clear native: the playback keeps the save's cars (the reference's
+        // per-tick density only; a 300 m clear faulted a worker thread).
+        for id in [
+            NATIVE_CLEAR_AREA,
+            NATIVE_CLEAR_AREA_OF_PEDS,
+            NATIVE_CLEAR_AMBIENT_ROAD_POPULATION,
+        ] {
+            assert!(
+                !PLAY_NATIVES.contains(&id),
+                "clearing native {id:#018x} not in the playback set"
+            );
+        }
+    }
+
+    #[test]
+    fn the_inner_call_gate_ticks_only_inside_script_call_on_a_new_frame() {
+        let inputs = || InnerGate {
+            thread: 0x1000,
+            tls_block: true,
+            vm_ready: true,
+            thread_calls: 1,
+            tls_thread: 0x1000,
+            instance: 0x2000,
+            script_id: 0x77,
+            frame: 100,
+            last_frame: u32::MAX,
+        };
+        assert_eq!(decide_inner(&inputs()), Ok(()), "the inner interpreter call ticks");
+        // The script_call-site outermost state (thread_calls 0, before script_call's
+        // increment) and a nested re-entry (2, a native calling back into script_call)
+        // do not tick.
+        let mut g = inputs();
+        g.thread_calls = 0;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NotInnerCall));
+        let mut g = inputs();
+        g.thread_calls = 2;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NotInnerCall));
+        let mut g = inputs();
+        g.tls_thread = 0x3000;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NotInnerCall), "not the current thread");
+        let mut g = inputs();
+        g.thread = 0;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NullThread));
+        let mut g = inputs();
+        g.tls_block = false;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NoTlsBlock));
+        let mut g = inputs();
+        g.vm_ready = false;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::VmNotReady));
+        let mut g = inputs();
+        g.instance = 0;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NoInstance));
+        let mut g = inputs();
+        g.script_id = 0;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::NoScript));
+        let mut g = inputs();
+        g.last_frame = g.frame;
+        assert_eq!(decide_inner(&g), Err(InnerSkip::SameFrame));
+    }
+
+    #[test]
+    fn an_existing_vehicle_is_chosen_only_within_the_radius_and_not_the_previous_car() {
+        let pose = [10.0, 20.0, 3.0];
+        let near = ([0x11, 0], [13.0, 20.0, 3.0]); // 3 m
+        let far = ([0x12, 0], [25.0, 20.0, 3.0]); // 15 m
+        assert_eq!(choose_vehicle(&[far, near], pose, ENTER_RADIUS_M, None), Some((near.0, 3.0)));
+        assert_eq!(choose_vehicle(&[far], pose, ENTER_RADIUS_M, None), None, "beyond the radius");
+        // Exactly at the radius is in; a hair beyond is out.
+        let edge = ([0x13, 0], [10.0 + ENTER_RADIUS_M, 20.0, 3.0]);
+        assert_eq!(choose_vehicle(&[edge], pose, ENTER_RADIUS_M, None), Some((edge.0, ENTER_RADIUS_M)));
+        let beyond = ([0x14, 0], [10.0 + ENTER_RADIUS_M + 0.05, 20.0, 3.0]);
+        assert_eq!(choose_vehicle(&[beyond], pose, ENTER_RADIUS_M, None), None);
+        // The previous segment's car is skipped even when nearest.
+        let other = ([0x15, 0], [15.0, 20.0, 3.0]);
+        assert_eq!(
+            choose_vehicle(&[near, other], pose, ENTER_RADIUS_M, Some(near.0)),
+            Some((other.0, 5.0))
+        );
+        assert_eq!(choose_vehicle(&[near], pose, ENTER_RADIUS_M, Some(near.0)), None);
+        assert_eq!(choose_vehicle(&[], pose, ENTER_RADIUS_M, None), None);
+        // Height counts too: 12 m above the pose at the same x/y is outside 10 m.
+        let above = ([0x16, 0], [10.0, 20.0, 15.0]);
+        assert_eq!(choose_vehicle(&[above], pose, ENTER_RADIUS_M, None), None);
     }
 
     #[test]
