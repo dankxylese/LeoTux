@@ -1335,4 +1335,142 @@ mod tests {
         let cells = spawn_cells(TEMPESTA, [0.0; 3], heading, 7);
         assert_eq!(f32::from_bits(cells[6] as u32), heading);
     }
+
+    /// A route on foot with a recorded teleport at t=4: the first place to
+    /// t=2, 2000 m east at t=4, then a short walk.
+    fn far_track() -> Track {
+        let mut text = header();
+        for (t, x) in [(0.0, 0.0), (2.0, 10.0), (4.0, 2000.0), (6.0, 2005.0), (8.0, 2010.0)] {
+            text += &row(t, [x, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+            text += "\n";
+        }
+        Track::parse(&text).expect("the far route parses")
+    }
+
+    #[test]
+    fn a_recorded_pose_ahead_matching_the_actual_position_is_adopted() {
+        let track = far_track();
+        // 3000 m off the recorded pose at t=2.5 but 1 m from the recorded row
+        // at t=6: the title's teleport landed on the track ahead, so the row
+        // nearest the actual position (t=6, 1 m) is adopted, not t=4 (4 m).
+        let adopted = adopt_teleport(&track, 2.5, 3000.0, [2004.0, 0.0, 0.0], false);
+        assert_eq!(adopted, Some(Adopted { time: 6.0, error_m: 1.0 }));
+        // Within the threshold there is nothing to adopt.
+        assert_eq!(adopt_teleport(&track, 2.5, ADOPT_ERROR_M, [2004.0, 0.0, 0.0], false), None);
+        assert_eq!(adopt_teleport(&track, 2.5, 99.0, [2004.0, 0.0, 0.0], false), None);
+        // Beyond the 25 m radius nothing matches, and rows at or behind t are
+        // never candidates.
+        assert_eq!(adopt_teleport(&track, 2.5, 3000.0, [2004.0, 30.0, 0.0], false), None);
+        assert_eq!(adopt_teleport(&track, 6.0, 3000.0, [2004.0, 0.0, 0.0], false), None);
+        // The window: a match 119 s ahead is adopted, 121 s ahead is not.
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(119.0, [500.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(121.0, [900.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        let window = Track::parse(&text).unwrap();
+        assert_eq!(adopt_teleport(&window, 0.0, 900.0, [900.0, 0.0, 0.0], false), None);
+        assert_eq!(
+            adopt_teleport(&window, 0.0, 900.0, [500.0, 0.0, 0.0], false),
+            Some(Adopted { time: 119.0, error_m: 0.0 })
+        );
+        // Only a row of the same in-vehicle state matches: an in-vehicle
+        // actual is compared with the vehicle column of in-vehicle rows.
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [400.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(2.0, [400.0, 0.0, 0.0], 0.0, true, [800.0, 0.0, 0.0], 0.0, [0.0; 3]);
+        text += "\n";
+        let mixed = Track::parse(&text).unwrap();
+        assert_eq!(adopt_teleport(&mixed, 0.0, 400.0, [400.0, 0.0, 0.0], true), None);
+        assert_eq!(
+            adopt_teleport(&mixed, 0.0, 800.0, [800.0, 0.0, 0.0], true),
+            Some(Adopted { time: 2.0, error_m: 0.0 })
+        );
+        assert_eq!(
+            adopt_teleport(&mixed, 0.0, 400.0, [400.0, 0.0, 0.0], false),
+            Some(Adopted { time: 1.0, error_m: 0.0 })
+        );
+    }
+
+    #[test]
+    fn the_cursor_seeks_forward_only_and_the_events_jumped_over_are_skipped() {
+        let track = sample_track();
+        // Events at t=2 (enter) and t=4 (exit).
+        assert_eq!(next_event_after(&track, 0.0), 0, "the enter at 2 is still ahead");
+        assert_eq!(next_event_after(&track, 2.0), 1, "the event at the adopted time is skipped too");
+        assert_eq!(next_event_after(&track, 2.5), 1);
+        assert_eq!(next_event_after(&track, 4.0), 2, "past every event");
+        assert_eq!(next_event_after(&track, 99.0), 2);
+
+        let mut cursor = Cursor::new();
+        assert_eq!(cursor.at(&track, 0.5).ped[0], 5.0);
+        // Seek to the row at t=2 (in-vehicle): the cursor lands there and at()
+        // holds that row's pose for a time before it.
+        cursor.seek(&track, 2.0);
+        assert_eq!(cursor.index(), 2);
+        assert_eq!(cursor.at(&track, 2.0).ped, [10.0, 0.0, 0.0]);
+        // A seek backwards never moves the cursor.
+        cursor.seek(&track, 0.5);
+        assert_eq!(cursor.index(), 2);
+        assert_eq!(cursor.at(&track, 0.5).ped, [10.0, 0.0, 0.0]);
+        // Past the end it clamps at the last row.
+        let mut end = Cursor::new();
+        end.seek(&track, 99.0);
+        assert_eq!(end.index(), 4);
+        assert_eq!(end.at(&track, 99.0).ped, [15.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_ped_is_seated_only_when_it_is_not_already_in_the_car() {
+        assert_eq!(seat_plan(true, [0.0; 3], [90.0, 0.0, 0.0]), Seat::Seated);
+        // At the car (within the reference's 4 m driver's-door radius) it is
+        // seated in place; further away it is placed at the car first.
+        assert_eq!(seat_plan(false, [3.9, 0.0, 0.0], [0.0; 3]), Seat::Seat);
+        assert_eq!(seat_plan(false, [4.0, 0.0, 0.0], [0.0; 3]), Seat::Seat);
+        assert_eq!(seat_plan(false, [4.1, 0.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
+        assert_eq!(seat_plan(false, [0.0, 9.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
+    }
+
+    #[test]
+    fn the_exit_release_waits_for_the_ped_to_leave_the_vehicle_and_is_bounded() {
+        // The ped is already out: placed on the first step, no retries.
+        let mut release = ExitRelease::new(2);
+        assert_eq!(release.step(false), ExitStep::Place);
+        assert_eq!(release.tries(), 0);
+        // Still in a vehicle: the clear repeats, bounded by the limit.
+        let mut release = ExitRelease::new(2);
+        assert_eq!(release.step(true), ExitStep::Retry);
+        assert_eq!(release.step(true), ExitStep::Retry);
+        assert_eq!(release.tries(), 2);
+        assert_eq!(release.step(true), ExitStep::GiveUp);
+        assert_eq!(release.step(true), ExitStep::GiveUp, "the limit holds");
+        // Leaving mid-way places it.
+        let mut release = ExitRelease::new(5);
+        assert_eq!(release.step(true), ExitStep::Retry);
+        assert_eq!(release.step(false), ExitStep::Place);
+        // The placement's hold check: only a ped out of any vehicle that is
+        // not at the pose it was placed on is placed again, bounded.
+        assert!(!exit_hold_again(99.0, true, 0), "a ped in a vehicle is not re-placed");
+        assert!(!exit_hold_again(EXIT_HOLD_M, false, 0), "at the radius it holds");
+        assert!(exit_hold_again(EXIT_HOLD_M + 0.1, false, 0));
+        assert!(exit_hold_again(5.0, false, EXIT_HOLD_LIMIT - 1));
+        assert!(!exit_hold_again(5.0, false, EXIT_HOLD_LIMIT), "bounded");
+    }
+
+    #[test]
+    fn the_adoption_and_seating_constants_are_the_brief_values() {
+        assert_eq!(ADOPT_ERROR_M, 100.0);
+        assert_eq!(ADOPT_RADIUS_M, 25.0);
+        assert_eq!(ADOPT_WINDOW_S, 120.0);
+        assert_eq!(SEAT_RADIUS_M, 4.0);
+        assert_eq!(SEAT_RETRIES, 60);
+        assert_eq!(EXIT_RELEASE_LIMIT, 20);
+        assert_eq!(EXIT_HOLD_M, 2.0);
+        assert_eq!(EXIT_HOLD_LIMIT, 3);
+    }
 }
