@@ -2048,4 +2048,36 @@ mod tests {
         assert_eq!(kept[0].at[1], 0.0);
         assert_eq!(kept[1].at[1], 4.0);
     }
+
+    #[test]
+    fn a_scouting_step_never_indexes_past_a_truncated_corridor() {
+        // The reference's scouting steps (LANE_SAMPLES / 2 = 13 and
+        // LANE_SAMPLES - 1 = 25) on the full 26-point corridor aim at the
+        // same points as before.
+        let full: Vec<CorridorPoint> = (0..LANE_SAMPLES)
+            .map(|i| CorridorPoint { at: [0.0, i as f32, 0.0], velocity: [0.0, 1.0] })
+            .collect();
+        assert_eq!(scout_goal(&full, LANE_SAMPLES / 2).map(|p| p.at[1]), Some(13.0));
+        assert_eq!(scout_goal(&full, LANE_SAMPLES - 1).map(|p| p.at[1]), Some(25.0));
+        // A corridor truncated short of the steps (the `moving` mode's 20 m:
+        // a fast car keeps fewer than 26 points) clamps to the last kept
+        // point instead of indexing past the end (verifier F1): 8 points,
+        // both steps land on the last kept point (7).
+        let short: Vec<CorridorPoint> = full[..8].to_vec();
+        assert_eq!(scout_goal(&short, LANE_SAMPLES / 2).map(|p| p.at[1]), Some(7.0));
+        assert_eq!(scout_goal(&short, LANE_SAMPLES - 1).map(|p| p.at[1]), Some(7.0));
+        // Every kept length 1..=26 of a truncated corridor gives a goal that
+        // is a kept point, never one past the end.
+        for len in 1..=LANE_SAMPLES {
+            let kept = corridor_ahead(&full[..len]);
+            for step in [LANE_SAMPLES / 2, LANE_SAMPLES - 1] {
+                let goal = scout_goal(&kept, step).expect("a kept corridor has a goal");
+                assert!(kept.iter().any(|point| point.at == goal.at), "len {len}, step {step}");
+                assert_eq!(goal.at[1], (step.min(kept.len() - 1)) as f32);
+            }
+        }
+        // An empty corridor has no goal: the caller stops scouting.
+        assert_eq!(scout_goal(&[], LANE_SAMPLES / 2), None);
+        assert_eq!(scout_goal(&[], LANE_SAMPLES - 1), None);
+    }
 }
