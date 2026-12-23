@@ -32,6 +32,7 @@ const SUMMARY_TICKS: u64 = 600;
 /// Whether `LARP_SCRIPT_PROBE` is on, from a value already read: an on word
 /// (`1`, `on`, `true`, `yes`); unset, empty, an off word or an unknown word
 /// keeps it off (the last warns through `larp_core::switch::asked_in`).
+#[cfg(test)]
 pub fn probe_asked_from(value: Option<&str>) -> bool {
     larp_core::switch::asked_in(SWITCH, value.map(std::ffi::OsStr::new)) == Some(true)
 }
