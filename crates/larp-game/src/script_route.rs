@@ -566,4 +566,42 @@ mod tests {
         assert!(!header_needed(1));
         assert!(!header_needed(4096));
     }
+
+    #[test]
+    fn a_route_output_path_must_be_absolute_and_outside_a_source_tree() {
+        use std::path::Path;
+
+        assert!(
+            matches!(check_output_path(Path::new("route.csv")), Err(PathRefusal::Relative)),
+            "a relative path is refused"
+        );
+        assert!(
+            matches!(check_output_path(Path::new("../route.csv")), Err(PathRefusal::Relative)),
+            "a parent-relative path is refused"
+        );
+        assert!(PathRefusal::Relative.to_string().contains("absolute"));
+
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("route.csv");
+        match check_output_path(&inside) {
+            Err(PathRefusal::InsideRepo(error)) => {
+                let text = error.to_string();
+                assert!(text.contains("source tree"), "{text}");
+            }
+            other => panic!("expected InsideRepo for {inside:?}, got {other:?}"),
+        }
+        let root_file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("route.csv");
+        assert!(
+            matches!(check_output_path(&root_file), Err(PathRefusal::InsideRepo(_))),
+            "{root_file:?} is inside the repository"
+        );
+
+        let outside = std::env::temp_dir().join("s36-l4a-route.csv");
+        assert!(
+            check_output_path(&outside).is_ok(),
+            "{outside:?} is outside the tree and should be accepted"
+        );
+    }
 }
