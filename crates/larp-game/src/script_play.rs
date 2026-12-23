@@ -185,6 +185,19 @@ pub fn corridor_ahead(points: &[CorridorPoint]) -> Vec<CorridorPoint> {
         .collect()
 }
 
+/// The goal point of one corridor scouting step: the reference's scouting
+/// steps look `LANE_SAMPLES / 2` and `LANE_SAMPLES - 1` samples ahead of the
+/// current point on its fixed 26-point corridor; on a corridor truncated by
+/// [`corridor_ahead`] (the `moving` traffic mode's 20 m: a fast stretch keeps
+/// fewer than 26 points) a step at or past the kept end clamps to the
+/// corridor's last kept point — the scouting aims at what is kept and never
+/// indexes past the end. `None` only for an empty corridor (the caller stops
+/// scouting).
+pub fn scout_goal(route: &[CorridorPoint], step: usize) -> Option<CorridorPoint> {
+    let last = route.len().checked_sub(1)?;
+    Some(route[step.min(last)])
+}
+
 /// Every native the playback calls, as `SCRIPT_HOOK_NATIVES` ids: the
 /// install verifies them all through `find_handlers` before installing. No
 /// entity-deleting or street-clearing native: the route starts from a save

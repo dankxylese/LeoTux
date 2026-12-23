@@ -89,7 +89,7 @@ use larp_game::script_play::{
     SPAWN_TASK_HASH, SPAWN_WAIT_S, Seat, TEMPESTA, TRAFFIC_WORDS, Track, Traffic, UNPIN_RVA,
     WALK_LOOKAHEAD_S, adopt_teleport, choose_vehicle, corridor_ahead, decide_inner, distance3,
     drive_command, exit_hold_again, foot_command, intercepts, lane_may_defer, next_event_after,
-    seat_plan, spawn_cells, tracked_position,
+    scout_goal, seat_plan, spawn_cells, tracked_position,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -946,8 +946,15 @@ fn lane_reserve(
     }
     lane.next = t + f64::from(LANE_STEP_S);
     // The `moving` mode's small corridor ahead: the reference's corridor
-    // truncated to `LANE_AHEAD_M` of the route from the current point.
+    // truncated to `LANE_AHEAD_M` of the route from the current point. The
+    // reference's scouting steps (`LANE_SAMPLES / 2`, `LANE_SAMPLES - 1`) go
+    // through `scout_goal`, which clamps to the kept length: a fast stretch
+    // keeps fewer than 26 points, and indexing 13 or 25 directly would panic
+    // (verifier F1: the len-13 corridor at t≈110.4 s on route-ourpath-2.csv).
     let route = corridor_ahead(&corridor(track, t));
+    if route.is_empty() {
+        return;
+    }
     lane.cars.clear();
     let mut scout = ped;
     for ahead in [Some(LANE_SAMPLES / 2), Some(LANE_SAMPLES - 1), None] {
@@ -960,10 +967,10 @@ fn lane_reserve(
                 lane.cars.push((other, coords_of(handlers, other)));
             }
         });
-        let Some(index) = ahead else {
+        let Some(point) = ahead.and_then(|step| scout_goal(&route, step)) else {
             break;
         };
-        let goal = route[index].at;
+        let goal = point.at;
         let mut best = distance3(coords_of(handlers, scout), goal);
         let mut driver = None;
         for &(car, pos) in &lane.cars {
