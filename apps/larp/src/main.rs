@@ -19,6 +19,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod script_probe;
+mod script_route;
 mod shader;
 mod subrender;
 mod translate;

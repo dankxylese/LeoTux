@@ -2411,4 +2411,16 @@ mod tests {
         assert_eq!(at(0xBA3B_9AE4_30D4_63F9), Some(0x3C1_3B80)); // SET_ENTITY_HEADING
         assert_eq!(at(0xF6B9_0B9A_3B4F_8493), Some(0x4A8_7F20)); // _GIVE_WEAPON_TO_PED_WITH_OPTIONS
     }
+
+    #[test]
+    fn script_hook_natives_cover_the_route_recorder() {
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.script_hook)
+            .expect("the build's script hook entry");
+        let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
+        assert_eq!(at(NATIVE_GET_ENTITY_HEADING), Some(0x3C0_9ED0));
+        assert_eq!(at(NATIVE_GET_ENTITY_VELOCITY), Some(0x3C0_AAB0));
+        assert_eq!(at(NATIVE_GET_FINAL_RENDERED_CAM_COORD), Some(0x3CD_2F10));
+        assert_eq!(at(NATIVE_GET_FINAL_RENDERED_CAM_ROT), Some(0x3CD_3090));
+    }
 }
