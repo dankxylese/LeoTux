@@ -15,7 +15,7 @@
 //! `frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,`
 //! `vehicle,vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,`
 //! `vehicle_vy,vehicle_vz,vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,`
-//! `cam_pitch_deg`
+//! `cam_pitch_deg,pad_buttons,pad_lt,pad_rt`
 //! - `frame`: the title's world frame (`FRAME_NUMBER`); one row per frame.
 //! - `seconds`: wall-clock seconds since the process start (the install,
 //!   before the title runs).
@@ -29,8 +29,16 @@
 //! - `cam_*`: the rendered camera's position and yaw/pitch in degrees from
 //!   `GET_FINAL_RENDERED_CAM_ROT` rotation order 2 (`[pitch, roll, heading]`
 //!   radians: yaw is heading).
-//! A null ped writes a row of zeros (no entity or camera native is called);
-//! a null vehicle writes zero vehicle fields. Every row has all 23 columns.
+//! - `pad_buttons`, `pad_lt`, `pad_rt`: the host pad of slot 0 as polled at
+//!   the sample (`larp_hle::modules::gameinput::host_pad`: the host source's
+//!   state, before the input script and route playback overlays): the title's
+//!   button bits (u32), the left and right triggers (0..1); zero when the host
+//!   has no pad in slot 0.
+//! A null ped writes a row of zeros for the entity and camera columns (no
+//! entity or camera native is called); a null vehicle writes zero vehicle
+//! fields. Every row has all 26 columns; the first 23 are the pre-L4e
+//! recording's columns unchanged (`LEGACY_CSV_HEADER`), so an existing
+//! evidence CSV still parses.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -186,6 +194,12 @@ pub unsafe fn sample(
 ) {
     let Some(route) = ROUTE.get() else { return };
     let seconds = START.get().map_or(0.0, |start| start.elapsed().as_secs_f64());
+    // The host pad of slot 0 as the poll thread last published it (the host
+    // source's own state): the recording's button presses, replayed later.
+    let (pad_buttons, pad_lt, pad_rt) = match larp_hle::modules::gameinput::host_pad() {
+        Some(pad) => (pad.buttons, pad.left_trigger, pad.right_trigger),
+        None => (0, 0.0, 0.0),
+    };
     let sample = if let Some((ped_coords, vehicle_handle)) = world {
         let h = &route.handlers;
         // SAFETY: the getter handlers were verified against the loaded image
@@ -207,7 +221,19 @@ pub unsafe fn sample(
             let camera = Camera { coords: camera_coords_of(h.0[5]), yaw_deg, pitch_deg };
             (ped_heading, vehicle, camera)
         };
-        Sample { frame, seconds, script_id, ped, ped_coords, ped_heading, vehicle, camera: Some(camera) }
+        Sample {
+            frame,
+            seconds,
+            script_id,
+            ped,
+            ped_coords,
+            ped_heading,
+            vehicle,
+            camera: Some(camera),
+            pad_buttons,
+            pad_lt,
+            pad_rt,
+        }
     } else {
         Sample {
             frame,
@@ -218,6 +244,9 @@ pub unsafe fn sample(
             ped_heading: 0.0,
             vehicle: None,
             camera: None,
+            pad_buttons,
+            pad_lt,
+            pad_rt,
         }
     };
     let row = sample.row();

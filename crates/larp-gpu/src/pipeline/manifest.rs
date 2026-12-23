@@ -268,6 +268,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // recorded route on the same detour through the verified native set;
     // no pipeline is described differently.
     "LARP_SCRIPT_ROUTE_PLAY",
+    // What the scripted route playback clears of the world's traffic each
+    // tick (off | density | moving): clears the title's traffic through
+    // natives only; no pipeline is described differently.
+    "LARP_SCRIPT_ROUTE_TRAFFIC",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
     // Storage and streaming: threads, priorities, the device's answer, read

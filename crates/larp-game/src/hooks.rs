@@ -1432,6 +1432,14 @@ pub const NATIVE_SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
 pub const NATIVE_SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
 pub const NATIVE_SET_ENTITY_ANGULAR_VELOCITY: u64 = 0x6C02_4422_F1CA_C1EA;
 pub const NATIVE_SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
+/// The wanted level: `SET_MAX_WANTED_LEVEL(level: u32)` (1 cell; the reference's
+/// `max_wanted_level`, `route/mod.rs:444-445`, and `benchmark_conditions` sets it 0)
+/// and `CLEAR_PLAYER_WANTED_LEVEL(ped)` (the ped's 16-byte handle, 2 cells; the
+/// reference's `restore`, `route/rush_hour/pursuit.rs:168`). Ids and RVAs from the
+/// reference's native table (`script_hook.rs`, `native_catalog.rs:4296,4343`),
+/// verified as unique handler sites in the retail image.
+pub const NATIVE_SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
+pub const NATIVE_CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
 pub const NATIVE_SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
 pub const NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED: u64 = 0x8A3B_B2FC_B350_7760;
 pub const NATIVE_REQUEST_COLLISION_AT_COORD: u64 = 0x9D5F_CC36_F5C8_DF0E;
@@ -1479,7 +1487,8 @@ const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
     NativeHandler { id: 0x47DC2440B1E9DDCE, rva: 0x3CD0E60 }, // GET_CLOCK_MINUTES
     NativeHandler { id: 0x01F6A4A5A6E8B0E5, rva: 0x3E920D0 }, // SET_WEATHER_TYPE
     NativeHandler { id: 0x09D5557CAEFDE2C9, rva: 0x3E86810 }, // GET_NEXT_WEATHER_TYPE_HASH_NAME
-    NativeHandler { id: 0x11DC91E6D75B42D3, rva: 0x3E90B70 }, // SET_MAX_WANTED_LEVEL
+    NativeHandler { id: NATIVE_SET_MAX_WANTED_LEVEL, rva: 0x3E90B70 }, // SET_MAX_WANTED_LEVEL
+    NativeHandler { id: NATIVE_CLEAR_PLAYER_WANTED_LEVEL, rva: 0x3E83400 }, // CLEAR_PLAYER_WANTED_LEVEL
     NativeHandler { id: 0x3BD903475A3C78C9, rva: 0x3C14370 }, // SET_ENTITY_INVINCIBLE
     NativeHandler { id: 0x9D5FCC36F5C8DF0E, rva: 0x4469E80 }, // REQUEST_COLLISION_AT_COORD
     NativeHandler { id: 0x15882A4EC477D569, rva: 0x3E82F40 }, // CLEAR_AREA
@@ -2464,7 +2473,7 @@ mod tests {
         let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.script_hook)
             .expect("the build's script hook entry");
-        assert_eq!(s.natives.len(), 76);
+        assert_eq!(s.natives.len(), 77);
         let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
         assert_eq!(at(0x6471_F11F_F69D_8A77), Some(0x450_4480)); // PLAYER_PED_ID
         assert_eq!(at(0x6C66_0BB2_5792_A0F9), Some(0x3C0_9D00)); // GET_ENTITY_COORDS
@@ -2473,6 +2482,8 @@ mod tests {
         assert_eq!(at(0x94C7_B901_D0D1_98CD), Some(0x3CC_E2B0)); // _CLEAR_FOLLOW_PED_CAM_VIEW_MODE
         assert_eq!(at(0x20E1_0293_D13A_DD21), Some(0x4BD_8960)); // SET_PED_DENSITY_MULTIPLIER_THIS_FRAME
         assert_eq!(at(0x1588_2A4E_C477_D569), Some(0x3E8_2F40)); // CLEAR_AREA
+        assert_eq!(at(NATIVE_SET_MAX_WANTED_LEVEL), Some(0x3E9_0B70)); // SET_MAX_WANTED_LEVEL
+        assert_eq!(at(NATIVE_CLEAR_PLAYER_WANTED_LEVEL), Some(0x3E8_3400)); // CLEAR_PLAYER_WANTED_LEVEL
         assert_eq!(at(0xE964_9529_58DE_F7B3), Some(0x4A8_0260)); // VI_CREATE_VEHICLE_ASYNC
         assert_eq!(at(0x61E3_F9C2_08A4_F29D), Some(0x4BF_8EA0)); // SET_PED_INTO_VEHICLE
         assert_eq!(at(0x9169_2E90_E366_4484), Some(0x3C1_4F10)); // SET_ENTITY_VELOCITY
@@ -2524,6 +2535,8 @@ mod tests {
             (NATIVE_SET_VEHICLE_NEEDS_KEYS, 0x4A9_3EA0),
             (NATIVE_SET_VEHICLE_NEVER_UNLOCKS, 0x4A9_3F00),
             (NATIVE_DOES_ENTITY_EXIST, 0x3C0_7510),
+            (NATIVE_SET_MAX_WANTED_LEVEL, 0x3E9_0B70),
+            (NATIVE_CLEAR_PLAYER_WANTED_LEVEL, 0x3E8_3400),
             (NATIVE_GET_PLAYERS_LAST_VEHICLE, 0x450_1530),
             (NATIVE_GET_ENTITY_POPULATION_TYPE, 0x3C0_A5A0),
             (NATIVE_GET_VEHICLE_MAX_PASSENGERS, 0x4A8_4370),

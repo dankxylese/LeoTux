@@ -46,6 +46,46 @@ pub fn playstation_pad_present() -> bool {
 /// script's/host's. See `route`.
 pub use route::{RoutePad, buttons, set_route_pad};
 
+/// The host source's polled pad state for slot 0, as the route recorder reads
+/// it (`LARP_SCRIPT_ROUTE_RECORD`, `apps/larp` `script_route`): the same
+/// fields `PadState` has, one to one — the title's button bits, both triggers
+/// 0..1, both sticks -1..1 (x right, y up). The host's own source, before the
+/// `LARP_INPUT_SCRIPT` and route-playback overlays on slot 0, updated on each
+/// poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+impl HostPad {
+    fn of(pad: PadState) -> Self {
+        Self {
+            buttons: pad.buttons,
+            left_trigger: pad.left_trigger,
+            right_trigger: pad.right_trigger,
+            left_x: pad.left_x,
+            left_y: pad.left_y,
+            right_x: pad.right_x,
+            right_y: pad.right_y,
+        }
+    }
+}
+
+/// The last polled host pad state for slot 0; `None` when the host reports no
+/// pad there or nothing has been polled yet.
+static HOST_PAD: Mutex<Option<HostPad>> = Mutex::new(None);
+
+/// The last polled host pad state for slot 0 (`None`: no pad there).
+pub fn host_pad() -> Option<HostPad> {
+    *HOST_PAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` camera hooks installed even under `LARP_CONTROLS=pad`.
 pub(crate) fn playstation_touchpad_map_enabled() -> bool {
@@ -1211,7 +1251,114 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(route::wrap(script::wrap(host()))));
+/// What one poll publishes from a read of `slot`: `None` for a slot other
+/// than 0 (nothing is published), `Some(None)` when slot 0 is empty, and
+/// `Some(Some(pad))` with the host pad's fields copied one to one.
+fn polled_host_pad(slot: usize, pad: Option<PadState>) -> Option<Option<HostPad>> {
+    (slot == 0).then(|| pad.map(HostPad::of))
+}
+
+/// Publishes one poll's read of `slot` when it is slot 0.
+fn publish_host_pad(slot: usize, pad: Option<PadState>) {
+    if let Some(published) = polled_host_pad(slot, pad) {
+        *HOST_PAD.lock().unwrap_or_else(|e| e.into_inner()) = published;
+    }
+}
+
+/// The host source with its slot-0 pad state published on every poll for the
+/// route recorder; the state it returns is the host's own, unchanged.
+struct Published {
+    host: Box<dyn Source>,
+}
+
+impl Source for Published {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        let pad = self.host.pad(slot);
+        publish_host_pad(slot, pad);
+        pad
+    }
+
+    fn keys(&mut self) -> Vec<KeyState> {
+        self.host.keys()
+    }
+
+    fn rumbler(&self) -> Rumbler {
+        self.host.rumbler()
+    }
+}
+
+/// Wraps the host source so its slot-0 pad state is published each poll,
+/// below the input script and route playback overlays.
+fn published(host: Box<dyn Source>) -> Box<dyn Source> {
+    Box::new(Published { host })
+}
+
+/// The publication copies the host pad's fields one to one, and only slot 0's
+/// read publishes.
+#[cfg(test)]
+#[test]
+fn a_poll_publishes_only_the_host_pad_of_slot_zero() {
+    let pad = PadState {
+        buttons: A | X,
+        left_trigger: 0.25,
+        right_trigger: 0.5,
+        left_x: 0.1,
+        left_y: -0.2,
+        right_x: 0.75,
+        right_y: -1.0,
+    };
+    assert_eq!(
+        polled_host_pad(0, Some(pad)),
+        Some(Some(HostPad {
+            buttons: A | X,
+            left_trigger: 0.25,
+            right_trigger: 0.5,
+            left_x: 0.1,
+            left_y: -0.2,
+            right_x: 0.75,
+            right_y: -1.0,
+        }))
+    );
+    assert_eq!(polled_host_pad(1, Some(pad)), None, "another slot publishes nothing");
+    assert_eq!(polled_host_pad(0, None), Some(None), "an empty slot 0 publishes no pad");
+}
+
+/// The wrapper publishes the host's slot-0 pad each poll, returns it
+/// unchanged, and leaves the published state alone for other slots.
+#[cfg(test)]
+#[test]
+fn the_published_source_publishes_and_passes_the_host_pad_through() {
+    struct Fake {
+        pad0: Option<PadState>,
+    }
+
+    impl Source for Fake {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if slot == 0 { self.pad0 } else { None }
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    let held = PadState { buttons: A, ..Default::default() };
+    let mut source = published(Box::new(Fake { pad0: Some(held) }));
+    assert_eq!(source.pad(0), Some(held), "the host's pad is returned unchanged");
+    assert_eq!(host_pad(), Some(HostPad { buttons: A, ..Default::default() }));
+    // A later poll replaces it; an empty slot 0 publishes no pad.
+    let mut source = published(Box::new(Fake { pad0: None }));
+    assert_eq!(source.pad(0), None);
+    assert_eq!(host_pad(), None);
+    // Reading another slot publishes nothing.
+    let mut source = published(Box::new(Fake { pad0: Some(held) }));
+    assert_eq!(source.pad(1), None);
+    assert_eq!(host_pad(), None);
+}
+
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(route::wrap(script::wrap(published(host())))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
