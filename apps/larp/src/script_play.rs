@@ -38,8 +38,11 @@
 //! Log lines at `larp::script_route` INFO under the `script play:` prefix: a
 //! `route loaded` line (rows, duration, vehicle segments, teleports), a
 //! `start` line, one `ticks` line every 600 script ticks (t, recorded vs
-//! actual position, error, cleared vehicles, teleports, re-syncs), a line per
-//! teleport / existing-vehicle entry / spawn / entry / exit / re-sync, and
+//! actual position, error, cleared vehicles, teleports, adoptions, fallbacks,
+//! re-syncs), a line per teleport / existing-vehicle entry / spawn / entry /
+//! exit / re-sync / adopted teleport / exit release / re-checked exit
+//! placement, one warning per occurrence of an in-vehicle tick whose car
+//! handle no longer resolves (the ped's position is tracked instead), and
 //! `end` at the last sample, when a vehicle segment cannot get a car, or at
 //! exit.
 
@@ -55,7 +58,8 @@ use larp_game::hooks::{
     NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, NATIVE_DOES_ENTITY_EXIST, NATIVE_GET_DRIVER_OF_VEHICLE,
     NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_POPULATION_TYPE,
     NATIVE_GET_ENTITY_VELOCITY, NATIVE_GET_PED_IN_VEHICLE_SEAT, NATIVE_GET_PED_NEARBY_VEHICLES,
-    NATIVE_GET_PLAYERS_LAST_VEHICLE, NATIVE_GET_VEHICLE_MAX_PASSENGERS, NATIVE_IS_PED_A_PLAYER,
+    NATIVE_GET_PLAYERS_LAST_VEHICLE, NATIVE_GET_VEHICLE_MAX_PASSENGERS,
+    NATIVE_GET_VEHICLE_PED_IS_USING, NATIVE_IS_PED_A_PLAYER,
     NATIVE_PLAYER_PED_ID, NATIVE_REQUEST_COLLISION_AT_COORD,
     NATIVE_SET_ENTITY_ANGULAR_VELOCITY, NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
     NATIVE_SET_ENTITY_COORDS_NO_OFFSET, NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
@@ -70,10 +74,12 @@ use larp_game::hooks::{
     NATIVE_VI_CREATE_VEHICLE_ASYNC, ScriptHook,
 };
 use larp_game::script_play::{
-    CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, ENTER_RADIUS_M, EventKind, InnerGate,
-    LANE_SAMPLES, LANE_STEP_S, LOG_TICKS, PIN_RVA, RESYNC_ERROR_M, RESYNC_LIMIT, Resync,
-    SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S, choose_vehicle,
-    decide_inner, distance3, drive_command, foot_command, intercepts, spawn_cells,
+    CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, ENTER_RADIUS_M, EXIT_HOLD_LIMIT, EXIT_HOLD_M,
+    EXIT_RELEASE_LIMIT, EventKind, ExitRelease, ExitStep, InnerGate, LANE_SAMPLES, LANE_STEP_S,
+    LOG_TICKS, PIN_RVA, Pose, RESYNC_ERROR_M, RESYNC_LIMIT, Resync, SEAT_RETRIES,
+    SPAWN_TASK_HASH, SPAWN_WAIT_S, Seat, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S,
+    adopt_teleport, choose_vehicle, decide_inner, distance3, drive_command, exit_hold_again,
+    foot_command, intercepts, next_event_after, seat_plan, spawn_cells, tracked_position,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -285,12 +291,14 @@ fn find_token(program: u64, type_hash: u64) -> Option<u32> {
 
 /// The round trip of a state clock: route time is the first recorded second
 /// plus active elapsed time; during a vehicle spawn the clock pauses at the
-/// transition's recorded time.
+/// transition's recorded time, and an adopted teleport skips it forward by
+/// the recorded time the title's own teleport gained.
 #[derive(Debug, Default)]
 struct Clock {
     started: Option<Instant>,
     paused_at: Option<Instant>,
     paused_total: Duration,
+    skipped: f64,
 }
 
 impl Clock {
@@ -315,7 +323,15 @@ impl Clock {
             .map(|at| now.saturating_duration_since(at))
             .unwrap_or(Duration::ZERO);
         let active = elapsed.saturating_sub(self.paused_total).saturating_sub(extra);
-        first + active.as_secs_f64()
+        first + active.as_secs_f64() + self.skipped
+    }
+
+    /// Moves the route clock forward by `seconds` (an adopted teleport: the
+    /// cursor and the clock carry on from the matched recorded time).
+    fn skip(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.skipped += seconds;
+        }
     }
 
     /// Pauses the clock at recorded time `at`, absorbing any overrun.
@@ -406,6 +422,10 @@ enum Mode {
     OnFoot,
     Spawning,
     InVehicle([u64; 2]),
+    /// A recorded exit whose ped the title still reports in a vehicle: the
+    /// clear repeats (bounded by `ExitRelease`) and the ped is placed on the
+    /// exit pose only once it is out.
+    Exiting { car: [u64; 2], pose: Pose, release: ExitRelease },
 }
 
 struct State {
@@ -418,6 +438,7 @@ struct State {
     lane: Lane,
     ticks: u64,
     teleports: u32,
+    adoptions: u32,
     failed_spawns: u32,
     ended: bool,
     limit_warned: bool,
@@ -425,6 +446,18 @@ struct State {
     /// `in_vehicle` 0 -> 1 transition neither enters it nor lets the lane
     /// defer it.
     previous_car: Option<[u64; 2]>,
+    /// The pose an exit placed the ped on and the repeats made since: a ped
+    /// out of any vehicle that is not there is placed again, bounded.
+    exit_hold: Option<([f32; 3], u32)>,
+    /// Ticks the in-vehicle seat has been re-asserted for this segment
+    /// (bounded by `SEAT_RETRIES`), and whether the give-up line was logged.
+    seat_tries: u32,
+    seat_gave_up: bool,
+    /// Occurrences of the tracked-position fallback (an in-vehicle tick whose
+    /// car handle no longer resolves, tracked by the ped's position instead),
+    /// and whether the current occurrence has been logged.
+    fallbacks: u32,
+    fallback_open: bool,
     last_error_m: f32,
     last_actual: [f32; 3],
     last_recorded: [f32; 3],
@@ -442,10 +475,16 @@ impl State {
             lane: Lane::new(),
             ticks: 0,
             teleports: 0,
+            adoptions: 0,
             failed_spawns: 0,
             ended: false,
             limit_warned: false,
             previous_car: None,
+            exit_hold: None,
+            seat_tries: 0,
+            seat_gave_up: false,
+            fallbacks: 0,
+            fallback_open: false,
             last_error_m: 0.0,
             last_actual: [0.0; 3],
             last_recorded: [0.0; 3],
@@ -547,6 +586,8 @@ pub fn report() {
         ticks = state.ticks,
         cleared = state.lane.cleared.len(),
         teleports = state.teleports,
+        adoptions = state.adoptions,
+        fallbacks = state.fallbacks,
         resyncs = state.resync.count(),
         failed_spawns = state.failed_spawns,
         path = %play.path.display(),
@@ -631,6 +672,96 @@ fn heading_of(handlers: &Handlers, entity: [u64; 2]) -> f32 {
                 .0[0] as u32,
         )
     }
+}
+
+/// The vehicle the title reports the ped in (`GET_VEHICLE_PED_IS_USING`, the
+/// reference's `vehicle_of` layout `(ped, 0)`), or `[0, 0]` for none. A ped
+/// the playback wrote its own coordinates for is reported as out of the car
+/// (s36 play-3: `in_vehicle` 1 -> 0 at every recorded teleport).
+fn vehicle_of(handlers: &Handlers, ped: [u64; 2]) -> [u64; 2] {
+    // SAFETY: verified getter on the script thread, the reference's layout.
+    let cells = unsafe {
+        handlers.call(NATIVE_GET_VEHICLE_PED_IS_USING, &[ped[0], ped[1], 0], 2)
+    };
+    [cells.0[0], cells.0[1]]
+}
+
+/// Whether the tracked car handle still resolves: not `[0, 0]` and
+/// `DOES_ENTITY_EXIST`. A car handle the title took away reads `(0, 0, 0)`
+/// from `GET_ENTITY_COORDS` and must not be used as a seat target.
+fn car_resolves(handlers: &Handlers, car: [u64; 2]) -> bool {
+    car != [0, 0] && entity_exists(handlers, car)
+}
+
+/// Puts the ped in the car the playback is driving, by the pure `seat_plan`
+/// over the title's own vehicle read: an unresolved car handle (the title took
+/// it away; the read is `(0, 0, 0)`) takes no seat step and no write at all
+/// (`Seat::Unresolved`), a ped already in the car is not written either (its
+/// own coordinate write ejects it from the seat), a ped at the car is seated
+/// with the reference's `seat` layout, and a ped further than `SEAT_RADIUS_M`
+/// is first placed at the car's pose and heading, then seated
+/// (`SET_PED_INTO_VEHICLE` from the door's radius only — the reference's
+/// `board` refuses beyond 4 m). Returns the plan taken.
+fn seat_at(
+    handlers: &Handlers,
+    ped: [u64; 2],
+    car: [u64; 2],
+    car_at: [f32; 3],
+    car_heading: f32,
+) -> Seat {
+    let resolved = car_resolves(handlers, car);
+    let in_car = resolved && vehicle_of(handlers, ped) == car;
+    let ped_at = if resolved { coords_of(handlers, ped) } else { [0.0; 3] };
+    let plan = seat_plan(in_car, resolved, ped_at, car_at);
+    if plan == Seat::PlaceAndSeat {
+        snap_to(handlers, ped, car_at, car_heading);
+    }
+    if plan == Seat::Seat || plan == Seat::PlaceAndSeat {
+        // SAFETY: verified native on the script thread; the reference's
+        // `seat` layout (driver's seat, u32::MAX).
+        unsafe {
+            handlers.call(
+                NATIVE_SET_PED_INTO_VEHICLE,
+                &[ped[0], ped[1], car[0], car[1], u64::from(u32::MAX)],
+                0,
+            );
+        }
+    }
+    plan
+}
+
+/// The tracked-position check for an in-vehicle tick: the car's position while
+/// the car handle resolves (`[0, 0]` or `DOES_ENTITY_EXIST` false means the
+/// title took it away and the read is `(0, 0, 0)` — the bogus 7,152-7,225 m
+/// errors of s36 play-3), the ped's own position otherwise (`tracked_position`).
+/// An unresolved occurrence is counted once and logged once (`warn`, with the
+/// tick's t, the dead car handle and the ped position read).
+fn tracked_in_vehicle(
+    state: &mut State,
+    handlers: &Handlers,
+    ped: [u64; 2],
+    car: [u64; 2],
+    t: f64,
+) -> [f32; 3] {
+    let car_at = coords_of(handlers, car);
+    if car_resolves(handlers, car) {
+        state.fallback_open = false;
+        return tracked_position(true, true, car_at, car_at);
+    }
+    let ped_at = coords_of(handlers, ped);
+    if !state.fallback_open {
+        state.fallback_open = true;
+        state.fallbacks += 1;
+        tracing::warn!(
+            target: LOG_TARGET,
+            t = format_args!("{t:.2}"),
+            car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+            ped_at = format_args!("({:.2}, {:.2}, {:.2})", ped_at[0], ped_at[1], ped_at[2]),
+            fallbacks = state.fallbacks,
+            "script play: the tracked car no longer resolves; tracking the ped's position"
+        );
+    }
+    tracked_position(true, false, car_at, ped_at)
 }
 
 fn nearby_vehicles(handlers: &Handlers, ped: [u64; 2], mut visit: impl FnMut([u64; 2])) {
@@ -869,7 +1000,7 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], t: f64) {
         }
     }
     let current_car = match state.mode {
-        Mode::InVehicle(car) => Some(car),
+        Mode::InVehicle(car) | Mode::Exiting { car, .. } => Some(car),
         _ => None,
     };
     lane_reserve(
@@ -1062,7 +1193,29 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                 match state.mode {
                     Mode::InVehicle(car) => {
                         snap_to(handlers, car, pose.vehicle, pose.vehicle_heading);
-                        snap_to(handlers, ped, pose.ped, pose.ped_heading);
+                        // A ped seated in the car rides with it and is not
+                        // written: its own coordinate write ejects it from the
+                        // seat (measured at every recorded teleport in s36
+                        // play-3, in_vehicle 1 -> 0 in the same frame), after
+                        // which the exit cannot release it. A ped out of the
+                        // car is placed at the car and seated.
+                        let plan =
+                            seat_at(handlers, ped, car, pose.vehicle, pose.vehicle_heading);
+                        if plan != Seat::Seated && plan != Seat::Unresolved {
+                            tracing::info!(
+                                target: LOG_TARGET,
+                                t = format_args!("{:.2}", event.time),
+                                row = event.row,
+                                car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                                plan = ?plan,
+                                "script play: the teleport re-seated the ped in the car"
+                            );
+                        }
+                        state.seat_tries = 0;
+                        state.seat_gave_up = false;
+                    }
+                    Mode::Exiting { car, .. } => {
+                        snap_to(handlers, car, pose.vehicle, pose.vehicle_heading);
                     }
                     _ => snap_to(handlers, ped, pose.ped, pose.ped_heading),
                 }
@@ -1087,24 +1240,28 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                     existing_vehicle(handlers, ped, pose.vehicle, state.previous_car)
                 {
                     // SAFETY: verified natives on the script thread; the
-                    // reference's `seat` and `invincible` layouts.
+                    // reference's `invincible` layout.
                     unsafe {
                         handlers.call(NATIVE_SET_ENTITY_INVINCIBLE, &[car[0], car[1], 1], 0);
-                        handlers.call(
-                            NATIVE_SET_PED_INTO_VEHICLE,
-                            &[ped[0], ped[1], car[0], car[1], u64::from(u32::MAX)],
-                            0,
-                        );
                     }
+                    // The ped is seated through the seat plan: at the car it
+                    // is seated in place, further away it is placed at the
+                    // car first (a seat from 9.73 m did not take in play-3,
+                    // t=420.02).
+                    let plan =
+                        seat_at(handlers, ped, car, coords_of(handlers, car), heading_of(handlers, car));
                     state.mode = Mode::InVehicle(car);
                     state.running = false;
                     state.resync.reset();
+                    state.seat_tries = 0;
+                    state.seat_gave_up = false;
                     tracing::info!(
                         target: LOG_TARGET,
                         t = format_args!("{:.2}", event.time),
                         row = event.row,
                         car = format_args!("{:#x}:{:#x}", car[0], car[1]),
                         distance_m = format_args!("{distance:.2}"),
+                        plan = ?plan,
                         at = format_args!("({:.2}, {:.2}, {:.2})", pose.vehicle[0], pose.vehicle[1], pose.vehicle[2]),
                         heading_rad = format_args!("{:.3}", pose.vehicle_heading),
                         "script play: entering an existing vehicle"
@@ -1145,20 +1302,74 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                         let ptr = (&mut handle as *mut [u64; 2]) as u64;
                         handlers.call(NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED, &[ptr], 0);
                     }
-                    snap_to(handlers, ped, pose.ped, pose.ped_heading);
-                    state.mode = Mode::OnFoot;
                     state.previous_car = Some(car);
                     state.running = false;
                     state.resync.reset();
+                    state.seat_tries = 0;
+                    state.seat_gave_up = false;
+                    // The ped is placed on the recorded pose only once the
+                    // title reports it out of every vehicle: the Exiting block
+                    // below makes the first clear + read this tick, and while a
+                    // vehicle is named the clear repeats (bounded, logged) and
+                    // the clock and events carry on.
+                    let in_vehicle = vehicle_of(handlers, ped) != [0, 0];
                     tracing::info!(
                         target: LOG_TARGET,
                         t = format_args!("{:.2}", event.time),
                         row = event.row,
                         at = format_args!("({:.2}, {:.2}, {:.2})", pose.ped[0], pose.ped[1], pose.ped[2]),
                         heading_rad = format_args!("{:.3}", pose.ped_heading),
+                        in_vehicle,
                         "script play: exit vehicle"
                     );
+                    state.mode = Mode::Exiting { car, pose, release: ExitRelease::new(EXIT_RELEASE_LIMIT) };
                 }
+            }
+        }
+    }
+
+    // An exit whose ped the title still holds in a vehicle: repeat the clear
+    // and read the title's own vehicle handle until it is null, then place
+    // the ped on the exit pose (the reference's `release` / `board` shape).
+    if let Mode::Exiting { car, pose, mut release } = state.mode {
+        let handlers = &play.handlers;
+        // SAFETY: verified native on the script thread; the reference's
+        // release layout.
+        unsafe {
+            handlers.call(NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, &[ped[0], ped[1], 0, 0], 0);
+        }
+        let in_vehicle = vehicle_of(handlers, ped) != [0, 0];
+        match release.step(in_vehicle) {
+            ExitStep::Retry => {
+                state.mode = Mode::Exiting { car, pose, release };
+                larp_hle::modules::gameinput::set_route_pad(Some(
+                    larp_hle::modules::gameinput::RoutePad::default(),
+                ));
+                return;
+            }
+            step => {
+                if step == ExitStep::GiveUp {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        t = format_args!("{t:.2}"),
+                        car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                        tries = release.tries(),
+                        "script play: the ped is still in a vehicle at the exit limit; placing it anyway"
+                    );
+                }
+                snap_to(handlers, ped, pose.ped, pose.ped_heading);
+                state.mode = Mode::OnFoot;
+                state.previous_car = Some(car);
+                state.exit_hold = Some((pose.ped, 0));
+                state.resync.reset();
+                tracing::info!(
+                    target: LOG_TARGET,
+                    t = format_args!("{t:.2}"),
+                    car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                    tries = release.tries(),
+                    in_vehicle,
+                    "script play: the exit released the ped and placed it"
+                );
             }
         }
     }
@@ -1228,9 +1439,17 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
     let pose = state.cursor.at(&play.track, t);
     let handlers = &play.handlers;
     let mut pad = larp_hle::modules::gameinput::RoutePad::default();
+    // The position the adoption, re-sync and divergence checks use: in a
+    // vehicle the car while its handle resolves, the ped's own position when
+    // it no longer does (`tracked_position`).
     let mut actual = match state.mode {
-        Mode::InVehicle(car) => coords_of(handlers, car),
-        _ => coords_of(handlers, ped),
+        Mode::InVehicle(car) => tracked_in_vehicle(&mut state, handlers, ped, car, t),
+        _ => {
+            // Out of a vehicle: the next in-vehicle unresolved car is a new
+            // occurrence.
+            state.fallback_open = false;
+            coords_of(handlers, ped)
+        }
     };
     match state.mode {
         Mode::OnFoot => {
@@ -1263,6 +1482,49 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             actual = coords_of(handlers, ped);
         }
         Mode::InVehicle(car) => {
+            // The ped rides in the car being driven: a ped the title reports
+            // out of it (a teleport's own coordinate write, an existing-car
+            // seat from a distance) is placed at the car and seated, at most
+            // `SEAT_RETRIES` ticks per episode; then the car is driven anyway.
+            // A car handle that no longer resolves (the title took it away)
+            // takes no seat step and no write at all — the ped-position
+            // fallback (`tracked_in_vehicle`) is what the tick tracks.
+            if !car_resolves(handlers, car) {
+                state.seat_tries = 0;
+                state.seat_gave_up = false;
+            } else if vehicle_of(handlers, ped) != car {
+                if state.seat_tries < SEAT_RETRIES {
+                    state.seat_tries += 1;
+                    let plan = seat_at(
+                        handlers,
+                        ped,
+                        car,
+                        coords_of(handlers, car),
+                        heading_of(handlers, car),
+                    );
+                    if state.seat_tries == 1 {
+                        tracing::info!(
+                            target: LOG_TARGET,
+                            t = format_args!("{t:.2}"),
+                            car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                            plan = ?plan,
+                            "script play: the ped is not in the car; seating it"
+                        );
+                    }
+                } else if !state.seat_gave_up {
+                    state.seat_gave_up = true;
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        t = format_args!("{t:.2}"),
+                        car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                        tries = state.seat_tries,
+                        "script play: the ped is still not in the car; driving it anyway"
+                    );
+                }
+            } else if state.seat_tries > 0 {
+                state.seat_tries = 0;
+                state.seat_gave_up = false;
+            }
             let heading_radians = heading_of(handlers, car);
             let look = play.track.pose_at(t + DRIVE_LOOKAHEAD_S).vehicle_velocity;
             let command = drive_command(
@@ -1285,23 +1547,50 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             pad.left_x = command.stick_x;
             pad.left_trigger = command.left_trigger;
             pad.right_trigger = command.right_trigger;
-            actual = coords_of(handlers, car);
+            actual = tracked_in_vehicle(&mut state, handlers, ped, car, t);
         }
-        Mode::Spawning => {}
+        Mode::Spawning | Mode::Exiting { .. } => {}
     }
     larp_hle::modules::gameinput::set_route_pad(Some(pad));
 
-    // Divergence and bounded re-sync.
-    let recorded = if pose.in_vehicle { pose.vehicle } else { pose.ped };
-    let error_m = distance3(actual, recorded);
+    // Divergence, the adopted teleport and the bounded re-sync.
+    let mut recorded = if pose.in_vehicle { pose.vehicle } else { pose.ped };
+    let mut error_m = distance3(actual, recorded);
     state.last_error_m = error_m;
     state.last_actual = actual;
     state.last_recorded = recorded;
-    if state.resync.update(t, error_m) {
+    if let Some(adopted) = adopt_teleport(&play.track, t, error_m, actual, pose.in_vehicle) {
+        // The title moved the player itself: move the cursor and the clock to
+        // the recorded time it landed on, skip the events jumped over and
+        // write nothing.
+        let skipped_events =
+            next_event_after(&play.track, adopted.time).saturating_sub(state.next_event);
+        state.cursor.seek(&play.track, adopted.time);
+        state.next_event = next_event_after(&play.track, adopted.time);
+        state.clock.skip(adopted.time - t);
+        state.adoptions += 1;
+        state.resync.reset();
+        tracing::info!(
+            target: LOG_TARGET,
+            from = format_args!("{t:.2}"),
+            t = format_args!("{:.2}", adopted.time),
+            error_m = format_args!("{:.1}", adopted.error_m),
+            was_error_m = format_args!("{error_m:.1}"),
+            events_skipped = skipped_events,
+            adoptions = state.adoptions,
+            "script play: adopted the title's teleport"
+        );
+        t = state.clock.t(first);
+        let pose = state.cursor.at(&play.track, t);
+        recorded = if pose.in_vehicle { pose.vehicle } else { pose.ped };
+        error_m = distance3(actual, recorded);
+    } else if state.resync.update(t, error_m) {
         match state.mode {
             Mode::InVehicle(car) => {
                 snap_to(handlers, car, pose.vehicle, pose.vehicle_heading);
-                snap_to(handlers, ped, pose.ped, pose.ped_heading);
+                // The car carries a seated ped; a ped out of the car is
+                // placed at it and seated, never written while seated.
+                seat_at(handlers, ped, car, pose.vehicle, pose.vehicle_heading);
             }
             _ => snap_to(handlers, ped, pose.ped, pose.ped_heading),
         }
@@ -1326,6 +1615,30 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
         );
     }
 
+    // The exit's placement, re-checked: a ped out of any vehicle that is not
+    // at the recorded pose it was placed on is placed again, bounded.
+    if let Some((placed, repeats)) = state.exit_hold
+        && matches!(state.mode, Mode::OnFoot)
+    {
+        let in_vehicle = vehicle_of(handlers, ped) != [0, 0];
+        let placed_error = distance3(actual, placed);
+        if exit_hold_again(placed_error, in_vehicle, repeats) {
+            let now = state.cursor.at(&play.track, t);
+            snap_to(handlers, ped, now.ped, now.ped_heading);
+            state.exit_hold = Some((now.ped, repeats + 1));
+            tracing::info!(
+                target: LOG_TARGET,
+                t = format_args!("{t:.2}"),
+                error_m = format_args!("{placed_error:.1}"),
+                repeats = repeats + 1,
+                limit = EXIT_HOLD_LIMIT,
+                "script play: the exit placement did not hold; placing the ped again"
+            );
+        } else if placed_error <= EXIT_HOLD_M || in_vehicle || repeats >= EXIT_HOLD_LIMIT {
+            state.exit_hold = None;
+        }
+    }
+
     state.ticks += 1;
     if state.ticks.is_multiple_of(LOG_TICKS) {
         tracing::info!(
@@ -1337,6 +1650,8 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             error_m = format_args!("{error_m:.2}"),
             cleared = state.lane.cleared.len(),
             teleports = state.teleports,
+            adoptions = state.adoptions,
+            fallbacks = state.fallbacks,
             resyncs = state.resync.count(),
             "script play: ticks"
         );
@@ -1354,6 +1669,8 @@ fn finish(state: &mut State, t: f64, reason: &str) {
         t = format_args!("{t:.2}"),
         cleared = state.lane.cleared.len(),
         teleports = state.teleports,
+        adoptions = state.adoptions,
+        fallbacks = state.fallbacks,
         resyncs = state.resync.count(),
         failed_spawns = state.failed_spawns,
         reason,
