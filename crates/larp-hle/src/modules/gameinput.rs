@@ -472,7 +472,9 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F8: u8 = 0x77;
     const F9: u8 = 0x78;
     // (The panel also reads the keys itself now and then, for when the title does not poll.)
-    larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F8 || k.virtual_key == F9));
+    let held = keys.iter().any(|k| k.virtual_key == F8 || k.virtual_key == F9);
+    larp_gpu::overlay::perf::script_key(held);
+    larp_gpu::overlay::perf::key(held);
     keys.retain(|k| k.virtual_key != F8 && k.virtual_key != F9);
     keys
 }

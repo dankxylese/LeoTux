@@ -69,6 +69,17 @@ pub fn showing() -> bool {
 /// Whether F8 or F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the input script (`LARP_INPUT_SCRIPT`) holds F8 or F9, as the
+/// title's input poll last saw it. [`poll_key`] reads the host keyboard and
+/// cannot see a scripted key, so it takes this too: one press seen by the two
+/// readings is one edge, not a flap.
+static SCRIPT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The input script's F8/F9 state, from `larp_hle`'s gameinput.
+pub fn script_key(held: bool) {
+    SCRIPT_HELD.store(held, Ordering::Relaxed);
+}
+
 /// F8 or F9 seen held or not (by the title's input or by [`poll_key`]): a press of either shows
 /// the next size.
 pub fn key(held: bool) {
@@ -101,7 +112,7 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
-        key(down(0x77) || down(0x78));
+        key(down(0x77) || down(0x78) || SCRIPT_HELD.load(Ordering::Relaxed));
     }
 }
 
