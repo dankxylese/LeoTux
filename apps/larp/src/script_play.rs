@@ -3,11 +3,14 @@
 //! reference's velocity/heading/angular writes on foot and in a vehicle,
 //! entering an existing vehicle near the recorded pose or spawning one at
 //! each recorded `in_vehicle` 0 -> 1 transition, teleports at recorded jumps,
-//! deterministic density-only traffic clearing and the lane corridor deferral
-//! ahead, a route pad channel on gameinput slot 0, divergence logging and
-//! bounded re-sync. A vehicle segment that cannot get a car stops the route
-//! cleanly (one warning, the route pad cleared, the end summary) rather than
-//! continuing on foot.
+//! the recorded pad buttons replayed on top of the follower's pad (the
+//! recording's prompt presses, e.g. the mission start), traffic clearing by
+//! `LARP_SCRIPT_ROUTE_TRAFFIC` (off | density | moving, default moving:
+//! density 0 each tick plus the lane deferral only for moving ambient cars
+//! ahead while in a vehicle), a route pad channel on gameinput slot 0,
+//! divergence logging and bounded re-sync. A vehicle segment that cannot get
+//! a car stops the route cleanly (one warning, the route pad cleared, the end
+//! summary) rather than continuing on foot.
 //!
 //! Ticks on its own detour on `script_interpret` (`0x3de_2550`, the
 //! reference's route hook site) with the reference's inner-call gate
@@ -25,18 +28,22 @@
 //! verified natives in `SCRIPT_HOOK_NATIVES` with the reference's argument
 //! layouts: `SET_ENTITY_COORDS_NO_OFFSET` (the reference's `put`),
 //! `SET_ENTITY_VELOCITY`, `SET_ENTITY_ANGULAR_VELOCITY`,
-//! `SET_ENTITY_HEADING`, `SET_ENTITY_INVINCIBLE`, the five density natives,
+//! `SET_ENTITY_HEADING`, `SET_ENTITY_INVINCIBLE`, `SET_MAX_WANTED_LEVEL`
+//! (0 each tick, the reference's `SetMaxWantedLevel`),
+//! `CLEAR_PLAYER_WANTED_LEVEL` (once at start), the five density natives,
 //! `VI_CREATE_VEHICLE_ASYNC` + `SET_PED_INTO_VEHICLE`, the move-blend natives
 //! and `CLEAR_PED_TASKS_IMMEDIATELY`. No entity-deleting or street-clearing
 //! native: the route starts from a save whose car and mission cars survive,
-//! and the per-tick clearing is the reference's `no_population` only.
+//! and the per-tick clearing is the reference's `no_population` (by the
+//! traffic switch) only.
 //!
 //! Camera: the title's follow camera is left alone (the reference's
 //! `rush_hour` only holds a view mode; the camera does not take part in the
 //! timing comparison).
 //!
 //! Log lines at `larp::script_route` INFO under the `script play:` prefix: a
-//! `route loaded` line (rows, duration, vehicle segments, teleports), a
+//! `route loaded` line (rows, duration, vehicle segments, teleports, the
+//! traffic mode), a
 //! `start` line, one `ticks` line every 600 script ticks (t, recorded vs
 //! actual position, error, cleared vehicles, teleports, adoptions, fallbacks,
 //! re-syncs), a line per teleport / existing-vehicle entry / spawn / entry /
@@ -55,7 +62,8 @@ use std::time::{Duration, Instant};
 
 use larp_game::hooks::{
     NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO, NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO,
-    NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, NATIVE_DOES_ENTITY_EXIST, NATIVE_GET_DRIVER_OF_VEHICLE,
+    NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, NATIVE_CLEAR_PLAYER_WANTED_LEVEL,
+    NATIVE_DOES_ENTITY_EXIST, NATIVE_GET_DRIVER_OF_VEHICLE,
     NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_POPULATION_TYPE,
     NATIVE_GET_ENTITY_VELOCITY, NATIVE_GET_PED_IN_VEHICLE_SEAT, NATIVE_GET_PED_NEARBY_VEHICLES,
     NATIVE_GET_PLAYERS_LAST_VEHICLE, NATIVE_GET_VEHICLE_MAX_PASSENGERS,
@@ -64,6 +72,7 @@ use larp_game::hooks::{
     NATIVE_SET_ENTITY_ANGULAR_VELOCITY, NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
     NATIVE_SET_ENTITY_COORDS_NO_OFFSET, NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
     NATIVE_SET_ENTITY_HEADING, NATIVE_SET_ENTITY_INVINCIBLE, NATIVE_SET_ENTITY_VELOCITY,
+    NATIVE_SET_MAX_WANTED_LEVEL,
     NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
     NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO,
     NATIVE_SET_PED_INTO_VEHICLE, NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO,
@@ -77,9 +86,10 @@ use larp_game::script_play::{
     CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, ENTER_RADIUS_M, EXIT_HOLD_LIMIT, EXIT_HOLD_M,
     EXIT_RELEASE_LIMIT, EventKind, ExitRelease, ExitStep, InnerGate, LANE_SAMPLES, LANE_STEP_S,
     LOG_TICKS, PIN_RVA, Pose, RESYNC_ERROR_M, RESYNC_LIMIT, Resync, SEAT_RETRIES,
-    SPAWN_TASK_HASH, SPAWN_WAIT_S, Seat, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S,
-    adopt_teleport, choose_vehicle, decide_inner, distance3, drive_command, exit_hold_again,
-    foot_command, intercepts, next_event_after, seat_plan, spawn_cells, tracked_position,
+    SPAWN_TASK_HASH, SPAWN_WAIT_S, Seat, TEMPESTA, TRAFFIC_WORDS, Track, Traffic, UNPIN_RVA,
+    WALK_LOOKAHEAD_S, adopt_teleport, choose_vehicle, corridor_ahead, decide_inner, distance3,
+    drive_command, exit_hold_again, foot_command, intercepts, lane_may_defer, next_event_after,
+    seat_plan, spawn_cells, tracked_position,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -88,6 +98,19 @@ use larp_game::script_route::check_input_path;
 const LOG_TARGET: &str = "larp::script_route";
 /// The environment variable that asks for a playback and names its CSV.
 const SWITCH: &str = "LARP_SCRIPT_ROUTE_PLAY";
+/// The environment variable that chooses what the playback clears of the
+/// world's traffic.
+const SWITCH_TRAFFIC: &str = "LARP_SCRIPT_ROUTE_TRAFFIC";
+
+/// The traffic-clearing mode from a value already read: one of
+/// [`TRAFFIC_WORDS`] (case and surrounding space ignored); unset, empty or a
+/// word the switch does not know keeps the default (`moving`), an unknown
+/// word with one warning (the house word-switch rule).
+pub fn traffic_from(value: Option<&OsStr>) -> Traffic {
+    larp_core::switch::word_in(SWITCH_TRAFFIC, value, &TRAFFIC_WORDS)
+        .and_then(Traffic::from_word)
+        .unwrap_or_default()
+}
 
 /// The playback's path from a value already read: unset, empty or all
 /// whitespace is off; otherwise the path with one pair of surrounding double
@@ -113,10 +136,12 @@ pub fn route_play_path_from(value: Option<&OsStr>) -> Option<PathBuf> {
     }
 }
 
-/// A validated playback request: the path and the parsed track.
+/// A validated playback request: the path, the parsed track and the traffic
+/// mode (`LARP_SCRIPT_ROUTE_TRAFFIC`).
 pub struct Loaded {
     pub path: PathBuf,
     pub track: Track,
+    pub traffic: Traffic,
 }
 
 /// Reads and parses the CSV the switch names. Unset/empty is `None` with no
@@ -132,7 +157,11 @@ pub fn asked() -> Option<Loaded> {
         }
     };
     match Track::parse(&text) {
-        Ok(track) => Some(Loaded { path, track }),
+        Ok(track) => Some(Loaded {
+            path,
+            track,
+            traffic: traffic_from(std::env::var_os(SWITCH_TRAFFIC).as_deref()),
+        }),
         Err(reason) => {
             tracing::warn!(target: LOG_TARGET, "script play: {} is not a route CSV: {reason}; playing nothing", path.display());
             None
@@ -498,6 +527,9 @@ struct Play {
     handlers: Handlers,
     base: usize,
     hook: ScriptHook,
+    /// `LARP_SCRIPT_ROUTE_TRAFFIC`: what each tick clears of the world's
+    /// traffic (`Traffic`, default `moving`).
+    traffic: Traffic,
     spawn: Mutex<Option<SpawnState>>,
     state: Mutex<State>,
 }
@@ -523,6 +555,7 @@ pub fn start(loaded: Loaded, handlers: Handlers, base: usize, hook: ScriptHook) 
     let duration = loaded.track.duration();
     let segments = loaded.track.vehicle_segments();
     let teleports = loaded.track.teleport_count();
+    let traffic = loaded.traffic.name();
     let f = &hook.script_interpret;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; the prologue is whole instructions with no RIP-relative
@@ -552,6 +585,7 @@ pub fn start(loaded: Loaded, handlers: Handlers, base: usize, hook: ScriptHook) 
         handlers,
         base,
         hook,
+        traffic: loaded.traffic,
         spawn: Mutex::new(None),
         state: Mutex::new(State::new()),
     };
@@ -566,6 +600,7 @@ pub fn start(loaded: Loaded, handlers: Handlers, base: usize, hook: ScriptHook) 
         duration_s = format_args!("{duration:.1}"),
         vehicle_segments = segments,
         teleports,
+        traffic,
         site = format_args!("{:#x}", f.rva),
         "script play: route loaded"
     );
@@ -885,6 +920,8 @@ fn lane_reserve(
     t: f64,
     current_car: Option<[u64; 2]>,
     previous_car: Option<[u64; 2]>,
+    mode: Traffic,
+    in_vehicle: bool,
 ) {
     for Pending { car, height, gap } in lane.pending.drain(..) {
         let removed = !entity_exists(handlers, car) || coords_of(handlers, car)[2] < height - 30.0;
@@ -893,16 +930,24 @@ fn lane_reserve(
         }
         tracing::info!(target: LOG_TARGET, t = format_args!("{t:.2}"), gap = format_args!("{gap:.1}"), removed, "script play: lane");
     }
+    if !mode.clears_lane() {
+        return;
+    }
     if lane.original.is_none() {
         // SAFETY: verified getter on the script thread.
         let cells = unsafe { handlers.call(NATIVE_GET_PLAYERS_LAST_VEHICLE, &[], 2) };
         lane.original = Some([cells.0[0], cells.0[1]]);
     }
+    if !in_vehicle {
+        return;
+    }
     if t < lane.next {
         return;
     }
     lane.next = t + f64::from(LANE_STEP_S);
-    let route = corridor(track, t);
+    // The `moving` mode's small corridor ahead: the reference's corridor
+    // truncated to `LANE_AHEAD_M` of the route from the current point.
+    let route = corridor_ahead(&corridor(track, t));
     lane.cars.clear();
     let mut scout = ped;
     for ahead in [Some(LANE_SAMPLES / 2), Some(LANE_SAMPLES - 1), None] {
@@ -950,7 +995,10 @@ fn lane_reserve(
                 2,
             ))
         };
-        if intercepts(&route, pos, velocity) && ambient(handlers, ped, other) {
+        if intercepts(&route, pos, velocity)
+            && ambient(handlers, ped, other)
+            && lane_may_defer(mode, in_vehicle, velocity, distance3(route[0].at, pos))
+        {
             let [x, y, z] = pos;
             let [xy, below] = vector([x, y, z - 65.0]);
             // SAFETY: verified writer on the script thread; the reference's
@@ -974,35 +1022,51 @@ fn lane_reserve(
     }
 }
 
-/// Each tick's deterministic world clearing, the reference's per-tick
-/// `no_population` only: all five density multipliers at zero and the lane
-/// corridor's ambient vehicles deferred underground. No entity-deleting native
-/// is called (a `CLEAR_AREA` over 300 m deleted entities the title still held
-/// and faulted a worker thread) and no one-time street clear either: the
-/// reference clears 300 m because its routes lay the world out themselves,
-/// while this route starts from a save whose car and mission cars must
-/// survive. The lane's exclusions are the reference's `ambient` test (not a
-/// mission-population car, no ped/player/mission occupant) plus the player's
-/// last vehicle (`GET_PLAYERS_LAST_VEHICLE`, the save's own car), the car
-/// being driven and the previous segment's car.
+/// Each tick's deterministic world clearing, by the `LARP_SCRIPT_ROUTE_TRAFFIC`
+/// mode (`Traffic`, default `moving`):
+///
+/// - `off`: no clearing natives at all — no density write, no lane read or
+///   deferral; the world's traffic is the player's.
+/// - `density`: the reference's per-tick `no_population` only — the five
+///   density multipliers at 0.0 (no new ambient traffic spawns), no lane.
+/// - `moving` (**default**): the five density multipliers at 0.0 plus the
+///   lane corridor deferral, restricted by the pure `lane_may_defer`: only
+///   while the playback is in a vehicle (`Mode::InVehicle`), only for moving
+///   ambient vehicles (velocity magnitude above `MOVING_MPS`; parked or
+///   stationary cars are never deferred) and only within `LANE_AHEAD_M`
+///   (20 m: the corridor is truncated to `corridor_ahead`). The reference's
+///   ambient exclusions still apply: no mission-population car, no
+///   ped/player/mission occupant, and never the player's last vehicle
+///   (`GET_PLAYERS_LAST_VEHICLE`, the save's own car), the car being driven
+///   or the previous segment's car.
+///
+/// No entity-deleting native is called (a `CLEAR_AREA` over 300 m deleted
+/// entities the title still held and faulted a worker thread) and no one-time
+/// street clear either: the reference clears 300 m because its routes lay the
+/// world out themselves, while this route starts from a save whose car and
+/// mission cars must survive.
 fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], t: f64) {
     let handlers = &play.handlers;
-    // SAFETY: verified writers on the script thread; one cell per call.
-    unsafe {
-        for id in [
-            NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
-            NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
-            NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-            NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-            NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
-        ] {
-            handlers.call(id, &[bits(0.0)], 0);
+    let mode = play.traffic;
+    if mode.clears_density() {
+        // SAFETY: verified writers on the script thread; one cell per call.
+        unsafe {
+            for id in [
+                NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+                NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+                NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+                NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            ] {
+                handlers.call(id, &[bits(0.0)], 0);
+            }
         }
     }
     let current_car = match state.mode {
         Mode::InVehicle(car) | Mode::Exiting { car, .. } => Some(car),
         _ => None,
     };
+    let in_vehicle = matches!(state.mode, Mode::InVehicle(_));
     lane_reserve(
         handlers,
         &mut state.lane,
@@ -1011,6 +1075,8 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], t: f64) {
         t,
         current_car,
         state.previous_car,
+        mode,
+        in_vehicle,
     );
 }
 
@@ -1168,14 +1234,25 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             "script play: start"
         );
     }
-    // The invincible player, once at start (the reference's `Run::prepare` /
-    // `benchmark_conditions`).
+    // The invincible player and the wanted level, once at start (the
+    // reference's `Run::prepare` / `benchmark_conditions` with
+    // `BENCHMARK_MAX_WANTED_LEVEL` 0, and its `restore`'
+    // `CLEAR_PLAYER_WANTED_LEVEL` so no stars the save carried survive).
     if state.ticks == 0 {
-        // SAFETY: verified writer on the script thread.
+        // SAFETY: verified writers on the script thread; the reference's
+        // layouts (invincible: ped + flag; clear wanted: the ped's two cells).
         unsafe {
             play.handlers
                 .call(NATIVE_SET_ENTITY_INVINCIBLE, &[ped[0], ped[1], 1], 0);
+            play.handlers
+                .call(NATIVE_CLEAR_PLAYER_WANTED_LEVEL, &[ped[0], ped[1]], 0);
         }
+    }
+    // The reference's `SetMaxWantedLevel(0)` every tick: a bump or a contact
+    // with the title's traffic gives no stars.
+    // SAFETY: verified writer on the script thread, one cell: level 0.
+    unsafe {
+        play.handlers.call(NATIVE_SET_MAX_WANTED_LEVEL, &[0], 0);
     }
     let mut t = state.clock.t(first);
     clear_world(play, &mut state, ped, t);
@@ -1343,7 +1420,10 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             ExitStep::Retry => {
                 state.mode = Mode::Exiting { car, pose, release };
                 larp_hle::modules::gameinput::set_route_pad(Some(
-                    larp_hle::modules::gameinput::RoutePad::default(),
+                    larp_hle::modules::gameinput::RoutePad {
+                        buttons: play.track.buttons_at(t),
+                        ..Default::default()
+                    },
                 ));
                 return;
             }
@@ -1412,7 +1492,12 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                 );
             }
             Ok(None) => {
-                larp_hle::modules::gameinput::set_route_pad(Some(larp_hle::modules::gameinput::RoutePad::default()));
+                larp_hle::modules::gameinput::set_route_pad(Some(
+                    larp_hle::modules::gameinput::RoutePad {
+                        buttons: play.track.buttons_at(t),
+                        ..Default::default()
+                    },
+                ));
                 return;
             }
             Err(error) => {
@@ -1551,6 +1636,11 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
         }
         Mode::Spawning | Mode::Exiting { .. } => {}
     }
+    // The recorded pad buttons are replayed on top of the follower's pad: a
+    // prompt press the recording made (mission start, a confirmation) reaches
+    // the title at the recorded moment; sticks and triggers stay the
+    // follower's.
+    pad.buttons |= play.track.buttons_at(t);
     larp_hle::modules::gameinput::set_route_pad(Some(pad));
 
     // Divergence, the adopted teleport and the bounded re-sync.
@@ -1818,9 +1908,23 @@ unsafe fn tick_inner(play: &Play, thread: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::route_play_path_from;
+    use super::{Traffic, route_play_path_from, traffic_from};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_traffic_switch_takes_its_three_words_and_keeps_moving_as_the_default() {
+        assert_eq!(traffic_from(None), Traffic::Moving, "unset keeps the default");
+        assert_eq!(traffic_from(Some(OsStr::new(""))), Traffic::Moving);
+        assert_eq!(traffic_from(Some(OsStr::new("   "))), Traffic::Moving);
+        assert_eq!(traffic_from(Some(OsStr::new("off"))), Traffic::Off);
+        assert_eq!(traffic_from(Some(OsStr::new(" OFF "))), Traffic::Off);
+        assert_eq!(traffic_from(Some(OsStr::new("density"))), Traffic::Density);
+        assert_eq!(traffic_from(Some(OsStr::new("Moving"))), Traffic::Moving);
+        // A word the switch does not know warns and keeps the default (the
+        // house word-switch rule; `larp_core::switch::word_in`).
+        assert_eq!(traffic_from(Some(OsStr::new("parked"))), Traffic::Moving);
+    }
 
     #[test]
     fn the_route_play_path_is_unset_by_default() {
