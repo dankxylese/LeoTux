@@ -38,9 +38,11 @@
 //! Log lines at `larp::script_route` INFO under the `script play:` prefix: a
 //! `route loaded` line (rows, duration, vehicle segments, teleports), a
 //! `start` line, one `ticks` line every 600 script ticks (t, recorded vs
-//! actual position, error, cleared vehicles, teleports, adoptions, re-syncs),
-//! a line per teleport / existing-vehicle entry / spawn / entry / exit /
-//! re-sync / adopted teleport / exit release / re-checked exit placement, and
+//! actual position, error, cleared vehicles, teleports, adoptions, fallbacks,
+//! re-syncs), a line per teleport / existing-vehicle entry / spawn / entry /
+//! exit / re-sync / adopted teleport / exit release / re-checked exit
+//! placement, one warning per occurrence of an in-vehicle tick whose car
+//! handle no longer resolves (the ped's position is tracked instead), and
 //! `end` at the last sample, when a vehicle segment cannot get a car, or at
 //! exit.
 
@@ -77,7 +79,7 @@ use larp_game::script_play::{
     LOG_TICKS, PIN_RVA, Pose, RESYNC_ERROR_M, RESYNC_LIMIT, Resync, SEAT_RETRIES,
     SPAWN_TASK_HASH, SPAWN_WAIT_S, Seat, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S,
     adopt_teleport, choose_vehicle, decide_inner, distance3, drive_command, exit_hold_again,
-    foot_command, intercepts, next_event_after, seat_plan, spawn_cells,
+    foot_command, intercepts, next_event_after, seat_plan, spawn_cells, tracked_position,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -451,6 +453,11 @@ struct State {
     /// (bounded by `SEAT_RETRIES`), and whether the give-up line was logged.
     seat_tries: u32,
     seat_gave_up: bool,
+    /// Occurrences of the tracked-position fallback (an in-vehicle tick whose
+    /// car handle no longer resolves, tracked by the ped's position instead),
+    /// and whether the current occurrence has been logged.
+    fallbacks: u32,
+    fallback_open: bool,
     last_error_m: f32,
     last_actual: [f32; 3],
     last_recorded: [f32; 3],
@@ -476,6 +483,8 @@ impl State {
             exit_hold: None,
             seat_tries: 0,
             seat_gave_up: false,
+            fallbacks: 0,
+            fallback_open: false,
             last_error_m: 0.0,
             last_actual: [0.0; 3],
             last_recorded: [0.0; 3],
@@ -578,6 +587,7 @@ pub fn report() {
         cleared = state.lane.cleared.len(),
         teleports = state.teleports,
         adoptions = state.adoptions,
+        fallbacks = state.fallbacks,
         resyncs = state.resync.count(),
         failed_spawns = state.failed_spawns,
         path = %play.path.display(),
@@ -706,6 +716,41 @@ fn seat_at(
         }
     }
     plan
+}
+
+/// The tracked-position check for an in-vehicle tick: the car's position while
+/// the car handle resolves (`[0, 0]` or `DOES_ENTITY_EXIST` false means the
+/// title took it away and the read is `(0, 0, 0)` — the bogus 7,152-7,225 m
+/// errors of s36 play-3), the ped's own position otherwise (`tracked_position`).
+/// An unresolved occurrence is counted once and logged once (`warn`, with the
+/// tick's t, the dead car handle and the ped position read).
+fn tracked_in_vehicle(
+    state: &mut State,
+    handlers: &Handlers,
+    ped: [u64; 2],
+    car: [u64; 2],
+    t: f64,
+) -> [f32; 3] {
+    let car_at = coords_of(handlers, car);
+    let resolved = car != [0, 0] && entity_exists(handlers, car);
+    if resolved {
+        state.fallback_open = false;
+        return tracked_position(true, true, car_at, car_at);
+    }
+    let ped_at = coords_of(handlers, ped);
+    if !state.fallback_open {
+        state.fallback_open = true;
+        state.fallbacks += 1;
+        tracing::warn!(
+            target: LOG_TARGET,
+            t = format_args!("{t:.2}"),
+            car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+            ped_at = format_args!("({:.2}, {:.2}, {:.2})", ped_at[0], ped_at[1], ped_at[2]),
+            fallbacks = state.fallbacks,
+            "script play: the tracked car no longer resolves; tracking the ped's position"
+        );
+    }
+    tracked_position(true, false, car_at, ped_at)
 }
 
 fn nearby_vehicles(handlers: &Handlers, ped: [u64; 2], mut visit: impl FnMut([u64; 2])) {
@@ -1390,8 +1435,11 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
     let pose = state.cursor.at(&play.track, t);
     let handlers = &play.handlers;
     let mut pad = larp_hle::modules::gameinput::RoutePad::default();
+    // The position the adoption, re-sync and divergence checks use: in a
+    // vehicle the car while its handle resolves, the ped's own position when
+    // it no longer does (`tracked_position`).
     let mut actual = match state.mode {
-        Mode::InVehicle(car) => coords_of(handlers, car),
+        Mode::InVehicle(car) => tracked_in_vehicle(&mut state, handlers, ped, car, t),
         _ => coords_of(handlers, ped),
     };
     match state.mode {
@@ -1484,7 +1532,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             pad.left_x = command.stick_x;
             pad.left_trigger = command.left_trigger;
             pad.right_trigger = command.right_trigger;
-            actual = coords_of(handlers, car);
+            actual = tracked_in_vehicle(&mut state, handlers, ped, car, t);
         }
         Mode::Spawning | Mode::Exiting { .. } => {}
     }
@@ -1588,6 +1636,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             cleared = state.lane.cleared.len(),
             teleports = state.teleports,
             adoptions = state.adoptions,
+            fallbacks = state.fallbacks,
             resyncs = state.resync.count(),
             "script play: ticks"
         );
@@ -1606,6 +1655,7 @@ fn finish(state: &mut State, t: f64, reason: &str) {
         cleared = state.lane.cleared.len(),
         teleports = state.teleports,
         adoptions = state.adoptions,
+        fallbacks = state.fallbacks,
         resyncs = state.resync.count(),
         failed_spawns = state.failed_spawns,
         reason,
