@@ -185,15 +185,18 @@ Fixes, with the reference's layouts (`vehicle_of`, `seat`, `board`, `release`):
 
 ## 6. Open questions
 
-- The adoption rule as briefed fires **0 times** on play-3's evidence: the `t=333` actual is
-  `(0, 0, 0)` (the car the playback drove was gone) and the ped's mission spot is 223 m from any
-  recorded row; at `t=424.82` the ped is 883 m off and no recorded row is within 25 m. It is
-  implemented and tested as specified, but it cannot be exercised without a run where the title
-  really lands the player on a recorded pose. Should the rule also handle **a car that no longer
-  resolves** (coords `(0, 0, 0)`) by falling back to the ped's own position, or by leaving the
-  vehicle mode? Play-3's 7.2 km episode is that case, and today it still ends in the re-sync loop
-  and the mission's own re-placement (which, with the seat fix, should no longer happen through
-  an unseated ped).
+- (Answered before merge — see §7.) The adoption rule as briefed fires **0 times** on play-3's
+  evidence. Measurements, to read plainly: the recorded mission teleport at `t≈333 s` put the ped
+  at `(-6582.54, 3915.91)`, which is **223 m from the nearest row of the whole recorded track**
+  (`route-ourpath-2.csv` row 9040, `t=357.80`), so the adoption rule **cannot** match it under the
+  25 m radius — the rule simply will not fire there. What was actually compared at `t=333.66`
+  was the car's `(0, 0, 0)` read (the title had taken the car away: the log's `actual=(0.00, 0.00,
+  0.00)`, `error_m=7126.12 = |recorded|`), not the ped 7.2 km away. The owner's answer: use the
+  ped's own position instead of the `(0, 0, 0)` read when the in-vehicle car handle no longer
+  resolves — implemented in §7; the adoption rule then sees the ped's real position and still
+  does not fire (223 m > 25 m), so that episode ends where it did before, without the bogus
+  7,152-7,225 m errors. The `t=424.82` exit is 883 m off and no recorded row is within 25 m there
+  either.
 - The `t=424.82` failure combined two things — an unseated ped dragged by the car and the title's
   mission re-placing the player at 428.85 / 435.24. The seat fix addresses the first; the second
   is the title playing itself and is only answered by the adopted-teleport rule when the mission
@@ -203,3 +206,48 @@ Fixes, with the reference's layouts (`vehicle_of`, `seat`, `board`, `release`):
   further than 4 m, so the Wine gate should show whether that is sufficient.
 - No live run was possible here; the adoption, seat re-assert, exit release and re-checked
   placement are claims owed to the Wine gate.
+
+## 7. Follow-up before merge: the unresolved-car position fallback (owner's answer)
+
+Owner's answer to open question 1: when a tick is in an in-vehicle segment but the tracked car
+handle no longer resolves (`[0, 0]` or `DOES_ENTITY_EXIST` false), the playback's tracked
+position — the one the adoption, re-sync and divergence checks use — falls back to the ped's own
+position (`GET_ENTITY_COORDS(ped)`) instead of the `(0, 0, 0)` read that produced the bogus
+7,152-7,225 m errors on play-3; the fallback is logged once per occurrence and counted.
+
+Measured statement for the orchestrator: the recorded mission teleport at `t≈333 s` put the ped
+at `(-6582.54, 3915.91)`, **223 m from the nearest row of the whole recorded track**
+(`route-ourpath-2.csv` row 9040, `t=357.80`); under the 25 m `ADOPT_RADIUS_M` the adoption rule
+**cannot** match it and simply does not fire there — with the fallback the ped's real position is
+what the checks see (still 223 m off, so the episode ends in the re-sync loop as before, without
+the bogus `(0, 0, 0)` errors). At `t=424.82` the ped is 883 m from the recorded pose and no
+recorded row is within 25 m either.
+
+Commits (counts from `git show --stat`):
+
+| sha | subject | files and counts |
+|---|---|---|
+| `19a7294f` | `test(game): the tracked position falls back to the ped when the in-vehicle car handle no longer resolves, and stays the car while it does` | 1 file, **17 insertions(+)** — `crates/larp-game/src/script_play.rs` (`the_tracked_position_is_the_car_while_it_resolves_and_the_ped_when_it_does_not`: in-vehicle + car resolved → the car; in-vehicle + unresolved → the ped; on foot → the ped either way) |
+| `3a7c0a74` | `feat(game): the tracked-position rule for the divergence checks — the ped's position when the in-vehicle car handle no longer resolves (Tracked, tracked_entity, tracked_position)` | 1 file, **37 insertions(+)** — `crates/larp-game/src/script_play.rs` (`Tracked { Car, Ped }`, `tracked_entity`, `tracked_position`) |
+| `84d158e2` | `feat(larp): the divergence checks track the ped's own position when an in-vehicle tick's car handle no longer resolves (counted, logged once per occurrence) instead of the (0, 0, 0) read` | 1 file, **56 insertions(+), 6 deletions(-)** — `apps/larp/src/script_play.rs` (`tracked_in_vehicle`, `State::fallbacks`/`fallback_open`, the tick's `actual` in `Mode::InVehicle` both at the top and at the end of the drive arm, `fallbacks=N` in the `ticks`/`end`/`end at exit` lines; warning `script play: the tracked car no longer resolves; tracking the ped's position` with `t`, `car`, `ped_at`, `fallbacks`, once per occurrence) |
+| `740ce867` | `docs(environment): LARP_SCRIPT_ROUTE_PLAY — the tracked-position fallback (ped when the car handle no longer resolves), fallbacks in the counts` | 1 file, **1 insertion(+), 1 deletion(-)** — `docs/environment-variables.md` |
+
+RED: `19a7294f` (tests only) host `cargo test --locked -p larp-game --lib --no-run` — **10 errors**
+(`E0425` x7 for `tracked_entity`/`tracked_position`, `E0433` x3 for `Tracked`), exit 101. After
+`3a7c0a74`: host **110 passed, 0 failed**.
+
+Gates on the final tree (0 active `leotux*` units before each; same environment as §3):
+
+- `cargo test --locked -p larp-game --lib`: **110 passed, 0 failed**.
+- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: **exit 0**, 0 errors,
+  0 warnings.
+- same arm + `--features diagnostics`: **exit 0**, 0 errors, 0 warnings.
+- docs loop `for t in tests/test_*.py; do python3 -I "$t"; done`: **11 of 11 OK**;
+  `python3 -I scripts/check_no_game_data.py` exit **0**; `python3 scripts/tests/test_larp_run.py`
+  **69 tests OK**.
+- No native added; `PLAY_NATIVES` 36; `DOES_ENTITY_EXIST` and `GET_ENTITY_COORDS` already in the
+  set and used by `entity_exists`/`coords_of`.
+
+Owed to the Wine gate: that the fallback fires on an in-vehicle tick whose car handle dies (one
+warning, `fallbacks` incremented once), and that `coords_of(ped)` is the ped's real position in
+that state.
