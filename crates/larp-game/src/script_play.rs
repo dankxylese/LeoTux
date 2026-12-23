@@ -1636,13 +1636,28 @@ mod tests {
 
     #[test]
     fn the_ped_is_seated_only_when_it_is_not_already_in_the_car() {
-        assert_eq!(seat_plan(true, [0.0; 3], [90.0, 0.0, 0.0]), Seat::Seated);
+        assert_eq!(seat_plan(true, true, [0.0; 3], [90.0, 0.0, 0.0]), Seat::Seated);
         // At the car (within the reference's 4 m driver's-door radius) it is
         // seated in place; further away it is placed at the car first.
-        assert_eq!(seat_plan(false, [3.9, 0.0, 0.0], [0.0; 3]), Seat::Seat);
-        assert_eq!(seat_plan(false, [4.0, 0.0, 0.0], [0.0; 3]), Seat::Seat);
-        assert_eq!(seat_plan(false, [4.1, 0.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
-        assert_eq!(seat_plan(false, [0.0, 9.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
+        assert_eq!(seat_plan(false, true, [3.9, 0.0, 0.0], [0.0; 3]), Seat::Seat);
+        assert_eq!(seat_plan(false, true, [4.0, 0.0, 0.0], [0.0; 3]), Seat::Seat);
+        assert_eq!(seat_plan(false, true, [4.1, 0.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
+        assert_eq!(seat_plan(false, true, [0.0, 9.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
+    }
+
+    #[test]
+    fn the_seat_plan_never_places_or_seats_a_ped_into_a_car_that_no_longer_resolves() {
+        // The dead handle reads (0, 0, 0): the play-3 t≈333 state is in-vehicle
+        // with the car gone and the ped at (-6582.54, 3915.91). A PlaceAndSeat
+        // would write the ped to the origin and the next read would be (0, 0, 0).
+        let dead = [0.0; 3];
+        let ped = [-6582.54, 3915.91, 8.12];
+        assert_eq!(seat_plan(false, false, ped, dead), Seat::Unresolved);
+        assert_eq!(seat_plan(true, false, ped, dead), Seat::Unresolved, "no write even if the ped reads in-car");
+        // A resolved car keeps the seat plan.
+        assert_eq!(seat_plan(false, true, [3.0, 0.0, 0.0], [0.0; 3]), Seat::Seat);
+        assert_eq!(seat_plan(false, true, [10.0, 0.0, 0.0], [0.0; 3]), Seat::PlaceAndSeat);
+        assert_eq!(seat_plan(true, true, [10.0, 0.0, 0.0], [0.0; 3]), Seat::Seated);
     }
 
     #[test]
