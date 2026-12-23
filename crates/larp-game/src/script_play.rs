@@ -1,11 +1,12 @@
-//! The route playback's pure pieces (s36 L4b): the recorded CSV track, its
-//! cursor and interpolation, teleport and vehicle-transition detection, the
-//! steering geometry the reference's `walk`/`drive` use, the re-sync rule and
-//! the lane corridor test.
+//! The route playback's pure pieces (s36 L4b, L4c): the recorded CSV track,
+//! its cursor and interpolation, teleport and vehicle-transition detection,
+//! the steering geometry the reference's `walk`/`drive` use, the re-sync
+//! rule, the lane corridor test, the inner interpreter-call tick gate and
+//! the existing-vehicle choice.
 //!
 //! Nothing here touches title memory or the file system: `apps/larp`'s
 //! `script_play` module reads the CSV into [`Track`], ticks the state machine
-//! on the probe's `script_call` detour and calls the verified natives.
+//! on its own `script_interpret` detour and calls the verified natives.
 //!
 //! Times are the recorded `seconds` column. The playback starts at the first
 //! recorded row's time and advances monotonically; positions interpolate
@@ -42,11 +43,10 @@ pub const MAX_FOOT_SPEED_MPS: f32 = 6.5;
 /// `lane.rs`).
 pub const LANE_STEP_S: f32 = 0.08;
 pub const LANE_SAMPLES: usize = 26;
-/// The reference's one-time street clear radius (`route/hold.rs`
-/// `CLEAR_RADIUS`), and the per-tick pedestrian clear radius around the
-/// player (local to the player, with the lane corridor ahead).
-pub const CLEAR_STREETS_RADIUS: f32 = 300.0;
-pub const CLEAR_PEDS_RADIUS: f32 = 40.0;
+/// How near the recorded vehicle pose an existing vehicle must be to be
+/// entered instead of spawning one (the save's own car at the first segment;
+/// the reference has no entry radius of its own).
+pub const ENTER_RADIUS_M: f32 = 10.0;
 /// The title's vehicle-create task type hash (`route/downtown.rs`).
 pub const SPAWN_TASK_HASH: u64 = 0xB160_382E_3F59_FF92;
 /// The title's task pin/unpin helpers (`route/downtown.rs`), verified as
@@ -61,8 +61,12 @@ pub const TEMPESTA: u64 = 0xC5DF_EB18_0225_A12A;
 pub const SPAWN_WAIT_S: f64 = 30.0;
 
 /// Every native the playback calls, as `SCRIPT_HOOK_NATIVES` ids: the
-/// install verifies them all through `find_handlers` before installing.
-pub const PLAY_NATIVES: [u64; 39] = [
+/// install verifies them all through `find_handlers` before installing. No
+/// entity-deleting or street-clearing native: the route starts from a save
+/// whose car and mission cars must survive, so the per-tick clearing is the
+/// reference's density-only `no_population` (`CLEAR_AREA` over 300 m also
+/// deleted entities the title still held and faulted a worker thread).
+pub const PLAY_NATIVES: [u64; 36] = [
     NATIVE_PLAYER_PED_ID,
     NATIVE_GET_ENTITY_COORDS,
     NATIVE_GET_VEHICLE_PED_IS_USING,
@@ -75,9 +79,6 @@ pub const PLAY_NATIVES: [u64; 39] = [
     NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
     NATIVE_SET_ENTITY_INVINCIBLE,
     NATIVE_REQUEST_COLLISION_AT_COORD,
-    NATIVE_CLEAR_AREA,
-    NATIVE_CLEAR_AREA_OF_PEDS,
-    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION,
     NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
     NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
     NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
@@ -103,6 +104,88 @@ pub const PLAY_NATIVES: [u64; 39] = [
     NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
     NATIVE_CLEAR_PED_TASKS_IMMEDIATELY,
 ];
+
+/// Why a `script_interpret` entry does not tick the playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InnerSkip {
+    /// `script_interpret` was entered with `rcx == 0` (no script thread).
+    NullThread,
+    /// The calling thread has no title TLS block.
+    NoTlsBlock,
+    /// The title's TLS VM-ready byte (`TLS_VM_READY`) is zero.
+    VmNotReady,
+    /// Not the inner interpreter call of the title's current script thread:
+    /// the TLS current thread is another thread or `thread_calls` is not 1
+    /// (`script_call` increments it before calling the interpreter, so 0 is
+    /// a `script_call` entry and 2 a nested re-entry).
+    NotInnerCall,
+    /// The script thread's instance pointer (`thread + thread_instance`) is
+    /// null.
+    NoInstance,
+    /// The instance's script id (`instance + instance_id`) is zero.
+    NoScript,
+    /// `FRAME_NUMBER` is the frame last ticked: one tick per world frame.
+    SameFrame,
+}
+
+/// The inputs of the playback's tick gate at a `script_interpret` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InnerGate {
+    /// `rcx` of `script_interpret`: the script thread.
+    pub thread: usize,
+    /// Whether the calling thread has a title TLS block.
+    pub tls_block: bool,
+    /// `*(block + TLS_VM_READY) != 0`.
+    pub vm_ready: bool,
+    /// `*(thread + thread_calls)`: calls under way on this thread.
+    pub thread_calls: u32,
+    /// `*(block + TLS_SCRIPT_THREAD)`: the title's current script thread.
+    pub tls_thread: usize,
+    /// `*(thread + thread_instance)`.
+    pub instance: usize,
+    /// `*(instance + instance_id)`: the script's id.
+    pub script_id: u32,
+    /// `FRAME_NUMBER` (raw, the title's world frame counter).
+    pub frame: u32,
+    /// The frame last ticked (`u32::MAX` before the first).
+    pub last_frame: u32,
+}
+
+/// The playback's tick gate, the reference's inner-call form at its
+/// `script_interpret` site (`route/downtown.rs` `current_program`'s comment:
+/// the VM frame is populated before this hook at the outermost interpreter
+/// entry): the title's current script thread is `thread` and its
+/// `thread_calls` is 1 — the outermost interpreter call, which `script_call`
+/// made with its `incl 0x60(%rsi)` before the frame builder stored the frame
+/// at `thread+0x48` and its program at `frame+8`. A hook on `script_call`
+/// sees that frame null (the builder has not run yet), which is where the
+/// probe's gate ticks; a nested re-entry through a native's `script_call`
+/// reads `thread_calls == 2` and is skipped, as the reference's comment
+/// says ("do not enter from recursive interpreter calls").
+pub fn decide_inner(g: &InnerGate) -> Result<(), InnerSkip> {
+    if g.thread == 0 {
+        return Err(InnerSkip::NullThread);
+    }
+    if !g.tls_block {
+        return Err(InnerSkip::NoTlsBlock);
+    }
+    if !g.vm_ready {
+        return Err(InnerSkip::VmNotReady);
+    }
+    if g.tls_thread != g.thread || g.thread_calls != 1 {
+        return Err(InnerSkip::NotInnerCall);
+    }
+    if g.instance == 0 {
+        return Err(InnerSkip::NoInstance);
+    }
+    if g.script_id == 0 {
+        return Err(InnerSkip::NoScript);
+    }
+    if g.frame == g.last_frame {
+        return Err(InnerSkip::SameFrame);
+    }
+    Ok(())
+}
 
 /// One recorded route sample, the columns playback reads out of
 /// [`CSV_HEADER`].
@@ -700,6 +783,32 @@ pub fn intercepts(route: &[CorridorPoint], pos: [f32; 3], velocity: [f32; 3]) ->
         let lateral = (dy * u - dx * v) / speed;
         (-5.5..9.0).contains(&along) && lateral.abs() < 2.95
     })
+}
+
+/// The existing vehicle to enter at an `in_vehicle` 0 -> 1 transition instead
+/// of spawning one: the candidate nearest `pose` within `radius` (3-D
+/// distance), skipping `previous` (the car of the segment just left) and any
+/// non-finite distance. Returns the car handle and its distance.
+pub fn choose_vehicle(
+    candidates: &[([u64; 2], [f32; 3])],
+    pose: [f32; 3],
+    radius: f32,
+    previous: Option<[u64; 2]>,
+) -> Option<([u64; 2], f32)> {
+    let mut best: Option<([u64; 2], f32)> = None;
+    for &(car, at) in candidates {
+        if Some(car) == previous {
+            continue;
+        }
+        let distance = distance3(at, pose);
+        if !distance.is_finite() || distance > radius {
+            continue;
+        }
+        if best.is_none_or(|(_, near)| distance < near) {
+            best = Some((car, distance));
+        }
+    }
+    best
 }
 
 #[cfg(test)]
