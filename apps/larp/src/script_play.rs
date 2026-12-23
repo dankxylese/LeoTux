@@ -686,13 +686,22 @@ fn vehicle_of(handlers: &Handlers, ped: [u64; 2]) -> [u64; 2] {
     [cells.0[0], cells.0[1]]
 }
 
+/// Whether the tracked car handle still resolves: not `[0, 0]` and
+/// `DOES_ENTITY_EXIST`. A car handle the title took away reads `(0, 0, 0)`
+/// from `GET_ENTITY_COORDS` and must not be used as a seat target.
+fn car_resolves(handlers: &Handlers, car: [u64; 2]) -> bool {
+    car != [0, 0] && entity_exists(handlers, car)
+}
+
 /// Puts the ped in the car the playback is driving, by the pure `seat_plan`
-/// over the title's own vehicle read: a ped already in the car is not
-/// written at all (its own coordinate write ejects it from the seat); a ped
-/// at the car is seated with the reference's `seat` layout; a ped further
-/// than `SEAT_RADIUS_M` is first placed at the car's pose and heading, then
-/// seated (`SET_PED_INTO_VEHICLE` from the door's radius only — the
-/// reference's `board` refuses beyond 4 m). Returns the plan taken.
+/// over the title's own vehicle read: an unresolved car handle (the title took
+/// it away; the read is `(0, 0, 0)`) takes no seat step and no write at all
+/// (`Seat::Unresolved`), a ped already in the car is not written either (its
+/// own coordinate write ejects it from the seat), a ped at the car is seated
+/// with the reference's `seat` layout, and a ped further than `SEAT_RADIUS_M`
+/// is first placed at the car's pose and heading, then seated
+/// (`SET_PED_INTO_VEHICLE` from the door's radius only — the reference's
+/// `board` refuses beyond 4 m). Returns the plan taken.
 fn seat_at(
     handlers: &Handlers,
     ped: [u64; 2],
@@ -700,11 +709,14 @@ fn seat_at(
     car_at: [f32; 3],
     car_heading: f32,
 ) -> Seat {
-    let plan = seat_plan(vehicle_of(handlers, ped) == car, coords_of(handlers, ped), car_at);
+    let resolved = car_resolves(handlers, car);
+    let in_car = resolved && vehicle_of(handlers, ped) == car;
+    let ped_at = if resolved { coords_of(handlers, ped) } else { [0.0; 3] };
+    let plan = seat_plan(in_car, resolved, ped_at, car_at);
     if plan == Seat::PlaceAndSeat {
         snap_to(handlers, ped, car_at, car_heading);
     }
-    if plan != Seat::Seated {
+    if plan == Seat::Seat || plan == Seat::PlaceAndSeat {
         // SAFETY: verified native on the script thread; the reference's
         // `seat` layout (driver's seat, u32::MAX).
         unsafe {
@@ -732,8 +744,7 @@ fn tracked_in_vehicle(
     t: f64,
 ) -> [f32; 3] {
     let car_at = coords_of(handlers, car);
-    let resolved = car != [0, 0] && entity_exists(handlers, car);
-    if resolved {
+    if car_resolves(handlers, car) {
         state.fallback_open = false;
         return tracked_position(true, true, car_at, car_at);
     }
@@ -1190,7 +1201,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                         // car is placed at the car and seated.
                         let plan =
                             seat_at(handlers, ped, car, pose.vehicle, pose.vehicle_heading);
-                        if plan != Seat::Seated {
+                        if plan != Seat::Seated && plan != Seat::Unresolved {
                             tracing::info!(
                                 target: LOG_TARGET,
                                 t = format_args!("{:.2}", event.time),
@@ -1297,12 +1308,11 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                     state.seat_tries = 0;
                     state.seat_gave_up = false;
                     // The ped is placed on the recorded pose only once the
-                    // title reports it out of every vehicle: while it still
-                    // names a vehicle the clear repeats (bounded, logged) and
+                    // title reports it out of every vehicle: the Exiting block
+                    // below makes the first clear + read this tick, and while a
+                    // vehicle is named the clear repeats (bounded, logged) and
                     // the clock and events carry on.
                     let in_vehicle = vehicle_of(handlers, ped) != [0, 0];
-                    let mut release = ExitRelease::new(EXIT_RELEASE_LIMIT);
-                    let step = release.step(in_vehicle);
                     tracing::info!(
                         target: LOG_TARGET,
                         t = format_args!("{:.2}", event.time),
@@ -1312,13 +1322,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
                         in_vehicle,
                         "script play: exit vehicle"
                     );
-                    if step == ExitStep::Place {
-                        snap_to(handlers, ped, pose.ped, pose.ped_heading);
-                        state.mode = Mode::OnFoot;
-                        state.exit_hold = Some((pose.ped, 0));
-                    } else {
-                        state.mode = Mode::Exiting { car, pose, release };
-                    }
+                    state.mode = Mode::Exiting { car, pose, release: ExitRelease::new(EXIT_RELEASE_LIMIT) };
                 }
             }
         }
@@ -1440,7 +1444,12 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
     // it no longer does (`tracked_position`).
     let mut actual = match state.mode {
         Mode::InVehicle(car) => tracked_in_vehicle(&mut state, handlers, ped, car, t),
-        _ => coords_of(handlers, ped),
+        _ => {
+            // Out of a vehicle: the next in-vehicle unresolved car is a new
+            // occurrence.
+            state.fallback_open = false;
+            coords_of(handlers, ped)
+        }
     };
     match state.mode {
         Mode::OnFoot => {
@@ -1476,8 +1485,14 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             // The ped rides in the car being driven: a ped the title reports
             // out of it (a teleport's own coordinate write, an existing-car
             // seat from a distance) is placed at the car and seated, at most
-            // `SEAT_RETRIES` ticks per segment; then the car is driven anyway.
-            if vehicle_of(handlers, ped) != car {
+            // `SEAT_RETRIES` ticks per episode; then the car is driven anyway.
+            // A car handle that no longer resolves (the title took it away)
+            // takes no seat step and no write at all — the ped-position
+            // fallback (`tracked_in_vehicle`) is what the tick tracks.
+            if !car_resolves(handlers, car) {
+                state.seat_tries = 0;
+                state.seat_gave_up = false;
+            } else if vehicle_of(handlers, ped) != car {
                 if state.seat_tries < SEAT_RETRIES {
                     state.seat_tries += 1;
                     let plan = seat_at(
