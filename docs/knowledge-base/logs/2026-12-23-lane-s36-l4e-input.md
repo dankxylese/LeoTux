@@ -251,3 +251,67 @@ every tick — five density multipliers at 0.0 plus the lane deferral over the r
   shows the title's traffic as the owner has it.
 - No live run was possible here: the capture, replay, traffic mode and wanted natives are claims
   owed to the Wine gate.
+
+## 8. Verifier finding F1 and its fix (verify-1, before merge)
+
+Verifier report `run-dirs/fleet/s36/s36-l4e-input-verify-1.md`: **FAIL**, one blocking finding;
+everything else passed (host pad publication, CSV/legacy parse, button replay, wanted natives and
+RVAs, no unexpected writes, docs, tests).
+
+**F1 (blocking):** `apps/larp/src/script_play.rs` truncated the lane corridor to 20 m with
+`corridor_ahead` (a variable-length `Vec`, shorter than 26 whenever the recorded vehicle covers
+more than 20 m in 2 s, i.e. above 10 m/s; measured on `route-ourpath-2.csv`: in-car median
+21.09 m/s, first len-13 corridor at t≈110.45 s, 47/87 sampled in-car times at len ≤ 13), but the
+reference's driver-scouting loop still indexed it with the fixed full-corridor steps
+`route[LANE_SAMPLES / 2]` (`route[13]`) and `route[LANE_SAMPLES - 1]` (`route[25]`). On a shorter
+corridor that is `index out of bounds`, caught by the hook (`the tick panicked; later ticks still
+run`), so every lane step aborted its tick before the drive/pad/divergence writes — the default
+`moving` mode was broken in every in-car stretch above ~19 m/s. The lane record and findings
+missed it; the `corridor_ahead` test only checked its own length.
+
+Fix, test first:
+
+| sha | subject | files and counts |
+|---|---|---|
+| `81c31e0b` | `test(game): the lane scouting steps clamp to the kept corridor (a truncated corridor shorter than LANE_SAMPLES/2 must not index past the end — verifier F1)` | 1 file, **32 insertions(+)** — `crates/larp-game/src/script_play.rs` (`a_scouting_step_never_indexes_past_a_truncated_corridor`: full 26-point corridor gives goals 13 and 25 unchanged; an 8-point corridor gives goal 7 for both steps; every kept length 1..=26 of a `corridor_ahead` result gives a goal that is a kept point; empty corridor -> `None`) |
+| `fe5763c1` | `fix(game,larp): lane scouting clamps to the kept corridor (scout_goal — LANE_SAMPLES/2 and LANE_SAMPLES-1 on the 20 m truncated corridor no longer index past the end; verifier F1); docs row notes the clamp` | 3 files, **25 insertions(+), 5 deletions(-)** — `crates/larp-game/src/script_play.rs` (pure `scout_goal(route, step) -> Option<CorridorPoint>`: the goal at `step` clamped to the last kept point, `None` only for an empty corridor), `apps/larp/src/script_play.rs` (`lane_reserve` uses `scout_goal(&route, step)` instead of `route[index]`, and returns early on an empty corridor before the `route[0]` uses; no other fixed-index use of the truncated corridor exists — `intercepts` iterates and the `route[0]` gap reads are behind the guard), `docs/environment-variables.md` (the `LARP_SCRIPT_ROUTE_PLAY` traffic sentence names the clamp) |
+
+RED: `81c31e0b` (test only) host `cargo test --locked -p larp-game --lib` — **7 errors**
+(`E0425` cannot find function `scout_goal`), exit 101. After `fe5763c1`: host **117 passed,
+0 failed** (116 + 1 new).
+
+Gates on the final tree (0 active `leotux*` units before each cargo command; same environment as
+§3):
+
+- `cargo test --locked -p larp-game --lib`: **117 passed, 0 failed**.
+- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: **exit 0**, 0 errors,
+  0 warnings.
+- the same arm + `--features diagnostics`: **exit 0**, 0 errors, 0 warnings.
+- docs loop `for t in tests/test_*.py; do python3 -I "$t"; done`: **11 of 11 OK**;
+  `python3 -I scripts/check_no_game_data.py` exit **0**; `python3 scripts/tests/test_larp_run.py`
+  **70 tests OK**.
+
+Corrections to earlier sections (forward, per the verifier's notes):
+
+- §7 first bullet's premise and §3's pad sentence: the evidence runs do **not** use SDL (the logs
+  say `host pads: from XInput, which sees no DualShock 4 or DualSense: SDL3.dll not loaded`); the
+  owner's DualShock 4 reaches host slot 0 through the **native PlayStation HID fallback**
+  (`host::Host::pad` fills `ps_cache` from `playstation::pads_into` and returns `ps_cache[0]` when
+  XInput slot 0 is empty). Same conclusion: the DS4's presses land in host slot 0 and are
+  recorded; a keyboard-only session still records zeros (the keyboard stand-in is the separate
+  `FALLBACK` device, merged after `source.pad`).
+- §5's "never touches parked cars" is about **existing** parked cars: the default `moving` writes
+  `SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME = 0` each tick like the other four density
+  natives, so no new parked/ambient spawns appear while it runs (the reference's `no_population`);
+  `off` is the arm that shows the title's traffic as the owner has it.
+- `corridor_ahead` filters by straight-line distance from the first point (not a contiguous
+  prefix along the route): a hairpin can keep a point > 20 m along the route, and a middle point
+  can be dropped while a later one is kept (asserted by its test). `intercepts` keeps the
+  samples' own `i * 0.08` dt, so timing stays consistent.
+- A recorded vehicle-bound button press (e.g. A) during a car segment is replayed on top of the
+  follower's steering/throttle (the brief's plain OR); the follower never writes `pad.buttons`.
+  Worth watching when the owner re-records.
+
+Owed to the Wine gate: that the default `moving` lane steps run through the in-car stretches
+with no tick panic (the len ≤ 13 stretches of `route-ourpath-2.csv` above ~19 m/s included) and
+that the scouting still reaches the cars near the kept end of the 20 m corridor.
