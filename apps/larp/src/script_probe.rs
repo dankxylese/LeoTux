@@ -157,7 +157,13 @@ unsafe fn place(
     route: Option<&std::path::Path>,
     play: Option<crate::script_play::Loaded>,
 ) -> bool {
-    let who = if asked { "script probe" } else { "script route" };
+    let who = if asked {
+        "script probe"
+    } else if route.is_some() {
+        "script route"
+    } else {
+        "script play"
+    };
     let (Some((text_rva, text_len)), Some((pdata_rva, pdata_len))) = (sections.text, sections.pdata)
     else {
         tracing::warn!("{who}: the image has no .text or .pdata section; nothing installed");

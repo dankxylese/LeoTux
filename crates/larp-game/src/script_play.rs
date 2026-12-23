@@ -42,6 +42,11 @@ pub const MAX_FOOT_SPEED_MPS: f32 = 6.5;
 /// `lane.rs`).
 pub const LANE_STEP_S: f32 = 0.08;
 pub const LANE_SAMPLES: usize = 26;
+/// The reference's one-time street clear radius (`route/hold.rs`
+/// `CLEAR_RADIUS`), and the per-tick pedestrian clear radius around the
+/// player (local to the player, with the lane corridor ahead).
+pub const CLEAR_STREETS_RADIUS: f32 = 300.0;
+pub const CLEAR_PEDS_RADIUS: f32 = 40.0;
 /// The title's vehicle-create task type hash (`route/downtown.rs`).
 pub const SPAWN_TASK_HASH: u64 = 0xB160_382E_3F59_FF92;
 /// The title's task pin/unpin helpers (`route/downtown.rs`), verified as
@@ -133,7 +138,9 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-/// A pose interpolated from the tracked rows.
+/// A pose interpolated from the tracked rows. Headings are radians
+/// (0..2pi, the recorded `ped_heading`/`vehicle_heading` columns and the
+/// title's `GET_ENTITY_HEADING` result).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
     pub ped: [f32; 3],
@@ -406,7 +413,7 @@ fn between(a: &Row, b: &Row, alpha: f32) -> Pose {
             lerp(a.ped[1], b.ped[1]),
             lerp(a.ped[2], b.ped[2]),
         ],
-        ped_heading: lerp_degrees(a.ped_heading, b.ped_heading, alpha),
+        ped_heading: lerp_angle(a.ped_heading, b.ped_heading, alpha),
         ped_speed,
         in_vehicle: a.in_vehicle,
         vehicle: [
@@ -414,7 +421,7 @@ fn between(a: &Row, b: &Row, alpha: f32) -> Pose {
             lerp(a.vehicle[1], b.vehicle[1]),
             lerp(a.vehicle[2], b.vehicle[2]),
         ],
-        vehicle_heading: lerp_degrees(a.vehicle_heading, b.vehicle_heading, alpha),
+        vehicle_heading: lerp_angle(a.vehicle_heading, b.vehicle_heading, alpha),
         vehicle_velocity: [
             lerp(a.vehicle_velocity[0], b.vehicle_velocity[0]),
             lerp(a.vehicle_velocity[1], b.vehicle_velocity[1]),
@@ -466,36 +473,32 @@ impl Cursor {
     }
 }
 
-/// Wraps an angle in degrees to `[-180, 180)`.
-pub fn wrap_degrees(degrees: f32) -> f32 {
-    (degrees + 180.0).rem_euclid(360.0) - 180.0
+/// Wraps an angle in radians to `[-pi, pi)`.
+pub fn wrap_radians(angle: f32) -> f32 {
+    (angle + PI).rem_euclid(TAU) - PI
 }
 
-/// The shortest signed angle from `actual` to `desired`, in degrees.
-pub fn heading_error_deg(desired: f32, actual: f32) -> f32 {
-    wrap_degrees(desired - actual)
+/// The shortest signed angle from `actual` to `desired`, in radians.
+pub fn heading_error(desired: f32, actual: f32) -> f32 {
+    wrap_radians(desired - actual)
 }
 
-/// The heading (degrees) of a world x/y direction, the title's convention:
-/// heading 0 faces +y, 90 faces -x.
-pub fn direction_heading_deg(x: f32, y: f32) -> f32 {
-    (-x).atan2(y).to_degrees()
+/// The heading (radians) of a world x/y direction, the title's convention:
+/// heading 0 faces +y, pi/2 faces -x.
+pub fn direction_heading(x: f32, y: f32) -> f32 {
+    (-x).atan2(y)
 }
 
-/// A heading in degrees interpolated the shortest way.
-pub fn lerp_degrees(a: f32, b: f32, alpha: f32) -> f32 {
-    wrap_degrees(a + heading_error_deg(b, a) * alpha)
+/// A heading in radians interpolated the shortest way.
+pub fn lerp_angle(a: f32, b: f32, alpha: f32) -> f32 {
+    wrap_radians(a + heading_error(b, a) * alpha)
 }
 
-/// Wraps an angle in radians to `[-pi, pi)` (the reference's `turn`).
-pub fn turn_radians(radians: f32) -> f32 {
-    (radians + PI).rem_euclid(TAU) - PI
-}
-
-/// Turns a world x/y direction into a pad stick at `heading_deg`, scaled by
-/// `scale`: x right, y forward (the reference's `walk` projection).
-pub fn world_to_stick(direction: [f32; 2], heading_deg: f32, scale: f32) -> (f32, f32) {
-    let (s, c) = heading_deg.to_radians().sin_cos();
+/// Turns a world x/y direction into a pad stick at `heading_radians`, scaled
+/// by `scale`: x right, y forward (the reference's `walk` projection). The
+/// heading is the raw `GET_ENTITY_HEADING`/recorded value in radians.
+pub fn world_to_stick(direction: [f32; 2], heading_radians: f32, scale: f32) -> (f32, f32) {
+    let (s, c) = heading_radians.sin_cos();
     let x = (direction[0] * c + direction[1] * s) * scale;
     let y = (-direction[0] * s + direction[1] * c) * scale;
     (x, y)
@@ -514,10 +517,11 @@ pub struct FootCommand {
 /// The on-foot command toward `target` (the lookahead point) at the recorded
 /// `speed`: stick toward the target in the ped's heading frame, velocity
 /// along the direction at the recorded speed, running above
-/// [`RUN_SPEED_MPS`].
+/// [`RUN_SPEED_MPS`]. `heading_radians` is the raw `GET_ENTITY_HEADING`
+/// result in radians.
 pub fn foot_command(
     actual: [f32; 3],
-    heading_deg: f32,
+    heading_radians: f32,
     target: [f32; 3],
     speed: f32,
 ) -> FootCommand {
@@ -537,7 +541,7 @@ pub fn foot_command(
     } else {
         0.0
     };
-    let (stick_x, stick_y) = world_to_stick(direction, heading_deg, magnitude);
+    let (stick_x, stick_y) = world_to_stick(direction, heading_radians, magnitude);
     FootCommand {
         stick_x: stick_x.clamp(-1.0, 1.0),
         stick_y: stick_y.clamp(-1.0, 1.0),
@@ -561,10 +565,11 @@ pub struct DriveCommand {
 
 /// The reference's `drive()` (rush_hour.rs): position correction on the
 /// recorded velocity, yaw toward the lookahead direction, angular velocity,
-/// and the pad's steering and throttle.
+/// and the pad's steering and throttle. `heading_radians` is the raw
+/// `GET_ENTITY_HEADING` result in radians.
 pub fn drive_command(
     actual: [f32; 3],
-    heading_deg: f32,
+    heading_radians: f32,
     target: [f32; 3],
     target_velocity: [f32; 2],
     lookahead_velocity: [f32; 2],
@@ -574,7 +579,7 @@ pub fn drive_command(
     let dx = (target[0] - actual[0]) * 3.0;
     let dy = (target[1] - actual[1]) * 3.0;
     let correction = 1.0 / (dx.hypot(dy) / 8.0).max(1.0);
-    let yaw = turn_radians((-nx).atan2(ny) - heading_deg.to_radians());
+    let yaw = wrap_radians((-nx).atan2(ny) - heading_radians);
     let angular_z = (yaw * 9.0).clamp(-1.6, 1.6);
     let x = vx + dx * correction;
     let y = vy + dy * correction;
@@ -640,6 +645,28 @@ impl Resync {
     pub fn reset(&mut self) {
         self.over_since = None;
     }
+}
+
+/// An `f32` bit pattern in a cell (the reference's `f`).
+const fn bits(value: f32) -> u64 {
+    value.to_bits() as u64
+}
+
+/// The reference's `spawn_vehicle` create block: 14 cells as the title's own
+/// calls fill it — model at +0x00, no setup (-1) at +0x1C, position at +0x20
+/// (two cells), heading at +0x30 (radians, the recorded value unchanged),
+/// flags 0x10100 at +0x38, -1.0f at +0x54; then the type token at +0x50.
+pub fn spawn_cells(model: u64, pose: [f32; 3], heading_radians: f32, token: u32) -> [u64; 14] {
+    let mut cells = [0u64; 14];
+    cells[0] = model;
+    cells[3] = 0xffff_ffff_u64 << 32;
+    cells[4] = bits(pose[0]) | bits(pose[1]) << 32;
+    cells[5] = bits(pose[2]);
+    cells[6] = bits(heading_radians);
+    cells[7] = 0x10100;
+    cells[10] = 0xbf80_0000_0000_0000;
+    cells[13] = u64::from(token);
+    cells
 }
 
 /// One point of the corridor ahead: recorded position and velocity (x/y).
@@ -855,7 +882,7 @@ mod tests {
         assert!(!track.finished(3.9));
         let after = cursor.at(&track, 99.0);
         assert_eq!(after.ped, [15.0, 0.0, 0.0]);
-        assert_eq!(after.ped_heading, std::f32::consts::FRAC_PI_2);
+        assert!((after.ped_heading - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         assert!(track.finished(4.0));
         assert_eq!(track.pose_at(-1.0).ped, [0.0; 3]);
         assert_eq!(track.pose_at(99.0).ped, [15.0, 0.0, 0.0]);

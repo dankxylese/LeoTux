@@ -10,12 +10,15 @@
 //! `seconds` (wall-clock seconds since process start), `script_id` (the tick
 //! gate's script id), `ped` and `vehicle` (raw two-cell handles,
 //! `0x<lo>:0x<hi>`, `0x0:0x0` when null), `ped_x`, `ped_y`, `ped_z`,
-//! `ped_heading` (degrees), `in_vehicle` (1 when the vehicle handle is
-//! non-zero), `vehicle_x`, `vehicle_y`, `vehicle_z`, `vehicle_heading`
-//! (degrees), `vehicle_vx`, `vehicle_vy`, `vehicle_vz` (m/s),
-//! `vehicle_speed` (m/s, the velocity magnitude), `cam_x`, `cam_y`, `cam_z`,
-//! `cam_yaw_deg` and `cam_pitch_deg` (degrees). A null entity or camera
-//! writes zeros; every row has all 23 columns.
+//! `ped_heading` (radians, 0..2pi: the raw `GET_ENTITY_HEADING` result),
+//! `in_vehicle` (1 when the vehicle handle is non-zero), `vehicle_x`,
+//! `vehicle_y`, `vehicle_z`, `vehicle_heading` (radians, 0..2pi, the raw
+//! `GET_ENTITY_HEADING` result), `vehicle_vx`, `vehicle_vy`, `vehicle_vz`
+//! (m/s), `vehicle_speed` (m/s, the velocity magnitude), `cam_x`, `cam_y`,
+//! `cam_z`, `cam_yaw_deg` and `cam_pitch_deg` (degrees). A null entity or
+//! camera writes zeros; every row has all 23 columns. The column names keep
+//! `ped_heading`/`vehicle_heading` (no `_deg` suffix) because they are
+//! radians, while the camera columns are degrees.
 
 use std::path::Path;
 

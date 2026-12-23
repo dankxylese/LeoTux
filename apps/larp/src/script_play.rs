@@ -56,9 +56,10 @@ use larp_game::hooks::{
     NATIVE_VI_CREATE_VEHICLE_ASYNC,
 };
 use larp_game::script_play::{
-    CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, EventKind, LANE_SAMPLES, LANE_STEP_S, LOG_TICKS,
-    PIN_RVA, RESYNC_ERROR_M, RESYNC_LIMIT, Resync, SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA,
-    Track, UNPIN_RVA, WALK_LOOKAHEAD_S, distance3, drive_command, foot_command, intercepts,
+    CLEAR_PEDS_RADIUS, CLEAR_STREETS_RADIUS, CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, EventKind,
+    LANE_SAMPLES, LANE_STEP_S, LOG_TICKS, PIN_RVA, RESYNC_ERROR_M, RESYNC_LIMIT, Resync,
+    SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S, distance3,
+    drive_command, foot_command, intercepts, spawn_cells,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -323,22 +324,24 @@ impl Clock {
 }
 
 /// A vehicle-create task: the pinned holder of the async task and its pose.
+/// `heading_radians` is the recorded CSV/`GET_ENTITY_HEADING` value in
+/// radians, passed straight into the create block.
 struct SpawnState {
     held: Option<Box<[u64; 4]>>,
     released: bool,
     since: Instant,
     pose: [f32; 3],
-    heading_deg: f32,
+    heading_radians: f32,
 }
 
 impl SpawnState {
-    fn new(pose: [f32; 3], heading_deg: f32) -> Self {
+    fn new(pose: [f32; 3], heading_radians: f32) -> Self {
         Self {
             held: None,
             released: false,
             since: Instant::now(),
             pose,
-            heading_deg,
+            heading_radians,
         }
     }
 }
@@ -402,6 +405,7 @@ struct State {
     failed_spawns: u32,
     ended: bool,
     limit_warned: bool,
+    cleared_streets: bool,
     last_error_m: f32,
     last_actual: [f32; 3],
     last_recorded: [f32; 3],
@@ -422,6 +426,7 @@ impl State {
             failed_spawns: 0,
             ended: false,
             limit_warned: false,
+            cleared_streets: false,
             last_error_m: 0.0,
             last_actual: [0.0; 3],
             last_recorded: [0.0; 3],
@@ -476,9 +481,11 @@ pub fn active() -> bool {
     PLAY.get().is_some()
 }
 
-/// Logs the playback's counters at exit (if it had started and not ended).
+/// Logs the playback's counters at exit (if it had started and not ended)
+/// and hands host slot 0 back to the host/input script.
 pub fn report() {
     let Some(play) = PLAY.get() else { return };
+    larp_hle::modules::gameinput::set_route_pad(None);
     let state = play.state.lock().unwrap_or_else(|e| e.into_inner());
     if !state.clock.started() || state.ended {
         return;
@@ -495,10 +502,10 @@ pub fn report() {
     );
 }
 
-fn snap_to(handlers: &Handlers, entity: [u64; 2], at: [f32; 3], heading_deg: f32) {
+fn snap_to(handlers: &Handlers, entity: [u64; 2], at: [f32; 3], heading_radians: f32) {
     let [xy, z] = vector(at);
     // SAFETY: verified handlers on the script thread; the reference's `put`
-    // and `turn_to` layouts.
+    // and `turn_to` layouts (heading in radians, as GET_ENTITY_HEADING).
     unsafe {
         handlers.call(
             NATIVE_SET_ENTITY_COORDS_NO_OFFSET,
@@ -507,7 +514,7 @@ fn snap_to(handlers: &Handlers, entity: [u64; 2], at: [f32; 3], heading_deg: f32
         );
         handlers.call(
             NATIVE_SET_ENTITY_HEADING,
-            &[entity[0], entity[1], bits(heading_deg)],
+            &[entity[0], entity[1], bits(heading_radians)],
             0,
         );
         handlers.call(NATIVE_REQUEST_COLLISION_AT_COORD, &[xy, z], 0);
@@ -804,12 +811,33 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32
     }
     let at = world.unwrap_or_else(|| coords_of(handlers, ped));
     let [xy, z] = vector(at);
+    if !state.cleared_streets {
+        state.cleared_streets = true;
+        // The reference's one-time `clear_streets` (`hold.rs` CLEAR_RADIUS):
+        // empty the title's own road population and pedestrians within 300 m.
+        // SAFETY: verified writers on the script thread; `clear_streets` layout.
+        unsafe {
+            handlers.call(NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, &[], 0);
+            handlers.call(
+                NATIVE_CLEAR_AREA_OF_PEDS,
+                &[xy, z, bits(CLEAR_STREETS_RADIUS), 0, 0, 0],
+                0,
+            );
+        }
+        tracing::info!(
+            target: LOG_TARGET,
+            radius = CLEAR_STREETS_RADIUS,
+            at = format_args!("({:.1}, {:.1}, {:.1})", at[0], at[1], at[2]),
+            "script play: streets cleared"
+        );
+    }
     // SAFETY: verified writers on the script thread; the reference's
-    // `clear_area` / `clear_streets` layouts.
+    // `clear_area` / `clear_streets` layouts (per-tick local ped clear).
     unsafe {
+        handlers.call(NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, &[], 0);
         handlers.call(
             NATIVE_CLEAR_AREA_OF_PEDS,
-            &[xy, z, bits(40.0), 0, 0, 0],
+            &[xy, z, bits(CLEAR_PEDS_RADIUS), 0, 0, 0],
             0,
         );
         handlers.call(NATIVE_CLEAR_AREA, &[xy, z, bits(10.0), 0x0B5C_0583], 0);
@@ -837,20 +865,9 @@ fn create_vehicle(
     heading_radians: f32,
     token: u32,
 ) -> Result<Box<[u64; 4]>, String> {
-    // The reference's `spawn_vehicle`: the 96-byte block as the title's own
-    // calls fill it — model at +0x00, no setup (-1) at +0x1C, position at
-    // +0x20, heading at +0x30 (radians), flags 0x10100 at +0x38, -1.0f at
-    // +0x54; then the type token.
-    let p = vector(pose);
-    let mut cells = [0u64; 14];
-    cells[0] = TEMPESTA;
-    cells[3] = 0xffff_ffff_u64 << 32;
-    cells[4] = p[0];
-    cells[5] = p[1];
-    cells[6] = bits(heading_radians);
-    cells[7] = 0x10100;
-    cells[10] = 0xbf80_0000_0000_0000;
-    cells[13] = u64::from(token);
+    // The reference's `spawn_vehicle` create block (larp_game::script_play
+    // `spawn_cells`): the heading is the recorded radian value unchanged.
+    let cells = spawn_cells(TEMPESTA, pose, heading_radians, token);
     // SAFETY: verified create native on the script thread; one result cell.
     let task = unsafe { handlers.call(NATIVE_VI_CREATE_VEHICLE_ASYNC, &cells, 1).0[0] };
     if task == 0 || !read_bytes(task, &mut [0u8; 0x40]) {
@@ -915,14 +932,14 @@ fn progress_spawn(
             &play.handlers,
             play.base,
             spawn.pose,
-            spawn.heading_deg.to_radians(),
+            spawn.heading_radians,
             token,
         )?;
         spawn.held = Some(holder);
         tracing::info!(
             target: LOG_TARGET,
             pose = format_args!("({:.2}, {:.2}, {:.2})", spawn.pose[0], spawn.pose[1], spawn.pose[2]),
-            heading = format_args!("{:.1}", spawn.heading_deg),
+            heading_rad = format_args!("{:.3}", spawn.heading_radians),
             model = format_args!("{:#x}", TEMPESTA),
             "script play: spawning the vehicle"
         );
@@ -1014,7 +1031,7 @@ pub unsafe fn tick(
                     t = format_args!("{:.2}", event.time),
                     row = event.row,
                     at = format_args!("({:.2}, {:.2}, {:.2})", pose.vehicle[0], pose.vehicle[1], pose.vehicle[2]),
-                    heading = format_args!("{:.1}", pose.vehicle_heading),
+                    heading_rad = format_args!("{:.3}", pose.vehicle_heading),
                     "script play: enter vehicle"
                 );
                 break;
@@ -1044,7 +1061,7 @@ pub unsafe fn tick(
                         t = format_args!("{:.2}", event.time),
                         row = event.row,
                         at = format_args!("({:.2}, {:.2}, {:.2})", pose.ped[0], pose.ped[1], pose.ped[2]),
-                        heading = format_args!("{:.1}", pose.ped_heading),
+                        heading_rad = format_args!("{:.3}", pose.ped_heading),
                         "script play: exit vehicle"
                     );
                 }
@@ -1114,7 +1131,7 @@ pub unsafe fn tick(
 
     if play.track.finished(t) {
         state.ended = true;
-        larp_hle::modules::gameinput::set_route_pad(Some(larp_hle::modules::gameinput::RoutePad::default()));
+        larp_hle::modules::gameinput::set_route_pad(None);
         tracing::info!(
             target: LOG_TARGET,
             ticks = state.ticks,
@@ -1137,9 +1154,9 @@ pub unsafe fn tick(
     };
     match state.mode {
         Mode::OnFoot => {
-            let heading = heading_of(handlers, ped);
+            let heading_radians = heading_of(handlers, ped);
             let target = play.track.pose_at(t + WALK_LOOKAHEAD_S).ped;
-            let command = foot_command(actual, heading, target, pose.ped_speed);
+            let command = foot_command(actual, heading_radians, target, pose.ped_speed);
             if state.running != command.running {
                 reset_movement(handlers, ped);
                 state.running = command.running;
@@ -1166,11 +1183,11 @@ pub unsafe fn tick(
             actual = coords_of(handlers, ped);
         }
         Mode::InVehicle(car) => {
-            let heading = heading_of(handlers, car);
+            let heading_radians = heading_of(handlers, car);
             let look = play.track.pose_at(t + DRIVE_LOOKAHEAD_S).vehicle_velocity;
             let command = drive_command(
                 actual,
-                heading,
+                heading_radians,
                 pose.vehicle,
                 [pose.vehicle_velocity[0], pose.vehicle_velocity[1]],
                 [look[0], look[1]],
