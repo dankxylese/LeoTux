@@ -217,11 +217,13 @@ position (`GET_ENTITY_COORDS(ped)`) instead of the `(0, 0, 0)` read that produce
 
 Measured statement for the orchestrator: the recorded mission teleport at `t≈333 s` put the ped
 at `(-6582.54, 3915.91)`, **223 m from the nearest row of the whole recorded track**
-(`route-ourpath-2.csv` row 9040, `t=357.80`); under the 25 m `ADOPT_RADIUS_M` the adoption rule
-**cannot** match it and simply does not fire there — with the fallback the ped's real position is
-what the checks see (still 223 m off, so the episode ends in the re-sync loop as before, without
-the bogus `(0, 0, 0)` errors). At `t=424.82` the ped is 883 m from the recorded pose and no
-recorded row is within 25 m either.
+(`route-ourpath-2.csv` data row 9014, `t=357.013`, `(-6365.60, 3864.54, 17.62)`; the verifier's
+figure is 222.94 m; row 9040 at `t=357.80` is later on the same stationary plateau with the same
+coordinates and distance, and the first version of this record cited that one); under the 25 m
+`ADOPT_RADIUS_M` the adoption rule **cannot** match it and simply does not fire there — with the
+fallback the ped's real position is what the checks see (still 223 m off, so the episode ends in
+the re-sync loop as before, without the bogus `(0, 0, 0)` errors). At `t=424.82` the ped is
+883 m from the recorded pose and no recorded row is within 25 m either.
 
 Commits (counts from `git show --stat`):
 
@@ -251,3 +253,74 @@ Gates on the final tree (0 active `leotux*` units before each; same environment 
 Owed to the Wine gate: that the fallback fires on an in-vehicle tick whose car handle dies (one
 warning, `fallbacks` incremented once), and that `coords_of(ped)` is the ped's real position in
 that state.
+
+## 8. Verifier finding F1 and the fix (verify-1, before merge)
+
+Verifier report `run-dirs/fleet/s36/s36-l4d-adopt-verify-1.md`: **FAIL**, one blocking finding.
+F1: the per-tick in-vehicle seat re-assert (`Mode::InVehicle(car)` in `tick`) had no
+car-resolution guard. In the exact play-3 `t≈333` state this lane is fixing (mode `InVehicle`,
+car handle dead, `coords_of(car) == (0, 0, 0)`, `vehicle_of(ped) == 0`) `seat_at` got
+`car_at = (0, 0, 0)`, `seat_plan` returned `PlaceAndSeat`, and `snap_to` wrote the ped to the
+origin; the second `tracked_in_vehicle` read then returned `(0, 0, 0)`, so the bogus
+7,152-7,225 m error and the `(0, 0, 0)` tracking came back. The record's claims in §4 and §7
+(that the episode now ends without those errors) were therefore false on that tree. The verifier
+also noted (non-blocking) a double clear on the exit tick (the exit event stepped `ExitRelease`
+and the same tick's `Exiting` block stepped it again) and that `fallback_open` was not reset when
+the mode left `InVehicle`.
+
+What changed:
+
+- Pure `seat_plan(in_car, car_resolved, ped_at, car_at)` now takes the car's resolution and
+  returns `Seat::Unresolved` first — no seat step and no write at all for a dead handle (a handle
+  that is `[0, 0]` or fails `DOES_ENTITY_EXIST`; its `GET_ENTITY_COORDS` read is `(0, 0, 0)` and
+  a `PlaceAndSeat` against it would move the ped to the origin). `Seat::Seated`/`Seat`/
+  `PlaceAndSeat` are unchanged for a resolved car.
+- App: `car_resolves(handlers, car)` (`car != [0, 0] && entity_exists`) is the one resolution
+  test, used by `seat_at` and `tracked_in_vehicle`. `seat_at` returns `Seat::Unresolved` with no
+  `snap_to` and no `SET_PED_INTO_VEHICLE` (and does not even read the ped's coordinates) when the
+  car does not resolve — so the entry, teleport, re-sync and per-tick callers are all covered.
+  The per-tick re-assert is skipped outright while the car does not resolve (and its counters
+  reset); the tick then takes the ped-position fallback (`tracked_in_vehicle`). The teleport log
+  no longer says "re-seated" for an `Unresolved` plan.
+- Non-blocking fixes taken with it: the exit event now only logs and enters `Mode::Exiting`
+  with a fresh `ExitRelease` — the `Exiting` block makes the single first clear + read in the
+  same tick (one clear per tick, `tries` counted once); `fallback_open` is reset on any tick
+  that is not `Mode::InVehicle`, so a later unresolved occurrence is counted and logged again.
+- Not changed (accepted, as the verifier noted): the adoption rule's coincidental-proximity /
+  transition-row risk (the briefed rule); the `Exiting` `Retry` early return skipping the ticks
+  counter and `finished()` check for that tick; `seat_tries` resetting when seated (the bound is
+  per ejection episode, which is how the comments now word it).
+
+Measured statement kept as §7 states it: the recorded mission teleport at `t≈333 s` put the ped
+223 m from the nearest row of the whole recorded track, so the 25 m adoption rule cannot match
+and does not fire there; the ped's real position is what the checks see. The first nearest row
+is data row 9014 (`t=357.013`); the earlier reference to row 9040 (`t=357.80`) is the same
+stationary point (corrected in §7).
+
+Commits (counts from `git show --stat`):
+
+| sha | subject | files and counts |
+|---|---|---|
+| `a6eb7d1e` | `test(game): the seat plan takes the car's resolution and never places or seats a ped into a car that no longer resolves (the play-3 t≈333 dead-handle case)` | 1 file, **20 insertions(+), 5 deletions(-)** — `crates/larp-game/src/script_play.rs` (new `the_seat_plan_never_places_or_seats_a_ped_into_a_car_that_no_longer_resolves`, existing seat test moved to the four-argument signature) |
+| `0546dcde` | `feat(game): the seat plan takes the car's resolution — Seat::Unresolved, no seat step and no write into a dead car handle` | 1 file, **22 insertions(+), 9 deletions(-)** — `crates/larp-game/src/script_play.rs` (`Seat::Unresolved`, `seat_plan(in_car, car_resolved, ped_at, car_at)`) |
+| `198bfbdb` | `fix(larp): never seat or place a ped against a car handle that no longer resolves — the per-tick seat re-assert, seat_at (teleport, entry, re-sync) and the teleport log skip a dead handle; the exit event hands its first clear to the Exiting block; fallback_open resets out of a vehicle` | 1 file, **40 insertions(+), 25 deletions(-)** — `apps/larp/src/script_play.rs` (`car_resolves`, `seat_at`, `tracked_in_vehicle`, the tick's `actual` arm, the exit event / `Exiting` block, the teleport log) |
+| `00f9385d` | `docs(environment): LARP_SCRIPT_ROUTE_PLAY — Seat::Unresolved (no seat step or write into a dead car handle), per-tick seat re-assert skipped for an unresolved car` | 1 file, **1 insertion(+), 1 deletion(-)** — `docs/environment-variables.md` |
+
+RED: `a6eb7d1e` (tests only) host `cargo test --locked -p larp-game --lib --no-run` — **12
+errors** (`E0061` x10 wrong argument count, `E0599` x2 `Seat::Unresolved`), exit 101. After
+`0546dcde`: host **111 passed, 0 failed**.
+
+Gates on the final tree (0 active `leotux*` units before each; same environment as §3):
+
+- `cargo test --locked -p larp-game --lib`: **111 passed, 0 failed**.
+- `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: **exit 0**, 0 errors,
+  0 warnings.
+- same arm + `--features diagnostics`: **exit 0**, 0 errors, 0 warnings.
+- docs loop `for t in tests/test_*.py; do python3 -I "$t"; done`: **11 of 11 OK**;
+  `python3 -I scripts/check_no_game_data.py` exit **0**; `python3 scripts/tests/test_larp_run.py`
+  **69 tests OK**.
+- No native added; `PLAY_NATIVES` 36.
+
+Owed to the Wine gate: that in the `t≈333` state (dead car handle) no seat step or ped write is
+issued (no ped at the origin), the one `fallbacks` warning fires with the ped's real position,
+and the resolved-car seat path still seats as before.
