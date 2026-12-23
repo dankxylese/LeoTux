@@ -6,7 +6,7 @@ Branch `lane/s36-l4b-replay`, worktree `worktrees/s36-l4b-replay`, base master `
 `run-dirs/fleet/s36/s36-l4b-replay-findings.md`. Reference read-only at
 `../pengvin/crates/pengvin-runtime/src/{route/rush_hour.rs,route/rush_hour/lane.rs,route/mod.rs,route/downtown.rs,script_hook.rs}`,
 `../pengvin/crates/pengvin-core/src/measurement/rush_hour.rs` and `native_catalog.rs`. The recorded
-CSV `/home/manse/A.Projects/GTA6-Emulation/run-dirs/leotux-645cc19/route-ourpath-2.csv` was read for
+CSV `run-dirs/leotux-645cc19/route-ourpath-2.csv` (under the project's run-directories) was read for
 shape only and not committed.
 
 Nothing was launched: no title, no Wine, no Windows test binary. `cargo check` (Windows target) and
@@ -25,6 +25,8 @@ Counts read from `git show --stat` at the commits themselves.
 | `bddfe131` | `feat(larp): route playback — LARP_SCRIPT_ROUTE_PLAY on the shared script_call detour (pad + physics writes, vehicle spawn/seat/exit, teleports, traffic clearing, re-sync)` | 4 files, **1327 insertions(+), 21 deletions(-)** — `apps/larp/src/script_play.rs` (switch, path/CSV validation, install, state machine, spawn via `VI_CREATE_VEHICLE_ASYNC`, lane clearing, pad channel, logs, tests), `apps/larp/src/script_probe.rs` (play request in the one install gate, native-union scan, 39 playback ids, play tick on the shared gate), `apps/larp/src/run.rs` (`script_play::report()` at exit), `apps/larp/Cargo.toml` (`windows-sys` `Win32_System_Diagnostics_Debug`/`Win32_System_Threading` for `ReadProcessMemory`) |
 | `671203d3` | `chore(manifest,docs): classify LARP_SCRIPT_ROUTE_PLAY runtime-only and document its playback, natives and pad precedence` | 2 files, **5 insertions(+)** — `crates/larp-gpu/src/pipeline/manifest.rs` (`RUNTIME_ONLY` with a comment), `docs/environment-variables.md` (one row) |
 | `0fb11407` | `test(scripts): the script play lines are not host lines` | 1 file, **11 insertions(+)** — `scripts/tests/test_larp_run.py` (`test_parse_ignores_the_script_play_lines`) |
+| `b0aeb440` | `test(game): route playback headings are radians — steering, lerp wrap and spawn block pins` | 1 file, **76 insertions(+), 30 deletions(-)** — `crates/larp-game/src/script_play.rs` (tests only: radian steering/wrap/foot/drive pins, 1.5708 rad +90°, 6.2 -> 0.1 rad short wrap, spawn-block heading pin) |
+| `5896c26f` | `fix(game,larp,docs): route playback headings are radians — no re-conversion, ±pi wrap, spawn block extracted; clear route pad at end; reference 300 m street clear` | 6 files, **131 insertions(+), 77 deletions(-)** — `crates/larp-game/src/script_play.rs` (`wrap_radians`/`heading_error`/`direction_heading`/`lerp_angle`, `world_to_stick`/`foot_command`/`drive_command` take radians, `spawn_cells`, clear-radius constants), `crates/larp-game/src/script_route.rs` (headings doc radians), `apps/larp/src/script_play.rs` (spawn/steer radians, pad `None` at end/exit, `clear_streets` 300 m once + 40 m/tick), `apps/larp/src/script_probe.rs` (play-only warning label), `apps/larp/src/script_route.rs` (headings doc radians), `docs/environment-variables.md` (units, pad restore, clearing) |
 
 The lane-record commit's own stat is not listed here (a commit cannot cite its own stat).
 
@@ -40,6 +42,12 @@ The RED commit `e8684b16` carries the test modules only (production removed from
   `PadState`/`ROUTE`/`Rumbler`, `E0405` missing `Source`, `E0422` missing `PadState`), exit **101**.
 - After `ee7937fb`/`bddfe131`: host **101 passed, 0 failed**; both `-p larp` arms exit 0, zero
   warnings (section 3).
+- Verifier-1 fix RED at `b0aeb440` (tests only, pure crate): predicted missing radian helpers
+  (`wrap_radians`, `heading_error`, `direction_heading`, `lerp_angle`), `spawn_cells` and the
+  clear-radius constants; measured host `cargo test --locked -p larp-game --lib --no-run` **22
+  errors** (`E0425`), exit **101**. (Only pure-crate tests changed in this RED commit, so the
+  Windows `-p larp` arm was not the RED gate here.) After `5896c26f`: host 102 passed, both
+  `-p larp` arms exit 0, zero warnings.
 
 ## 3. Gates (in the worktree, final tree)
 
@@ -50,11 +58,12 @@ Environment per the common brief: `PATH` with `$HOME/.cargo/bin`, `CC`/`CXX`
 `systemctl --user list-units 'leotux*' --state=active --no-legend` was empty before every cargo
 command.
 
-- `cargo test --locked -p larp-game --lib` (host, pure crate): **101 passed, 0 failed** — the 89
-  existing plus 12 new (`script_play::tests` 10: parse/refusals, cursor/interpolation/wrap and
-  end-of-route, teleports, steering geometry, foot and drive commands, re-sync, lane corridor,
-  constants/`PLAY_NATIVES`; plus
-  `hooks::tests::script_hook_natives_cover_the_route_playback`; the 3 new app tests are not host-run).
+- `cargo test --locked -p larp-game --lib` (host, pure crate): **102 passed, 0 failed** — the 89
+  existing plus 13 new (`script_play::tests` 12: parse/refusals, cursor/interpolation/radian wrap
+  and end-of-route, teleports, radian steering geometry, foot and drive commands, re-sync, lane
+  corridor, constants/`PLAY_NATIVES` and the spawn-block heading pin; plus
+  `hooks::tests::script_hook_natives_cover_the_route_playback`; the 3 new app tests are not
+  host-run).
 - `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: **exit 0**, 0 errors,
   0 warnings (4.99s).
 - The same arm with `--features diagnostics` appended: **exit 0**, 0 errors, 0 warnings (4.74s).
@@ -114,10 +123,10 @@ Owed to the orchestrator / Wine gate (not run here; they are claims until then):
   0/1, non-decreasing `seconds`, at least 2 rows; errors name the row and column.
 - Clock: first recorded `seconds` + active elapsed wall time (1:1); paused during a vehicle spawn
   at the transition's recorded time, absorbing any overrun.
-- Cursor/interpolation: monotone row cursor; positions linear, headings shortest-angle
-  (`lerp_degrees`), velocities/speeds linear; duplicate timestamps never divide by zero; a state
-  transition holds the previous row's pose until the transition row's timestamp. End clamps to
-  the last row.
+- Cursor/interpolation: monotone row cursor; positions linear, headings (radians) shortest-angle
+  (`lerp_angle`, wrapping at ±pi), velocities/speeds linear; duplicate timestamps never divide by
+  zero; a state transition holds the previous row's pose until the transition row's timestamp. End
+  clamps to the last row.
 - Events precomputed: `EnterVehicle` (0->1), `ExitVehicle` (1->0), `Teleport` (same-state jump
   > 50 m, or on vehicle > recorded `speed*dt + max(speed*dt, 4 m)`).
 - On foot: pad left stick toward the recorded point 0.35 s ahead in the entity's heading frame
@@ -153,9 +162,11 @@ Owed to the orchestrator / Wine gate (not run here; they are claims until then):
   reference's `put` is the `_NO_OFFSET` native and teleports here are rare, only at
   discontinuities.)
 - Traffic/peds: every tick all five density multipliers 0.0 (the reference's `no_population`);
-  `_CLEAR_AMBIENT_ROAD_POPULATION`; `CLEAR_AREA_OF_PEDS` radius 40 at the player; `CLEAR_AREA`
-  with the reference flag `0x0B5C0583` radius 10 at the player and at the recorded pose 0.5 s and
-  1.0 s ahead. Every 0.08 s the ported reference `lane::reserve`: 26 corridor samples at 0.08 s
+  one-time reference `clear_streets` at start (`CLEAR_AMBIENT_ROAD_POPULATION` +
+  `CLEAR_AREA_OF_PEDS` radius 300 m, `hold.rs` `CLEAR_RADIUS`); per tick
+  `_CLEAR_AMBIENT_ROAD_POPULATION`, `CLEAR_AREA_OF_PEDS` radius 40 m around the player, and
+  `CLEAR_AREA` with the reference flag `0x0B5C0583` radius 10 at the player and at the recorded
+  pose 0.5 s and 1.0 s ahead. Every 0.08 s the ported reference `lane::reserve`: 26 corridor samples at 0.08 s
   along the recorded path, nearby vehicles via `GET_PED_NEARBY_VEHICLES` (title array header
   40 bytes, count at +16, 16-byte items, up to 48) with driver scouting via
   `GET_DRIVER_OF_VEHICLE`, `intercepts` test (ported constants: dz 3, 10 m radius, along
@@ -171,8 +182,9 @@ Owed to the orchestrator / Wine gate (not run here; they are claims until then):
   `route::wrap` sits outside `script::wrap(host())`. **Precedence: route over script over host**
   on slot 0 — the route's whole pad state replaces slot 0 for the tick; the input script's held
   keys still reach the title (so a key can be held to skip cutscenes), its pad steps are
-  overridden only while the route is active, and `None` hands slot 0 back; slots 1-3 stay the
-  host's. Button bits exposed via `gameinput::buttons`.
+  overridden only while the route is active, and `None` hands slot 0 back; the playback calls
+  `set_route_pad(None)` at the route's end and in `report()` at exit; slots 1-3 stay the host's.
+  Button bits exposed via `gameinput::buttons`.
 - Divergence: each tick compares the controlled entity's actual coords to the recorded pose;
   `Resync` fires when error > 15 m continuously for > 1 s, re-snaps to the recorded pose and
   counts; bounded at 50 per run, then one warning. Teleport/transition/resync reset the divergence
@@ -220,6 +232,48 @@ native table entries.
   divergence/re-sync, log lines, runtime-only).
 - `scripts/tests/test_larp_run.py`: `malformed_lines` stays 0 with the four `larp::script_route`
   `script play:` INFO lines.
+
+## 4b. Verifier-1 correction: heading units (radians)
+
+Verifier report `run-dirs/fleet/s36/s36-l4b-replay-verify-1.md`: FAIL, one defect class — the
+recorded `ped_heading` / `vehicle_heading` columns are **radians** (0..2pi, the raw
+`GET_ENTITY_HEADING` result; verified in the recorded CSV: values 0..6.28 and vehicle heading
+matches `atan2(-vx, vy)`), but the playback converted them again as degrees in three places and
+interpolated headings with a ±180 wrap. Tests fed degrees, masking it. No wrong native layout and
+no stray memory write were found.
+
+Fixed test first (`b0aeb440`, RED host 22 errors, exit 101), then `5896c26f`:
+
+- **F1 spawn heading**: `SpawnState.heading_deg` -> `heading_radians`; the create block is now pure
+  `larp_game::script_play::spawn_cells(model, pose, heading_radians, token)` and the app passes the
+  recorded radian value with no `.to_radians()`. Pinned by
+  `the_spawn_block_carries_the_recorded_heading_radians` (cell 6 bits == 1.5708 and a parsed CSV
+  heading unchanged).
+- **F2 on-foot steering**: `world_to_stick(direction, heading_radians, scale)` uses
+  `heading_radians.sin_cos()`; `foot_command` takes radians; the app passes
+  `GET_ENTITY_HEADING` directly.
+- **F3 vehicle steering**: `drive_command(actual, heading_radians, ...)` computes
+  `wrap_radians((-nx).atan2(ny) - heading_radians)`; the app passes `GET_ENTITY_HEADING` directly.
+- **F4 interpolation**: `wrap_degrees`/`heading_error_deg`/`direction_heading_deg`/`lerp_degrees`/
+  `turn_radians` replaced by `wrap_radians`/`heading_error`/`direction_heading`/`lerp_angle`
+  wrapping at ±pi; the CSV headings interpolate the short way through 0 (pinned with
+  6.2 -> 0.1 rad through 0, not pi). All heading variables and docs renamed to radians.
+- **Tests**: radian inputs throughout; pins for 1.5708 rad (+90 deg) in `world_to_stick`,
+  `foot_command` and `drive_command` (facing west/east variants give ±1.6 angular_z and ∓1
+  stick_x), the 6.2 -> 0.1 rad wrap, and the spawn block.
+- **Units documentation at the origin**: `crates/larp-game/src/script_route.rs` column doc and
+  `apps/larp/src/script_route.rs` now state `ped_heading`/`vehicle_heading` are radians (0..2pi)
+  while `cam_yaw_deg`/`cam_pitch_deg` stay degrees; `docs/environment-variables.md` L4a and L4b
+  rows corrected; the CSV header names are unchanged and the existing evidence CSV still parses.
+- **Non-blocking notes**: (a) the playback now calls `set_route_pad(None)` at route end and in
+  `report()` at exit, handing host slot 0 back; (b) street clearing matches the reference: a
+  one-time `clear_streets` at start with `CLEAR_AREA_OF_PEDS` radius 300 m (`hold.rs`
+  `CLEAR_RADIUS`), plus the per-tick 40 m local ped clear and the lane corridor ahead (the
+  reference only calls the 300 m clear once; per-tick 300 m is not repeated); (c) `script_probe.rs`
+  `who` labels a play-only failure `script play`; (d) this record's test count is 12
+  `script_play::tests` + 1 hooks test (102 total) and its CSV path no longer carries the project
+  directory name. The route-units note about 11 teleports (6 over 50 m + 5 speed-coverage snaps)
+  stands; the verifier accepted the coverage clause as sanctioned by the brief.
 
 ## 5. Notes for the fresh-context verifier
 
