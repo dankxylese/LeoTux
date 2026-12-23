@@ -36,7 +36,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::{
-    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, NATIVE_CLEAR_AREA, NATIVE_CLEAR_AREA_OF_PEDS,
+    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, NATIVE_CLEAR_AREA_OF_PEDS,
     NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO, NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO,
     NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, NATIVE_DOES_ENTITY_EXIST, NATIVE_GET_DRIVER_OF_VEHICLE,
     NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_POPULATION_TYPE,
@@ -56,7 +56,7 @@ use larp_game::hooks::{
     NATIVE_VI_CREATE_VEHICLE_ASYNC,
 };
 use larp_game::script_play::{
-    CLEAR_PEDS_RADIUS, CLEAR_STREETS_RADIUS, CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, EventKind,
+    CLEAR_STREETS_RADIUS, CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, EventKind,
     LANE_SAMPLES, LANE_STEP_S, LOG_TICKS, PIN_RVA, RESYNC_ERROR_M, RESYNC_LIMIT, Resync,
     SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S, distance3,
     drive_command, foot_command, intercepts, spawn_cells,
@@ -789,11 +789,15 @@ fn lane_reserve(
     }
 }
 
-/// Each tick's deterministic world clearing: all five density multipliers at
-/// zero (the reference's `no_population`), the ambient road population and
-/// pedestrians around the player cleared, `CLEAR_AREA` at the player and
-/// ahead on the recorded route (the reference's flags `0x0B5C0583`), and the
-/// lane corridor's ambient vehicles deferred underground.
+/// Each tick's deterministic world clearing, matching the reference's
+/// per-tick `no_population` only: all five density multipliers at zero, the
+/// one-time `clear_streets` (300 m ambient road population and pedestrians,
+/// once), and the lane corridor's ambient vehicles deferred underground.
+/// No entity-deleting native is called per tick: `CLEAR_AREA` /
+/// `CLEAR_AREA_OF_PEDS` on a live population deletes entities the title
+/// still holds and faulted a worker thread in the first playback run
+/// (the reference records the same failure: `CLEAR_AREA` over 300 m faulted
+/// within 50 ms of the clear).
 fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32; 3]>, t: f64) {
     let handlers = &play.handlers;
     // SAFETY: verified writers on the script thread; one cell per call.
@@ -807,7 +811,6 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32
         ] {
             handlers.call(id, &[bits(0.0)], 0);
         }
-        handlers.call(NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, &[], 0);
     }
     let at = world.unwrap_or_else(|| coords_of(handlers, ped));
     let [xy, z] = vector(at);
@@ -830,26 +833,6 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32
             at = format_args!("({:.1}, {:.1}, {:.1})", at[0], at[1], at[2]),
             "script play: streets cleared"
         );
-    }
-    // SAFETY: verified writers on the script thread; the reference's
-    // `clear_area` / `clear_streets` layouts (per-tick local ped clear).
-    unsafe {
-        handlers.call(NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, &[], 0);
-        handlers.call(
-            NATIVE_CLEAR_AREA_OF_PEDS,
-            &[xy, z, bits(CLEAR_PEDS_RADIUS), 0, 0, 0],
-            0,
-        );
-        handlers.call(NATIVE_CLEAR_AREA, &[xy, z, bits(10.0), 0x0B5C_0583], 0);
-    }
-    for ahead in [0.5_f64, 1.0] {
-        let pose = play.track.pose_at(t + ahead);
-        let at = if pose.in_vehicle { pose.vehicle } else { pose.ped };
-        let [xy, z] = vector(at);
-        // SAFETY: as above, ahead of the player on the recorded path.
-        unsafe {
-            handlers.call(NATIVE_CLEAR_AREA, &[xy, z, bits(10.0), 0x0B5C_0583], 0);
-        }
     }
     let current_car = match state.mode {
         Mode::InVehicle(car) => Some(car),
