@@ -1645,4 +1645,21 @@ mod tests {
         assert_eq!(EXIT_HOLD_M, 2.0);
         assert_eq!(EXIT_HOLD_LIMIT, 3);
     }
+
+    #[test]
+    fn the_tracked_position_is_the_car_while_it_resolves_and_the_ped_when_it_does_not() {
+        let car = [1.0, 2.0, 3.0];
+        let ped = [-6582.54, 3915.91, 8.12];
+        // In a vehicle with the car handle resolving: the car's position.
+        assert_eq!(tracked_entity(true, true), Tracked::Car);
+        assert_eq!(tracked_position(true, true, car, ped), car);
+        // In a vehicle whose car handle no longer resolves (the title took it
+        // away, the read is (0, 0, 0)): the ped's own position.
+        assert_eq!(tracked_entity(true, false), Tracked::Ped);
+        assert_eq!(tracked_position(true, false, [0.0; 3], ped), ped);
+        // On foot: the ped's position either way.
+        assert_eq!(tracked_entity(false, true), Tracked::Ped);
+        assert_eq!(tracked_position(false, true, car, ped), ped);
+        assert_eq!(tracked_position(false, false, car, ped), ped);
+    }
 }
