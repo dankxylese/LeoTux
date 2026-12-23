@@ -1020,7 +1020,6 @@ mod tests {
 
     #[test]
     fn the_drive_command_copies_the_reference_formulas() {
-        use std::f32::consts::FRAC_PI_2;
         // Heading 0, driving north at 10 m/s on target, no position error:
         // angular velocity 0, throttle right_trigger 0.28, left 0.
         let cmd = drive_command([0.0; 3], 0.0, [0.0, 0.0, 0.0], [0.0, 10.0], [0.0, 10.0]);
