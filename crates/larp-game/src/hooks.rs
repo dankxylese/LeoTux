@@ -1432,6 +1432,14 @@ pub const NATIVE_SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
 pub const NATIVE_SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
 pub const NATIVE_SET_ENTITY_ANGULAR_VELOCITY: u64 = 0x6C02_4422_F1CA_C1EA;
 pub const NATIVE_SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
+/// The wanted level: `SET_MAX_WANTED_LEVEL(level: u32)` (1 cell; the reference's
+/// `max_wanted_level`, `route/mod.rs:444-445`, and `benchmark_conditions` sets it 0)
+/// and `CLEAR_PLAYER_WANTED_LEVEL(ped)` (the ped's 16-byte handle, 2 cells; the
+/// reference's `restore`, `route/rush_hour/pursuit.rs:168`). Ids and RVAs from the
+/// reference's native table (`script_hook.rs`, `native_catalog.rs:4296,4343`),
+/// verified as unique handler sites in the retail image.
+pub const NATIVE_SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
+pub const NATIVE_CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
 pub const NATIVE_SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
 pub const NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED: u64 = 0x8A3B_B2FC_B350_7760;
 pub const NATIVE_REQUEST_COLLISION_AT_COORD: u64 = 0x9D5F_CC36_F5C8_DF0E;
@@ -1479,7 +1487,8 @@ const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
     NativeHandler { id: 0x47DC2440B1E9DDCE, rva: 0x3CD0E60 }, // GET_CLOCK_MINUTES
     NativeHandler { id: 0x01F6A4A5A6E8B0E5, rva: 0x3E920D0 }, // SET_WEATHER_TYPE
     NativeHandler { id: 0x09D5557CAEFDE2C9, rva: 0x3E86810 }, // GET_NEXT_WEATHER_TYPE_HASH_NAME
-    NativeHandler { id: 0x11DC91E6D75B42D3, rva: 0x3E90B70 }, // SET_MAX_WANTED_LEVEL
+    NativeHandler { id: NATIVE_SET_MAX_WANTED_LEVEL, rva: 0x3E90B70 }, // SET_MAX_WANTED_LEVEL
+    NativeHandler { id: NATIVE_CLEAR_PLAYER_WANTED_LEVEL, rva: 0x3E83400 }, // CLEAR_PLAYER_WANTED_LEVEL
     NativeHandler { id: 0x3BD903475A3C78C9, rva: 0x3C14370 }, // SET_ENTITY_INVINCIBLE
     NativeHandler { id: 0x9D5FCC36F5C8DF0E, rva: 0x4469E80 }, // REQUEST_COLLISION_AT_COORD
     NativeHandler { id: 0x15882A4EC477D569, rva: 0x3E82F40 }, // CLEAR_AREA

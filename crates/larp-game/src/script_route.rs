@@ -15,10 +15,15 @@
 //! `vehicle_y`, `vehicle_z`, `vehicle_heading` (radians, 0..2pi, the raw
 //! `GET_ENTITY_HEADING` result), `vehicle_vx`, `vehicle_vy`, `vehicle_vz`
 //! (m/s), `vehicle_speed` (m/s, the velocity magnitude), `cam_x`, `cam_y`,
-//! `cam_z`, `cam_yaw_deg` and `cam_pitch_deg` (degrees). A null entity or
-//! camera writes zeros; every row has all 23 columns. The column names keep
-//! `ped_heading`/`vehicle_heading` (no `_deg` suffix) because they are
-//! radians, while the camera columns are degrees.
+//! `cam_z`, `cam_yaw_deg` and `cam_pitch_deg` (degrees), then the recorded
+//! host pad of slot 0 as it was polled at the sample: `pad_buttons` (the
+//! title's pad bits, u32), `pad_lt` and `pad_rt` (triggers 0..1). A null
+//! entity, camera or pad writes zeros; every row has all 26 columns. The
+//! first 23 columns are [`LEGACY_CSV_HEADER`], unchanged, so a recording made
+//! before the pad columns still parses (its rows have 23 columns and no
+//! recorded buttons). The column names keep `ped_heading`/`vehicle_heading`
+//! (no `_deg` suffix) because they are radians, while the camera columns are
+//! degrees.
 
 use std::path::Path;
 
@@ -32,7 +37,11 @@ pub use crate::script_probe::{Gate, Skip, decide, unpack};
 
 /// The CSV header line, without the newline: the exact columns of every
 /// sample row.
-pub const CSV_HEADER: &str = "frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,vehicle,vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,vehicle_vy,vehicle_vz,vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg";
+pub const CSV_HEADER: &str = "frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,vehicle,vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,vehicle_vy,vehicle_vz,vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg,pad_buttons,pad_lt,pad_rt";
+
+/// The 23-column header every recording before the pad columns carries; the
+/// playback still accepts it, with no recorded buttons.
+pub const LEGACY_CSV_HEADER: &str = "frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,vehicle,vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,vehicle_vy,vehicle_vz,vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg";
 
 /// A count line every this many samples.
 pub const SAMPLES_PER_LOG: u64 = 600;
@@ -80,11 +89,17 @@ pub struct Sample {
     pub ped_heading: f32,
     pub vehicle: Option<Vehicle>,
     pub camera: Option<Camera>,
+    /// The host pad of slot 0 as polled at the sample: the title's pad bits.
+    pub pad_buttons: u32,
+    /// Left trigger, 0..1.
+    pub pad_lt: f32,
+    /// Right trigger, 0..1.
+    pub pad_rt: f32,
 }
 
 impl Sample {
-    /// The sample as one CSV line, without the newline: all 23 columns in
-    /// [`CSV_HEADER`] order. Null vehicle and camera fields are zero.
+    /// The sample as one CSV line, without the newline: all 26 columns in
+    /// [`CSV_HEADER`] order. Null vehicle, camera and pad fields are zero.
     pub fn row(&self) -> String {
         let (vehicle, vehicle_coords, vehicle_heading, [vx, vy, vz]) = match self.vehicle {
             Some(v) => (v.handle, v.coords, v.heading, v.velocity),
@@ -95,7 +110,7 @@ impl Sample {
             None => ([0.0; 3], 0.0, 0.0),
         };
         format!(
-            "{},{:.3},{},{},{:.4},{:.4},{:.4},{:.4},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            "{},{:.3},{},{},{:.4},{:.4},{:.4},{:.4},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.4},{:.4}",
             self.frame,
             self.seconds,
             self.script_id,
@@ -119,6 +134,9 @@ impl Sample {
             cam[2],
             cam_yaw,
             cam_pitch,
+            self.pad_buttons,
+            self.pad_lt,
+            self.pad_rt,
         )
     }
 }
