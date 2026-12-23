@@ -10,12 +10,13 @@
 //! calls only those three getters and never writes game state (s36 L3; the
 //! actuator natives and the route are L4).
 //!
-//! One `script_call` detour serves all three switches: this probe
-//! (`LARP_SCRIPT_PROBE`), the read-only route recorder
-//! (`LARP_SCRIPT_ROUTE_RECORD`, `script_route`) and the route playback
-//! (`LARP_SCRIPT_ROUTE_PLAY`, `script_play`). Each resolves its own native
-//! set from the same verified table; any of them alone or together place the
-//! one detour.
+//! One `script_call` detour serves the probe (`LARP_SCRIPT_PROBE`) and the
+//! read-only route recorder (`LARP_SCRIPT_ROUTE_RECORD`, `script_route`); the
+//! route playback (`LARP_SCRIPT_ROUTE_PLAY`, `script_play`) places its own
+//! detour on `script_interpret` with the reference's inner-call gate, where
+//! the title's live VM frame and program exist. Each resolves its own native
+//! set from the same verified table; any of them alone or together installs
+//! and verifies the one shared set.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -114,9 +115,10 @@ fn sections_of(info: &larp_pe::ImageInfo) -> Sections {
 /// recorder when `LARP_SCRIPT_ROUTE_RECORD` asks for it and the route
 /// playback when `LARP_SCRIPT_ROUTE_PLAY` asks for it: all off by default,
 /// so nothing is scanned and no detour is placed. One switch is enough for
-/// either; one detour serves all when they ask. On, the image must pass the
+/// either; the probe and the recorder share one `script_call` detour and the
+/// playback places its own on `script_interpret`. On, the image must pass the
 /// `find_handlers` scan at the table's RVAs (the probe's three getters, the
-/// recorder's seven, the playback's thirty-nine) or nothing is installed; an
+/// recorder's seven, the playback's thirty-six) or nothing is installed; an
 /// unwritable CSV path, a bad playback path or an unparsable playback CSV
 /// warns once with the reason and installs nothing for that feature.
 /// Returns whether the `script_call` detour was placed.
@@ -297,6 +299,7 @@ unsafe fn place(
                     loaded,
                     crate::script_play::Handlers::new(resolved.clone()),
                     base,
+                    *hook,
                 );
             }
             true
@@ -475,11 +478,6 @@ unsafe fn tick(probe: &Probe, thread: usize) {
             // SAFETY: the route recorder's handlers were verified at install
             // and this is the script thread; its getters write nothing.
             crate::script_route::sample(frame, script_id, ped, world);
-        }
-        if crate::script_play::active() {
-            // SAFETY: the playback's handlers were verified at install and
-            // this is the script thread; the writes are the playback.
-            crate::script_play::tick(thread, frame, ped, world);
         }
         if probe.asked {
             if ticks == 1 {

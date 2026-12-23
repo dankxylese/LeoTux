@@ -1,10 +1,21 @@
 //! Scripted route playback (`LARP_SCRIPT_ROUTE_PLAY=<absolute csv path>`):
-//! replays a recording made by the route recorder on the shared `script_call`
-//! detour — pad steering plus the reference's velocity/heading/angular writes
-//! on foot and in a vehicle, a spawned vehicle at each recorded `in_vehicle`
-//! 0 -> 1 transition, teleports at recorded jumps, deterministic traffic and
-//! ped clearing ahead, a route pad channel on gameinput slot 0, divergence
-//! logging and bounded re-sync.
+//! replays a recording made by the route recorder — pad steering plus the
+//! reference's velocity/heading/angular writes on foot and in a vehicle,
+//! entering an existing vehicle near the recorded pose or spawning one at
+//! each recorded `in_vehicle` 0 -> 1 transition, teleports at recorded jumps,
+//! deterministic density-only traffic clearing and the lane corridor deferral
+//! ahead, a route pad channel on gameinput slot 0, divergence logging and
+//! bounded re-sync. A vehicle segment that cannot get a car stops the route
+//! cleanly (one warning, the route pad cleared, the end summary) rather than
+//! continuing on foot.
+//!
+//! Ticks on its own detour on `script_interpret` (`0x3de_2550`, the
+//! reference's route hook site) with the reference's inner-call gate
+//! (`larp_game::script_play::decide_inner`: the TLS current script thread is
+//! this thread and `thread_calls == 1`), where the title's live VM frame and
+//! program exist for the vehicle-create task token (`current_program`,
+//! `find_token`). The probe and the recorder keep ticking on the shared
+//! `script_call` detour, unchanged.
 //!
 //! Off by default: with the variable unset or empty nothing is read and
 //! (unless the probe or recorder is on) nothing is installed. On, the path
@@ -14,9 +25,11 @@
 //! verified natives in `SCRIPT_HOOK_NATIVES` with the reference's argument
 //! layouts: `SET_ENTITY_COORDS_NO_OFFSET` (the reference's `put`),
 //! `SET_ENTITY_VELOCITY`, `SET_ENTITY_ANGULAR_VELOCITY`,
-//! `SET_ENTITY_HEADING`, `SET_ENTITY_INVINCIBLE`, the density and clearing
-//! natives, `VI_CREATE_VEHICLE_ASYNC` + `SET_PED_INTO_VEHICLE`, the
-//! move-blend natives and `CLEAR_PED_TASKS_IMMEDIATELY`.
+//! `SET_ENTITY_HEADING`, `SET_ENTITY_INVINCIBLE`, the five density natives,
+//! `VI_CREATE_VEHICLE_ASYNC` + `SET_PED_INTO_VEHICLE`, the move-blend natives
+//! and `CLEAR_PED_TASKS_IMMEDIATELY`. No entity-deleting or street-clearing
+//! native: the route starts from a save whose car and mission cars survive,
+//! and the per-tick clearing is the reference's `no_population` only.
 //!
 //! Camera: the title's follow camera is left alone (the reference's
 //! `rush_hour` only holds a view mode; the camera does not take part in the
@@ -26,23 +39,24 @@
 //! `route loaded` line (rows, duration, vehicle segments, teleports), a
 //! `start` line, one `ticks` line every 600 script ticks (t, recorded vs
 //! actual position, error, cleared vehicles, teleports, re-syncs), a line per
-//! teleport / spawn / entry / exit / re-sync, and `end` at the last sample or
-//! at exit.
+//! teleport / existing-vehicle entry / spawn / entry / exit / re-sync, and
+//! `end` at the last sample, when a vehicle segment cannot get a car, or at
+//! exit.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::{
-    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, NATIVE_CLEAR_AREA_OF_PEDS,
     NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO, NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO,
     NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, NATIVE_DOES_ENTITY_EXIST, NATIVE_GET_DRIVER_OF_VEHICLE,
     NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_POPULATION_TYPE,
     NATIVE_GET_ENTITY_VELOCITY, NATIVE_GET_PED_IN_VEHICLE_SEAT, NATIVE_GET_PED_NEARBY_VEHICLES,
-    NATIVE_GET_PLAYERS_LAST_VEHICLE, NATIVE_GET_VEHICLE_MAX_PASSENGERS,
-    NATIVE_IS_PED_A_PLAYER, NATIVE_REQUEST_COLLISION_AT_COORD,
+    NATIVE_GET_PLAYERS_LAST_VEHICLE, NATIVE_GET_VEHICLE_MAX_PASSENGERS, NATIVE_IS_PED_A_PLAYER,
+    NATIVE_PLAYER_PED_ID, NATIVE_REQUEST_COLLISION_AT_COORD,
     NATIVE_SET_ENTITY_ANGULAR_VELOCITY, NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
     NATIVE_SET_ENTITY_COORDS_NO_OFFSET, NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
     NATIVE_SET_ENTITY_HEADING, NATIVE_SET_ENTITY_INVINCIBLE, NATIVE_SET_ENTITY_VELOCITY,
@@ -53,13 +67,13 @@ use larp_game::hooks::{
     NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
     NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, NATIVE_SET_VEHICLE_DOORS_LOCKED,
     NATIVE_SET_VEHICLE_NEEDS_KEYS, NATIVE_SET_VEHICLE_NEVER_UNLOCKS,
-    NATIVE_VI_CREATE_VEHICLE_ASYNC,
+    NATIVE_VI_CREATE_VEHICLE_ASYNC, ScriptHook,
 };
 use larp_game::script_play::{
-    CLEAR_STREETS_RADIUS, CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, EventKind,
+    CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, ENTER_RADIUS_M, EventKind, InnerGate,
     LANE_SAMPLES, LANE_STEP_S, LOG_TICKS, PIN_RVA, RESYNC_ERROR_M, RESYNC_LIMIT, Resync,
-    SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S, distance3,
-    drive_command, foot_command, intercepts, spawn_cells,
+    SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA, Track, UNPIN_RVA, WALK_LOOKAHEAD_S, choose_vehicle,
+    decide_inner, distance3, drive_command, foot_command, intercepts, spawn_cells,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -332,6 +346,7 @@ struct SpawnState {
     since: Instant,
     pose: [f32; 3],
     heading_radians: f32,
+    waiting_logged: bool,
 }
 
 impl SpawnState {
@@ -342,6 +357,7 @@ impl SpawnState {
             since: Instant::now(),
             pose,
             heading_radians,
+            waiting_logged: false,
         }
     }
 }
@@ -405,7 +421,10 @@ struct State {
     failed_spawns: u32,
     ended: bool,
     limit_warned: bool,
-    cleared_streets: bool,
+    /// The car of the vehicle segment just left (`ExitVehicle`): the next
+    /// `in_vehicle` 0 -> 1 transition neither enters it nor lets the lane
+    /// defer it.
+    previous_car: Option<[u64; 2]>,
     last_error_m: f32,
     last_actual: [f32; 3],
     last_recorded: [f32; 3],
@@ -426,7 +445,7 @@ impl State {
             failed_spawns: 0,
             ended: false,
             limit_warned: false,
-            cleared_streets: false,
+            previous_car: None,
             last_error_m: 0.0,
             last_actual: [0.0; 3],
             last_recorded: [0.0; 3],
@@ -439,24 +458,61 @@ struct Play {
     track: Track,
     handlers: Handlers,
     base: usize,
+    hook: ScriptHook,
     spawn: Mutex<Option<SpawnState>>,
     state: Mutex<State>,
 }
 
 static PLAY: OnceLock<Play> = OnceLock::new();
+/// What `script_interpret` was before the playback's detour stored the moved
+/// prologue here.
+static ORIGINAL_INTERPRET: AtomicUsize = AtomicUsize::new(0);
+/// One playback tick at a time: a title call from inside a native's handler
+/// must not start a second tick on this thread.
+static TICKING: AtomicBool = AtomicBool::new(false);
+static PANICKED: AtomicBool = AtomicBool::new(false);
+/// `FRAME_NUMBER` of the last frame the playback ticked (`u32::MAX`: none yet).
+static LAST_TICK_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// Installs the playback: logs the loaded route and stores it; the first
-/// script tick starts it. Returns false when a playback is already running.
-pub fn start(loaded: Loaded, handlers: Handlers, base: usize) -> bool {
+/// Installs the playback: places its own detour on `script_interpret` with
+/// the reference's inner-call gate (where the title's live VM frame and
+/// program exist), logs the loaded route and stores it; the first script tick
+/// starts it. Returns false when a playback is already running or the
+/// `script_interpret` detour is not placed.
+pub fn start(loaded: Loaded, handlers: Handlers, base: usize, hook: ScriptHook) -> bool {
     let rows = loaded.track.len();
     let duration = loaded.track.duration();
     let segments = loaded.track.vehicle_segments();
     let teleports = loaded.track.teleport_count();
+    let f = &hook.script_interpret;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the prologue is whole instructions with no RIP-relative
+    // operand and no branch into them, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            script_interpret_hook as *const () as usize,
+            &ORIGINAL_INTERPRET,
+        )
+    } {
+        Ok(()) => {}
+        Err(e) => {
+            tracing::warn!(
+                target: LOG_TARGET,
+                "script play: script_interpret at title+{:#x} not placed: {e}; playing nothing",
+                f.rva
+            );
+            return false;
+        }
+    }
     let play = Play {
         path: loaded.path.clone(),
         track: loaded.track,
         handlers,
         base,
+        hook,
         spawn: Mutex::new(None),
         state: Mutex::new(State::new()),
     };
@@ -471,14 +527,10 @@ pub fn start(loaded: Loaded, handlers: Handlers, base: usize) -> bool {
         duration_s = format_args!("{duration:.1}"),
         vehicle_segments = segments,
         teleports,
+        site = format_args!("{:#x}", f.rva),
         "script play: route loaded"
     );
     true
-}
-
-/// Whether a playback was installed.
-pub fn active() -> bool {
-    PLAY.get().is_some()
 }
 
 /// Logs the playback's counters at exit (if it had started and not ended)
@@ -701,6 +753,7 @@ fn lane_reserve(
     ped: [u64; 2],
     t: f64,
     current_car: Option<[u64; 2]>,
+    previous_car: Option<[u64; 2]>,
 ) {
     for Pending { car, height, gap } in lane.pending.drain(..) {
         let removed = !entity_exists(handlers, car) || coords_of(handlers, car)[2] < height - 30.0;
@@ -724,6 +777,7 @@ fn lane_reserve(
     for ahead in [Some(LANE_SAMPLES / 2), Some(LANE_SAMPLES - 1), None] {
         nearby_vehicles(handlers, scout, |other| {
             if Some(other) != current_car
+                && Some(other) != previous_car
                 && Some(other) != lane.original
                 && !lane.cars.iter().any(|&(id, _)| id == other)
             {
@@ -789,16 +843,18 @@ fn lane_reserve(
     }
 }
 
-/// Each tick's deterministic world clearing, matching the reference's
-/// per-tick `no_population` only: all five density multipliers at zero, the
-/// one-time `clear_streets` (300 m ambient road population and pedestrians,
-/// once), and the lane corridor's ambient vehicles deferred underground.
-/// No entity-deleting native is called per tick: `CLEAR_AREA` /
-/// `CLEAR_AREA_OF_PEDS` on a live population deletes entities the title
-/// still holds and faulted a worker thread in the first playback run
-/// (the reference records the same failure: `CLEAR_AREA` over 300 m faulted
-/// within 50 ms of the clear).
-fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32; 3]>, t: f64) {
+/// Each tick's deterministic world clearing, the reference's per-tick
+/// `no_population` only: all five density multipliers at zero and the lane
+/// corridor's ambient vehicles deferred underground. No entity-deleting native
+/// is called (a `CLEAR_AREA` over 300 m deleted entities the title still held
+/// and faulted a worker thread) and no one-time street clear either: the
+/// reference clears 300 m because its routes lay the world out themselves,
+/// while this route starts from a save whose car and mission cars must
+/// survive. The lane's exclusions are the reference's `ambient` test (not a
+/// mission-population car, no ped/player/mission occupant) plus the player's
+/// last vehicle (`GET_PLAYERS_LAST_VEHICLE`, the save's own car), the car
+/// being driven and the previous segment's car.
+fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], t: f64) {
     let handlers = &play.handlers;
     // SAFETY: verified writers on the script thread; one cell per call.
     unsafe {
@@ -812,33 +868,38 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32
             handlers.call(id, &[bits(0.0)], 0);
         }
     }
-    let at = world.unwrap_or_else(|| coords_of(handlers, ped));
-    let [xy, z] = vector(at);
-    if !state.cleared_streets {
-        state.cleared_streets = true;
-        // The reference's one-time `clear_streets` (`hold.rs` CLEAR_RADIUS):
-        // empty the title's own road population and pedestrians within 300 m.
-        // SAFETY: verified writers on the script thread; `clear_streets` layout.
-        unsafe {
-            handlers.call(NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, &[], 0);
-            handlers.call(
-                NATIVE_CLEAR_AREA_OF_PEDS,
-                &[xy, z, bits(CLEAR_STREETS_RADIUS), 0, 0, 0],
-                0,
-            );
-        }
-        tracing::info!(
-            target: LOG_TARGET,
-            radius = CLEAR_STREETS_RADIUS,
-            at = format_args!("({:.1}, {:.1}, {:.1})", at[0], at[1], at[2]),
-            "script play: streets cleared"
-        );
-    }
     let current_car = match state.mode {
         Mode::InVehicle(car) => Some(car),
         _ => None,
     };
-    lane_reserve(handlers, &mut state.lane, &play.track, ped, t, current_car);
+    lane_reserve(
+        handlers,
+        &mut state.lane,
+        &play.track,
+        ped,
+        t,
+        current_car,
+        state.previous_car,
+    );
+}
+
+/// The nearest existing vehicle to the recorded vehicle pose within
+/// [`ENTER_RADIUS_M`], from the nearby-vehicle list around the ped (verified
+/// getters only: `GET_PED_NEARBY_VEHICLES`, `DOES_ENTITY_EXIST`,
+/// `GET_ENTITY_COORDS`), skipping the previous segment's car.
+fn existing_vehicle(
+    handlers: &Handlers,
+    ped: [u64; 2],
+    pose: [f32; 3],
+    previous: Option<[u64; 2]>,
+) -> Option<([u64; 2], f32)> {
+    let mut candidates: Vec<([u64; 2], [f32; 3])> = Vec::new();
+    nearby_vehicles(handlers, ped, |car| {
+        if Some(car) != previous {
+            candidates.push((car, coords_of(handlers, car)));
+        }
+    });
+    choose_vehicle(&candidates, pose, ENTER_RADIUS_M, previous)
 }
 
 fn create_vehicle(
@@ -907,25 +968,47 @@ fn progress_spawn(
     spawn: &mut SpawnState,
 ) -> Result<Option<[u64; 2]>, String> {
     if spawn.held.is_none() && !spawn.released {
-        let program = current_program(thread)
-            .ok_or_else(|| "the script thread has no live program for the vehicle task".to_owned())?;
-        let token = find_token(program, SPAWN_TASK_HASH)
-            .ok_or_else(|| "no vehicle task token in the live script program".to_owned())?;
-        let holder = create_vehicle(
-            &play.handlers,
-            play.base,
-            spawn.pose,
-            spawn.heading_radians,
-            token,
-        )?;
-        spawn.held = Some(holder);
-        tracing::info!(
-            target: LOG_TARGET,
-            pose = format_args!("({:.2}, {:.2}, {:.2})", spawn.pose[0], spawn.pose[1], spawn.pose[2]),
-            heading_rad = format_args!("{:.3}", spawn.heading_radians),
-            model = format_args!("{:#x}", TEMPESTA),
-            "script play: spawning the vehicle"
-        );
+        // The reference's `SpawnTokenWait`: the calling program's task token
+        // is looked up on the tick that calls the create, and its absence is
+        // waited out (the token is local to its program). On the inner
+        // interpreter tick the program is live, so the wait is normally none.
+        let reason = match current_program(thread) {
+            Some(program) => match find_token(program, SPAWN_TASK_HASH) {
+                Some(token) => {
+                    let holder = create_vehicle(
+                        &play.handlers,
+                        play.base,
+                        spawn.pose,
+                        spawn.heading_radians,
+                        token,
+                    )?;
+                    spawn.held = Some(holder);
+                    spawn.since = Instant::now();
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        pose = format_args!("({:.2}, {:.2}, {:.2})", spawn.pose[0], spawn.pose[1], spawn.pose[2]),
+                        heading_rad = format_args!("{:.3}", spawn.heading_radians),
+                        model = format_args!("{:#x}", TEMPESTA),
+                        program = format_args!("{program:#x}"),
+                        token,
+                        "script play: spawning the vehicle"
+                    );
+                    None
+                }
+                None => Some("the live script program has no vehicle task token".to_owned()),
+            },
+            None => Some("the script thread has no live program".to_owned()),
+        };
+        if let Some(reason) = reason {
+            if spawn.since.elapsed().as_secs_f64() > SPAWN_WAIT_S {
+                return Err(format!("{reason} after {SPAWN_WAIT_S} s"));
+            }
+            if !spawn.waiting_logged {
+                spawn.waiting_logged = true;
+                tracing::info!(target: LOG_TARGET, reason = %reason, "script play: waiting for the vehicle task token");
+            }
+            return Ok(None);
+        }
     }
     if spawn.since.elapsed().as_secs_f64() > SPAWN_WAIT_S {
         return Err(format!("the vehicle was not made in {SPAWN_WAIT_S} s"));
@@ -933,18 +1016,12 @@ fn progress_spawn(
     poll_task(play.base, spawn)
 }
 
-/// One script tick: the playback state machine.
+/// One playback tick: the state machine.
 ///
 /// # Safety
-/// Called on the title's script thread from the probe's gate, with the
+/// Called on the title's script thread from [`tick_inner`]'s gate, with the
 /// handlers verified at install; the writes are the playback itself.
-pub unsafe fn tick(
-    thread: usize,
-    frame: u32,
-    ped: [u64; 2],
-    world: Option<([f32; 3], [u64; 2])>,
-) {
-    let Some(play) = PLAY.get() else { return };
+unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
     let mut state = play.state.lock().unwrap_or_else(|e| e.into_inner());
     if state.ended {
         return;
@@ -970,7 +1047,7 @@ pub unsafe fn tick(
         }
     }
     let mut t = state.clock.t(first);
-    clear_world(play, &mut state, ped, world.map(|w| w.0), t);
+    clear_world(play, &mut state, ped, t);
 
     // Events crossed up to t, in row order.
     while state.next_event < play.track.events().len()
@@ -1001,6 +1078,39 @@ pub unsafe fn tick(
                 );
             }
             EventKind::EnterVehicle => {
+                let handlers = &play.handlers;
+                // An existing vehicle near the recorded vehicle pose (the
+                // save's own car at the first segment): seat the ped in it and
+                // drive it, no spawn. The reference's `seat` and invincible
+                // layouts; the clock is not paused.
+                if let Some((car, distance)) =
+                    existing_vehicle(handlers, ped, pose.vehicle, state.previous_car)
+                {
+                    // SAFETY: verified natives on the script thread; the
+                    // reference's `seat` and `invincible` layouts.
+                    unsafe {
+                        handlers.call(NATIVE_SET_ENTITY_INVINCIBLE, &[car[0], car[1], 1], 0);
+                        handlers.call(
+                            NATIVE_SET_PED_INTO_VEHICLE,
+                            &[ped[0], ped[1], car[0], car[1], u64::from(u32::MAX)],
+                            0,
+                        );
+                    }
+                    state.mode = Mode::InVehicle(car);
+                    state.running = false;
+                    state.resync.reset();
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        t = format_args!("{:.2}", event.time),
+                        row = event.row,
+                        car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                        distance_m = format_args!("{distance:.2}"),
+                        at = format_args!("({:.2}, {:.2}, {:.2})", pose.vehicle[0], pose.vehicle[1], pose.vehicle[2]),
+                        heading_rad = format_args!("{:.3}", pose.vehicle_heading),
+                        "script play: entering an existing vehicle"
+                    );
+                    continue;
+                }
                 state.clock.pause_at(first, event.time);
                 t = event.time;
                 state.cursor.at(&play.track, t);
@@ -1037,6 +1147,7 @@ pub unsafe fn tick(
                     }
                     snap_to(handlers, ped, pose.ped, pose.ped_heading);
                     state.mode = Mode::OnFoot;
+                    state.previous_car = Some(car);
                     state.running = false;
                     state.resync.reset();
                     tracing::info!(
@@ -1097,34 +1208,20 @@ pub unsafe fn tick(
                 *slot = None;
                 drop(slot);
                 state.failed_spawns += 1;
-                state.mode = Mode::OnFoot;
-                state.running = false;
-                state.resync.reset();
-                state.clock.resume();
-                t = state.clock.t(first);
                 tracing::warn!(
                     target: LOG_TARGET,
                     t = format_args!("{t:.2}"),
                     error = %error,
-                    "script play: vehicle spawn failed; continuing on foot"
+                    "script play: no vehicle for the segment; stopping the route"
                 );
+                finish(&mut state, t, "no vehicle for the segment");
+                return;
             }
         }
     }
 
     if play.track.finished(t) {
-        state.ended = true;
-        larp_hle::modules::gameinput::set_route_pad(None);
-        tracing::info!(
-            target: LOG_TARGET,
-            ticks = state.ticks,
-            t = format_args!("{t:.2}"),
-            cleared = state.lane.cleared.len(),
-            teleports = state.teleports,
-            resyncs = state.resync.count(),
-            failed_spawns = state.failed_spawns,
-            "script play: end"
-        );
+        finish(&mut state, t, "the last sample");
         return;
     }
 
@@ -1246,8 +1343,161 @@ pub unsafe fn tick(
     }
 }
 
-/// Unused reference helpers kept out of the compiled path? None: the
-/// handlers below are the ones the state machine calls.
+/// Stops the route: marks it ended, hands host slot 0 back to the host/input
+/// script and logs the end summary with the reason.
+fn finish(state: &mut State, t: f64, reason: &str) {
+    state.ended = true;
+    larp_hle::modules::gameinput::set_route_pad(None);
+    tracing::info!(
+        target: LOG_TARGET,
+        ticks = state.ticks,
+        t = format_args!("{t:.2}"),
+        cleared = state.lane.cleared.len(),
+        teleports = state.teleports,
+        resyncs = state.resync.count(),
+        failed_spawns = state.failed_spawns,
+        reason,
+        "script play: end"
+    );
+}
+
+/// Restores the title's TLS current script thread and script id, as the
+/// reference's `ScriptContext` does, when the tick returns or unwinds.
+struct InterpretContext {
+    current: *mut usize,
+    was: usize,
+    id: *mut u32,
+    id_was: u32,
+}
+
+impl Drop for InterpretContext {
+    fn drop(&mut self) {
+        // SAFETY: pointers into this call's live title TLS block.
+        unsafe {
+            self.id.write_volatile(self.id_was);
+            self.current.write_volatile(self.was);
+        }
+    }
+}
+
+/// Clears `TICKING` when the playback tick returns or unwinds.
+struct Ticking;
+
+impl Drop for Ticking {
+    fn drop(&mut self) {
+        TICKING.store(false, Ordering::Release);
+    }
+}
+
+/// In place of `script_interpret`'s displaced prologue: ticks the playback at
+/// the inner interpreter call, then runs the function as it was with the
+/// argument the title passed (`rcx`: the script thread; the body reads no
+/// other argument and returns nothing).
+unsafe extern "system" fn script_interpret_hook(thread: usize) {
+    if let Some(play) = PLAY.get() {
+        // A panic must not cross into the title's frames: the interpreter
+        // still runs.
+        // SAFETY: called from the title's `script_interpret` on the script
+        // thread.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            tick_inner(play, thread)
+        }));
+        if run.is_err() && !PANICKED.swap(true, Ordering::Relaxed) {
+            tracing::error!(target: LOG_TARGET, "script play: the tick panicked; later ticks still run");
+        }
+    }
+    let original = ORIGINAL_INTERPRET.load(Ordering::Acquire);
+    if original == 0 {
+        return;
+    }
+    // SAFETY: the address the detour stored, of the function's moved start;
+    // the title's calling convention and argument.
+    let interpreter: unsafe extern "system" fn(usize) = unsafe { std::mem::transmute(original) };
+    // SAFETY: forwarded from the caller.
+    unsafe { interpreter(thread) };
+}
+
+/// One `script_interpret` entry: the inner-call gate, the TLS context, the
+/// player's ped, then the playback tick.
+///
+/// # Safety
+/// Called on the script thread from the live title's `script_interpret`; the
+/// mapped image and its globals are populated as the title keeps them.
+unsafe fn tick_inner(play: &Play, thread: usize) {
+    // SAFETY: the title's globals, this thread's TLS block and the script
+    // thread's fields are readable once non-null, as the reference reads
+    // them; the mapped image is live.
+    unsafe {
+        let hook = &play.hook;
+        let frame = ((play.base + hook.frame_number) as *const u32).read_volatile();
+        let Some(block) = larp_loader::title_tls_block() else { return };
+        let was = ((block + hook.tls_script_thread) as *const usize).read_volatile();
+        let vm_ready = ((block + hook.tls_vm_ready) as *const u8).read_volatile() != 0;
+        let thread_calls = if thread == 0 {
+            0
+        } else {
+            ((thread + hook.thread_calls) as *const u32).read_volatile()
+        };
+        let instance = if thread == 0 {
+            0
+        } else {
+            ((thread + hook.thread_instance) as *const usize).read_volatile()
+        };
+        let script_id = if instance == 0 {
+            0
+        } else {
+            ((instance + hook.instance_id) as *const u32).read_volatile()
+        };
+        let last_frame = LAST_TICK_FRAME.load(Ordering::Relaxed);
+        let gate = InnerGate {
+            thread,
+            tls_block: true,
+            vm_ready,
+            thread_calls,
+            tls_thread: was,
+            instance,
+            script_id,
+            frame,
+            last_frame,
+        };
+        if decide_inner(&gate).is_err() {
+            return;
+        }
+        if TICKING.swap(true, Ordering::Acquire) {
+            return;
+        }
+        let _ticking = Ticking;
+        // The reference's `ScriptContext`: the current script thread and id
+        // live in TLS and the natives and THIS_SCRIPT read them.
+        let current = (block + hook.tls_script_thread) as *mut usize;
+        let id = (block + hook.tls_script_id) as *mut u32;
+        let id_was = id.read_volatile();
+        let _context = InterpretContext { current, was, id, id_was };
+        current.write_volatile(thread);
+        id.write_volatile(script_id);
+        let this_script: extern "win64" fn(*mut u32) =
+            std::mem::transmute(play.base + hook.this_script.rva);
+        let mut found = 0u32;
+        this_script(&mut found);
+        if found == 0 {
+            return;
+        }
+        if LAST_TICK_FRAME
+            .compare_exchange(last_frame, frame, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: the verified PLAYER_PED_ID handler; no arguments, two
+        // result cells (the reference's `Ped`).
+        let cells = play.handlers.call(NATIVE_PLAYER_PED_ID, &[], 2);
+        let ped = [cells.0[0], cells.0[1]];
+        if ped == [0, 0] {
+            return;
+        }
+        tick(play, thread, frame, ped);
+    }
+}
 
 #[cfg(test)]
 mod tests {
