@@ -9,6 +9,13 @@
 //! `SCRIPT_HOOK_NATIVES` table; any mismatch warns and installs nothing. It
 //! calls only those three getters and never writes game state (s36 L3; the
 //! actuator natives and the route are L4).
+//!
+//! One `script_call` detour serves all three switches: this probe
+//! (`LARP_SCRIPT_PROBE`), the read-only route recorder
+//! (`LARP_SCRIPT_ROUTE_RECORD`, `script_route`) and the route playback
+//! (`LARP_SCRIPT_ROUTE_PLAY`, `script_play`). Each resolves its own native
+//! set from the same verified table; any of them alone or together place the
+//! one detour.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -103,18 +110,21 @@ fn sections_of(info: &larp_pe::ImageInfo) -> Sections {
     Sections { text: find(".text"), pdata: find(".pdata") }
 }
 
-/// Installs the probe when `LARP_SCRIPT_PROBE` asks for it, and the route
-/// recorder when `LARP_SCRIPT_ROUTE_RECORD` asks for it: both off by
-/// default, so nothing is scanned and no detour is placed. One switch is
-/// enough for either; one detour serves both when both ask. On, the image
-/// must pass the `find_handlers` scan at the table's RVAs (the probe's three
-/// getters, or the recorder's seven when it asks) or nothing is installed;
-/// an unwritable CSV path warns once and installs nothing.
+/// Installs the probe when `LARP_SCRIPT_PROBE` asks for it, the route
+/// recorder when `LARP_SCRIPT_ROUTE_RECORD` asks for it and the route
+/// playback when `LARP_SCRIPT_ROUTE_PLAY` asks for it: all off by default,
+/// so nothing is scanned and no detour is placed. One switch is enough for
+/// either; one detour serves all when they ask. On, the image must pass the
+/// `find_handlers` scan at the table's RVAs (the probe's three getters, the
+/// recorder's seven, the playback's thirty-nine) or nothing is installed; an
+/// unwritable CSV path, a bad playback path or an unparsable playback CSV
+/// warns once with the reason and installs nothing for that feature.
 /// Returns whether the `script_call` detour was placed.
 pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) -> bool {
     let asked = probe_asked();
     let route = crate::script_route::asked();
-    let asked_any = asked || route.is_some();
+    let play = crate::script_play::asked();
+    let asked_any = asked || route.is_some() || play.is_some();
     let hook = hooks(blake3_hex).and_then(|h| h.script_hook);
     let Some(hook) = selected(asked_any, hook.as_ref()) else {
         if asked && hook.is_none() {
@@ -123,11 +133,14 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) -> bool
         if route.is_some() && hook.is_none() {
             tracing::warn!("script route: none for this build");
         }
+        if play.is_some() && hook.is_none() {
+            tracing::warn!("script play: none for this build");
+        }
         return false;
     };
     // SAFETY: the image is mapped at `base` to the end of `.text`; no title
     // thread runs yet.
-    unsafe { place(hook, base, sections_of(info), asked, route.as_deref()) }
+    unsafe { place(hook, base, sections_of(info), asked, route.as_deref(), play) }
 }
 
 /// Scans the mapped image, checks the getters against the table and places
@@ -142,6 +155,7 @@ unsafe fn place(
     sections: Sections,
     asked: bool,
     route: Option<&std::path::Path>,
+    play: Option<crate::script_play::Loaded>,
 ) -> bool {
     let who = if asked { "script probe" } else { "script route" };
     let (Some((text_rva, text_len)), Some((pdata_rva, pdata_len))) = (sections.text, sections.pdata)
@@ -149,11 +163,24 @@ unsafe fn place(
         tracing::warn!("{who}: the image has no .text or .pdata section; nothing installed");
         return false;
     };
-    let ids: Vec<u64> = if route.is_some() {
-        ROUTE_NATIVES.to_vec()
-    } else {
-        vec![NATIVE_PLAYER_PED_ID, NATIVE_GET_ENTITY_COORDS, NATIVE_GET_VEHICLE_PED_IS_USING]
+    let mut ids: Vec<u64> = vec![
+        NATIVE_PLAYER_PED_ID,
+        NATIVE_GET_ENTITY_COORDS,
+        NATIVE_GET_VEHICLE_PED_IS_USING,
+    ];
+    let mut push = |table: &[u64]| {
+        for &id in table {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
     };
+    if route.is_some() {
+        push(&ROUTE_NATIVES);
+    }
+    if play.is_some() {
+        push(&larp_game::script_play::PLAY_NATIVES);
+    }
     let mut expected = Vec::with_capacity(ids.len());
     for id in ids {
         match hook.natives.iter().find(|n| n.id == id) {
@@ -188,6 +215,18 @@ unsafe fn place(
             return false;
         }
     };
+    let resolved: Vec<(u64, usize)> = ids
+        .iter()
+        .zip(&handlers)
+        .map(|(&id, &rva)| (id, base + rva))
+        .collect();
+    let address = |id: u64| -> usize {
+        resolved
+            .iter()
+            .find(|&&(known, _)| known == id)
+            .map(|&(_, at)| at)
+            .unwrap_or(0)
+    };
     let route_file = match route {
         Some(path) => match crate::script_route::open(path) {
             Some(file) => Some((path, file)),
@@ -207,7 +246,11 @@ unsafe fn place(
         thread_calls: hook.thread_calls,
         instance_id: hook.instance_id,
         this_script: base + hook.this_script.rva,
-        handlers: [base + handlers[0], base + handlers[1], base + handlers[2]],
+        handlers: [
+            address(NATIVE_PLAYER_PED_ID),
+            address(NATIVE_GET_ENTITY_COORDS),
+            address(NATIVE_GET_VEHICLE_PED_IS_USING),
+        ],
     };
     let f = &hook.script_call;
     // SAFETY: the table is for this exact image (its hash), mapped at
@@ -230,18 +273,25 @@ unsafe fn place(
             if asked {
                 tracing::info!(
                     site = format_args!("{:#x}", f.rva),
-                    player_ped_id = format_args!("{:#x}", base + handlers[0]),
-                    get_entity_coords = format_args!("{:#x}", base + handlers[1]),
-                    get_vehicle_ped_is_using = format_args!("{:#x}", base + handlers[2]),
+                    player_ped_id = format_args!("{:#x}", address(NATIVE_PLAYER_PED_ID)),
+                    get_entity_coords = format_args!("{:#x}", address(NATIVE_GET_ENTITY_COORDS)),
+                    get_vehicle_ped_is_using = format_args!("{:#x}", address(NATIVE_GET_VEHICLE_PED_IS_USING)),
                     "script probe: script_call hooked; the three getters resolved to the table's RVAs"
                 );
             }
             if let Some((path, file)) = route_file {
                 let mut addresses = [0usize; 7];
-                for (slot, rva) in addresses.iter_mut().zip(&handlers) {
-                    *slot = base + rva;
+                for (slot, id) in addresses.iter_mut().zip(ROUTE_NATIVES) {
+                    *slot = address(id);
                 }
                 crate::script_route::start(path, file, crate::script_route::Handlers(addresses));
+            }
+            if let Some(loaded) = play {
+                crate::script_play::start(
+                    loaded,
+                    crate::script_play::Handlers::new(resolved.clone()),
+                    base,
+                );
             }
             true
         }
@@ -419,6 +469,11 @@ unsafe fn tick(probe: &Probe, thread: usize) {
             // SAFETY: the route recorder's handlers were verified at install
             // and this is the script thread; its getters write nothing.
             crate::script_route::sample(frame, script_id, ped, world);
+        }
+        if crate::script_play::active() {
+            // SAFETY: the playback's handlers were verified at install and
+            // this is the script thread; the writes are the playback.
+            crate::script_play::tick(thread, frame, ped, world);
         }
         if probe.asked {
             if ticks == 1 {

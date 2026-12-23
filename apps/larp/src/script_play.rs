@@ -1,4 +1,1254 @@
-//! test-first: route playback switch path policy (tests only).
+//! Scripted route playback (`LARP_SCRIPT_ROUTE_PLAY=<absolute csv path>`):
+//! replays a recording made by the route recorder on the shared `script_call`
+//! detour — pad steering plus the reference's velocity/heading/angular writes
+//! on foot and in a vehicle, a spawned vehicle at each recorded `in_vehicle`
+//! 0 -> 1 transition, teleports at recorded jumps, deterministic traffic and
+//! ped clearing ahead, a route pad channel on gameinput slot 0, divergence
+//! logging and bounded re-sync.
+//!
+//! Off by default: with the variable unset or empty nothing is read and
+//! (unless the probe or recorder is on) nothing is installed. On, the path
+//! must be absolute and outside every source tree (`check_input_path`, the
+//! same rule `LARP_SCRIPT_ROUTE_RECORD` follows); a bad path or an unparsable
+//! CSV warns once with the reason and installs nothing. All writes go through
+//! verified natives in `SCRIPT_HOOK_NATIVES` with the reference's argument
+//! layouts: `SET_ENTITY_COORDS_NO_OFFSET` (the reference's `put`),
+//! `SET_ENTITY_VELOCITY`, `SET_ENTITY_ANGULAR_VELOCITY`,
+//! `SET_ENTITY_HEADING`, `SET_ENTITY_INVINCIBLE`, the density and clearing
+//! natives, `VI_CREATE_VEHICLE_ASYNC` + `SET_PED_INTO_VEHICLE`, the
+//! move-blend natives and `CLEAR_PED_TASKS_IMMEDIATELY`.
+//!
+//! Camera: the title's follow camera is left alone (the reference's
+//! `rush_hour` only holds a view mode; the camera does not take part in the
+//! timing comparison).
+//!
+//! Log lines at `larp::script_route` INFO under the `script play:` prefix: a
+//! `route loaded` line (rows, duration, vehicle segments, teleports), a
+//! `start` line, one `ticks` line every 600 script ticks (t, recorded vs
+//! actual position, error, cleared vehicles, teleports, re-syncs), a line per
+//! teleport / spawn / entry / exit / re-sync, and `end` at the last sample or
+//! at exit.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use larp_game::hooks::{
+    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, NATIVE_CLEAR_AREA, NATIVE_CLEAR_AREA_OF_PEDS,
+    NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO, NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO,
+    NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, NATIVE_DOES_ENTITY_EXIST, NATIVE_GET_DRIVER_OF_VEHICLE,
+    NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_POPULATION_TYPE,
+    NATIVE_GET_ENTITY_VELOCITY, NATIVE_GET_PED_IN_VEHICLE_SEAT, NATIVE_GET_PED_NEARBY_VEHICLES,
+    NATIVE_GET_PLAYERS_LAST_VEHICLE, NATIVE_GET_VEHICLE_MAX_PASSENGERS,
+    NATIVE_IS_PED_A_PLAYER, NATIVE_REQUEST_COLLISION_AT_COORD,
+    NATIVE_SET_ENTITY_ANGULAR_VELOCITY, NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
+    NATIVE_SET_ENTITY_COORDS_NO_OFFSET, NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
+    NATIVE_SET_ENTITY_HEADING, NATIVE_SET_ENTITY_INVINCIBLE, NATIVE_SET_ENTITY_VELOCITY,
+    NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO,
+    NATIVE_SET_PED_INTO_VEHICLE, NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO,
+    NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, NATIVE_SET_VEHICLE_DOORS_LOCKED,
+    NATIVE_SET_VEHICLE_NEEDS_KEYS, NATIVE_SET_VEHICLE_NEVER_UNLOCKS,
+    NATIVE_VI_CREATE_VEHICLE_ASYNC,
+};
+use larp_game::script_play::{
+    CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, EventKind, LANE_SAMPLES, LANE_STEP_S, LOG_TICKS,
+    PIN_RVA, RESYNC_ERROR_M, RESYNC_LIMIT, Resync, SPAWN_TASK_HASH, SPAWN_WAIT_S, TEMPESTA,
+    Track, UNPIN_RVA, WALK_LOOKAHEAD_S, distance3, drive_command, foot_command, intercepts,
+};
+use larp_game::script_probe::{Cells, call, unpack};
+use larp_game::script_route::check_input_path;
+
+/// Log target: the route recorder's target, so one log filter carries both.
+const LOG_TARGET: &str = "larp::script_route";
+/// The environment variable that asks for a playback and names its CSV.
+const SWITCH: &str = "LARP_SCRIPT_ROUTE_PLAY";
+
+/// The playback's path from a value already read: unset, empty or all
+/// whitespace is off; otherwise the path with one pair of surrounding double
+/// quotes and surrounding whitespace stripped, refused with one warning when
+/// it is relative or inside a source tree.
+pub fn route_play_path_from(value: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = value?;
+    let Some(text) = raw.to_str() else {
+        tracing::warn!(target: LOG_TARGET, "script play: {SWITCH}: the value is not Unicode text; playing nothing");
+        return None;
+    };
+    let text = larp_core::switch::unquoted(text);
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    match check_input_path(&path) {
+        Ok(()) => Some(path),
+        Err(refusal) => {
+            tracing::warn!(target: LOG_TARGET, "script play: {SWITCH}: {}: {refusal}; playing nothing", path.display());
+            None
+        }
+    }
+}
+
+/// A validated playback request: the path and the parsed track.
+pub struct Loaded {
+    pub path: PathBuf,
+    pub track: Track,
+}
+
+/// Reads and parses the CSV the switch names. Unset/empty is `None` with no
+/// warning; a path the policy refuses, an unreadable file or an unparsable
+/// CSV warns once with the reason and yields `None` (nothing is installed).
+pub fn asked() -> Option<Loaded> {
+    let path = route_play_path_from(std::env::var_os(SWITCH).as_deref())?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(target: LOG_TARGET, "script play: cannot read {}: {error}; playing nothing", path.display());
+            return None;
+        }
+    };
+    match Track::parse(&text) {
+        Ok(track) => Some(Loaded { path, track }),
+        Err(reason) => {
+            tracing::warn!(target: LOG_TARGET, "script play: {} is not a route CSV: {reason}; playing nothing", path.display());
+            None
+        }
+    }
+}
+
+/// The resolved handler addresses by native id (verified at install).
+#[derive(Clone, Debug)]
+pub struct Handlers(Vec<(u64, usize)>);
+
+impl Handlers {
+    pub fn new(resolved: Vec<(u64, usize)>) -> Self {
+        Self(resolved)
+    }
+
+    fn addr(&self, id: u64) -> usize {
+        self.0
+            .iter()
+            .find(|&&(known, _)| known == id)
+            .map(|&(_, address)| address)
+            .expect("every playback native was verified at install")
+    }
+
+    /// Calls a verified native with the reference's argument layout.
+    ///
+    /// # Safety
+    /// Called on the title's script thread with handlers verified against
+    /// the loaded image and the arguments the native's body reads.
+    unsafe fn call(&self, id: u64, args: &[u64], retc: usize) -> Cells {
+        // SAFETY: the caller's contract.
+        unsafe { call(self.addr(id), args, retc) }
+    }
+}
+
+const fn bits(value: f32) -> u64 {
+    value.to_bits() as u64
+}
+
+fn vector(at: [f32; 3]) -> [u64; 2] {
+    [bits(at[0]) | bits(at[1]) << 32, bits(at[2])]
+}
+
+fn manhattan_coords(cells: Cells) -> [f32; 3] {
+    unpack([cells.0[0], cells.0[1]])
+}
+
+/// Reads live title memory through `ReadProcessMemory` so a bad address
+/// returns false rather than faulting.
+#[cfg(windows)]
+fn read_bytes(at: u64, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if at < 0x1_0000 {
+        return false;
+    }
+    if out.is_empty() {
+        return true;
+    }
+    let mut got = 0usize;
+    // SAFETY: our own process and a live buffer of `out.len()` bytes.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            at as *const core::ffi::c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            &mut got,
+        )
+    };
+    ok != 0 && got == out.len()
+}
+
+#[cfg(not(windows))]
+fn read_bytes(_at: u64, _out: &mut [u8]) -> bool {
+    false
+}
+
+fn read_block<T: Copy>(at: u64, out: &mut T) -> bool {
+    let bytes =
+        // SAFETY: a live local of ours; the byte view is exactly its size.
+        unsafe { std::slice::from_raw_parts_mut((out as *mut T).cast::<u8>(), size_of::<T>()) };
+    read_bytes(at, bytes)
+}
+
+fn read_u64(at: u64) -> Option<u64> {
+    let mut value = 0u64;
+    read_block(at, &mut value).then_some(value)
+}
+
+fn read_u32(at: u64) -> Option<u32> {
+    let mut value = 0u32;
+    read_block(at, &mut value).then_some(value)
+}
+
+/// Where a strong handle points now (the reference's `resolve_strong`).
+fn resolve_strong(handle: u32) -> Option<u64> {
+    let block = larp_loader::title_tls_block()? as u64;
+    let context = read_u64(block + 0x1470)?;
+    let slots = read_u64(context + 0x1610)?;
+    let stride = u64::from(read_u32(context + 0x161c)?);
+    let slot = u64::from((handle >> 4) & 0xff_ffff);
+    let value = read_u64(slots + slot * stride)?;
+    Some(value & 0x00ff_ffff_ffff_ffff)
+}
+
+/// The live script program on `thread` (the reference's `current_program`).
+fn current_program(thread: usize) -> Option<u64> {
+    let frame = read_u64(thread as u64 + 0x48)?;
+    if frame == 0 {
+        return None;
+    }
+    let program = read_u64(frame + 8)?;
+    (program != 0).then_some(program)
+}
+
+/// The program's token for the vehicle-create task type (the reference's
+/// `find_token`): 24-byte entries at program+0x148 (count at +0x144), a
+/// module's 136-byte type records at [module+0x30] with the hash at +0x10.
+fn find_token(program: u64, type_hash: u64) -> Option<u32> {
+    let table = read_u64(program + 0x148)?;
+    let count = read_u32(program + 0x144)?;
+    let mut records = vec![0u8; 136 * 512];
+    for i in 0..count.min(64) {
+        let entry = table + u64::from(i) * 24;
+        let (Some(module), Some(first), Some(end)) = (
+            read_u64(entry),
+            read_u32(entry + 16),
+            read_u32(entry + 20),
+        ) else {
+            continue;
+        };
+        let Some(recs) = read_u64(module + 0x30) else {
+            continue;
+        };
+        let mut at = first;
+        while at < end {
+            let n = (end - at).min(512);
+            let buf = &mut records[..n as usize * 136];
+            if !read_bytes(recs + u64::from(at - first) * 136, buf) {
+                break;
+            }
+            if let Some(k) = buf
+                .as_chunks::<136>()
+                .0
+                .iter()
+                .position(|r| r[0x10..0x18] == type_hash.to_le_bytes())
+            {
+                return Some(at + k as u32);
+            }
+            at += n;
+        }
+    }
+    None
+}
+
+/// The round trip of a state clock: route time is the first recorded second
+/// plus active elapsed time; during a vehicle spawn the clock pauses at the
+/// transition's recorded time.
+#[derive(Debug, Default)]
+struct Clock {
+    started: Option<Instant>,
+    paused_at: Option<Instant>,
+    paused_total: Duration,
+}
+
+impl Clock {
+    fn started(&self) -> bool {
+        self.started.is_some()
+    }
+
+    fn start(&mut self) {
+        if self.started.is_none() {
+            self.started = Some(Instant::now());
+        }
+    }
+
+    fn t(&self, first: f64) -> f64 {
+        let Some(started) = self.started else {
+            return first;
+        };
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(started);
+        let extra = self
+            .paused_at
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or(Duration::ZERO);
+        let active = elapsed.saturating_sub(self.paused_total).saturating_sub(extra);
+        first + active.as_secs_f64()
+    }
+
+    /// Pauses the clock at recorded time `at`, absorbing any overrun.
+    fn pause_at(&mut self, first: f64, at: f64) {
+        let now = Instant::now();
+        let now_t = self.t(first);
+        if now_t > at {
+            self.paused_total += Duration::from_secs_f64(now_t - at);
+        }
+        if self.paused_at.is_none() {
+            self.paused_at = Some(now);
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused_total += Instant::now().saturating_duration_since(at);
+        }
+    }
+}
+
+/// A vehicle-create task: the pinned holder of the async task and its pose.
+struct SpawnState {
+    held: Option<Box<[u64; 4]>>,
+    released: bool,
+    since: Instant,
+    pose: [f32; 3],
+    heading_deg: f32,
+}
+
+impl SpawnState {
+    fn new(pose: [f32; 3], heading_deg: f32) -> Self {
+        Self {
+            held: None,
+            released: false,
+            since: Instant::now(),
+            pose,
+            heading_deg,
+        }
+    }
+}
+
+impl Drop for SpawnState {
+    fn drop(&mut self) {
+        // A task still running stays held: releasing it corrupts the heap
+        // and the helper may still refer to the holder (the reference leaks
+        // it too).
+        if !self.released && let Some(holder) = self.held.take() {
+            Box::leak(holder);
+        }
+    }
+}
+
+struct Pending {
+    car: [u64; 2],
+    height: f32,
+    gap: f32,
+}
+
+/// The reference's `lane::Lane`: ambient vehicles crossing the corridor
+/// ahead are deferred 65 m underground and counted as cleared once gone.
+struct Lane {
+    original: Option<[u64; 2]>,
+    next: f64,
+    cars: Vec<([u64; 2], [f32; 3])>,
+    pending: Vec<Pending>,
+    cleared: HashSet<[u64; 2]>,
+}
+
+impl Lane {
+    fn new() -> Self {
+        Self {
+            original: None,
+            next: f64::NEG_INFINITY,
+            cars: Vec::with_capacity(48),
+            pending: Vec::new(),
+            cleared: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    OnFoot,
+    Spawning,
+    InVehicle([u64; 2]),
+}
+
+struct State {
+    clock: Clock,
+    cursor: Cursor,
+    next_event: usize,
+    mode: Mode,
+    resync: Resync,
+    running: bool,
+    lane: Lane,
+    ticks: u64,
+    teleports: u32,
+    failed_spawns: u32,
+    ended: bool,
+    limit_warned: bool,
+    last_error_m: f32,
+    last_actual: [f32; 3],
+    last_recorded: [f32; 3],
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            clock: Clock::default(),
+            cursor: Cursor::new(),
+            next_event: 0,
+            mode: Mode::OnFoot,
+            resync: Resync::new(RESYNC_LIMIT),
+            running: false,
+            lane: Lane::new(),
+            ticks: 0,
+            teleports: 0,
+            failed_spawns: 0,
+            ended: false,
+            limit_warned: false,
+            last_error_m: 0.0,
+            last_actual: [0.0; 3],
+            last_recorded: [0.0; 3],
+        }
+    }
+}
+
+struct Play {
+    path: PathBuf,
+    track: Track,
+    handlers: Handlers,
+    base: usize,
+    spawn: Mutex<Option<SpawnState>>,
+    state: Mutex<State>,
+}
+
+static PLAY: OnceLock<Play> = OnceLock::new();
+
+/// Installs the playback: logs the loaded route and stores it; the first
+/// script tick starts it. Returns false when a playback is already running.
+pub fn start(loaded: Loaded, handlers: Handlers, base: usize) -> bool {
+    let rows = loaded.track.len();
+    let duration = loaded.track.duration();
+    let segments = loaded.track.vehicle_segments();
+    let teleports = loaded.track.teleport_count();
+    let play = Play {
+        path: loaded.path.clone(),
+        track: loaded.track,
+        handlers,
+        base,
+        spawn: Mutex::new(None),
+        state: Mutex::new(State::new()),
+    };
+    if PLAY.set(play).is_err() {
+        tracing::warn!(target: LOG_TARGET, "script play: already loaded; the new route is not used");
+        return false;
+    }
+    tracing::info!(
+        target: LOG_TARGET,
+        path = %loaded.path.display(),
+        rows,
+        duration_s = format_args!("{duration:.1}"),
+        vehicle_segments = segments,
+        teleports,
+        "script play: route loaded"
+    );
+    true
+}
+
+/// Whether a playback was installed.
+pub fn active() -> bool {
+    PLAY.get().is_some()
+}
+
+/// Logs the playback's counters at exit (if it had started and not ended).
+pub fn report() {
+    let Some(play) = PLAY.get() else { return };
+    let state = play.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.clock.started() || state.ended {
+        return;
+    }
+    tracing::info!(
+        target: LOG_TARGET,
+        ticks = state.ticks,
+        cleared = state.lane.cleared.len(),
+        teleports = state.teleports,
+        resyncs = state.resync.count(),
+        failed_spawns = state.failed_spawns,
+        path = %play.path.display(),
+        "script play: end at exit"
+    );
+}
+
+fn snap_to(handlers: &Handlers, entity: [u64; 2], at: [f32; 3], heading_deg: f32) {
+    let [xy, z] = vector(at);
+    // SAFETY: verified handlers on the script thread; the reference's `put`
+    // and `turn_to` layouts.
+    unsafe {
+        handlers.call(
+            NATIVE_SET_ENTITY_COORDS_NO_OFFSET,
+            &[entity[0], entity[1], xy, z, 0, 0, 0, 0],
+            0,
+        );
+        handlers.call(
+            NATIVE_SET_ENTITY_HEADING,
+            &[entity[0], entity[1], bits(heading_deg)],
+            0,
+        );
+        handlers.call(NATIVE_REQUEST_COLLISION_AT_COORD, &[xy, z], 0);
+    }
+}
+
+fn set_velocity_xy(handlers: &Handlers, entity: [u64; 2], x: f32, y: f32) {
+    // The reference's `velocity`: keep the entity's current z, write the new
+    // x/y as the packed vector cell.
+    // SAFETY: verified handlers on the script thread.
+    unsafe {
+        let current = handlers.call(
+            NATIVE_GET_ENTITY_VELOCITY,
+            &[entity[0], entity[1], u32::MAX as u64],
+            2,
+        );
+        let z = current.0[1];
+        let xy = bits(x) | bits(y) << 32;
+        handlers.call(
+            NATIVE_SET_ENTITY_VELOCITY,
+            &[entity[0], entity[1], xy, z],
+            0,
+        );
+    }
+}
+
+fn reset_movement(handlers: &Handlers, ped: [u64; 2]) {
+    // SAFETY: verified handlers on the script thread; the reference's
+    // `reset_movement` layouts.
+    unsafe {
+        handlers.call(
+            NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO,
+            &[ped[0], ped[1]],
+            0,
+        );
+        handlers.call(NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO, &[ped[0], ped[1]], 0);
+    }
+}
+
+fn entity_exists(handlers: &Handlers, entity: [u64; 2]) -> bool {
+    // SAFETY: verified HANDLER; no arguments beyond the entity.
+    unsafe { handlers.call(NATIVE_DOES_ENTITY_EXIST, &entity, 1).0[0] & 0xff != 0 }
+}
+
+fn coords_of(handlers: &Handlers, entity: [u64; 2]) -> [f32; 3] {
+    // SAFETY: verified getter on the script thread.
+    unsafe {
+        manhattan_coords(handlers.call(
+            NATIVE_GET_ENTITY_COORDS,
+            &[entity[0], entity[1], 1],
+            2,
+        ))
+    }
+}
+
+fn heading_of(handlers: &Handlers, entity: [u64; 2]) -> f32 {
+    // SAFETY: verified getter on the script thread.
+    unsafe {
+        f32::from_bits(
+            handlers
+                .call(NATIVE_GET_ENTITY_HEADING, &[entity[0], entity[1]], 1)
+                .0[0] as u32,
+        )
+    }
+}
+
+fn nearby_vehicles(handlers: &Handlers, ped: [u64; 2], mut visit: impl FnMut([u64; 2])) {
+    let mut result = Cells::zeros();
+    let address = result.0.as_mut_ptr() as u64;
+    // The reference's `nearby`: the entity, a writable result object and
+    // u32::MAX (three cells for vehicles).
+    // SAFETY: verified getter; the result object is 16 cells on our stack.
+    unsafe {
+        handlers.call(
+            NATIVE_GET_PED_NEARBY_VEHICLES,
+            &[ped[0], ped[1], address],
+            0,
+        );
+    }
+    let array = result.0[0];
+    if array == 0 {
+        return;
+    }
+    let mut header = [0u8; 40];
+    if !read_bytes(array, &mut header) {
+        return;
+    }
+    let count = u64::from_le_bytes(header[16..24].try_into().unwrap_or_default());
+    if !(1..=512).contains(&count) {
+        return;
+    }
+    let n = count.min(48) as usize;
+    let mut buf = [0u8; 16 * 48];
+    if !read_bytes(array.saturating_add(40), &mut buf[..16 * n]) {
+        return;
+    }
+    for item in buf[..16 * n].as_chunks::<16>().0 {
+        let entity = [
+            u64::from_le_bytes(item[..8].try_into().unwrap_or_default()),
+            u64::from_le_bytes(item[8..].try_into().unwrap_or_default()),
+        ];
+        if entity != ped && entity != [0, 0] && entity_exists(handlers, entity) {
+            visit(entity);
+        }
+    }
+}
+
+fn ambient(handlers: &Handlers, ped: [u64; 2], car: [u64; 2]) -> bool {
+    let mission = |entity: [u64; 2]| {
+        // SAFETY: verified getter on the script thread.
+        unsafe {
+            handlers
+                .call(NATIVE_GET_ENTITY_POPULATION_TYPE, &entity, 1)
+                .0[0] as u32
+                == 7
+        }
+    };
+    if mission(car) {
+        return false;
+    }
+    // SAFETY: verified getter on the script thread.
+    let seats = unsafe {
+        handlers
+            .call(NATIVE_GET_VEHICLE_MAX_PASSENGERS, &car, 1)
+            .0[0] as i32
+    };
+    if !(0..=48).contains(&seats) {
+        return false;
+    }
+    for seat in -1..seats {
+        // SAFETY: verified getter on the script thread.
+        let person = unsafe {
+            let cells = handlers.call(
+                NATIVE_GET_PED_IN_VEHICLE_SEAT,
+                &[car[0], car[1], seat as u64],
+                2,
+            );
+            [cells.0[0], cells.0[1]]
+        };
+        if person == [0, 0] || !entity_exists(handlers, person) {
+            continue;
+        }
+        let player = unsafe {
+            handlers.call(NATIVE_IS_PED_A_PLAYER, &person, 1).0[0] & 0xff != 0
+        };
+        if person == ped || player || mission(person) {
+            return false;
+        }
+    }
+    true
+}
+
+fn corridor(track: &Track, t: f64) -> Vec<CorridorPoint> {
+    (0..LANE_SAMPLES)
+        .map(|i| {
+            let tt = t + i as f64 * f64::from(LANE_STEP_S);
+            let pose = track.pose_at(tt);
+            let next = track.pose_at(tt + 0.05);
+            let ahead = 0.05_f64;
+            if pose.in_vehicle {
+                CorridorPoint {
+                    at: pose.vehicle,
+                    velocity: [pose.vehicle_velocity[0], pose.vehicle_velocity[1]],
+                }
+            } else {
+                let at = pose.ped;
+                let d = [
+                    (next.ped[0] - at[0]) as f64 / ahead,
+                    (next.ped[1] - at[1]) as f64 / ahead,
+                ];
+                CorridorPoint {
+                    at,
+                    velocity: [d[0] as f32, d[1] as f32],
+                }
+            }
+        })
+        .collect()
+}
+
+fn lane_reserve(
+    handlers: &Handlers,
+    lane: &mut Lane,
+    track: &Track,
+    ped: [u64; 2],
+    t: f64,
+    current_car: Option<[u64; 2]>,
+) {
+    for Pending { car, height, gap } in lane.pending.drain(..) {
+        let removed = !entity_exists(handlers, car) || coords_of(handlers, car)[2] < height - 30.0;
+        if removed {
+            lane.cleared.insert(car);
+        }
+        tracing::info!(target: LOG_TARGET, t = format_args!("{t:.2}"), gap = format_args!("{gap:.1}"), removed, "script play: lane");
+    }
+    if lane.original.is_none() {
+        // SAFETY: verified getter on the script thread.
+        let cells = unsafe { handlers.call(NATIVE_GET_PLAYERS_LAST_VEHICLE, &[], 2) };
+        lane.original = Some([cells.0[0], cells.0[1]]);
+    }
+    if t < lane.next {
+        return;
+    }
+    lane.next = t + f64::from(LANE_STEP_S);
+    let route = corridor(track, t);
+    lane.cars.clear();
+    let mut scout = ped;
+    for ahead in [Some(LANE_SAMPLES / 2), Some(LANE_SAMPLES - 1), None] {
+        nearby_vehicles(handlers, scout, |other| {
+            if Some(other) != current_car
+                && Some(other) != lane.original
+                && !lane.cars.iter().any(|&(id, _)| id == other)
+            {
+                lane.cars.push((other, coords_of(handlers, other)));
+            }
+        });
+        let Some(index) = ahead else {
+            break;
+        };
+        let goal = route[index].at;
+        let mut best = distance3(coords_of(handlers, scout), goal);
+        let mut driver = None;
+        for &(car, pos) in &lane.cars {
+            let d = distance3(pos, goal);
+            if d < best {
+                // SAFETY: verified getter on the script thread.
+                let cells = unsafe { handlers.call(NATIVE_GET_DRIVER_OF_VEHICLE, &car, 2) };
+                let next = [cells.0[0], cells.0[1]];
+                if next != [0, 0] && next != scout && entity_exists(handlers, next) {
+                    best = d;
+                    driver = Some(next);
+                }
+            }
+        }
+        let Some(next) = driver else {
+            break;
+        };
+        scout = next;
+    }
+    let mut deferred = Vec::new();
+    for &(other, pos) in &lane.cars {
+        if !entity_exists(handlers, other) {
+            continue;
+        }
+        let velocity = unsafe {
+            manhattan_coords(handlers.call(
+                NATIVE_GET_ENTITY_VELOCITY,
+                &[other[0], other[1], u32::MAX as u64],
+                2,
+            ))
+        };
+        if intercepts(&route, pos, velocity) && ambient(handlers, ped, other) {
+            let [x, y, z] = pos;
+            let [xy, below] = vector([x, y, z - 65.0]);
+            // SAFETY: verified writer on the script thread; the reference's
+            // lane deferral layout.
+            unsafe {
+                handlers.call(
+                    NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
+                    &[other[0], other[1], xy, below, 1, 1, 0, bits(-1.0)],
+                    0,
+                );
+            }
+            deferred.push(Pending {
+                car: other,
+                height: z,
+                gap: distance3(route[0].at, pos),
+            });
+        }
+    }
+    for pending in deferred {
+        lane.pending.push(pending);
+    }
+}
+
+/// Each tick's deterministic world clearing: all five density multipliers at
+/// zero (the reference's `no_population`), the ambient road population and
+/// pedestrians around the player cleared, `CLEAR_AREA` at the player and
+/// ahead on the recorded route (the reference's flags `0x0B5C0583`), and the
+/// lane corridor's ambient vehicles deferred underground.
+fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], world: Option<[f32; 3]>, t: f64) {
+    let handlers = &play.handlers;
+    // SAFETY: verified writers on the script thread; one cell per call.
+    unsafe {
+        for id in [
+            NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+            NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+            NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+        ] {
+            handlers.call(id, &[bits(0.0)], 0);
+        }
+        handlers.call(NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, &[], 0);
+    }
+    let at = world.unwrap_or_else(|| coords_of(handlers, ped));
+    let [xy, z] = vector(at);
+    // SAFETY: verified writers on the script thread; the reference's
+    // `clear_area` / `clear_streets` layouts.
+    unsafe {
+        handlers.call(
+            NATIVE_CLEAR_AREA_OF_PEDS,
+            &[xy, z, bits(40.0), 0, 0, 0],
+            0,
+        );
+        handlers.call(NATIVE_CLEAR_AREA, &[xy, z, bits(10.0), 0x0B5C_0583], 0);
+    }
+    for ahead in [0.5_f64, 1.0] {
+        let pose = play.track.pose_at(t + ahead);
+        let at = if pose.in_vehicle { pose.vehicle } else { pose.ped };
+        let [xy, z] = vector(at);
+        // SAFETY: as above, ahead of the player on the recorded path.
+        unsafe {
+            handlers.call(NATIVE_CLEAR_AREA, &[xy, z, bits(10.0), 0x0B5C_0583], 0);
+        }
+    }
+    let current_car = match state.mode {
+        Mode::InVehicle(car) => Some(car),
+        _ => None,
+    };
+    lane_reserve(handlers, &mut state.lane, &play.track, ped, t, current_car);
+}
+
+fn create_vehicle(
+    handlers: &Handlers,
+    base: usize,
+    pose: [f32; 3],
+    heading_radians: f32,
+    token: u32,
+) -> Result<Box<[u64; 4]>, String> {
+    // The reference's `spawn_vehicle`: the 96-byte block as the title's own
+    // calls fill it — model at +0x00, no setup (-1) at +0x1C, position at
+    // +0x20, heading at +0x30 (radians), flags 0x10100 at +0x38, -1.0f at
+    // +0x54; then the type token.
+    let p = vector(pose);
+    let mut cells = [0u64; 14];
+    cells[0] = TEMPESTA;
+    cells[3] = 0xffff_ffff_u64 << 32;
+    cells[4] = p[0];
+    cells[5] = p[1];
+    cells[6] = bits(heading_radians);
+    cells[7] = 0x10100;
+    cells[10] = 0xbf80_0000_0000_0000;
+    cells[13] = u64::from(token);
+    // SAFETY: verified create native on the script thread; one result cell.
+    let task = unsafe { handlers.call(NATIVE_VI_CREATE_VEHICLE_ASYNC, &cells, 1).0[0] };
+    if task == 0 || !read_bytes(task, &mut [0u8; 0x40]) {
+        return Err("the vehicle create native gave no task".into());
+    }
+    let mut holder = Box::new([0u64; 4]);
+    let pin: extern "win64" fn(*mut u64, u64) =
+        // SAFETY: the table's verified pin helper at its .pdata function start.
+        unsafe { std::mem::transmute(base + PIN_RVA) };
+    // SAFETY: live task and a holder of ours, the reference's layout.
+    pin(holder.as_mut_ptr(), task);
+    if holder[0] as u32 == 0 {
+        return Err("the vehicle create task could not be held".into());
+    }
+    Ok(holder)
+}
+
+fn poll_task(base: usize, spawn: &mut SpawnState) -> Result<Option<[u64; 2]>, String> {
+    let Some(holder) = spawn.held.as_mut() else {
+        return Ok(None);
+    };
+    let handle = holder[0] as u32;
+    let Some(at) = resolve_strong(handle) else {
+        return Ok(None);
+    };
+    let mut q = [0u64; 8];
+    if !read_block(at, &mut q) {
+        return Ok(None);
+    }
+    // Task layout: status byte +0x12 (5 done), +0x20 error, +0x28 entity.
+    if (q[2] >> 16) & 0xff != 5 {
+        return Ok(None);
+    }
+    let unpin: extern "win64" fn(*mut u64, u64) =
+        // SAFETY: verified helper at its .pdata function start.
+        unsafe { std::mem::transmute(base + UNPIN_RVA) };
+    // SAFETY: live holder and the task's status is done.
+    unpin(holder.as_mut_ptr(), 0);
+    spawn.released = true;
+    spawn.held = None;
+    if q[4] != 0 {
+        return Err("the title refused the vehicle".into());
+    }
+    let vehicle = [q[5], q[6]];
+    if vehicle == [0, 0] {
+        return Err("the vehicle create gave none".into());
+    }
+    Ok(Some(vehicle))
+}
+
+fn progress_spawn(
+    play: &Play,
+    thread: usize,
+    spawn: &mut SpawnState,
+) -> Result<Option<[u64; 2]>, String> {
+    if spawn.held.is_none() && !spawn.released {
+        let program = current_program(thread)
+            .ok_or_else(|| "the script thread has no live program for the vehicle task".to_owned())?;
+        let token = find_token(program, SPAWN_TASK_HASH)
+            .ok_or_else(|| "no vehicle task token in the live script program".to_owned())?;
+        let holder = create_vehicle(
+            &play.handlers,
+            play.base,
+            spawn.pose,
+            spawn.heading_deg.to_radians(),
+            token,
+        )?;
+        spawn.held = Some(holder);
+        tracing::info!(
+            target: LOG_TARGET,
+            pose = format_args!("({:.2}, {:.2}, {:.2})", spawn.pose[0], spawn.pose[1], spawn.pose[2]),
+            heading = format_args!("{:.1}", spawn.heading_deg),
+            model = format_args!("{:#x}", TEMPESTA),
+            "script play: spawning the vehicle"
+        );
+    }
+    if spawn.since.elapsed().as_secs_f64() > SPAWN_WAIT_S {
+        return Err(format!("the vehicle was not made in {SPAWN_WAIT_S} s"));
+    }
+    poll_task(play.base, spawn)
+}
+
+/// One script tick: the playback state machine.
+///
+/// # Safety
+/// Called on the title's script thread from the probe's gate, with the
+/// handlers verified at install; the writes are the playback itself.
+pub unsafe fn tick(
+    thread: usize,
+    frame: u32,
+    ped: [u64; 2],
+    world: Option<([f32; 3], [u64; 2])>,
+) {
+    let Some(play) = PLAY.get() else { return };
+    let mut state = play.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.ended {
+        return;
+    }
+    let first = play.track.first_seconds();
+    if !state.clock.started() {
+        state.clock.start();
+        tracing::info!(
+            target: LOG_TARGET,
+            frame,
+            t = format_args!("{:.3}", first),
+            path = %play.path.display(),
+            "script play: start"
+        );
+    }
+    // The invincible player, once at start (the reference's `Run::prepare` /
+    // `benchmark_conditions`).
+    if state.ticks == 0 {
+        // SAFETY: verified writer on the script thread.
+        unsafe {
+            play.handlers
+                .call(NATIVE_SET_ENTITY_INVINCIBLE, &[ped[0], ped[1], 1], 0);
+        }
+    }
+    let mut t = state.clock.t(first);
+    clear_world(play, &mut state, ped, world.map(|w| w.0), t);
+
+    // Events crossed up to t, in row order.
+    while state.next_event < play.track.events().len()
+        && play.track.events()[state.next_event].time <= t
+    {
+        let event = play.track.events()[state.next_event];
+        state.next_event += 1;
+        let pose = play.track.row_pose(event.row);
+        match event.kind {
+            EventKind::Teleport => {
+                let handlers = &play.handlers;
+                match state.mode {
+                    Mode::InVehicle(car) => {
+                        snap_to(handlers, car, pose.vehicle, pose.vehicle_heading);
+                        snap_to(handlers, ped, pose.ped, pose.ped_heading);
+                    }
+                    _ => snap_to(handlers, ped, pose.ped, pose.ped_heading),
+                }
+                state.teleports += 1;
+                state.resync.reset();
+                tracing::info!(
+                    target: LOG_TARGET,
+                    t = format_args!("{:.2}", event.time),
+                    row = event.row,
+                    in_vehicle = pose.in_vehicle,
+                    at = format_args!("({:.2}, {:.2}, {:.2})", pose.ped[0], pose.ped[1], pose.ped[2]),
+                    "script play: teleport"
+                );
+            }
+            EventKind::EnterVehicle => {
+                state.clock.pause_at(first, event.time);
+                t = event.time;
+                state.cursor.at(&play.track, t);
+                state.running = false;
+                let mut spawn = SpawnState::new(pose.vehicle, pose.vehicle_heading);
+                spawn.since = Instant::now();
+                state.mode = Mode::Spawning;
+                *play.spawn.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawn);
+                tracing::info!(
+                    target: LOG_TARGET,
+                    t = format_args!("{:.2}", event.time),
+                    row = event.row,
+                    at = format_args!("({:.2}, {:.2}, {:.2})", pose.vehicle[0], pose.vehicle[1], pose.vehicle[2]),
+                    heading = format_args!("{:.1}", pose.vehicle_heading),
+                    "script play: enter vehicle"
+                );
+                break;
+            }
+            EventKind::ExitVehicle => {
+                if let Mode::InVehicle(car) = state.mode {
+                    let handlers = &play.handlers;
+                    // SAFETY: verified natives on the script thread; the
+                    // reference's release layouts.
+                    unsafe {
+                        handlers.call(
+                            NATIVE_CLEAR_PED_TASKS_IMMEDIATELY,
+                            &[ped[0], ped[1], 0, 0],
+                            0,
+                        );
+                        handlers.call(NATIVE_SET_ENTITY_INVINCIBLE, &[car[0], car[1], 0], 0);
+                        let mut handle = car;
+                        let ptr = (&mut handle as *mut [u64; 2]) as u64;
+                        handlers.call(NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED, &[ptr], 0);
+                    }
+                    snap_to(handlers, ped, pose.ped, pose.ped_heading);
+                    state.mode = Mode::OnFoot;
+                    state.running = false;
+                    state.resync.reset();
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        t = format_args!("{:.2}", event.time),
+                        row = event.row,
+                        at = format_args!("({:.2}, {:.2}, {:.2})", pose.ped[0], pose.ped[1], pose.ped[2]),
+                        heading = format_args!("{:.1}", pose.ped_heading),
+                        "script play: exit vehicle"
+                    );
+                }
+            }
+        }
+    }
+
+    // A spawn in progress: poll the task; once the car exists and the ped is
+    // seated, resume the route clock.
+    if let Mode::Spawning = state.mode {
+        let mut slot = play.spawn.lock().unwrap_or_else(|e| e.into_inner());
+        let done = match slot.as_mut() {
+            Some(spawn) => progress_spawn(play, thread, spawn),
+            None => Err("no vehicle spawn state".to_owned()),
+        };
+        match done {
+            Ok(Some(car)) => {
+                let handlers = &play.handlers;
+                // The reference's `spawn_car` post-create setup.
+                // SAFETY: verified natives on the script thread; reference layouts.
+                unsafe {
+                    handlers.call(NATIVE_SET_VEHICLE_DOORS_LOCKED, &[car[0], car[1], 1], 0);
+                    handlers.call(NATIVE_SET_VEHICLE_NEEDS_KEYS, &[car[0], car[1], 0], 0);
+                    handlers.call(NATIVE_SET_VEHICLE_NEVER_UNLOCKS, &[car[0], car[1], 0], 0);
+                    handlers.call(NATIVE_SET_ENTITY_INVINCIBLE, &[car[0], car[1], 1], 0);
+                    handlers.call(
+                        NATIVE_SET_PED_INTO_VEHICLE,
+                        &[ped[0], ped[1], car[0], car[1], u64::from(u32::MAX)],
+                        0,
+                    );
+                }
+                *slot = None;
+                drop(slot);
+                state.mode = Mode::InVehicle(car);
+                state.resync.reset();
+                state.clock.resume();
+                t = state.clock.t(first);
+                tracing::info!(
+                    target: LOG_TARGET,
+                    t = format_args!("{t:.2}"),
+                    car = format_args!("{:#x}:{:#x}", car[0], car[1]),
+                    "script play: vehicle ready, ped seated"
+                );
+            }
+            Ok(None) => {
+                larp_hle::modules::gameinput::set_route_pad(Some(larp_hle::modules::gameinput::RoutePad::default()));
+                return;
+            }
+            Err(error) => {
+                *slot = None;
+                drop(slot);
+                state.failed_spawns += 1;
+                state.mode = Mode::OnFoot;
+                state.running = false;
+                state.resync.reset();
+                state.clock.resume();
+                t = state.clock.t(first);
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    t = format_args!("{t:.2}"),
+                    error = %error,
+                    "script play: vehicle spawn failed; continuing on foot"
+                );
+            }
+        }
+    }
+
+    if play.track.finished(t) {
+        state.ended = true;
+        larp_hle::modules::gameinput::set_route_pad(Some(larp_hle::modules::gameinput::RoutePad::default()));
+        tracing::info!(
+            target: LOG_TARGET,
+            ticks = state.ticks,
+            t = format_args!("{t:.2}"),
+            cleared = state.lane.cleared.len(),
+            teleports = state.teleports,
+            resyncs = state.resync.count(),
+            failed_spawns = state.failed_spawns,
+            "script play: end"
+        );
+        return;
+    }
+
+    let pose = state.cursor.at(&play.track, t);
+    let handlers = &play.handlers;
+    let mut pad = larp_hle::modules::gameinput::RoutePad::default();
+    let mut actual = match state.mode {
+        Mode::InVehicle(car) => coords_of(handlers, car),
+        _ => coords_of(handlers, ped),
+    };
+    match state.mode {
+        Mode::OnFoot => {
+            let heading = heading_of(handlers, ped);
+            let target = play.track.pose_at(t + WALK_LOOKAHEAD_S).ped;
+            let command = foot_command(actual, heading, target, pose.ped_speed);
+            if state.running != command.running {
+                reset_movement(handlers, ped);
+                state.running = command.running;
+            }
+            if command.running {
+                // SAFETY: verified writers on the script thread; the
+                // reference's `walk` min/desired move-blend layouts.
+                unsafe {
+                    handlers.call(
+                        NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO,
+                        &[ped[0], ped[1], bits(2.1)],
+                        0,
+                    );
+                    handlers.call(
+                        NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO,
+                        &[ped[0], ped[1], bits(2.2)],
+                        0,
+                    );
+                }
+            }
+            set_velocity_xy(handlers, ped, command.velocity[0], command.velocity[1]);
+            pad.left_x = command.stick_x;
+            pad.left_y = command.stick_y;
+            actual = coords_of(handlers, ped);
+        }
+        Mode::InVehicle(car) => {
+            let heading = heading_of(handlers, car);
+            let look = play.track.pose_at(t + DRIVE_LOOKAHEAD_S).vehicle_velocity;
+            let command = drive_command(
+                actual,
+                heading,
+                pose.vehicle,
+                [pose.vehicle_velocity[0], pose.vehicle_velocity[1]],
+                [look[0], look[1]],
+            );
+            // SAFETY: verified writers on the script thread; the reference's
+            // `drive` angular-velocity and velocity layouts.
+            unsafe {
+                handlers.call(
+                    NATIVE_SET_ENTITY_ANGULAR_VELOCITY,
+                    &[car[0], car[1], 0, bits(command.angular_z)],
+                    0,
+                );
+            }
+            set_velocity_xy(handlers, car, command.velocity[0], command.velocity[1]);
+            pad.left_x = command.stick_x;
+            pad.left_trigger = command.left_trigger;
+            pad.right_trigger = command.right_trigger;
+            actual = coords_of(handlers, car);
+        }
+        Mode::Spawning => {}
+    }
+    larp_hle::modules::gameinput::set_route_pad(Some(pad));
+
+    // Divergence and bounded re-sync.
+    let recorded = if pose.in_vehicle { pose.vehicle } else { pose.ped };
+    let error_m = distance3(actual, recorded);
+    state.last_error_m = error_m;
+    state.last_actual = actual;
+    state.last_recorded = recorded;
+    if state.resync.update(t, error_m) {
+        match state.mode {
+            Mode::InVehicle(car) => {
+                snap_to(handlers, car, pose.vehicle, pose.vehicle_heading);
+                snap_to(handlers, ped, pose.ped, pose.ped_heading);
+            }
+            _ => snap_to(handlers, ped, pose.ped, pose.ped_heading),
+        }
+        tracing::info!(
+            target: LOG_TARGET,
+            t = format_args!("{t:.2}"),
+            error_m = format_args!("{error_m:.1}"),
+            resyncs = state.resync.count(),
+            "script play: re-sync to the recorded pose"
+        );
+    } else if error_m > RESYNC_ERROR_M
+        && state.resync.count() >= state.resync.limit()
+        && !state.limit_warned
+    {
+        state.limit_warned = true;
+        tracing::warn!(
+            target: LOG_TARGET,
+            t = format_args!("{t:.2}"),
+            error_m = format_args!("{error_m:.1}"),
+            resyncs = state.resync.count(),
+            "script play: re-sync limit reached; staying divergent"
+        );
+    }
+
+    state.ticks += 1;
+    if state.ticks.is_multiple_of(LOG_TICKS) {
+        tracing::info!(
+            target: LOG_TARGET,
+            frame,
+            t = format_args!("{t:.2}"),
+            recorded = format_args!("({:.2}, {:.2}, {:.2})", recorded[0], recorded[1], recorded[2]),
+            actual = format_args!("({:.2}, {:.2}, {:.2})", actual[0], actual[1], actual[2]),
+            error_m = format_args!("{error_m:.2}"),
+            cleared = state.lane.cleared.len(),
+            teleports = state.teleports,
+            resyncs = state.resync.count(),
+            "script play: ticks"
+        );
+    }
+}
+
+/// Unused reference helpers kept out of the compiled path? None: the
+/// handlers below are the ones the state machine calls.
+
 #[cfg(test)]
 mod tests {
     use super::route_play_path_from;

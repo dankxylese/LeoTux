@@ -302,6 +302,7 @@ pub fn run(
     drop(_title_watchdog);
     crate::script_probe::report();
     crate::script_route::report();
+    crate::script_play::report();
     println!("title exited with {code}");
     Ok(())
 }
