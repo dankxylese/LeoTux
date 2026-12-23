@@ -1,4 +1,62 @@
-//! test-first: route pad channel merge (tests only).
+//! The route playback's pad channel (`LARP_SCRIPT_ROUTE_PLAY`): one state
+//! for host pad slot 0, set once per script tick by `apps/larp`'s
+//! `script_play`, merged over the sources below it by [`Routed`].
+//!
+//! Precedence on slot 0 is **route over script over host**: the route pad
+//! replaces the whole slot-0 state (buttons, sticks, triggers) that
+//! `script::Scripted` and the host produced, for the tick it is set. The
+//! input script's held keyboard keys are not touched and still reach the
+//! title (so a key can be held to skip a cutscene while the route drives),
+//! and its pad steps are overridden only while the route is active; when the
+//! route is [`set_route_pad`]`(None)` the script and host state comes back.
+//! Slots 1-3 are the host's as before.
+
+use std::sync::Mutex;
+
+use super::{PadState, Rumbler, Source};
+
+/// The pad state the route playback drives on host slot 0. Every field is
+/// written each tick: buttons are the title's pad bits (see [`buttons`]),
+/// sticks are `-1..=1` (x right, y up) and triggers `0..=1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoutePad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+/// The pad button bits [`RoutePad::buttons`] carries, as `gameinput` maps
+/// them to the title's buttons.
+pub mod buttons {
+    pub const MENU: u32 = super::super::MENU;
+    pub const VIEW: u32 = super::super::VIEW;
+    pub const A: u32 = super::super::A;
+    pub const B: u32 = super::super::B;
+    pub const X: u32 = super::super::X;
+    pub const Y: u32 = super::super::Y;
+    pub const UP: u32 = super::super::UP;
+    pub const DOWN: u32 = super::super::DOWN;
+    pub const LEFT: u32 = super::super::LEFT;
+    pub const RIGHT: u32 = super::super::RIGHT;
+    pub const LEFT_SHOULDER: u32 = super::super::LEFT_SHOULDER;
+    pub const RIGHT_SHOULDER: u32 = super::super::RIGHT_SHOULDER;
+    pub const LEFT_STICK: u32 = super::super::LEFT_STICK;
+    pub const RIGHT_STICK: u32 = super::super::RIGHT_STICK;
+}
+
+static ROUTE: Mutex<Option<RoutePad>> = Mutex::new(None);
+
+/// Sets the route's slot-0 pad state, or `None` to hand slot 0 back to the
+/// script and host sources.
+pub fn set_route_pad(pad: Option<RoutePad>) {
+    *ROUTE.lock().unwrap_or_else(|e| e.into_inner()) = pad;
+}
+
+/// The current route pad state, if any.
 #[cfg(test)]
 pub fn route_pad() -> Option<RoutePad> {
     *ROUTE.lock().unwrap_or_else(|e| e.into_inner())

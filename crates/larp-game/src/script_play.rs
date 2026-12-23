@@ -1,4 +1,680 @@
-//! test-first: route playback pure pieces (tests only).
+//! The route playback's pure pieces (s36 L4b): the recorded CSV track, its
+//! cursor and interpolation, teleport and vehicle-transition detection, the
+//! steering geometry the reference's `walk`/`drive` use, the re-sync rule and
+//! the lane corridor test.
+//!
+//! Nothing here touches title memory or the file system: `apps/larp`'s
+//! `script_play` module reads the CSV into [`Track`], ticks the state machine
+//! on the probe's `script_call` detour and calls the verified natives.
+//!
+//! Times are the recorded `seconds` column. The playback starts at the first
+//! recorded row's time and advances monotonically; positions interpolate
+//! linearly, headings by the shortest angle, and a row's timestamp lands
+//! exactly on that row's pose.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::hooks::*;
+use crate::script_route::CSV_HEADER;
+
+/// A recorded jump further than this between consecutive samples (same
+/// in-vehicle state) is a teleport point.
+pub const TELEPORT_JUMP_M: f32 = 50.0;
+/// Re-sync to the recorded pose after this much position error ...
+pub const RESYNC_ERROR_M: f32 = 15.0;
+/// ... held for longer than this many seconds ...
+pub const RESYNC_HOLD_S: f64 = 1.0;
+/// ... at most this many times per run (bounded, logged).
+pub const RESYNC_LIMIT: u32 = 50;
+/// A playback line every this many script ticks.
+pub const LOG_TICKS: u64 = 600;
+/// Seconds the walk looks ahead on the recorded path (the reference's `walk`
+/// uses `t + 0.35`).
+pub const WALK_LOOKAHEAD_S: f64 = 0.35;
+/// Seconds the drive looks ahead for the direction (the reference's `drive`
+/// reads the road at `t + 0.12`).
+pub const DRIVE_LOOKAHEAD_S: f64 = 0.12;
+/// Above this recorded speed the ped is running (move-blend natives).
+pub const RUN_SPEED_MPS: f32 = 4.0;
+/// The on-foot velocity is capped here.
+pub const MAX_FOOT_SPEED_MPS: f32 = 6.5;
+/// The lane corridor: samples ahead, step in seconds (the reference's
+/// `lane.rs`).
+pub const LANE_STEP_S: f32 = 0.08;
+pub const LANE_SAMPLES: usize = 26;
+/// The title's vehicle-create task type hash (`route/downtown.rs`).
+pub const SPAWN_TASK_HASH: u64 = 0xB160_382E_3F59_FF92;
+/// The title's task pin/unpin helpers (`route/downtown.rs`), verified as
+/// `.pdata` function starts in the retail image.
+pub const PIN_RVA: usize = 0x381_A110;
+pub const UNPIN_RVA: usize = 0x205_D410;
+/// The fixed vehicle model the playback spawns at a recorded `in_vehicle`
+/// transition: the reference's rush-hour car.
+pub const TEMPESTA: u64 = 0xC5DF_EB18_0225_A12A;
+/// A spawned vehicle that has not appeared after this many seconds is given
+/// up on (the reference's `SPAWN_WAIT`).
+pub const SPAWN_WAIT_S: f64 = 30.0;
+
+/// Every native the playback calls, as `SCRIPT_HOOK_NATIVES` ids: the
+/// install verifies them all through `find_handlers` before installing.
+pub const PLAY_NATIVES: [u64; 39] = [
+    NATIVE_PLAYER_PED_ID,
+    NATIVE_GET_ENTITY_COORDS,
+    NATIVE_GET_VEHICLE_PED_IS_USING,
+    NATIVE_GET_ENTITY_HEADING,
+    NATIVE_GET_ENTITY_VELOCITY,
+    NATIVE_SET_ENTITY_HEADING,
+    NATIVE_SET_ENTITY_VELOCITY,
+    NATIVE_SET_ENTITY_ANGULAR_VELOCITY,
+    NATIVE_SET_ENTITY_COORDS_NO_OFFSET,
+    NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
+    NATIVE_SET_ENTITY_INVINCIBLE,
+    NATIVE_REQUEST_COLLISION_AT_COORD,
+    NATIVE_CLEAR_AREA,
+    NATIVE_CLEAR_AREA_OF_PEDS,
+    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION,
+    NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_VI_CREATE_VEHICLE_ASYNC,
+    NATIVE_SET_PED_INTO_VEHICLE,
+    NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO,
+    NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO,
+    NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO,
+    NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO,
+    NATIVE_SET_VEHICLE_DOORS_LOCKED,
+    NATIVE_SET_VEHICLE_NEEDS_KEYS,
+    NATIVE_SET_VEHICLE_NEVER_UNLOCKS,
+    NATIVE_DOES_ENTITY_EXIST,
+    NATIVE_GET_PLAYERS_LAST_VEHICLE,
+    NATIVE_GET_ENTITY_POPULATION_TYPE,
+    NATIVE_GET_VEHICLE_MAX_PASSENGERS,
+    NATIVE_GET_PED_IN_VEHICLE_SEAT,
+    NATIVE_IS_PED_A_PLAYER,
+    NATIVE_GET_DRIVER_OF_VEHICLE,
+    NATIVE_GET_PED_NEARBY_VEHICLES,
+    NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
+    NATIVE_CLEAR_PED_TASKS_IMMEDIATELY,
+];
+
+/// One recorded route sample, the columns playback reads out of
+/// [`CSV_HEADER`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Row {
+    pub seconds: f64,
+    pub ped: [f32; 3],
+    pub ped_heading: f32,
+    pub in_vehicle: bool,
+    pub vehicle: [f32; 3],
+    pub vehicle_heading: f32,
+    pub vehicle_velocity: [f32; 3],
+    pub vehicle_speed: f32,
+}
+
+/// What the recorded path does at a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// `in_vehicle` 0 -> 1: spawn a vehicle and put the ped in it.
+    EnterVehicle,
+    /// `in_vehicle` 1 -> 0: leave the vehicle at the recorded ped pose.
+    ExitVehicle,
+    /// A recorded jump: place the entity (and vehicle) at the recorded pose.
+    Teleport,
+}
+
+/// An event at a recorded row's timestamp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Event {
+    pub time: f64,
+    /// Row index the event lands on.
+    pub row: usize,
+    pub kind: EventKind,
+}
+
+/// A pose interpolated from the tracked rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub ped: [f32; 3],
+    pub ped_heading: f32,
+    /// Recorded ped ground speed (m/s) over the segment.
+    pub ped_speed: f32,
+    pub in_vehicle: bool,
+    pub vehicle: [f32; 3],
+    pub vehicle_heading: f32,
+    pub vehicle_velocity: [f32; 3],
+    pub vehicle_speed: f32,
+}
+
+impl Pose {
+    fn of(row: &Row) -> Self {
+        Self {
+            ped: row.ped,
+            ped_heading: row.ped_heading,
+            ped_speed: 0.0,
+            in_vehicle: row.in_vehicle,
+            vehicle: row.vehicle,
+            vehicle_heading: row.vehicle_heading,
+            vehicle_velocity: row.vehicle_velocity,
+            vehicle_speed: row.vehicle_speed,
+        }
+    }
+}
+
+/// A parsed route recording: its rows and the events between them.
+#[derive(Debug, Clone)]
+pub struct Track {
+    rows: Vec<Row>,
+    events: Vec<Event>,
+    vehicle_segments: usize,
+    teleports: usize,
+}
+
+fn number(column: &str, line: usize, value: &str) -> Result<f32, String> {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("row {line}: `{column}` `{value}` is not a number"))
+}
+
+fn seconds(column: &str, line: usize, value: &str) -> Result<f64, String> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| format!("row {line}: `{column}` `{value}` is not a non-negative number"))
+}
+
+impl Track {
+    /// Parses a recorder CSV. The header must be exactly [`CSV_HEADER`];
+    /// every non-empty row must have its 23 columns, finite numbers, an
+    /// `in_vehicle` of 0 or 1, and non-decreasing `seconds`. At least two
+    /// rows are needed.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim_start_matches('\u{FEFF}');
+        let mut lines = text.lines().map(|line| line.trim_end_matches('\r'));
+        let header = lines.next().ok_or_else(|| "the file is empty".to_owned())?;
+        if header != CSV_HEADER {
+            return Err(format!(
+                "the header is not the route CSV header ({} columns)",
+                CSV_HEADER.split(',').count()
+            ));
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for (offset, line) in lines.enumerate() {
+            let line_number = offset + 2;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let cells: Vec<&str> = line.split(',').collect();
+            if cells.len() != 23 {
+                return Err(format!(
+                    "row {line_number}: {} columns, not 23",
+                    cells.len()
+                ));
+            }
+            let in_vehicle = match cells[8].trim() {
+                "0" => false,
+                "1" => true,
+                other => {
+                    return Err(format!(
+                        "row {line_number}: `in_vehicle` `{other}` is not 0 or 1"
+                    ));
+                }
+            };
+            let row = Row {
+                seconds: seconds("seconds", line_number, cells[1])?,
+                ped: [
+                    number("ped_x", line_number, cells[4])?,
+                    number("ped_y", line_number, cells[5])?,
+                    number("ped_z", line_number, cells[6])?,
+                ],
+                ped_heading: number("ped_heading", line_number, cells[7])?,
+                in_vehicle,
+                vehicle: [
+                    number("vehicle_x", line_number, cells[10])?,
+                    number("vehicle_y", line_number, cells[11])?,
+                    number("vehicle_z", line_number, cells[12])?,
+                ],
+                vehicle_heading: number("vehicle_heading", line_number, cells[13])?,
+                vehicle_velocity: [
+                    number("vehicle_vx", line_number, cells[14])?,
+                    number("vehicle_vy", line_number, cells[15])?,
+                    number("vehicle_vz", line_number, cells[16])?,
+                ],
+                vehicle_speed: number("vehicle_speed", line_number, cells[17])?,
+            };
+            if let Some(previous) = rows.last()
+                && row.seconds < previous.seconds
+            {
+                return Err(format!(
+                    "row {line_number}: `seconds` {} goes back from {}",
+                    row.seconds, previous.seconds
+                ));
+            }
+            rows.push(row);
+        }
+        if rows.is_empty() {
+            return Err("no route rows".to_owned());
+        }
+        if rows.len() < 2 {
+            return Err("a route needs at least two rows".to_owned());
+        }
+        let mut events = Vec::new();
+        let mut vehicle_segments = 0;
+        let mut teleports = 0;
+        for index in 1..rows.len() {
+            let (a, b) = (rows[index - 1], rows[index]);
+            let kind = if a.in_vehicle != b.in_vehicle {
+                if b.in_vehicle {
+                    vehicle_segments += 1;
+                    EventKind::EnterVehicle
+                } else {
+                    EventKind::ExitVehicle
+                }
+            } else if is_jump(&a, &b) {
+                teleports += 1;
+                EventKind::Teleport
+            } else {
+                continue;
+            };
+            events.push(Event { time: b.seconds, row: index, kind });
+        }
+        Ok(Self { rows, events, vehicle_segments, teleports })
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn first_seconds(&self) -> f64 {
+        self.rows[0].seconds
+    }
+
+    pub fn last_seconds(&self) -> f64 {
+        self.rows[self.rows.len() - 1].seconds
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.last_seconds() - self.first_seconds()
+    }
+
+    pub fn vehicle_segments(&self) -> usize {
+        self.vehicle_segments
+    }
+
+    pub fn teleport_count(&self) -> usize {
+        self.teleports
+    }
+
+    /// Whether time `t` has reached (or passed) the last sample.
+    pub fn finished(&self, t: f64) -> bool {
+        t >= self.last_seconds()
+    }
+
+    /// The recorded pose at row `index`.
+    pub fn row_pose(&self, index: usize) -> Pose {
+        Pose::of(&self.rows[index.min(self.rows.len() - 1)])
+    }
+
+    /// The interpolated pose at `t` (clamped to the first and last rows),
+    /// without a cursor: for lookahead points.
+    pub fn pose_at(&self, t: f64) -> Pose {
+        let last = self.rows.len() - 1;
+        if t <= self.rows[0].seconds {
+            return Pose::of(&self.rows[0]);
+        }
+        if t >= self.rows[last].seconds {
+            return Pose::of(&self.rows[last]);
+        }
+        let index = self.rows.partition_point(|row| row.seconds <= t);
+        let index = index.saturating_sub(1).min(last);
+        if index >= last {
+            return Pose::of(&self.rows[last]);
+        }
+        let (a, b) = (&self.rows[index], &self.rows[index + 1]);
+        let alpha = if b.seconds > a.seconds {
+            ((t - a.seconds) / (b.seconds - a.seconds)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        between(a, b, alpha)
+    }
+}
+
+/// Whether `b` is a recorded teleport from `a`: same in-vehicle state, and
+/// either further than [`TELEPORT_JUMP_M`], or more than the recorded speed
+/// could cover in the elapsed time (with a 4 m floor).
+pub fn is_jump(a: &Row, b: &Row) -> bool {
+    if a.in_vehicle != b.in_vehicle {
+        return false;
+    }
+    let distance = if a.in_vehicle {
+        distance3(a.vehicle, b.vehicle)
+    } else {
+        distance3(a.ped, b.ped)
+    };
+    if distance > TELEPORT_JUMP_M {
+        return true;
+    }
+    if a.in_vehicle {
+        let dt = (b.seconds - a.seconds) as f32;
+        if dt > 0.0 {
+            let covered = a.vehicle_speed * dt;
+            return distance > covered + covered.max(4.0);
+        }
+    }
+    false
+}
+
+pub fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn between(a: &Row, b: &Row, alpha: f32) -> Pose {
+    // A state transition holds the previous row's pose until the event's
+    // timestamp: the vehicle or ped is placed on the transition row itself.
+    if a.in_vehicle != b.in_vehicle {
+        return Pose::of(a);
+    }
+    let lerp = |x: f32, y: f32| x + (y - x) * alpha;
+    let dt = b.seconds - a.seconds;
+    let ped_speed = if !a.in_vehicle && dt > 0.0 {
+        (distance3(a.ped, b.ped) as f64 / dt) as f32
+    } else {
+        0.0
+    };
+    Pose {
+        ped: [
+            lerp(a.ped[0], b.ped[0]),
+            lerp(a.ped[1], b.ped[1]),
+            lerp(a.ped[2], b.ped[2]),
+        ],
+        ped_heading: lerp_degrees(a.ped_heading, b.ped_heading, alpha),
+        ped_speed,
+        in_vehicle: a.in_vehicle,
+        vehicle: [
+            lerp(a.vehicle[0], b.vehicle[0]),
+            lerp(a.vehicle[1], b.vehicle[1]),
+            lerp(a.vehicle[2], b.vehicle[2]),
+        ],
+        vehicle_heading: lerp_degrees(a.vehicle_heading, b.vehicle_heading, alpha),
+        vehicle_velocity: [
+            lerp(a.vehicle_velocity[0], b.vehicle_velocity[0]),
+            lerp(a.vehicle_velocity[1], b.vehicle_velocity[1]),
+            lerp(a.vehicle_velocity[2], b.vehicle_velocity[2]),
+        ],
+        vehicle_speed: lerp(a.vehicle_speed, b.vehicle_speed),
+    }
+}
+
+/// The monotone playback cursor: advances through the rows as time
+/// advances and never goes back.
+#[derive(Debug, Default)]
+pub struct Cursor {
+    index: usize,
+}
+
+impl Cursor {
+    pub fn new() -> Self {
+        Self { index: 0 }
+    }
+
+    /// The row index the cursor last reached.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Advances to `t` and returns the interpolated pose. A query for a time
+    /// before the cursor's row returns that row's pose (the cursor is
+    /// monotonic); a time at or past the last row returns the last row.
+    pub fn at(&mut self, track: &Track, t: f64) -> Pose {
+        let last = track.rows.len() - 1;
+        while self.index < last && track.rows[self.index + 1].seconds <= t {
+            self.index += 1;
+        }
+        if self.index >= last {
+            return Pose::of(&track.rows[last]);
+        }
+        let a = &track.rows[self.index];
+        if t <= a.seconds {
+            return Pose::of(a);
+        }
+        let b = &track.rows[self.index + 1];
+        let alpha = if b.seconds > a.seconds {
+            ((t - a.seconds) / (b.seconds - a.seconds)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        between(a, b, alpha)
+    }
+}
+
+/// Wraps an angle in degrees to `[-180, 180)`.
+pub fn wrap_degrees(degrees: f32) -> f32 {
+    (degrees + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// The shortest signed angle from `actual` to `desired`, in degrees.
+pub fn heading_error_deg(desired: f32, actual: f32) -> f32 {
+    wrap_degrees(desired - actual)
+}
+
+/// The heading (degrees) of a world x/y direction, the title's convention:
+/// heading 0 faces +y, 90 faces -x.
+pub fn direction_heading_deg(x: f32, y: f32) -> f32 {
+    (-x).atan2(y).to_degrees()
+}
+
+/// A heading in degrees interpolated the shortest way.
+pub fn lerp_degrees(a: f32, b: f32, alpha: f32) -> f32 {
+    wrap_degrees(a + heading_error_deg(b, a) * alpha)
+}
+
+/// Wraps an angle in radians to `[-pi, pi)` (the reference's `turn`).
+pub fn turn_radians(radians: f32) -> f32 {
+    (radians + PI).rem_euclid(TAU) - PI
+}
+
+/// Turns a world x/y direction into a pad stick at `heading_deg`, scaled by
+/// `scale`: x right, y forward (the reference's `walk` projection).
+pub fn world_to_stick(direction: [f32; 2], heading_deg: f32, scale: f32) -> (f32, f32) {
+    let (s, c) = heading_deg.to_radians().sin_cos();
+    let x = (direction[0] * c + direction[1] * s) * scale;
+    let y = (-direction[0] * s + direction[1] * c) * scale;
+    (x, y)
+}
+
+/// What one on-foot tick drives: stick, velocity write and whether the ped
+/// is running (the move-blend natives).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootCommand {
+    pub stick_x: f32,
+    pub stick_y: f32,
+    pub velocity: [f32; 2],
+    pub running: bool,
+}
+
+/// The on-foot command toward `target` (the lookahead point) at the recorded
+/// `speed`: stick toward the target in the ped's heading frame, velocity
+/// along the direction at the recorded speed, running above
+/// [`RUN_SPEED_MPS`].
+pub fn foot_command(
+    actual: [f32; 3],
+    heading_deg: f32,
+    target: [f32; 3],
+    speed: f32,
+) -> FootCommand {
+    let dx = target[0] - actual[0];
+    let dy = target[1] - actual[1];
+    let length = dx.hypot(dy);
+    let speed = if speed.is_finite() { speed.clamp(0.0, MAX_FOOT_SPEED_MPS) } else { 0.0 };
+    let direction = if length > 1e-3 && speed > 0.05 {
+        [dx / length, dy / length]
+    } else {
+        [0.0, 0.0]
+    };
+    let running = speed >= RUN_SPEED_MPS;
+    let moving = direction != [0.0, 0.0];
+    let magnitude = if moving {
+        (speed / if running { 6.0 } else { 4.5 }).clamp(0.35, 1.0)
+    } else {
+        0.0
+    };
+    let (stick_x, stick_y) = world_to_stick(direction, heading_deg, magnitude);
+    FootCommand {
+        stick_x: stick_x.clamp(-1.0, 1.0),
+        stick_y: stick_y.clamp(-1.0, 1.0),
+        velocity: [direction[0] * speed, direction[1] * speed],
+        running,
+    }
+}
+
+/// What one driving tick drives: the reference's `drive()` writes and pad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DriveCommand {
+    /// Z angular velocity written with `SET_ENTITY_ANGULAR_VELOCITY`.
+    pub angular_z: f32,
+    pub stick_x: f32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    /// World x/y velocity written with `SET_ENTITY_VELOCITY`.
+    pub velocity: [f32; 2],
+    pub acceleration: f32,
+}
+
+/// The reference's `drive()` (rush_hour.rs): position correction on the
+/// recorded velocity, yaw toward the lookahead direction, angular velocity,
+/// and the pad's steering and throttle.
+pub fn drive_command(
+    actual: [f32; 3],
+    heading_deg: f32,
+    target: [f32; 3],
+    target_velocity: [f32; 2],
+    lookahead_velocity: [f32; 2],
+) -> DriveCommand {
+    let [vx, vy] = target_velocity;
+    let [nx, ny] = lookahead_velocity;
+    let dx = (target[0] - actual[0]) * 3.0;
+    let dy = (target[1] - actual[1]) * 3.0;
+    let correction = 1.0 / (dx.hypot(dy) / 8.0).max(1.0);
+    let yaw = turn_radians((-nx).atan2(ny) - heading_deg.to_radians());
+    let angular_z = (yaw * 9.0).clamp(-1.6, 1.6);
+    let x = vx + dx * correction;
+    let y = vy + dy * correction;
+    let acceleration = (nx.hypot(ny) - vx.hypot(vy)) / 0.12;
+    DriveCommand {
+        angular_z,
+        stick_x: (-yaw * 2.0).clamp(-1.0, 1.0),
+        left_trigger: (-acceleration * 0.085).clamp(0.0, 0.9),
+        right_trigger: (0.28 + acceleration * 0.09).clamp(0.0, 1.0),
+        velocity: [x, y],
+        acceleration,
+    }
+}
+
+/// The divergence re-sync rule: error above [`RESYNC_ERROR_M`] for longer
+/// than [`RESYNC_HOLD_S`] asks for one re-snap, at most `limit` times.
+#[derive(Debug, Clone)]
+pub struct Resync {
+    limit: u32,
+    over_since: Option<f64>,
+    count: u32,
+}
+
+impl Resync {
+    pub fn new(limit: u32) -> Self {
+        Self { limit, over_since: None, count: 0 }
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// Feeds one tick's `t` and position error (m); true asks for a re-snap
+    /// this tick.
+    pub fn update(&mut self, t: f64, error_m: f32) -> bool {
+        if error_m <= RESYNC_ERROR_M {
+            self.over_since = None;
+            return false;
+        }
+        if self.count >= self.limit {
+            return false;
+        }
+        match self.over_since {
+            Some(since) if t - since > RESYNC_HOLD_S => {
+                self.count += 1;
+                self.over_since = Some(t);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.over_since = Some(t);
+                false
+            }
+        }
+    }
+
+    /// Starts the divergence clock over (after a teleport, transition or
+    /// re-snap).
+    pub fn reset(&mut self) {
+        self.over_since = None;
+    }
+}
+
+/// One point of the corridor ahead: recorded position and velocity (x/y).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorridorPoint {
+    pub at: [f32; 3],
+    pub velocity: [f32; 2],
+}
+
+/// The reference's `lane::intercepts`: whether a vehicle at `pos` moving at
+/// `velocity` crosses the corridor ahead.
+pub fn intercepts(route: &[CorridorPoint], pos: [f32; 3], velocity: [f32; 3]) -> bool {
+    let [x, y, z] = pos;
+    let [vx, vy, vz] = velocity;
+    route.iter().enumerate().any(|(i, p)| {
+        let dt = i as f32 * LANE_STEP_S;
+        if (z + dt * vz - p.at[2]).abs() > 3.0 {
+            return false;
+        }
+        let dx = x + dt * vx - p.at[0];
+        let dy = y + dt * vy - p.at[1];
+        if dx * dx + dy * dy > 100.0 {
+            return false;
+        }
+        let [u, v] = p.velocity;
+        let speed = u.hypot(v);
+        if speed < 1.0 {
+            return dx.hypot(dy) < 4.5;
+        }
+        let along = (dx * u + dy * v) / speed;
+        let lateral = (dy * u - dx * v) / speed;
+        (-5.5..9.0).contains(&along) && lateral.abs() < 2.95
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

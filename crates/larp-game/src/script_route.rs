@@ -271,6 +271,13 @@ pub fn check_output_path(path: &Path) -> Result<(), PathRefusal> {
     larp_core::ensure_outside_repo(path).map_err(PathRefusal::InsideRepo)
 }
 
+/// Checks a route CSV input path (the playback's `LARP_SCRIPT_ROUTE_PLAY`):
+/// the same policy as [`check_output_path`] — absolute, outside every source
+/// tree, so a route stays in the run directories and not in the repo.
+pub fn check_input_path(path: &Path) -> Result<(), PathRefusal> {
+    check_output_path(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

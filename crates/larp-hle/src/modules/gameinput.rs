@@ -41,6 +41,9 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// The route playback's pad channel on host slot 0 (`LARP_SCRIPT_ROUTE_PLAY`,
+/// `apps/larp` `script_play`): route over script over host; keys stay the
+/// script's/host's. See `route`.
 pub use route::{RoutePad, buttons, set_route_pad};
 
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
@@ -1208,7 +1211,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(route::wrap(script::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;
