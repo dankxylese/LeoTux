@@ -1,4 +1,241 @@
-//! Tests first (s36 L4a): the read-only route recorder's pure pieces.
+//! The read-only route recorder's pure pieces (s36 L4a): the CSV sample
+//! layout, the native result decoding and the recorder's native set.
+//!
+//! Nothing here touches title memory or the file system: `apps/larp`'s
+//! `script_route` module reads the mapped image, ticks on the probe's
+//! `script_call` detour, calls the natives through [`call`] and writes the
+//! CSV these functions format.
+//!
+//! CSV columns ([`CSV_HEADER`]): `frame` (the title's world frame),
+//! `seconds` (wall-clock seconds since process start), `script_id` (the tick
+//! gate's script id), `ped` and `vehicle` (raw two-cell handles,
+//! `0x<lo>:0x<hi>`, `0x0:0x0` when null), `ped_x`, `ped_y`, `ped_z`,
+//! `ped_heading` (degrees), `in_vehicle` (1 when the vehicle handle is
+//! non-zero), `vehicle_x`, `vehicle_y`, `vehicle_z`, `vehicle_heading`
+//! (degrees), `vehicle_vx`, `vehicle_vy`, `vehicle_vz` (m/s),
+//! `vehicle_speed` (m/s, the velocity magnitude), `cam_x`, `cam_y`, `cam_z`,
+//! `cam_yaw_deg` and `cam_pitch_deg` (degrees). A null entity or camera
+//! writes zeros; every row has all 23 columns.
+
+use crate::hooks::{
+    NATIVE_GET_ENTITY_COORDS, NATIVE_GET_ENTITY_HEADING, NATIVE_GET_ENTITY_VELOCITY,
+    NATIVE_GET_FINAL_RENDERED_CAM_COORD, NATIVE_GET_FINAL_RENDERED_CAM_ROT,
+    NATIVE_GET_VEHICLE_PED_IS_USING, NATIVE_PLAYER_PED_ID,
+};
+use crate::script_probe::{Cells, call};
+pub use crate::script_probe::{Gate, Skip, decide, unpack};
+
+/// The CSV header line, without the newline: the exact columns of every
+/// sample row.
+pub const CSV_HEADER: &str = "frame,seconds,script_id,ped,ped_x,ped_y,ped_z,ped_heading,in_vehicle,vehicle,vehicle_x,vehicle_y,vehicle_z,vehicle_heading,vehicle_vx,vehicle_vy,vehicle_vz,vehicle_speed,cam_x,cam_y,cam_z,cam_yaw_deg,cam_pitch_deg";
+
+/// A count line every this many samples.
+pub const SAMPLES_PER_LOG: u64 = 600;
+
+/// The seven native ids the route recorder calls, in the order the install
+/// verifies them: the probe's three, then the entity heading and velocity
+/// and the rendered camera's position and rotation (the reference's route
+/// view reads).
+pub const ROUTE_NATIVES: [u64; 7] = [
+    NATIVE_PLAYER_PED_ID,
+    NATIVE_GET_ENTITY_COORDS,
+    NATIVE_GET_VEHICLE_PED_IS_USING,
+    NATIVE_GET_ENTITY_HEADING,
+    NATIVE_GET_ENTITY_VELOCITY,
+    NATIVE_GET_FINAL_RENDERED_CAM_COORD,
+    NATIVE_GET_FINAL_RENDERED_CAM_ROT,
+];
+
+/// A vehicle sample: the raw two-cell handle, world coordinates and heading
+/// (degrees), velocity (m/s).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vehicle {
+    pub handle: [u64; 2],
+    pub coords: [f32; 3],
+    pub heading: f32,
+    pub velocity: [f32; 3],
+}
+
+/// A camera sample: the rendered camera's position and yaw/pitch in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub coords: [f32; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+}
+
+/// One per-frame route sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    pub frame: u32,
+    pub seconds: f64,
+    pub script_id: u32,
+    pub ped: [u64; 2],
+    pub ped_coords: [f32; 3],
+    pub ped_heading: f32,
+    pub vehicle: Option<Vehicle>,
+    pub camera: Option<Camera>,
+}
+
+impl Sample {
+    /// The sample as one CSV line, without the newline: all 23 columns in
+    /// [`CSV_HEADER`] order. Null vehicle and camera fields are zero.
+    pub fn row(&self) -> String {
+        let (vehicle, vehicle_coords, vehicle_heading, [vx, vy, vz]) = match self.vehicle {
+            Some(v) => (v.handle, v.coords, v.heading, v.velocity),
+            None => ([0; 2], [0.0; 3], 0.0, [0.0; 3]),
+        };
+        let (cam, cam_yaw, cam_pitch) = match self.camera {
+            Some(c) => (c.coords, c.yaw_deg, c.pitch_deg),
+            None => ([0.0; 3], 0.0, 0.0),
+        };
+        format!(
+            "{},{:.3},{},{},{:.4},{:.4},{:.4},{:.4},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            self.frame,
+            self.seconds,
+            self.script_id,
+            handle(self.ped),
+            self.ped_coords[0],
+            self.ped_coords[1],
+            self.ped_coords[2],
+            self.ped_heading,
+            u8::from(self.vehicle.is_some()),
+            handle(vehicle),
+            vehicle_coords[0],
+            vehicle_coords[1],
+            vehicle_coords[2],
+            vehicle_heading,
+            vx,
+            vy,
+            vz,
+            speed([vx, vy, vz]),
+            cam[0],
+            cam[1],
+            cam[2],
+            cam_yaw,
+            cam_pitch,
+        )
+    }
+}
+
+/// A raw two-cell entity handle as the probe logs it: `0x<lo>:0x<hi>`.
+pub fn handle(entity: [u64; 2]) -> String {
+    format!("0x{:x}:0x{:x}", entity[0], entity[1])
+}
+
+/// The speed of a velocity in m/s: its magnitude.
+pub fn speed(velocity: [f32; 3]) -> f32 {
+    velocity.iter().map(|v| v * v).sum::<f32>().sqrt()
+}
+
+/// `GET_ENTITY_HEADING(entity)`'s one result cell: degrees in f32 bits.
+pub fn heading(cells: Cells) -> f32 {
+    f32::from_bits(cells.0[0] as u32)
+}
+
+/// A two-cell vector result (`GET_ENTITY_COORDS`, the camera position and
+/// rotation, entity velocity): `[x, y, z]`.
+pub fn coords(cells: Cells) -> [f32; 3] {
+    unpack([cells.0[0], cells.0[1]])
+}
+
+/// `GET_ENTITY_VELOCITY`'s two result cells: `[vx, vy, vz]` in m/s.
+pub fn velocity(cells: Cells) -> [f32; 3] {
+    unpack([cells.0[0], cells.0[1]])
+}
+
+/// The rendered camera's rotation in rotation order 2 (`[pitch, roll,
+/// heading]`, radians) as `(yaw_deg, pitch_deg)`: yaw is the heading.
+pub fn camera_yaw_pitch_deg(rotation: [f32; 3]) -> (f32, f32) {
+    (rotation[2].to_degrees(), rotation[0].to_degrees())
+}
+
+/// `PLAYER_PED_ID()`: no arguments, two result cells.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn player_ped_of(handler: usize) -> [u64; 2] {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[], 2) };
+    [cells.0[0], cells.0[1]]
+}
+
+/// `GET_ENTITY_COORDS(entity, alive)`: the entity's two cells and the flag,
+/// two result cells.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn coords_of(handler: usize, entity: [u64; 2], alive: bool) -> [f32; 3] {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[entity[0], entity[1], u64::from(alive)], 2) };
+    coords(cells)
+}
+
+/// `GET_VEHICLE_PED_IS_USING(ped, 0)`: the ped's two cells and seat 0, two
+/// result cells.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn vehicle_of(handler: usize, ped: [u64; 2]) -> [u64; 2] {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[ped[0], ped[1], 0], 2) };
+    [cells.0[0], cells.0[1]]
+}
+
+/// `GET_ENTITY_HEADING(entity)`: the entity's two cells, one result cell.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn heading_of(handler: usize, entity: [u64; 2]) -> f32 {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[entity[0], entity[1]], 1) };
+    heading(cells)
+}
+
+/// `GET_ENTITY_VELOCITY(entity, u32::MAX)`: the entity's two cells and the
+/// velocity type, two result cells.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn velocity_of(handler: usize, entity: [u64; 2]) -> [f32; 3] {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[entity[0], entity[1], u32::MAX as u64], 2) };
+    velocity(cells)
+}
+
+/// `GET_FINAL_RENDERED_CAM_COORD()`: no arguments, two result cells.
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn camera_coords_of(handler: usize) -> [f32; 3] {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[], 2) };
+    coords(cells)
+}
+
+/// `GET_FINAL_RENDERED_CAM_ROT(2)`: rotation order 2, two result cells
+/// (`[pitch, roll, heading]`, radians).
+///
+/// # Safety
+/// `handler` is a native handler verified by `find_handlers`.
+pub unsafe fn camera_rot_of(handler: usize) -> [f32; 3] {
+    // SAFETY: the caller's contract.
+    let cells = unsafe { call(handler, &[2], 2) };
+    coords(cells)
+}
+
+/// The sample rate of a recording: `samples` over `seconds` (0 when no
+/// positive time has passed).
+pub fn rate_hz(samples: u64, seconds: f64) -> f64 {
+    if seconds > 0.0 { samples as f64 / seconds } else { 0.0 }
+}
+
+/// Whether a CSV file of `existing_len` bytes needs the header line first:
+/// an append into an empty file writes it, an existing recording keeps its
+/// one header.
+pub fn header_needed(existing_len: u64) -> bool {
+    existing_len == 0
+}
 
 #[cfg(test)]
 mod tests {
@@ -8,7 +245,7 @@ mod tests {
         NATIVE_GET_FINAL_RENDERED_CAM_COORD, NATIVE_GET_FINAL_RENDERED_CAM_ROT,
         NATIVE_GET_VEHICLE_PED_IS_USING, NATIVE_PLAYER_PED_ID, hooks,
     };
-    use crate::script_probe::{Cells, Context, f, unpack};
+    use crate::script_probe::{Cells, Context, f};
 
     fn build() -> &'static str {
         crate::KNOWN_BUILDS[0].blake3
