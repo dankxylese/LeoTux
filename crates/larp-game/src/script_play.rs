@@ -874,6 +874,43 @@ pub fn exit_hold_again(error_m: f32, in_vehicle: bool, repeats: u32) -> bool {
     !in_vehicle && error_m > EXIT_HOLD_M && repeats < EXIT_HOLD_LIMIT
 }
 
+/// Which entity a tick's adoption, re-sync and divergence checks track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tracked {
+    /// The car being driven.
+    Car,
+    /// The ped's own position.
+    Ped,
+}
+
+/// The tracked entity for a tick: in a vehicle the car while its handle
+/// resolves, the ped otherwise. `car_resolved` is false when the handle is
+/// `[0, 0]` or `DOES_ENTITY_EXIST` is false: the title took the car away and
+/// the car read is `(0, 0, 0)`, which is where the bogus 7,152-7,225 m errors
+/// of s36 play-3 came from.
+pub fn tracked_entity(in_vehicle: bool, car_resolved: bool) -> Tracked {
+    if in_vehicle && car_resolved {
+        Tracked::Car
+    } else {
+        Tracked::Ped
+    }
+}
+
+/// The position a tick's adoption, re-sync and divergence checks compare with
+/// the recorded pose: the car's while it resolves in a vehicle, the ped's
+/// otherwise (see [`tracked_entity`]).
+pub fn tracked_position(
+    in_vehicle: bool,
+    car_resolved: bool,
+    car_at: [f32; 3],
+    ped_at: [f32; 3],
+) -> [f32; 3] {
+    match tracked_entity(in_vehicle, car_resolved) {
+        Tracked::Car => car_at,
+        Tracked::Ped => ped_at,
+    }
+}
+
 /// An `f32` bit pattern in a cell (the reference's `f`).
 const fn bits(value: f32) -> u64 {
     value.to_bits() as u64
