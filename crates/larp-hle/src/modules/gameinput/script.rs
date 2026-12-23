@@ -27,7 +27,7 @@
 //! Pad buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT,
 //! LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK.
 //! Keys: A-Z, 0-9, SPACE, ENTER, ESCAPE, TAB, BACKSPACE, UP, DOWN, LEFT,
-//! RIGHT (any case). Keywords (`every`, `until`, `press`, `down`, `up`,
+//! RIGHT, F1-F12 (any case). Keywords (`every`, `until`, `press`, `down`, `up`,
 //! `stick`, `trigger`, `key`, `mouse`) are lowercase only. Each step happens
 //! once, at the first poll at or after its moment; steps due at the same poll
 //! happen in file order. A repeating step fires at first, first + period, ...
@@ -125,6 +125,7 @@ fn key_label(vk: u8) -> String {
         0x26 => "UP".into(),
         0x27 => "RIGHT".into(),
         0x28 => "DOWN".into(),
+        0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
         _ => format!("0x{vk:02X}"),
     }
 }
@@ -192,7 +193,16 @@ fn key(word: &str) -> Result<u8, String> {
         "UP" => 0x26,
         "RIGHT" => 0x27,
         "DOWN" => 0x28,
-        _ => return Err(format!("unknown key `{word}`")),
+        _ => {
+            if let Some(number) = upper.strip_prefix('F') {
+                if let Ok(n) = number.parse::<u8>() {
+                    if (1..=12).contains(&n) {
+                        return Ok(0x70 + n - 1);
+                    }
+                }
+            }
+            return Err(format!("unknown key `{word}`"));
+        }
     };
     Ok(vk)
 }
@@ -403,6 +413,9 @@ mod parse_tests {
             ("UP", 0x26),
             ("RIGHT", 0x27),
             ("DOWN", 0x28),
+            ("F1", 0x70),
+            ("F9", 0x78),
+            ("F12", 0x7B),
             ("7", 0x37),
             ("z", 0x5A),
         ];
