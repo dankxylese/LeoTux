@@ -992,9 +992,9 @@ pub fn choose_vehicle(
     best
 }
 
-/// What an in-vehicle tick or recorded teleport must do to get the ped into
-/// the car the playback is driving (`GET_VEHICLE_PED_IS_USING(ped) == car` is
-/// `in_car`).
+/// What an in-vehicle tick, recorded teleport or entry must do to get the ped
+/// into the car the playback is driving (`GET_VEHICLE_PED_IS_USING(ped) == car`
+/// is `in_car`, `car_resolved` is `car != [0, 0] && DOES_ENTITY_EXIST(car)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seat {
     /// Already in the car: write the car only. A ped's own coordinate write
@@ -1004,14 +1004,27 @@ pub enum Seat {
     Seat,
     /// Further than [`SEAT_RADIUS_M`]: place the ped at the car, then seat.
     PlaceAndSeat,
+    /// The car handle no longer resolves: no seat step and no write at all.
+    /// A dead handle reads `(0, 0, 0)` and placing the ped at it would move
+    /// the ped to the origin (the play-3 t≈333 state: in-vehicle with the car
+    /// taken away, the ped at `(-6582.54, 3915.91)`).
+    Unresolved,
 }
 
-/// The seat check: a ped already in the car rides with it and is not written;
-/// a ped out of the car is seated, and placed at the car first when it is
-/// further than [`SEAT_RADIUS_M`] away (the reference's `board`: seat only at
-/// the driver's door, `SET_PED_INTO_VEHICLE` from a distance did not take).
-pub fn seat_plan(in_car: bool, ped_at: [f32; 3], car_at: [f32; 3]) -> Seat {
-    if in_car {
+/// The seat check: an unresolved car is never placed or seated into; a ped
+/// already in the car rides with it and is not written; a ped out of the car
+/// is seated, and placed at the car first when it is further than
+/// [`SEAT_RADIUS_M`] away (the reference's `board`: seat only at the driver's
+/// door, `SET_PED_INTO_VEHICLE` from a distance did not take).
+pub fn seat_plan(
+    in_car: bool,
+    car_resolved: bool,
+    ped_at: [f32; 3],
+    car_at: [f32; 3],
+) -> Seat {
+    if !car_resolved {
+        Seat::Unresolved
+    } else if in_car {
         Seat::Seated
     } else if distance3(ped_at, car_at) <= SEAT_RADIUS_M {
         Seat::Seat
