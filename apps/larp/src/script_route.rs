@@ -22,7 +22,8 @@
 //! - `script_id`: the tick gate's script id.
 //! - `ped`, `vehicle`: the raw two-cell handles as `0x<lo>:0x<hi>` (`0x0:0x0`
 //!   when null).
-//! - coordinates (world metres), headings (degrees), velocity (m/s),
+//! - coordinates (world metres), headings (radians, 0..2pi: the raw
+//!   `GET_ENTITY_HEADING` result), velocity (m/s),
 //!   `vehicle_speed`: the velocity magnitude in m/s; `in_vehicle`: 1 when the
 //!   vehicle handle is non-zero.
 //! - `cam_*`: the rendered camera's position and yaw/pitch in degrees from

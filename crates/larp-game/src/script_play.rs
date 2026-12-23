@@ -1,0 +1,1148 @@
+//! The route playback's pure pieces (s36 L4b): the recorded CSV track, its
+//! cursor and interpolation, teleport and vehicle-transition detection, the
+//! steering geometry the reference's `walk`/`drive` use, the re-sync rule and
+//! the lane corridor test.
+//!
+//! Nothing here touches title memory or the file system: `apps/larp`'s
+//! `script_play` module reads the CSV into [`Track`], ticks the state machine
+//! on the probe's `script_call` detour and calls the verified natives.
+//!
+//! Times are the recorded `seconds` column. The playback starts at the first
+//! recorded row's time and advances monotonically; positions interpolate
+//! linearly, headings by the shortest angle, and a row's timestamp lands
+//! exactly on that row's pose.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::hooks::*;
+use crate::script_route::CSV_HEADER;
+
+/// A recorded jump further than this between consecutive samples (same
+/// in-vehicle state) is a teleport point.
+pub const TELEPORT_JUMP_M: f32 = 50.0;
+/// Re-sync to the recorded pose after this much position error ...
+pub const RESYNC_ERROR_M: f32 = 15.0;
+/// ... held for longer than this many seconds ...
+pub const RESYNC_HOLD_S: f64 = 1.0;
+/// ... at most this many times per run (bounded, logged).
+pub const RESYNC_LIMIT: u32 = 50;
+/// A playback line every this many script ticks.
+pub const LOG_TICKS: u64 = 600;
+/// Seconds the walk looks ahead on the recorded path (the reference's `walk`
+/// uses `t + 0.35`).
+pub const WALK_LOOKAHEAD_S: f64 = 0.35;
+/// Seconds the drive looks ahead for the direction (the reference's `drive`
+/// reads the road at `t + 0.12`).
+pub const DRIVE_LOOKAHEAD_S: f64 = 0.12;
+/// Above this recorded speed the ped is running (move-blend natives).
+pub const RUN_SPEED_MPS: f32 = 4.0;
+/// The on-foot velocity is capped here.
+pub const MAX_FOOT_SPEED_MPS: f32 = 6.5;
+/// The lane corridor: samples ahead, step in seconds (the reference's
+/// `lane.rs`).
+pub const LANE_STEP_S: f32 = 0.08;
+pub const LANE_SAMPLES: usize = 26;
+/// The reference's one-time street clear radius (`route/hold.rs`
+/// `CLEAR_RADIUS`), and the per-tick pedestrian clear radius around the
+/// player (local to the player, with the lane corridor ahead).
+pub const CLEAR_STREETS_RADIUS: f32 = 300.0;
+pub const CLEAR_PEDS_RADIUS: f32 = 40.0;
+/// The title's vehicle-create task type hash (`route/downtown.rs`).
+pub const SPAWN_TASK_HASH: u64 = 0xB160_382E_3F59_FF92;
+/// The title's task pin/unpin helpers (`route/downtown.rs`), verified as
+/// `.pdata` function starts in the retail image.
+pub const PIN_RVA: usize = 0x381_A110;
+pub const UNPIN_RVA: usize = 0x205_D410;
+/// The fixed vehicle model the playback spawns at a recorded `in_vehicle`
+/// transition: the reference's rush-hour car.
+pub const TEMPESTA: u64 = 0xC5DF_EB18_0225_A12A;
+/// A spawned vehicle that has not appeared after this many seconds is given
+/// up on (the reference's `SPAWN_WAIT`).
+pub const SPAWN_WAIT_S: f64 = 30.0;
+
+/// Every native the playback calls, as `SCRIPT_HOOK_NATIVES` ids: the
+/// install verifies them all through `find_handlers` before installing.
+pub const PLAY_NATIVES: [u64; 39] = [
+    NATIVE_PLAYER_PED_ID,
+    NATIVE_GET_ENTITY_COORDS,
+    NATIVE_GET_VEHICLE_PED_IS_USING,
+    NATIVE_GET_ENTITY_HEADING,
+    NATIVE_GET_ENTITY_VELOCITY,
+    NATIVE_SET_ENTITY_HEADING,
+    NATIVE_SET_ENTITY_VELOCITY,
+    NATIVE_SET_ENTITY_ANGULAR_VELOCITY,
+    NATIVE_SET_ENTITY_COORDS_NO_OFFSET,
+    NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED,
+    NATIVE_SET_ENTITY_INVINCIBLE,
+    NATIVE_REQUEST_COLLISION_AT_COORD,
+    NATIVE_CLEAR_AREA,
+    NATIVE_CLEAR_AREA_OF_PEDS,
+    NATIVE_CLEAR_AMBIENT_ROAD_POPULATION,
+    NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME,
+    NATIVE_VI_CREATE_VEHICLE_ASYNC,
+    NATIVE_SET_PED_INTO_VEHICLE,
+    NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO,
+    NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO,
+    NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO,
+    NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO,
+    NATIVE_SET_VEHICLE_DOORS_LOCKED,
+    NATIVE_SET_VEHICLE_NEEDS_KEYS,
+    NATIVE_SET_VEHICLE_NEVER_UNLOCKS,
+    NATIVE_DOES_ENTITY_EXIST,
+    NATIVE_GET_PLAYERS_LAST_VEHICLE,
+    NATIVE_GET_ENTITY_POPULATION_TYPE,
+    NATIVE_GET_VEHICLE_MAX_PASSENGERS,
+    NATIVE_GET_PED_IN_VEHICLE_SEAT,
+    NATIVE_IS_PED_A_PLAYER,
+    NATIVE_GET_DRIVER_OF_VEHICLE,
+    NATIVE_GET_PED_NEARBY_VEHICLES,
+    NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED,
+    NATIVE_CLEAR_PED_TASKS_IMMEDIATELY,
+];
+
+/// One recorded route sample, the columns playback reads out of
+/// [`CSV_HEADER`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Row {
+    pub seconds: f64,
+    pub ped: [f32; 3],
+    pub ped_heading: f32,
+    pub in_vehicle: bool,
+    pub vehicle: [f32; 3],
+    pub vehicle_heading: f32,
+    pub vehicle_velocity: [f32; 3],
+    pub vehicle_speed: f32,
+}
+
+/// What the recorded path does at a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// `in_vehicle` 0 -> 1: spawn a vehicle and put the ped in it.
+    EnterVehicle,
+    /// `in_vehicle` 1 -> 0: leave the vehicle at the recorded ped pose.
+    ExitVehicle,
+    /// A recorded jump: place the entity (and vehicle) at the recorded pose.
+    Teleport,
+}
+
+/// An event at a recorded row's timestamp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Event {
+    pub time: f64,
+    /// Row index the event lands on.
+    pub row: usize,
+    pub kind: EventKind,
+}
+
+/// A pose interpolated from the tracked rows. Headings are radians
+/// (0..2pi, the recorded `ped_heading`/`vehicle_heading` columns and the
+/// title's `GET_ENTITY_HEADING` result).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pose {
+    pub ped: [f32; 3],
+    pub ped_heading: f32,
+    /// Recorded ped ground speed (m/s) over the segment.
+    pub ped_speed: f32,
+    pub in_vehicle: bool,
+    pub vehicle: [f32; 3],
+    pub vehicle_heading: f32,
+    pub vehicle_velocity: [f32; 3],
+    pub vehicle_speed: f32,
+}
+
+impl Pose {
+    fn of(row: &Row) -> Self {
+        Self {
+            ped: row.ped,
+            ped_heading: row.ped_heading,
+            ped_speed: 0.0,
+            in_vehicle: row.in_vehicle,
+            vehicle: row.vehicle,
+            vehicle_heading: row.vehicle_heading,
+            vehicle_velocity: row.vehicle_velocity,
+            vehicle_speed: row.vehicle_speed,
+        }
+    }
+}
+
+/// A parsed route recording: its rows and the events between them.
+#[derive(Debug, Clone)]
+pub struct Track {
+    rows: Vec<Row>,
+    events: Vec<Event>,
+    vehicle_segments: usize,
+    teleports: usize,
+}
+
+fn number(column: &str, line: usize, value: &str) -> Result<f32, String> {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("row {line}: `{column}` `{value}` is not a number"))
+}
+
+fn seconds(column: &str, line: usize, value: &str) -> Result<f64, String> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| format!("row {line}: `{column}` `{value}` is not a non-negative number"))
+}
+
+impl Track {
+    /// Parses a recorder CSV. The header must be exactly [`CSV_HEADER`];
+    /// every non-empty row must have its 23 columns, finite numbers, an
+    /// `in_vehicle` of 0 or 1, and non-decreasing `seconds`. At least two
+    /// rows are needed.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim_start_matches('\u{FEFF}');
+        let mut lines = text.lines().map(|line| line.trim_end_matches('\r'));
+        let header = lines.next().ok_or_else(|| "the file is empty".to_owned())?;
+        if header != CSV_HEADER {
+            return Err(format!(
+                "the header is not the route CSV header ({} columns)",
+                CSV_HEADER.split(',').count()
+            ));
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for (offset, line) in lines.enumerate() {
+            let line_number = offset + 2;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let cells: Vec<&str> = line.split(',').collect();
+            if cells.len() != 23 {
+                return Err(format!(
+                    "row {line_number}: {} columns, not 23",
+                    cells.len()
+                ));
+            }
+            let in_vehicle = match cells[8].trim() {
+                "0" => false,
+                "1" => true,
+                other => {
+                    return Err(format!(
+                        "row {line_number}: `in_vehicle` `{other}` is not 0 or 1"
+                    ));
+                }
+            };
+            let row = Row {
+                seconds: seconds("seconds", line_number, cells[1])?,
+                ped: [
+                    number("ped_x", line_number, cells[4])?,
+                    number("ped_y", line_number, cells[5])?,
+                    number("ped_z", line_number, cells[6])?,
+                ],
+                ped_heading: number("ped_heading", line_number, cells[7])?,
+                in_vehicle,
+                vehicle: [
+                    number("vehicle_x", line_number, cells[10])?,
+                    number("vehicle_y", line_number, cells[11])?,
+                    number("vehicle_z", line_number, cells[12])?,
+                ],
+                vehicle_heading: number("vehicle_heading", line_number, cells[13])?,
+                vehicle_velocity: [
+                    number("vehicle_vx", line_number, cells[14])?,
+                    number("vehicle_vy", line_number, cells[15])?,
+                    number("vehicle_vz", line_number, cells[16])?,
+                ],
+                vehicle_speed: number("vehicle_speed", line_number, cells[17])?,
+            };
+            if let Some(previous) = rows.last()
+                && row.seconds < previous.seconds
+            {
+                return Err(format!(
+                    "row {line_number}: `seconds` {} goes back from {}",
+                    row.seconds, previous.seconds
+                ));
+            }
+            rows.push(row);
+        }
+        if rows.is_empty() {
+            return Err("no route rows".to_owned());
+        }
+        if rows.len() < 2 {
+            return Err("a route needs at least two rows".to_owned());
+        }
+        let mut events = Vec::new();
+        let mut vehicle_segments = 0;
+        let mut teleports = 0;
+        for index in 1..rows.len() {
+            let (a, b) = (rows[index - 1], rows[index]);
+            let kind = if a.in_vehicle != b.in_vehicle {
+                if b.in_vehicle {
+                    vehicle_segments += 1;
+                    EventKind::EnterVehicle
+                } else {
+                    EventKind::ExitVehicle
+                }
+            } else if is_jump(&a, &b) {
+                teleports += 1;
+                EventKind::Teleport
+            } else {
+                continue;
+            };
+            events.push(Event { time: b.seconds, row: index, kind });
+        }
+        Ok(Self { rows, events, vehicle_segments, teleports })
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn first_seconds(&self) -> f64 {
+        self.rows[0].seconds
+    }
+
+    pub fn last_seconds(&self) -> f64 {
+        self.rows[self.rows.len() - 1].seconds
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.last_seconds() - self.first_seconds()
+    }
+
+    pub fn vehicle_segments(&self) -> usize {
+        self.vehicle_segments
+    }
+
+    pub fn teleport_count(&self) -> usize {
+        self.teleports
+    }
+
+    /// Whether time `t` has reached (or passed) the last sample.
+    pub fn finished(&self, t: f64) -> bool {
+        t >= self.last_seconds()
+    }
+
+    /// The recorded pose at row `index`.
+    pub fn row_pose(&self, index: usize) -> Pose {
+        Pose::of(&self.rows[index.min(self.rows.len() - 1)])
+    }
+
+    /// The interpolated pose at `t` (clamped to the first and last rows),
+    /// without a cursor: for lookahead points.
+    pub fn pose_at(&self, t: f64) -> Pose {
+        let last = self.rows.len() - 1;
+        if t <= self.rows[0].seconds {
+            return Pose::of(&self.rows[0]);
+        }
+        if t >= self.rows[last].seconds {
+            return Pose::of(&self.rows[last]);
+        }
+        let index = self.rows.partition_point(|row| row.seconds <= t);
+        let index = index.saturating_sub(1).min(last);
+        if index >= last {
+            return Pose::of(&self.rows[last]);
+        }
+        let (a, b) = (&self.rows[index], &self.rows[index + 1]);
+        let alpha = if b.seconds > a.seconds {
+            ((t - a.seconds) / (b.seconds - a.seconds)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        between(a, b, alpha)
+    }
+}
+
+/// Whether `b` is a recorded teleport from `a`: same in-vehicle state, and
+/// either further than [`TELEPORT_JUMP_M`], or more than the recorded speed
+/// could cover in the elapsed time (with a 4 m floor).
+pub fn is_jump(a: &Row, b: &Row) -> bool {
+    if a.in_vehicle != b.in_vehicle {
+        return false;
+    }
+    let distance = if a.in_vehicle {
+        distance3(a.vehicle, b.vehicle)
+    } else {
+        distance3(a.ped, b.ped)
+    };
+    if distance > TELEPORT_JUMP_M {
+        return true;
+    }
+    if a.in_vehicle {
+        let dt = (b.seconds - a.seconds) as f32;
+        if dt > 0.0 {
+            let covered = a.vehicle_speed * dt;
+            return distance > covered + covered.max(4.0);
+        }
+    }
+    false
+}
+
+pub fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn between(a: &Row, b: &Row, alpha: f32) -> Pose {
+    // A state transition holds the previous row's pose until the event's
+    // timestamp: the vehicle or ped is placed on the transition row itself.
+    if a.in_vehicle != b.in_vehicle {
+        return Pose::of(a);
+    }
+    let lerp = |x: f32, y: f32| x + (y - x) * alpha;
+    let dt = b.seconds - a.seconds;
+    let ped_speed = if !a.in_vehicle && dt > 0.0 {
+        (distance3(a.ped, b.ped) as f64 / dt) as f32
+    } else {
+        0.0
+    };
+    Pose {
+        ped: [
+            lerp(a.ped[0], b.ped[0]),
+            lerp(a.ped[1], b.ped[1]),
+            lerp(a.ped[2], b.ped[2]),
+        ],
+        ped_heading: lerp_angle(a.ped_heading, b.ped_heading, alpha),
+        ped_speed,
+        in_vehicle: a.in_vehicle,
+        vehicle: [
+            lerp(a.vehicle[0], b.vehicle[0]),
+            lerp(a.vehicle[1], b.vehicle[1]),
+            lerp(a.vehicle[2], b.vehicle[2]),
+        ],
+        vehicle_heading: lerp_angle(a.vehicle_heading, b.vehicle_heading, alpha),
+        vehicle_velocity: [
+            lerp(a.vehicle_velocity[0], b.vehicle_velocity[0]),
+            lerp(a.vehicle_velocity[1], b.vehicle_velocity[1]),
+            lerp(a.vehicle_velocity[2], b.vehicle_velocity[2]),
+        ],
+        vehicle_speed: lerp(a.vehicle_speed, b.vehicle_speed),
+    }
+}
+
+/// The monotone playback cursor: advances through the rows as time
+/// advances and never goes back.
+#[derive(Debug, Default)]
+pub struct Cursor {
+    index: usize,
+}
+
+impl Cursor {
+    pub fn new() -> Self {
+        Self { index: 0 }
+    }
+
+    /// The row index the cursor last reached.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Advances to `t` and returns the interpolated pose. A query for a time
+    /// before the cursor's row returns that row's pose (the cursor is
+    /// monotonic); a time at or past the last row returns the last row.
+    pub fn at(&mut self, track: &Track, t: f64) -> Pose {
+        let last = track.rows.len() - 1;
+        while self.index < last && track.rows[self.index + 1].seconds <= t {
+            self.index += 1;
+        }
+        if self.index >= last {
+            return Pose::of(&track.rows[last]);
+        }
+        let a = &track.rows[self.index];
+        if t <= a.seconds {
+            return Pose::of(a);
+        }
+        let b = &track.rows[self.index + 1];
+        let alpha = if b.seconds > a.seconds {
+            ((t - a.seconds) / (b.seconds - a.seconds)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        between(a, b, alpha)
+    }
+}
+
+/// Wraps an angle in radians to `[-pi, pi)`.
+pub fn wrap_radians(angle: f32) -> f32 {
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+/// The shortest signed angle from `actual` to `desired`, in radians.
+pub fn heading_error(desired: f32, actual: f32) -> f32 {
+    wrap_radians(desired - actual)
+}
+
+/// The heading (radians) of a world x/y direction, the title's convention:
+/// heading 0 faces +y, pi/2 faces -x.
+pub fn direction_heading(x: f32, y: f32) -> f32 {
+    (-x).atan2(y)
+}
+
+/// A heading in radians interpolated the shortest way.
+pub fn lerp_angle(a: f32, b: f32, alpha: f32) -> f32 {
+    wrap_radians(a + heading_error(b, a) * alpha)
+}
+
+/// Turns a world x/y direction into a pad stick at `heading_radians`, scaled
+/// by `scale`: x right, y forward (the reference's `walk` projection). The
+/// heading is the raw `GET_ENTITY_HEADING`/recorded value in radians.
+pub fn world_to_stick(direction: [f32; 2], heading_radians: f32, scale: f32) -> (f32, f32) {
+    let (s, c) = heading_radians.sin_cos();
+    let x = (direction[0] * c + direction[1] * s) * scale;
+    let y = (-direction[0] * s + direction[1] * c) * scale;
+    (x, y)
+}
+
+/// What one on-foot tick drives: stick, velocity write and whether the ped
+/// is running (the move-blend natives).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootCommand {
+    pub stick_x: f32,
+    pub stick_y: f32,
+    pub velocity: [f32; 2],
+    pub running: bool,
+}
+
+/// The on-foot command toward `target` (the lookahead point) at the recorded
+/// `speed`: stick toward the target in the ped's heading frame, velocity
+/// along the direction at the recorded speed, running above
+/// [`RUN_SPEED_MPS`]. `heading_radians` is the raw `GET_ENTITY_HEADING`
+/// result in radians.
+pub fn foot_command(
+    actual: [f32; 3],
+    heading_radians: f32,
+    target: [f32; 3],
+    speed: f32,
+) -> FootCommand {
+    let dx = target[0] - actual[0];
+    let dy = target[1] - actual[1];
+    let length = dx.hypot(dy);
+    let speed = if speed.is_finite() { speed.clamp(0.0, MAX_FOOT_SPEED_MPS) } else { 0.0 };
+    let direction = if length > 1e-3 && speed > 0.05 {
+        [dx / length, dy / length]
+    } else {
+        [0.0, 0.0]
+    };
+    let running = speed >= RUN_SPEED_MPS;
+    let moving = direction != [0.0, 0.0];
+    let magnitude = if moving {
+        (speed / if running { 6.0 } else { 4.5 }).clamp(0.35, 1.0)
+    } else {
+        0.0
+    };
+    let (stick_x, stick_y) = world_to_stick(direction, heading_radians, magnitude);
+    FootCommand {
+        stick_x: stick_x.clamp(-1.0, 1.0),
+        stick_y: stick_y.clamp(-1.0, 1.0),
+        velocity: [direction[0] * speed, direction[1] * speed],
+        running,
+    }
+}
+
+/// What one driving tick drives: the reference's `drive()` writes and pad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DriveCommand {
+    /// Z angular velocity written with `SET_ENTITY_ANGULAR_VELOCITY`.
+    pub angular_z: f32,
+    pub stick_x: f32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    /// World x/y velocity written with `SET_ENTITY_VELOCITY`.
+    pub velocity: [f32; 2],
+    pub acceleration: f32,
+}
+
+/// The reference's `drive()` (rush_hour.rs): position correction on the
+/// recorded velocity, yaw toward the lookahead direction, angular velocity,
+/// and the pad's steering and throttle. `heading_radians` is the raw
+/// `GET_ENTITY_HEADING` result in radians.
+pub fn drive_command(
+    actual: [f32; 3],
+    heading_radians: f32,
+    target: [f32; 3],
+    target_velocity: [f32; 2],
+    lookahead_velocity: [f32; 2],
+) -> DriveCommand {
+    let [vx, vy] = target_velocity;
+    let [nx, ny] = lookahead_velocity;
+    let dx = (target[0] - actual[0]) * 3.0;
+    let dy = (target[1] - actual[1]) * 3.0;
+    let correction = 1.0 / (dx.hypot(dy) / 8.0).max(1.0);
+    let yaw = wrap_radians((-nx).atan2(ny) - heading_radians);
+    let angular_z = (yaw * 9.0).clamp(-1.6, 1.6);
+    let x = vx + dx * correction;
+    let y = vy + dy * correction;
+    let acceleration = (nx.hypot(ny) - vx.hypot(vy)) / 0.12;
+    DriveCommand {
+        angular_z,
+        stick_x: (-yaw * 2.0).clamp(-1.0, 1.0),
+        left_trigger: (-acceleration * 0.085).clamp(0.0, 0.9),
+        right_trigger: (0.28 + acceleration * 0.09).clamp(0.0, 1.0),
+        velocity: [x, y],
+        acceleration,
+    }
+}
+
+/// The divergence re-sync rule: error above [`RESYNC_ERROR_M`] for longer
+/// than [`RESYNC_HOLD_S`] asks for one re-snap, at most `limit` times.
+#[derive(Debug, Clone)]
+pub struct Resync {
+    limit: u32,
+    over_since: Option<f64>,
+    count: u32,
+}
+
+impl Resync {
+    pub fn new(limit: u32) -> Self {
+        Self { limit, over_since: None, count: 0 }
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// Feeds one tick's `t` and position error (m); true asks for a re-snap
+    /// this tick.
+    pub fn update(&mut self, t: f64, error_m: f32) -> bool {
+        if error_m <= RESYNC_ERROR_M {
+            self.over_since = None;
+            return false;
+        }
+        if self.count >= self.limit {
+            return false;
+        }
+        match self.over_since {
+            Some(since) if t - since > RESYNC_HOLD_S => {
+                self.count += 1;
+                self.over_since = Some(t);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.over_since = Some(t);
+                false
+            }
+        }
+    }
+
+    /// Starts the divergence clock over (after a teleport, transition or
+    /// re-snap).
+    pub fn reset(&mut self) {
+        self.over_since = None;
+    }
+}
+
+/// An `f32` bit pattern in a cell (the reference's `f`).
+const fn bits(value: f32) -> u64 {
+    value.to_bits() as u64
+}
+
+/// The reference's `spawn_vehicle` create block: 14 cells as the title's own
+/// calls fill it — model at +0x00, no setup (-1) at +0x1C, position at +0x20
+/// (two cells), heading at +0x30 (radians, the recorded value unchanged),
+/// flags 0x10100 at +0x38, -1.0f at +0x54; then the type token at +0x50.
+pub fn spawn_cells(model: u64, pose: [f32; 3], heading_radians: f32, token: u32) -> [u64; 14] {
+    let mut cells = [0u64; 14];
+    cells[0] = model;
+    cells[3] = 0xffff_ffff_u64 << 32;
+    cells[4] = bits(pose[0]) | bits(pose[1]) << 32;
+    cells[5] = bits(pose[2]);
+    cells[6] = bits(heading_radians);
+    cells[7] = 0x10100;
+    cells[10] = 0xbf80_0000_0000_0000;
+    cells[13] = u64::from(token);
+    cells
+}
+
+/// One point of the corridor ahead: recorded position and velocity (x/y).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorridorPoint {
+    pub at: [f32; 3],
+    pub velocity: [f32; 2],
+}
+
+/// The reference's `lane::intercepts`: whether a vehicle at `pos` moving at
+/// `velocity` crosses the corridor ahead.
+pub fn intercepts(route: &[CorridorPoint], pos: [f32; 3], velocity: [f32; 3]) -> bool {
+    let [x, y, z] = pos;
+    let [vx, vy, vz] = velocity;
+    route.iter().enumerate().any(|(i, p)| {
+        let dt = i as f32 * LANE_STEP_S;
+        if (z + dt * vz - p.at[2]).abs() > 3.0 {
+            return false;
+        }
+        let dx = x + dt * vx - p.at[0];
+        let dy = y + dt * vy - p.at[1];
+        if dx * dx + dy * dy > 100.0 {
+            return false;
+        }
+        let [u, v] = p.velocity;
+        let speed = u.hypot(v);
+        if speed < 1.0 {
+            return dx.hypot(dy) < 4.5;
+        }
+        let along = (dx * u + dy * v) / speed;
+        let lateral = (dy * u - dx * v) / speed;
+        (-5.5..9.0).contains(&along) && lateral.abs() < 2.95
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> String {
+        format!("{CSV_HEADER}\n")
+    }
+
+    /// One CSV row from the columns playback reads; the rest are zeros.
+    fn row(
+        seconds: f64,
+        ped: [f32; 3],
+        ped_heading: f32,
+        in_vehicle: bool,
+        vehicle: [f32; 3],
+        vehicle_heading: f32,
+        velocity: [f32; 3],
+    ) -> String {
+        let speed = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+        format!(
+            "0,{seconds:.3},7,0x1:0x0,{:.4},{:.4},{:.4},{ped_heading:.4},{},0x2:0x0,{:.4},{:.4},{:.4},{vehicle_heading:.4},{:.4},{:.4},{:.4},{speed:.4},0,0,0,0,0",
+            ped[0], ped[1], ped[2],
+            u8::from(in_vehicle),
+            vehicle[0], vehicle[1], vehicle[2],
+            velocity[0], velocity[1], velocity[2],
+        )
+    }
+
+    /// A small valid route: 1 s on foot at the origin, then a vehicle from
+    /// t=1 to t=2, then on foot again.
+    fn sample_track() -> Track {
+        let mut text = header();
+        // Headings are radians in the recording (0..2pi).
+        let quarter = std::f32::consts::FRAC_PI_2;
+        text += &row(0.0, [0.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [10.0, 0.0, 0.0], quarter, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(2.0, [10.0, 0.0, 0.0], quarter, true, [10.0, 0.0, 0.0], quarter, [1.0, 0.0, 0.0]);
+        text += "\n";
+        text += &row(3.0, [15.0, 0.0, 0.0], quarter, true, [15.0, 0.0, 0.0], quarter, [2.0, 0.0, 0.0]);
+        text += "\n";
+        text += &row(4.0, [15.0, 0.0, 0.0], quarter, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        Track::parse(&text).expect("the sample route parses")
+    }
+
+    #[test]
+    fn a_recorded_csv_parses_into_rows_events_and_counts() {
+        let track = sample_track();
+        assert_eq!(track.len(), 5);
+        assert_eq!(track.duration(), 4.0);
+        assert_eq!(track.first_seconds(), 0.0);
+        assert_eq!(track.last_seconds(), 4.0);
+        assert_eq!(track.vehicle_segments(), 1);
+        assert_eq!(track.teleport_count(), 0);
+        let events: Vec<(f64, EventKind)> =
+            track.events().iter().map(|e| (e.time, e.kind)).collect();
+        assert_eq!(events, vec![(2.0, EventKind::EnterVehicle), (4.0, EventKind::ExitVehicle)]);
+        let rows = track.rows();
+        assert!(rows[2].in_vehicle);
+        assert_eq!(rows[3].vehicle, [15.0, 0.0, 0.0]);
+        assert_eq!(rows[3].vehicle_velocity, [2.0, 0.0, 0.0]);
+        assert!((rows[3].vehicle_speed - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_parser_refuses_empty_garbage_and_missing_or_bad_columns() {
+        assert!(Track::parse("").unwrap_err().contains("empty"));
+        assert!(Track::parse(&header()).unwrap_err().contains("no route rows"));
+
+        let good = row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        // Wrong header.
+        let bad_header = format!("frame,seconds\n{good}\n{good}\n");
+        assert!(Track::parse(&bad_header).unwrap_err().contains("header"));
+        // Missing column.
+        let mut short = header();
+        short += &good.replace(",0,0,0,0,0", "");
+        short += "\n";
+        assert!(Track::parse(&short).unwrap_err().contains("not 23"));
+        // One row only.
+        let mut one = header();
+        one += &good;
+        one += "\n";
+        assert!(Track::parse(&one).unwrap_err().contains("two rows"));
+        // Non-numeric coordinate.
+        let mut text = header();
+        text += &good.replace("0.0000,0.0000,0.0000,0.0000", "NaN,0.0000,0.0000,0.0000");
+        text += "\n";
+        text += &row(1.0, [1.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("ped_x"));
+        // Garbage row.
+        let mut text = header();
+        text += &good;
+        text += "\nnot,a,route\n";
+        assert!(Track::parse(&text).unwrap_err().contains("not 23"));
+        // Time going backwards.
+        let mut text = header();
+        text += &row(1.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(0.5, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("goes back"));
+        // in_vehicle must be 0 or 1.
+        let mut text = header();
+        text += &good.replace(",0,0x2:0x0,", ",2,0x2:0x0,");
+        text += "\n";
+        text += &row(1.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).unwrap_err().contains("in_vehicle"));
+        // A byte order mark is skipped.
+        let mut text = String::from("\u{FEFF}");
+        text += &header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [1.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        assert!(Track::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn the_cursor_interpolates_positions_and_headings_monotonically() {
+        let track = sample_track();
+        let mut cursor = Cursor::new();
+        let at0 = cursor.at(&track, 0.5);
+        assert_eq!(at0.ped[0], 5.0, "linear position between rows");
+        assert!((at0.ped_heading - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        assert!((at0.ped_speed - 10.0).abs() < 1e-4);
+        assert_eq!(cursor.index(), 0);
+
+        // Radian headings wrap the shortest way: 6.2 -> 0.1 passes through 0,
+        // not pi.
+        assert!(lerp_angle(6.2, 0.1, 0.5).abs() < 0.02, "{}", lerp_angle(6.2, 0.1, 0.5));
+        assert!(lerp_angle(0.1, 6.2, 0.5).abs() < 0.02, "{}", lerp_angle(0.1, 6.2, 0.5));
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 6.2, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(2.0, [2.0, 0.0, 0.0], 0.1, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(4.0, [4.0, 0.0, 0.0], 0.1, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        let wrap = Track::parse(&text).unwrap();
+        let mut cursor = Cursor::new();
+        let pose = cursor.at(&wrap, 1.0);
+        assert!(wrap_radians(pose.ped_heading).abs() < 0.02, "{}", pose.ped_heading);
+        assert_eq!(pose.ped[0], 1.0);
+        // Duplicate timestamps never divide by zero.
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [1.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [2.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(2.0, [3.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        let duplicate = Track::parse(&text).unwrap();
+        let mut cursor = Cursor::new();
+        assert_eq!(cursor.at(&duplicate, 1.0).ped[0], 2.0);
+        assert_eq!(cursor.at(&duplicate, 1.5).ped[0], 2.5);
+        // Monotonic: an earlier time does not move the cursor back.
+        let mut cursor = Cursor::new();
+        let later = cursor.at(&track, 2.5);
+        assert_eq!(later.ped[0], 12.5);
+        let earlier = cursor.at(&track, 0.5);
+        assert_eq!(earlier.ped[0], 10.0, "a cursor returns its current row, never goes back");
+        assert_eq!(cursor.index(), 2);
+    }
+
+    #[test]
+    fn the_cursor_clamps_at_the_end_of_the_route() {
+        let track = sample_track();
+        let mut cursor = Cursor::new();
+        let end = cursor.at(&track, 3.9);
+        assert_eq!(end.in_vehicle, true);
+        assert_eq!(end.vehicle[0], 15.0, "a transition holds the previous pose until its row");
+        assert!(!track.finished(3.9));
+        let after = cursor.at(&track, 99.0);
+        assert_eq!(after.ped, [15.0, 0.0, 0.0]);
+        assert!((after.ped_heading - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert!(track.finished(4.0));
+        assert_eq!(track.pose_at(-1.0).ped, [0.0; 3]);
+        assert_eq!(track.pose_at(99.0).ped, [15.0, 0.0, 0.0]);
+        assert_eq!(track.pose_at(1.5).vehicle[0], 0.0, "a transition holds the previous pose");
+        assert_eq!(track.pose_at(2.5).vehicle[0], 12.5);
+    }
+
+    #[test]
+    fn teleport_points_are_jumps_between_same_state_samples() {
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [60.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(2.0, [61.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(3.0, [61.0, 0.0, 0.0], 0.0, true, [61.0, 0.0, 0.0], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(4.0, [100.0, 0.0, 0.0], 0.0, true, [100.0, 0.0, 0.0], 0.0, [10.0, 0.0, 0.0]);
+        text += "\n";
+        text += &row(5.0, [101.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        let track = Track::parse(&text).unwrap();
+        let kinds: Vec<EventKind> = track.events().iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EventKind::Teleport,
+                EventKind::EnterVehicle,
+                EventKind::Teleport,
+                EventKind::ExitVehicle
+            ]
+        );
+        assert_eq!(track.teleport_count(), 2);
+        assert_eq!(track.vehicle_segments(), 1);
+        // A 39 m jump at 10 m/s over 1 s is not coverable (more than double);
+        // at 100 m/s 49 m is coverable and below the threshold, 51 m is not.
+        let a = Row {
+            seconds: 0.0,
+            ped: [0.0; 3],
+            ped_heading: 0.0,
+            in_vehicle: true,
+            vehicle: [0.0; 3],
+            vehicle_heading: 0.0,
+            vehicle_velocity: [10.0, 0.0, 0.0],
+            vehicle_speed: 10.0,
+        };
+        let mut b = a;
+        b.seconds = 1.0;
+        b.vehicle = [39.0, 0.0, 0.0];
+        assert!(is_jump(&a, &b), "39 m in 1 s at 10 m/s is beyond the recorded speed");
+        let fast = Row { vehicle_velocity: [100.0, 0.0, 0.0], vehicle_speed: 100.0, ..a };
+        b.vehicle = [49.0, 0.0, 0.0];
+        assert!(!is_jump(&fast, &b), "49 m at 100 m/s is coverable and under 50 m");
+        b.vehicle = [51.0, 0.0, 0.0];
+        assert!(is_jump(&fast, &b), "over the 50 m threshold is a jump");
+        // Distance beyond the recorded speed coverage: 10 m in 0.1 s at 1 m/s.
+        let a2 = Row { vehicle_speed: 1.0, vehicle_velocity: [1.0, 0.0, 0.0], ..a };
+        let b2 = Row { seconds: 0.1, vehicle: [10.0, 0.0, 0.0], ..a };
+        assert!(is_jump(&a2, &b2));
+        // A transition is not a teleport.
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [500.0, 0.0, 0.0], 0.0, true, [500.0, 0.0, 0.0], 0.0, [0.0; 3]);
+        text += "\n";
+        let transition = Track::parse(&text).unwrap();
+        assert_eq!(transition.events().len(), 1);
+        assert_eq!(transition.events()[0].kind, EventKind::EnterVehicle);
+        assert_eq!(transition.teleport_count(), 0);
+    }
+
+    #[test]
+    fn the_steering_geometry_works_in_radians() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let eps = 1e-4;
+        assert!((wrap_radians(2.0 * PI + 0.5) - 0.5).abs() < eps);
+        assert!((wrap_radians(-2.0 * PI - 0.5) + 0.5).abs() < eps);
+        assert!((wrap_radians(PI) + PI).abs() < eps);
+        assert!((heading_error(0.5, 2.0 * PI - 0.3) - 0.8).abs() < eps);
+        assert!((heading_error(2.0 * PI - 0.3, 0.5) + 0.8).abs() < eps);
+        assert!(lerp_angle(2.0 * PI - 0.05, 0.05, 0.5).abs() < eps);
+        // 1.5708 rad is +90 degrees: a direction heading of pi/2 faces -x.
+        assert!((direction_heading(0.0, 1.0)).abs() < eps);
+        assert!((direction_heading(-1.0, 0.0) - FRAC_PI_2).abs() < 1e-3);
+        assert!((direction_heading(0.0, -1.0).abs() - PI).abs() < 1e-3);
+        assert!((direction_heading(1.0, 0.0) + FRAC_PI_2).abs() < 1e-3);
+
+        // Facing north (+y): north is forward, east is right.
+        let (x, y) = world_to_stick([0.0, 1.0], 0.0, 1.0);
+        assert!(x.abs() < 1e-5 && (y - 1.0).abs() < 1e-5, "{x} {y}");
+        let (x, y) = world_to_stick([1.0, 0.0], 0.0, 1.0);
+        assert!((x - 1.0).abs() < 1e-5 && y.abs() < 1e-5, "{x} {y}");
+        // Facing west (-x, 1.5708 rad = +90 deg): north is right.
+        let (x, y) = world_to_stick([0.0, 1.0], 1.5708, 1.0);
+        assert!((x - 1.0).abs() < 1e-4 && y.abs() < 1e-4, "{x} {y}");
+        // Facing east (+x, 4.7124 rad = 270 deg): north is left.
+        let (x, y) = world_to_stick([0.0, 1.0], 4.7124, 1.0);
+        assert!((x + 1.0).abs() < 1e-4 && y.abs() < 1e-4, "{x} {y}");
+    }
+
+    #[test]
+    fn the_foot_command_walks_runs_and_stands_still() {
+        use std::f32::consts::FRAC_PI_2;
+        // Standing still: no stick, no velocity.
+        let still = foot_command([0.0; 3], 0.0, [1.0, 0.0, 0.0], 0.0);
+        assert_eq!(still.velocity, [0.0, 0.0]);
+        assert_eq!((still.stick_x, still.stick_y), (0.0, 0.0));
+        assert!(!still.running);
+
+        // Walking north facing north: forward stick, velocity north at 2 m/s.
+        let walk = foot_command([0.0; 3], 0.0, [0.0, 3.0, 0.0], 2.0);
+        assert!(!walk.running);
+        assert!(walk.stick_x.abs() < 1e-5);
+        assert!((walk.stick_y - 0.35) > 0.0 && walk.stick_y <= 1.0, "{}", walk.stick_y);
+        assert!((walk.velocity[0]).abs() < 1e-5);
+        assert!((walk.velocity[1] - 2.0).abs() < 1e-5);
+
+        // Running above the threshold and capped at MAX_FOOT_SPEED_MPS.
+        let run = foot_command([0.0; 3], 0.0, [0.0, 10.0, 0.0], 20.0);
+        assert!(run.running);
+        assert!((run.velocity[1] - MAX_FOOT_SPEED_MPS).abs() < 1e-4);
+        assert!((run.stick_y - 1.0).abs() < 1e-4);
+
+        // Target east while facing north: stick right.
+        let right = foot_command([0.0; 3], 0.0, [3.0, 0.0, 0.0], 3.0);
+        assert!(right.stick_x > 0.0 && right.stick_y.abs() < 1e-5);
+        assert!((right.velocity[0] - 3.0).abs() < 1e-4);
+
+        // Facing west (pi/2 rad) toward north: stick right, velocity north.
+        let west = foot_command([0.0; 3], FRAC_PI_2, [0.0, 3.0, 0.0], 3.0);
+        assert!(west.stick_x > 0.0 && west.stick_y.abs() < 1e-4, "{} {}", west.stick_x, west.stick_y);
+        assert!((west.velocity[1] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_drive_command_copies_the_reference_formulas() {
+        use std::f32::consts::FRAC_PI_2;
+        // Heading 0, driving north at 10 m/s on target, no position error:
+        // angular velocity 0, throttle right_trigger 0.28, left 0.
+        let cmd = drive_command([0.0; 3], 0.0, [0.0, 0.0, 0.0], [0.0, 10.0], [0.0, 10.0]);
+        assert!(cmd.angular_z.abs() < 1e-5);
+        assert!(cmd.stick_x.abs() < 1e-5);
+        assert!(cmd.left_trigger.abs() < 1e-5);
+        assert!((cmd.right_trigger - 0.28).abs() < 1e-5);
+        assert!((cmd.velocity[0]).abs() < 1e-5);
+        assert!((cmd.velocity[1] - 10.0).abs() < 1e-5);
+
+        // Yaw error: lookahead east (+x) with heading 0 gives -pi/2 yaw,
+        // clamped angular velocity -1.6 and stick x +1.
+        let cmd = drive_command([0.0; 3], 0.0, [0.0, 0.0, 0.0], [0.0, 0.0], [10.0, 0.0]);
+        assert_eq!(cmd.angular_z, -1.6);
+        assert_eq!(cmd.stick_x, 1.0);
+
+        // Radian heading pin: facing west (1.5708 rad) and looking north
+        // gives -pi/2 yaw, so angular velocity -1.6 and stick x +1. (If the
+        // value were read as degrees the yaw would be a different angle.)
+        let cmd = drive_command([0.0; 3], 1.5708, [0.0, 0.0, 0.0], [0.0, 0.0], [0.0, 10.0]);
+        assert_eq!(cmd.angular_z, -1.6);
+        assert_eq!(cmd.stick_x, 1.0);
+        // Facing east (4.7124 rad = 270 deg) and looking north gives +pi/2:
+        // angular velocity +1.6 and stick x -1.
+        let cmd = drive_command([0.0; 3], 4.7124, [0.0, 0.0, 0.0], [0.0, 0.0], [0.0, 10.0]);
+        assert_eq!(cmd.angular_z, 1.6);
+        assert_eq!(cmd.stick_x, -1.0);
+
+        // Position correction adds 3*error/8 m/s when far, and acceleration
+        // drives the triggers: 10 -> 20 m/s over the 0.12 s lookahead.
+        let cmd = drive_command([-8.0, 0.0, 0.0], 0.0, [0.0, 0.0, 0.0], [0.0, 10.0], [0.0, 20.0]);
+        // dx = 24, dy = 0, correction = 1/3, x = 8.
+        assert!((cmd.velocity[0] - 8.0).abs() < 1e-4);
+        let acc = (20.0 - 10.0) / 0.12;
+        assert!((cmd.acceleration - acc).abs() < 1e-3);
+        assert!(cmd.left_trigger.abs() < 1e-5, "positive acceleration");
+        assert!((cmd.right_trigger - (0.28 + acc * 0.09).min(1.0)).abs() < 1e-4);
+        // Deceleration: left_trigger takes the brake.
+        let brake = drive_command([0.0; 3], 0.0, [0.0, 0.0, 0.0], [0.0, 10.0], [0.0, 0.0]);
+        assert!((brake.acceleration + 10.0 / 0.12).abs() < 0.01);
+        assert!((brake.left_trigger - (10.0_f32 / 0.12 * 0.085).min(0.9)).abs() < 1e-4);
+        assert_eq!(brake.right_trigger, 0.0);
+    }
+
+    #[test]
+    fn the_resync_fires_after_a_second_over_threshold_and_is_bounded() {
+        let mut r = Resync::new(2);
+        assert!(!r.update(0.0, 20.0));
+        assert!(!r.update(0.5, 20.0));
+        assert!(!r.update(1.0, 20.0), "not more than a second yet");
+        assert!(r.update(1.01, 20.0));
+        assert_eq!(r.count(), 1);
+        assert!(!r.update(1.5, 20.0));
+        assert!(r.update(2.02, 20.0));
+        assert_eq!(r.count(), 2);
+        assert!(!r.update(4.0, 20.0), "bounded: the limit stops further re-syncs");
+        assert_eq!(r.count(), 2);
+
+        // Under the threshold resets the clock.
+        let mut r = Resync::new(9);
+        assert!(!r.update(0.0, 16.0));
+        assert!(!r.update(0.8, 16.0));
+        assert!(!r.update(0.9, 14.0));
+        assert!(!r.update(1.0, 16.0));
+        assert!(!r.update(1.9, 16.0));
+        assert!(r.update(2.01, 16.0));
+    }
+
+    #[test]
+    fn the_lane_corridor_intercepts_a_car_crossing_ahead() {
+        let route: Vec<CorridorPoint> = (0..LANE_SAMPLES)
+            .map(|i| CorridorPoint {
+                at: [0.0, i as f32 * LANE_STEP_S * 10.0, 0.0],
+                velocity: [0.0, 10.0],
+            })
+            .collect();
+        // A car beside the first point, stationary, is inside the 4.5 m
+        // radius; one 8 m off the path is not.
+        assert!(intercepts(&route, [2.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+        assert!(!intercepts(&route, [8.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+        // A car far above the route misses (height gate 3 m).
+        assert!(!intercepts(&route, [0.0, 0.0, 20.0], [0.0, 0.0, 0.0]));
+        // A car already behind the corridor with no motion does not count.
+        assert!(!intercepts(&route, [0.0, -20.0, 0.0], [0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn the_playback_constants_are_the_reference_values() {
+        assert_eq!(TELEPORT_JUMP_M, 50.0);
+        assert_eq!(RESYNC_ERROR_M, 15.0);
+        assert_eq!(RESYNC_HOLD_S, 1.0);
+        assert_eq!(RESYNC_LIMIT, 50);
+        assert_eq!(LOG_TICKS, 600);
+        assert_eq!(WALK_LOOKAHEAD_S, 0.35);
+        assert_eq!(DRIVE_LOOKAHEAD_S, 0.12);
+        assert_eq!(SPAWN_TASK_HASH, 0xB160_382E_3F59_FF92);
+        assert_eq!(PIN_RVA, 0x381_A110);
+        assert_eq!(UNPIN_RVA, 0x205_D410);
+        assert_eq!(TEMPESTA, 0xC5DF_EB18_0225_A12A);
+        assert_eq!(CLEAR_STREETS_RADIUS, 300.0);
+        assert_eq!(CLEAR_PEDS_RADIUS, 40.0);
+        assert_eq!(PLAY_NATIVES.len(), 39);
+        let unique: std::collections::HashSet<u64> = PLAY_NATIVES.iter().copied().collect();
+        assert_eq!(unique.len(), 39, "every playback native id is unique");
+    }
+
+    #[test]
+    fn the_spawn_block_carries_the_recorded_heading_radians() {
+        // The spawn heading is the recorded CSV/GET_ENTITY_HEADING value in
+        // radians, passed through unchanged into the create block.
+        let cells = spawn_cells(TEMPESTA, [1.5, -2.5, 3.25], 1.5708, 42);
+        assert_eq!(cells[0], TEMPESTA);
+        assert_eq!(cells[3], 0xffff_ffff_u64 << 32);
+        assert_eq!(cells[4], bits(1.5) | bits(-2.5) << 32);
+        assert_eq!(cells[5], bits(3.25));
+        assert_eq!(f32::from_bits(cells[6] as u32), 1.5708);
+        assert_eq!(cells[7], 0x10100);
+        assert_eq!(cells[10], 0xbf80_0000_0000_0000);
+        assert_eq!(cells[13], 42);
+        // A heading from a parsed CSV row reaches the block unchanged.
+        let heading = 2.75_f32;
+        let cells = spawn_cells(TEMPESTA, [0.0; 3], heading, 7);
+        assert_eq!(f32::from_bits(cells[6] as u32), heading);
+    }
+}

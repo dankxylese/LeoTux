@@ -1422,6 +1422,47 @@ pub const NATIVE_GET_ENTITY_VELOCITY: u64 = 0x2730_6B56_B7FA_2D4E;
 pub const NATIVE_GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
 pub const NATIVE_GET_FINAL_RENDERED_CAM_ROT: u64 = 0x7A22_D935_9FD9_7A42;
 
+/// The route playback's writers and readers, as `SCRIPT_HOOK_NATIVES` ids:
+/// the entity pose/velocity/heading writes, `SET_ENTITY_INVINCIBLE`,
+/// collision requests, the world density and clearing natives, the vehicle
+/// spawn, seating and lock/keys calls, the move-blend and ped-task calls and
+/// the getters the lane corridor and teleports read (the reference's
+/// `rush_hour.rs`, `rush_hour/lane.rs` and `route/mod.rs`).
+pub const NATIVE_SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
+pub const NATIVE_SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+pub const NATIVE_SET_ENTITY_ANGULAR_VELOCITY: u64 = 0x6C02_4422_F1CA_C1EA;
+pub const NATIVE_SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
+pub const NATIVE_SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
+pub const NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED: u64 = 0x8A3B_B2FC_B350_7760;
+pub const NATIVE_REQUEST_COLLISION_AT_COORD: u64 = 0x9D5F_CC36_F5C8_DF0E;
+pub const NATIVE_CLEAR_AREA: u64 = 0x1588_2A4E_C477_D569;
+pub const NATIVE_CLEAR_AREA_OF_PEDS: u64 = 0x13EF_4B1E_67AE_2185;
+pub const NATIVE_CLEAR_AMBIENT_ROAD_POPULATION: u64 = 0xAA02_2C2D_AAC9_1D0E;
+pub const NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
+pub const NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x5E3F_C767_85AA_9EBC;
+pub const NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
+pub const NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x6F1E_15F3_E06E_2BBB;
+pub const NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
+pub const NATIVE_VI_CREATE_VEHICLE_ASYNC: u64 = 0xE964_9529_58DE_F7B3;
+pub const NATIVE_SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
+pub const NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO: u64 = 0x966C_42A6_58E1_B4E8;
+pub const NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO: u64 = 0xE15F_C0E5_0D63_2A34;
+pub const NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0xE0B3_2438_927A_18FF;
+pub const NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x8E96_ED3A_E167_D537;
+pub const NATIVE_SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
+pub const NATIVE_SET_VEHICLE_NEEDS_KEYS: u64 = 0xE0EF_4FFB_6A7C_23C7;
+pub const NATIVE_SET_VEHICLE_NEVER_UNLOCKS: u64 = 0xEF71_85CF_3B34_C7C6;
+pub const NATIVE_DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
+pub const NATIVE_GET_PLAYERS_LAST_VEHICLE: u64 = 0xF4F4_E615_D069_188D;
+pub const NATIVE_GET_ENTITY_POPULATION_TYPE: u64 = 0x4928_47A4_521D_779D;
+pub const NATIVE_GET_VEHICLE_MAX_PASSENGERS: u64 = 0xEA19_D1F9_563A_A0E3;
+pub const NATIVE_GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+pub const NATIVE_IS_PED_A_PLAYER: u64 = 0x7393_4974_EDAC_B3CB;
+pub const NATIVE_GET_DRIVER_OF_VEHICLE: u64 = 0x9C81_75D8_D69C_4A3E;
+pub const NATIVE_GET_PED_NEARBY_VEHICLES: u64 = 0x05DE_F27D_3007_9634;
+pub const NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED: u64 = 0xE9D4_698B_B68E_2D07;
+pub const NATIVE_CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
+
 /// The script hook's first verified native handlers: the read-only probe's
 /// calls and the setup, density, vehicle and weapon natives its prepare
 /// flow uses. Every id occurs once as `mov rcx, id` in `.text`, inside a
@@ -1486,6 +1527,23 @@ const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
     NativeHandler { id: 0x6DEF2C9A2589560C, rva: 0x3C0A460 }, // GET_ENTITY_MODEL
     NativeHandler { id: NATIVE_GET_FINAL_RENDERED_CAM_COORD, rva: 0x3CD2F10 }, // GET_FINAL_RENDERED_CAM_COORD
     NativeHandler { id: NATIVE_GET_FINAL_RENDERED_CAM_ROT, rva: 0x3CD3090 }, // GET_FINAL_RENDERED_CAM_ROT
+    NativeHandler { id: NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO, rva: 0x4BDA030 }, // SET_PED_MIN_MOVE_BLEND_RATIO
+    NativeHandler { id: NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO, rva: 0x4BC8200 }, // _CLEAR_PED_MIN_MOVE_BLEND_RATIO
+    NativeHandler { id: NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO, rva: 0x44BD390 }, // _CLEAR_PED_DESIRED_MOVE_BLEND_RATIO
+    NativeHandler { id: NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO, rva: 0x44C3900 }, // SET_PED_DESIRED_MOVE_BLEND_RATIO
+    NativeHandler { id: NATIVE_SET_VEHICLE_DOORS_LOCKED, rva: 0x4A92FE0 }, // SET_VEHICLE_DOORS_LOCKED
+    NativeHandler { id: NATIVE_SET_VEHICLE_NEEDS_KEYS, rva: 0x4A93EA0 }, // _SET_VEHICLE_NEEDS_KEYS
+    NativeHandler { id: NATIVE_SET_VEHICLE_NEVER_UNLOCKS, rva: 0x4A93F00 }, // _SET_VEHICLE_NEVER_UNLOCKS
+    NativeHandler { id: NATIVE_DOES_ENTITY_EXIST, rva: 0x3C07510 }, // DOES_ENTITY_EXIST
+    NativeHandler { id: NATIVE_GET_PLAYERS_LAST_VEHICLE, rva: 0x4501530 }, // GET_PLAYERS_LAST_VEHICLE
+    NativeHandler { id: NATIVE_GET_ENTITY_POPULATION_TYPE, rva: 0x3C0A5A0 }, // GET_ENTITY_POPULATION_TYPE
+    NativeHandler { id: NATIVE_GET_VEHICLE_MAX_PASSENGERS, rva: 0x4A84370 }, // GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS
+    NativeHandler { id: NATIVE_GET_PED_IN_VEHICLE_SEAT, rva: 0x4A85110 }, // GET_PED_IN_VEHICLE_SEAT
+    NativeHandler { id: NATIVE_IS_PED_A_PLAYER, rva: 0x4BCFB50 }, // IS_PED_A_PLAYER
+    NativeHandler { id: NATIVE_GET_DRIVER_OF_VEHICLE, rva: 0x4A82E70 }, // GET_DRIVER_OF_VEHICLE
+    NativeHandler { id: NATIVE_GET_PED_NEARBY_VEHICLES, rva: 0x4BCB6A0 }, // GET_PED_NEARBY_VEHICLES
+    NativeHandler { id: NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED, rva: 0x3C13010 }, // SET_ENTITY_AS_NO_LONGER_NEEDED
+    NativeHandler { id: NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, rva: 0x44BD5C0 }, // CLEAR_PED_TASKS_IMMEDIATELY
 ];
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2406,7 +2464,7 @@ mod tests {
         let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.script_hook)
             .expect("the build's script hook entry");
-        assert_eq!(s.natives.len(), 59);
+        assert_eq!(s.natives.len(), 76);
         let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
         assert_eq!(at(0x6471_F11F_F69D_8A77), Some(0x450_4480)); // PLAYER_PED_ID
         assert_eq!(at(0x6C66_0BB2_5792_A0F9), Some(0x3C0_9D00)); // GET_ENTITY_COORDS
@@ -2432,5 +2490,55 @@ mod tests {
         assert_eq!(at(NATIVE_GET_ENTITY_VELOCITY), Some(0x3C0_AAB0));
         assert_eq!(at(NATIVE_GET_FINAL_RENDERED_CAM_COORD), Some(0x3CD_2F10));
         assert_eq!(at(NATIVE_GET_FINAL_RENDERED_CAM_ROT), Some(0x3CD_3090));
+    }
+
+    #[test]
+    fn script_hook_natives_cover_the_route_playback() {
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.script_hook)
+            .expect("the build's script hook entry");
+        let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
+        for (id, rva) in [
+            (NATIVE_SET_ENTITY_HEADING, 0x3C1_3B80),
+            (NATIVE_SET_ENTITY_VELOCITY, 0x3C1_4F10),
+            (NATIVE_SET_ENTITY_ANGULAR_VELOCITY, 0x3C1_2E90),
+            (NATIVE_SET_ENTITY_INVINCIBLE, 0x3C1_4370),
+            (NATIVE_SET_ENTITY_COORDS_NO_OFFSET, 0x3C1_36D0),
+            (NATIVE_SET_ENTITY_COORDS_NO_OFFSET_DEFERRED, 0x3CD_7220),
+            (NATIVE_REQUEST_COLLISION_AT_COORD, 0x446_9E80),
+            (NATIVE_CLEAR_AREA, 0x3E8_2F40),
+            (NATIVE_CLEAR_AREA_OF_PEDS, 0x4BC_77D0),
+            (NATIVE_CLEAR_AMBIENT_ROAD_POPULATION, 0x44F_D090),
+            (NATIVE_SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, 0x4BD_8960),
+            (NATIVE_SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, 0x4BD_B5E0),
+            (NATIVE_SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, 0x4A9_2990),
+            (NATIVE_SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, 0x4A9_0FD0),
+            (NATIVE_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, 0x4A9_08C0),
+            (NATIVE_VI_CREATE_VEHICLE_ASYNC, 0x4A8_0260),
+            (NATIVE_SET_PED_INTO_VEHICLE, 0x4BF_8EA0),
+            (NATIVE_SET_PED_MIN_MOVE_BLEND_RATIO, 0x4BD_A030),
+            (NATIVE_CLEAR_PED_MIN_MOVE_BLEND_RATIO, 0x4BC_8200),
+            (NATIVE_CLEAR_PED_DESIRED_MOVE_BLEND_RATIO, 0x44B_D390),
+            (NATIVE_SET_PED_DESIRED_MOVE_BLEND_RATIO, 0x44C_3900),
+            (NATIVE_SET_VEHICLE_DOORS_LOCKED, 0x4A9_2FE0),
+            (NATIVE_SET_VEHICLE_NEEDS_KEYS, 0x4A9_3EA0),
+            (NATIVE_SET_VEHICLE_NEVER_UNLOCKS, 0x4A9_3F00),
+            (NATIVE_DOES_ENTITY_EXIST, 0x3C0_7510),
+            (NATIVE_GET_PLAYERS_LAST_VEHICLE, 0x450_1530),
+            (NATIVE_GET_ENTITY_POPULATION_TYPE, 0x3C0_A5A0),
+            (NATIVE_GET_VEHICLE_MAX_PASSENGERS, 0x4A8_4370),
+            (NATIVE_GET_PED_IN_VEHICLE_SEAT, 0x4A8_5110),
+            (NATIVE_IS_PED_A_PLAYER, 0x4BC_FB50),
+            (NATIVE_GET_DRIVER_OF_VEHICLE, 0x4A8_2E70),
+            (NATIVE_GET_PED_NEARBY_VEHICLES, 0x4BC_B6A0),
+            (NATIVE_SET_ENTITY_AS_NO_LONGER_NEEDED, 0x3C1_3010),
+            (NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, 0x44B_D5C0),
+        ] {
+            assert_eq!(at(id), Some(rva), "native {id:#018x}");
+        }
+        // Every native the playback calls is in the table.
+        for id in crate::script_play::PLAY_NATIVES {
+            assert!(at(id).is_some(), "playback native {id:#018x} in SCRIPT_HOOK_NATIVES");
+        }
     }
 }

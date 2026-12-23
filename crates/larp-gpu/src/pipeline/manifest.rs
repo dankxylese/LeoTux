@@ -264,6 +264,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // CSV sample per world frame through the probe's detour; no pipeline is
     // described differently.
     "LARP_SCRIPT_ROUTE_RECORD",
+    // The scripted route playback (`apps/larp` `script_play`): replays a
+    // recorded route on the same detour through the verified native set;
+    // no pipeline is described differently.
+    "LARP_SCRIPT_ROUTE_PLAY",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
     // Storage and streaming: threads, priorities, the device's answer, read
