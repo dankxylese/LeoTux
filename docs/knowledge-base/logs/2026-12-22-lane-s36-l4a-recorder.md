@@ -23,19 +23,27 @@ Counts read from `git show --stat` at the commits themselves.
 | `4e7c5883` | `feat(larp): route recorder — LARP_SCRIPT_ROUTE_RECORD CSV of player, vehicle and camera per frame on the probe's detour` | 3 files, **395 insertions(+), 48 deletions(-)** — `apps/larp/src/script_route.rs` (switch, append CSV, header into an empty file, sample writer, periodic log lines, flush at exit), `apps/larp/src/script_probe.rs` (combined install gate for both switches, one detour, seven-handler scan when the recorder asks, tick samples when recording, probe lines/counters only when `LARP_SCRIPT_PROBE` asked), `apps/larp/src/run.rs` (comment, `script_route::report()` at exit) |
 | `74e80ddf` | `chore(manifest,docs): classify LARP_SCRIPT_ROUTE_RECORD runtime-only and document its CSV and lines` | 2 files, **5 insertions(+)** — `crates/larp-gpu/src/pipeline/manifest.rs` (`RUNTIME_ONLY` with a comment), `docs/environment-variables.md` (one row) |
 | `410a63b4` | `test(scripts): the script route lines are not host lines` | 1 file, **10 insertions(+)** — `scripts/tests/test_larp_run.py` (`test_parse_ignores_the_script_route_lines`) |
+| `84251f15` | `test(game,larp): the route recorder refuses relative and in-repo output paths` | 2 files, **54 insertions(+), 3 deletions(-)** — `crates/larp-game/src/script_route.rs` (path-policy test), `apps/larp/src/script_route.rs` (path tests: accepted path is absolute outside the tree, relative and in-repo refused) — verifier 1, test first |
+| `0dfffd55` | `fix(larp,game,docs): route CSV path must be absolute and outside a source tree (ensure_outside_repo)` | 3 files, **58 insertions(+), 10 deletions(-)** — `crates/larp-game/src/script_route.rs` (`PathRefusal`, `check_output_path`), `apps/larp/src/script_route.rs` (`route_path_from` and `open` refuse with one warning before any file is created), `docs/environment-variables.md` (row updated) |
 
-The lane-record commit's own stat is not listed here (a commit cannot cite its own stat).
+The lane-record commit's own stat is not listed here (a commit cannot cite its own stat); the
+verifier-1 fix commits `84251f15` and `0dfffd55` above are listed with the original six, and this
+text corrects the record under a later commit whose own stat a commit cannot cite.
 
-## 2. Measured RED (tests first, at `cbfb55df`)
+## 2. Measured RED (tests first)
 
-- Host `cargo test --locked -p larp-game --lib --no-run`: predicted unresolved `crate::script_route`
-  items and the four new `NATIVE_*` constants; measured **53 errors**
-  (`E0422`, `E0425`, `E0432`, `E0433`), `could not compile larp-game (lib test)`, exit **101**.
-- Windows `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: predicted
-  unresolved `super::route_path_from`; measured
+- Original RED at `cbfb55df`: host `cargo test --locked -p larp-game --lib --no-run` — predicted
+  unresolved `crate::script_route` items and the four new `NATIVE_*` constants; measured **53
+  errors** (`E0422`, `E0425`, `E0432`, `E0433`), `could not compile larp-game (lib test)`, exit
+  **101**. Windows `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`:
+  predicted unresolved `super::route_path_from`; measured
   `error[E0432]: unresolved import super::route_path_from` at `apps/larp/src/script_route.rs:5:9`,
   `could not compile larp (bin "larp" test)`, exit **101**.
 - After `5bb4b641` / `4e7c5883`: both arms exit 0, zero warnings (section 3).
+- Verifier-1 fix RED at `84251f15`: predicted unresolved `check_output_path` / `PathRefusal`;
+  measured host `cargo test --locked -p larp-game --lib --no-run`: **10 errors** (`E0425`,
+  `E0433`), `could not compile larp-game (lib test)`, exit **101**. After `0dfffd55`: host 89
+  passed, both `-p larp` arms exit 0, zero warnings.
 
 ## 3. Gates (in the worktree, final tree)
 
@@ -46,17 +54,21 @@ Environment per the common brief: `PATH` with `$HOME/.cargo/bin`, `CC`/`CXX`
 `systemctl --user list-units 'leotux*' --state=active --no-legend` was empty before every cargo
 command.
 
-- `cargo test --locked -p larp-game --lib` (host, pure crate, no Wine/Windows): **88 passed,
-  0 failed** — the 76 existing plus 12 new (`script_route::tests` 11: CSV header/columns, row
+- `cargo test --locked -p larp-game --lib` (host, pure crate, no Wine/Windows): **89 passed,
+  0 failed** — the 76 existing plus 13 new (`script_route::tests` 12: CSV header/columns, row
   formatting with and without vehicle/camera, handle, speed, result decoding including rotation
   order 2 yaw/pitch, fake-handler layout checks for all seven call wrappers, gate parity with
-  `script_probe::decide`, rate and header rules; `hooks::tests::script_hook_natives_cover_the_route_recorder`).
+  `script_probe::decide`, rate and header rules, and the path-policy refusal test; plus
+  `hooks::tests::script_hook_natives_cover_the_route_recorder`).
 - `cargo check --locked -p larp-game --target x86_64-pc-windows-msvc --tests`: **exit 0**,
   0 errors, 0 warnings (39.95s).
 - `cargo check --locked -p larp --target x86_64-pc-windows-msvc --tests`: **exit 0**,
   0 errors, 0 warnings (12.22s).
 - The same `-p larp` arm with `--features diagnostics` appended: **exit 0**,
   0 errors, 0 warnings (14.15s).
+- Re-run after the verifier-1 fix `0dfffd55`: host `cargo test --locked -p larp-game --lib`
+  **89 passed, 0 failed**; `-p larp --target x86_64-pc-windows-msvc --tests` **exit 0**, 0
+  warnings (15.05s); the same with `--features diagnostics` **exit 0**, 0 warnings (9.08s).
 - Docs and no-game-data checks (`python3 -I`): 11 of 11 `tests/test_*.py` files pass
   (check_no_game_data 8, cli_flags 4, design_rows 4, links 7, list_items 3, pr_template 2,
   repeated_lines 2, repo_paths 3, table_ids 2, table_rows 2, run_log 14);
@@ -72,10 +84,13 @@ command.
 
 Owed to the orchestrator / Wine gate (not run here; they are claims until then):
 
-- `apps/larp` unit tests `the_route_recorder_path_is_unset_by_default` and
-  `the_route_recorder_path_is_the_value_given` (the binary needs Windows; no Windows test binary
-  may be run here). The path parsing (`route_path_from`) is the same `larp_core::switch::unquoted`
-  the probe switch uses.
+- `apps/larp` unit tests `the_route_recorder_path_is_unset_by_default`,
+  `the_route_recorder_path_is_the_value_given` and
+  `the_route_recorder_refuses_a_relative_or_in_repo_path` (the binary needs Windows; no Windows
+  test binary may be run here). The path parsing (`route_path_from`) is the same
+  `larp_core::switch::unquoted` the probe switch uses and calls the same
+  `larp_core::ensure_outside_repo` check `LARP_LOG_FILE` does; the refusal logic itself is
+  host-tested in `larp-game::script_route::tests::a_route_output_path_must_be_absolute_and_outside_a_source_tree`.
 - The installed detour and recording itself: an `LARP_SCRIPT_ROUTE_RECORD=<path>` run driven by the
   owner, its CSV rows, the `script route:` INFO lines, and whether the seven getters are safe and
   meaningful at `script_call` entry in the live title.
@@ -87,8 +102,13 @@ Owed to the orchestrator / Wine gate (not run here; they are claims until then):
 ### Switch and install
 
 - `LARP_SCRIPT_ROUTE_RECORD=<path>`: runtime-only, off when unset, empty or all whitespace; one
-  pair of surrounding double quotes and whitespace stripped as the runtime switches do; any other
-  value is the output path. `LARP_SCRIPT_PROBE=1` is **not** required and `LARP_SCRIPT_ROUTE_RECORD`
+  pair of surrounding double quotes and whitespace stripped as the runtime switches do; the path
+  must be **absolute** and **outside every source tree** (`larp_core::ensure_outside_repo`, the
+  same rule `LARP_LOG_FILE` follows — rule #1: game-derived data never lands in the repo). A
+  relative path or one inside a source tree is refused with one warning naming the reason
+  (`the path is not absolute` or the policy's `refusing to use ... inside the larp source tree`
+  text) **before any file is created**, `route_path_from` returns `None`, and nothing is installed.
+  `LARP_SCRIPT_PROBE=1` is **not** required and `LARP_SCRIPT_ROUTE_RECORD`
   does not turn the probe's log lines on. One switch, one install: when either asks, `script_probe::install`
   runs the `find_handlers` scan and places the one `script_call` detour; the recorder's scan covers
   the seven `ROUTE_NATIVES` (the probe's three first, then `GET_ENTITY_HEADING`,
@@ -96,6 +116,7 @@ Owed to the orchestrator / Wine gate (not run here; they are claims until then):
   probe-only scan still covers exactly its three. Any missing id or RVA mismatch warns and installs
   nothing. An unwritable CSV path warns once and installs nothing (the header is written into an
   empty file before the detour is placed). Probe-only behaviour and its lines are unchanged.
+  `open()` re-checks the same path policy before `OpenOptions::create/append` as belt-and-braces.
 - `SCRIPT_HOOK_NATIVES` grows 57 -> 59: the two camera handlers (`GET_FINAL_RENDERED_CAM_COORD`
   `0x3CD2F10`, `GET_FINAL_RENDERED_CAM_ROT` `0x3CD3090`) join the existing `GET_ENTITY_HEADING`
   `0x3C09ED0` and `GET_ENTITY_VELOCITY` `0x3C0AAB0` entries (now referenced through the four new
@@ -150,6 +171,43 @@ failure warns once and stops writing; a bad path warns once before any install.
 - `scripts/tests/test_larp_run.py`: `malformed_lines` stays 0 with the three `larp::script_route`
   INFO lines.
 
+## 4b. Verifier-1 correction: CSV output path policy (F1)
+
+The fresh-context verifier (report `run-dirs/fleet/s36/s36-l4a-recorder-verify-1.md`) found one
+blocking policy issue: the recorder passed `LARP_SCRIPT_ROUTE_RECORD` straight to
+`OpenOptions::create/append/open`, with no absolute-path requirement and no
+`larp_core::ensure_outside_repo` check (compare `LARP_LOG_FILE`'s `open_log` in
+`crates/larp-core/src/logging.rs`). A relative path resolved against cwd and a path inside the
+repository was accepted, so title-derived route data could be written into the repo — against
+`crates/larp-core/src/policy.rs` rule #1 and `AGENTS.md`.
+
+What changed (`84251f15` test first, `0dfffd55` fix):
+
+- `crates/larp-game/src/script_route.rs`: new `PathRefusal` (`Relative` / `InsideRepo`) with a
+  display reason and `check_output_path(&Path)`: a non-absolute path is `Relative`; otherwise it
+  calls `larp_core::ensure_outside_repo(path)` (the same policy `LARP_LOG_FILE` uses).
+- `apps/larp/src/script_route.rs`: `route_path_from` runs `check_output_path` on the stripped
+  value; on refusal it logs one warning naming the reason
+  (`LARP_SCRIPT_ROUTE_RECORD: <path>: <reason>; recording nothing`) and returns `None`, so the
+  install sees no route request and installs nothing. `open()` also re-checks the policy before
+  `OpenOptions::create/append` (defence in depth; it warns once and returns `None`). The path
+  policy is checked **before any file is created or opened**.
+- Tests: host `script_route::tests::a_route_output_path_must_be_absolute_and_outside_a_source_tree`
+  (relative `route.csv` and `../route.csv` refused with a reason mentioning `absolute`; paths
+  under the crate and repo root refused with the policy's `source tree` reason; a path under
+  `std::env::temp_dir()` — the scratch dir outside the tree — accepted, no file created); the
+  apps path tests updated (accepted path is an absolute outside tree; relative, parent-relative
+  and in-repo paths refused).
+- `docs/environment-variables.md`: the row's value column now states an absolute path outside
+  every source tree and the refusal before any file is created.
+
+The verifier's N1 note stands as recorded and is kept fail-closed per the brief: the CSV is still
+opened (and its header written) before the detour is placed, so a failed detour can leave a
+header-only CSV; an unwritable route path still suppresses the probe when both switches are on.
+The refused-path warning happens before any file is opened/created, unlike the unwritable-path
+case where `open` fails without a file. `vehicle_speed` remains the 3D velocity magnitude in m/s
+(N5); roll/target remain open questions.
+
 ## 5. Notes for the fresh-context verifier
 
 - Check the detour sharing: `script_probe::install` gates on either switch, scans seven ids only
@@ -169,6 +227,9 @@ failure warns once and stops writing; a bad path warns once before any install.
 - Check the new camera table entries: ids/RVAs against the reference `CAMERA_NATIVES`
   (`0x13D4_BE90_ACAD_1FDA` @ `0x3CD_2F10`, `0x7A22_D935_9FD9_7A42` @ `0x3CD_3090`), uniqueness and
   the static scan result in the findings file.
+- Check the path policy (verifier-1 F1): `check_output_path` requires absolute and calls
+  `larp_core::ensure_outside_repo`; `route_path_from` refuses with one warning before any file is
+  created; `open` re-checks; refusal returns `None` so the install places nothing.
 - `vehicle_speed` is the 3D velocity magnitude; the reference's `rush_hour` log uses horizontal
   speed in km/h. Confirm the replay lane wants magnitude in m/s (stated in record and module doc).
 
