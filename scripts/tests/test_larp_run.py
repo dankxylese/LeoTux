@@ -645,6 +645,16 @@ class ParseRobustness(Harness):
         log = self.write("run.log", WORLD_LOG[2:4] + probe)
         self.assertEqual(self.parse(log)["source"]["malformed_lines"], 0)
 
+    def test_parse_ignores_the_script_route_lines(self):
+        """`LARP_SCRIPT_ROUTE_RECORD=<path>` logs `script route:` at `larp::script_route`, not the host target."""
+        route = [
+            f"{t(5)}  INFO larp::script_route: script route: script_call hooked; one CSV sample per world frame path=/tmp/route.csv natives=7",
+            f"{t(5)}  INFO larp::script_route: script route: first sample samples=1 hz=0.0 last=frame=10 ped=0x1:0x0 coords=(1.00, 2.00, 3.00) heading=90.0 vehicle=none camera=(-1.00, 2.00, 3.00) yaw=180.0 pitch=-12.5",
+            f"{t(10)}  INFO larp::script_route: script route: samples samples=600 hz=59.9 last=frame=609 ped=0x1:0x0 coords=(4.00, 5.00, 6.00) heading=45.0 vehicle=0x2:0x0 (10.00, 20.00, 30.00) heading=45.5 speed=5.00 camera=(-1.00, 2.00, 3.00) yaw=180.0 pitch=-12.5",
+        ]
+        log = self.write("run.log", WORLD_LOG[2:4] + route)
+        self.assertEqual(self.parse(log)["source"]["malformed_lines"], 0)
+
 
 class ParseEras(Harness):
     """What one printed line covers: v1.1.8's second, or the tip's ~5 s aggregate."""

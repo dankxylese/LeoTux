@@ -268,7 +268,9 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
-    // Read-only script probe (`LARP_SCRIPT_PROBE=1`, off by default): before title code runs.
+    // Read-only script probe (`LARP_SCRIPT_PROBE=1`, off by default) and route
+    // recorder (`LARP_SCRIPT_ROUTE_RECORD=<csv path>`, off by default): one
+    // switch, one detour, before title code runs.
     crate::script_probe::install(&hash, image.base(), image.info());
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
@@ -299,6 +301,7 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     crate::script_probe::report();
+    crate::script_route::report();
     println!("title exited with {code}");
     Ok(())
 }

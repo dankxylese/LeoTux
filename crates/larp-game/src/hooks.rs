@@ -1414,6 +1414,14 @@ pub const NATIVE_PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 pub const NATIVE_GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 pub const NATIVE_GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
 
+/// The route recorder's extra getters, as `SCRIPT_HOOK_NATIVES` ids:
+/// `GET_ENTITY_HEADING`, `GET_ENTITY_VELOCITY`, the rendered camera's
+/// `GET_FINAL_RENDERED_CAM_COORD` and `GET_FINAL_RENDERED_CAM_ROT`.
+pub const NATIVE_GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
+pub const NATIVE_GET_ENTITY_VELOCITY: u64 = 0x2730_6B56_B7FA_2D4E;
+pub const NATIVE_GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
+pub const NATIVE_GET_FINAL_RENDERED_CAM_ROT: u64 = 0x7A22_D935_9FD9_7A42;
+
 /// The script hook's first verified native handlers: the read-only probe's
 /// calls and the setup, density, vehicle and weapon natives its prepare
 /// flow uses. Every id occurs once as `mov rcx, id` in `.text`, inside a
@@ -1446,8 +1454,8 @@ const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
     NativeHandler { id: 0x91692E90E3664484, rva: 0x3C14F10 }, // SET_ENTITY_VELOCITY
     NativeHandler { id: 0x6C024422F1CAC1EA, rva: 0x3C12E90 }, // SET_ENTITY_ANGULAR_VELOCITY
     NativeHandler { id: 0xBA3B9AE430D463F9, rva: 0x3C13B80 }, // SET_ENTITY_HEADING
-    NativeHandler { id: 0x91D0AAF83DCF226A, rva: 0x3C09ED0 }, // GET_ENTITY_HEADING
-    NativeHandler { id: 0x27306B56B7FA2D4E, rva: 0x3C0AAB0 }, // GET_ENTITY_VELOCITY
+    NativeHandler { id: NATIVE_GET_ENTITY_HEADING, rva: 0x3C09ED0 }, // GET_ENTITY_HEADING
+    NativeHandler { id: NATIVE_GET_ENTITY_VELOCITY, rva: 0x3C0AAB0 }, // GET_ENTITY_VELOCITY
     NativeHandler { id: 0x53E25C7ADC65CCAE, rva: 0x3C136D0 }, // SET_ENTITY_COORDS_NO_OFFSET
     NativeHandler { id: 0x8A3BB2FCB3507760, rva: 0x3CD7220 }, // _SET_ENTITY_COORDS_NO_OFFSET_DEFERRED
     NativeHandler { id: 0x294E68AB82610485, rva: 0x3C08A00 }, // FREEZE_ENTITY_POSITION
@@ -1476,6 +1484,8 @@ const SCRIPT_HOOK_NATIVES: &[NativeHandler] = &[
     NativeHandler { id: 0x9DE5429C2D9AB686, rva: 0x3CCDBD0 }, // _0x9DE5429C2D9AB686 (camera heading, pitch, rate)
     NativeHandler { id: 0xF6BAC47309907DF6, rva: 0x3C134D0 }, // SET_ENTITY_COLLISION
     NativeHandler { id: 0x6DEF2C9A2589560C, rva: 0x3C0A460 }, // GET_ENTITY_MODEL
+    NativeHandler { id: NATIVE_GET_FINAL_RENDERED_CAM_COORD, rva: 0x3CD2F10 }, // GET_FINAL_RENDERED_CAM_COORD
+    NativeHandler { id: NATIVE_GET_FINAL_RENDERED_CAM_ROT, rva: 0x3CD3090 }, // GET_FINAL_RENDERED_CAM_ROT
 ];
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2396,7 +2406,7 @@ mod tests {
         let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.script_hook)
             .expect("the build's script hook entry");
-        assert_eq!(s.natives.len(), 57);
+        assert_eq!(s.natives.len(), 59);
         let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
         assert_eq!(at(0x6471_F11F_F69D_8A77), Some(0x450_4480)); // PLAYER_PED_ID
         assert_eq!(at(0x6C66_0BB2_5792_A0F9), Some(0x3C0_9D00)); // GET_ENTITY_COORDS
@@ -2410,5 +2420,17 @@ mod tests {
         assert_eq!(at(0x9169_2E90_E366_4484), Some(0x3C1_4F10)); // SET_ENTITY_VELOCITY
         assert_eq!(at(0xBA3B_9AE4_30D4_63F9), Some(0x3C1_3B80)); // SET_ENTITY_HEADING
         assert_eq!(at(0xF6B9_0B9A_3B4F_8493), Some(0x4A8_7F20)); // _GIVE_WEAPON_TO_PED_WITH_OPTIONS
+    }
+
+    #[test]
+    fn script_hook_natives_cover_the_route_recorder() {
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.script_hook)
+            .expect("the build's script hook entry");
+        let at = |id: u64| s.natives.iter().find(|n| n.id == id).map(|n| n.rva);
+        assert_eq!(at(NATIVE_GET_ENTITY_HEADING), Some(0x3C0_9ED0));
+        assert_eq!(at(NATIVE_GET_ENTITY_VELOCITY), Some(0x3C0_AAB0));
+        assert_eq!(at(NATIVE_GET_FINAL_RENDERED_CAM_COORD), Some(0x3CD_2F10));
+        assert_eq!(at(NATIVE_GET_FINAL_RENDERED_CAM_ROT), Some(0x3CD_3090));
     }
 }

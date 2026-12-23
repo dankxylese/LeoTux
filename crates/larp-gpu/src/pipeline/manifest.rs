@@ -260,6 +260,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // `script_call` to call three getter natives and log them; no pipeline
     // is described differently.
     "LARP_SCRIPT_PROBE",
+    // The read-only route recorder (`apps/larp` `script_route`): writes one
+    // CSV sample per world frame through the probe's detour; no pipeline is
+    // described differently.
+    "LARP_SCRIPT_ROUTE_RECORD",
     // Shader dump output only; the saved containers are not inputs to a pipeline.
     "LARP_SHADER_SAVE",
     // Storage and streaming: threads, priorities, the device's answer, read
