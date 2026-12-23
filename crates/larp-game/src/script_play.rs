@@ -707,15 +707,17 @@ mod tests {
     /// t=1 to t=2, then on foot again.
     fn sample_track() -> Track {
         let mut text = header();
+        // Headings are radians in the recording (0..2pi).
+        let quarter = std::f32::consts::FRAC_PI_2;
         text += &row(0.0, [0.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
         text += "\n";
-        text += &row(1.0, [10.0, 0.0, 0.0], 90.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += &row(1.0, [10.0, 0.0, 0.0], quarter, false, [0.0; 3], 0.0, [0.0; 3]);
         text += "\n";
-        text += &row(2.0, [10.0, 0.0, 0.0], 90.0, true, [10.0, 0.0, 0.0], 90.0, [1.0, 0.0, 0.0]);
+        text += &row(2.0, [10.0, 0.0, 0.0], quarter, true, [10.0, 0.0, 0.0], quarter, [1.0, 0.0, 0.0]);
         text += "\n";
-        text += &row(3.0, [15.0, 0.0, 0.0], 90.0, true, [15.0, 0.0, 0.0], 90.0, [2.0, 0.0, 0.0]);
+        text += &row(3.0, [15.0, 0.0, 0.0], quarter, true, [15.0, 0.0, 0.0], quarter, [2.0, 0.0, 0.0]);
         text += "\n";
-        text += &row(4.0, [15.0, 0.0, 0.0], 90.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += &row(4.0, [15.0, 0.0, 0.0], quarter, false, [0.0; 3], 0.0, [0.0; 3]);
         text += "\n";
         Track::parse(&text).expect("the sample route parses")
     }
@@ -800,22 +802,25 @@ mod tests {
         let mut cursor = Cursor::new();
         let at0 = cursor.at(&track, 0.5);
         assert_eq!(at0.ped[0], 5.0, "linear position between rows");
-        assert!((at0.ped_heading - 45.0).abs() < 1e-4);
+        assert!((at0.ped_heading - std::f32::consts::FRAC_PI_4).abs() < 1e-4);
         assert!((at0.ped_speed - 10.0).abs() < 1e-4);
         assert_eq!(cursor.index(), 0);
 
-        // Heading wraps the shortest way: 350 -> 10 passes through 0.
+        // Radian headings wrap the shortest way: 6.2 -> 0.1 passes through 0,
+        // not pi.
+        assert!(lerp_angle(6.2, 0.1, 0.5).abs() < 0.02, "{}", lerp_angle(6.2, 0.1, 0.5));
+        assert!(lerp_angle(0.1, 6.2, 0.5).abs() < 0.02, "{}", lerp_angle(0.1, 6.2, 0.5));
         let mut text = header();
-        text += &row(0.0, [0.0; 3], 350.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += &row(0.0, [0.0; 3], 6.2, false, [0.0; 3], 0.0, [0.0; 3]);
         text += "\n";
-        text += &row(2.0, [2.0, 0.0, 0.0], 10.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += &row(2.0, [2.0, 0.0, 0.0], 0.1, false, [0.0; 3], 0.0, [0.0; 3]);
         text += "\n";
-        text += &row(4.0, [4.0, 0.0, 0.0], 10.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += &row(4.0, [4.0, 0.0, 0.0], 0.1, false, [0.0; 3], 0.0, [0.0; 3]);
         text += "\n";
         let wrap = Track::parse(&text).unwrap();
         let mut cursor = Cursor::new();
         let pose = cursor.at(&wrap, 1.0);
-        assert!(wrap_degrees(pose.ped_heading).abs() < 1e-4, "{}", pose.ped_heading);
+        assert!(wrap_radians(pose.ped_heading).abs() < 0.02, "{}", pose.ped_heading);
         assert_eq!(pose.ped[0], 1.0);
         // Duplicate timestamps never divide by zero.
         let mut text = header();
@@ -850,7 +855,7 @@ mod tests {
         assert!(!track.finished(3.9));
         let after = cursor.at(&track, 99.0);
         assert_eq!(after.ped, [15.0, 0.0, 0.0]);
-        assert_eq!(after.ped_heading, 90.0);
+        assert_eq!(after.ped_heading, std::f32::consts::FRAC_PI_2);
         assert!(track.finished(4.0));
         assert_eq!(track.pose_at(-1.0).ped, [0.0; 3]);
         assert_eq!(track.pose_at(99.0).ped, [15.0, 0.0, 0.0]);
@@ -924,35 +929,37 @@ mod tests {
     }
 
     #[test]
-    fn the_steering_geometry_matches_the_titles_heading_convention() {
-        assert_eq!(wrap_degrees(370.0), 10.0);
-        assert_eq!(wrap_degrees(-370.0), -10.0);
-        assert_eq!(wrap_degrees(180.0), -180.0);
-        assert_eq!(heading_error_deg(10.0, 350.0), 20.0);
-        assert_eq!(heading_error_deg(350.0, 10.0), -20.0);
-        assert!((lerp_degrees(350.0, 10.0, 0.5)).abs() < 1e-4);
-
-        // Heading 0 faces +y; 90 faces -x; 270 faces +x.
-        assert!(direction_heading_deg(0.0, 1.0).abs() < 1e-4);
-        assert!((direction_heading_deg(-1.0, 0.0) - 90.0).abs() < 1e-3);
-        assert!((direction_heading_deg(0.0, -1.0).abs() - 180.0).abs() < 1e-3);
-        assert!((direction_heading_deg(1.0, 0.0) + 90.0).abs() < 1e-3);
+    fn the_steering_geometry_works_in_radians() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let eps = 1e-4;
+        assert!((wrap_radians(2.0 * PI + 0.5) - 0.5).abs() < eps);
+        assert!((wrap_radians(-2.0 * PI - 0.5) + 0.5).abs() < eps);
+        assert!((wrap_radians(PI) + PI).abs() < eps);
+        assert!((heading_error(0.5, 2.0 * PI - 0.3) - 0.8).abs() < eps);
+        assert!((heading_error(2.0 * PI - 0.3, 0.5) + 0.8).abs() < eps);
+        assert!(lerp_angle(2.0 * PI - 0.05, 0.05, 0.5).abs() < eps);
+        // 1.5708 rad is +90 degrees: a direction heading of pi/2 faces -x.
+        assert!((direction_heading(0.0, 1.0)).abs() < eps);
+        assert!((direction_heading(-1.0, 0.0) - FRAC_PI_2).abs() < 1e-3);
+        assert!((direction_heading(0.0, -1.0).abs() - PI).abs() < 1e-3);
+        assert!((direction_heading(1.0, 0.0) + FRAC_PI_2).abs() < 1e-3);
 
         // Facing north (+y): north is forward, east is right.
         let (x, y) = world_to_stick([0.0, 1.0], 0.0, 1.0);
         assert!(x.abs() < 1e-5 && (y - 1.0).abs() < 1e-5, "{x} {y}");
         let (x, y) = world_to_stick([1.0, 0.0], 0.0, 1.0);
         assert!((x - 1.0).abs() < 1e-5 && y.abs() < 1e-5, "{x} {y}");
-        // Facing west (-x, heading 90): north is right.
-        let (x, y) = world_to_stick([0.0, 1.0], 90.0, 1.0);
-        assert!((x - 1.0).abs() < 1e-5 && y.abs() < 1e-5, "{x} {y}");
-        // Facing east (+x, heading 270): north is left.
-        let (x, y) = world_to_stick([0.0, 1.0], 270.0, 1.0);
-        assert!((x + 1.0).abs() < 1e-5 && y.abs() < 1e-5, "{x} {y}");
+        // Facing west (-x, 1.5708 rad = +90 deg): north is right.
+        let (x, y) = world_to_stick([0.0, 1.0], 1.5708, 1.0);
+        assert!((x - 1.0).abs() < 1e-4 && y.abs() < 1e-4, "{x} {y}");
+        // Facing east (+x, 4.7124 rad = 270 deg): north is left.
+        let (x, y) = world_to_stick([0.0, 1.0], 4.7124, 1.0);
+        assert!((x + 1.0).abs() < 1e-4 && y.abs() < 1e-4, "{x} {y}");
     }
 
     #[test]
     fn the_foot_command_walks_runs_and_stands_still() {
+        use std::f32::consts::FRAC_PI_2;
         // Standing still: no stick, no velocity.
         let still = foot_command([0.0; 3], 0.0, [1.0, 0.0, 0.0], 0.0);
         assert_eq!(still.velocity, [0.0, 0.0]);
@@ -977,10 +984,16 @@ mod tests {
         let right = foot_command([0.0; 3], 0.0, [3.0, 0.0, 0.0], 3.0);
         assert!(right.stick_x > 0.0 && right.stick_y.abs() < 1e-5);
         assert!((right.velocity[0] - 3.0).abs() < 1e-4);
+
+        // Facing west (pi/2 rad) toward north: stick right, velocity north.
+        let west = foot_command([0.0; 3], FRAC_PI_2, [0.0, 3.0, 0.0], 3.0);
+        assert!(west.stick_x > 0.0 && west.stick_y.abs() < 1e-4, "{} {}", west.stick_x, west.stick_y);
+        assert!((west.velocity[1] - 3.0).abs() < 1e-4);
     }
 
     #[test]
     fn the_drive_command_copies_the_reference_formulas() {
+        use std::f32::consts::FRAC_PI_2;
         // Heading 0, driving north at 10 m/s on target, no position error:
         // angular velocity 0, throttle right_trigger 0.28, left 0.
         let cmd = drive_command([0.0; 3], 0.0, [0.0, 0.0, 0.0], [0.0, 10.0], [0.0, 10.0]);
@@ -996,6 +1009,18 @@ mod tests {
         let cmd = drive_command([0.0; 3], 0.0, [0.0, 0.0, 0.0], [0.0, 0.0], [10.0, 0.0]);
         assert_eq!(cmd.angular_z, -1.6);
         assert_eq!(cmd.stick_x, 1.0);
+
+        // Radian heading pin: facing west (1.5708 rad) and looking north
+        // gives -pi/2 yaw, so angular velocity -1.6 and stick x +1. (If the
+        // value were read as degrees the yaw would be a different angle.)
+        let cmd = drive_command([0.0; 3], 1.5708, [0.0, 0.0, 0.0], [0.0, 0.0], [0.0, 10.0]);
+        assert_eq!(cmd.angular_z, -1.6);
+        assert_eq!(cmd.stick_x, 1.0);
+        // Facing east (4.7124 rad = 270 deg) and looking north gives +pi/2:
+        // angular velocity +1.6 and stick x -1.
+        let cmd = drive_command([0.0; 3], 4.7124, [0.0, 0.0, 0.0], [0.0, 0.0], [0.0, 10.0]);
+        assert_eq!(cmd.angular_z, 1.6);
+        assert_eq!(cmd.stick_x, -1.0);
 
         // Position correction adds 3*error/8 m/s when far, and acceleration
         // drives the triggers: 10 -> 20 m/s over the 0.12 s lookahead.
@@ -1068,8 +1093,29 @@ mod tests {
         assert_eq!(PIN_RVA, 0x381_A110);
         assert_eq!(UNPIN_RVA, 0x205_D410);
         assert_eq!(TEMPESTA, 0xC5DF_EB18_0225_A12A);
+        assert_eq!(CLEAR_STREETS_RADIUS, 300.0);
+        assert_eq!(CLEAR_PEDS_RADIUS, 40.0);
         assert_eq!(PLAY_NATIVES.len(), 39);
         let unique: std::collections::HashSet<u64> = PLAY_NATIVES.iter().copied().collect();
         assert_eq!(unique.len(), 39, "every playback native id is unique");
+    }
+
+    #[test]
+    fn the_spawn_block_carries_the_recorded_heading_radians() {
+        // The spawn heading is the recorded CSV/GET_ENTITY_HEADING value in
+        // radians, passed through unchanged into the create block.
+        let cells = spawn_cells(TEMPESTA, [1.5, -2.5, 3.25], 1.5708, 42);
+        assert_eq!(cells[0], TEMPESTA);
+        assert_eq!(cells[3], 0xffff_ffff_u64 << 32);
+        assert_eq!(cells[4], bits(1.5) | bits(-2.5) << 32);
+        assert_eq!(cells[5], bits(3.25));
+        assert_eq!(f32::from_bits(cells[6] as u32), 1.5708);
+        assert_eq!(cells[7], 0x10100);
+        assert_eq!(cells[10], 0xbf80_0000_0000_0000);
+        assert_eq!(cells[13], 42);
+        // A heading from a parsed CSV row reaches the block unchanged.
+        let heading = 2.75_f32;
+        let cells = spawn_cells(TEMPESTA, [0.0; 3], heading, 7);
+        assert_eq!(f32::from_bits(cells[6] as u32), heading);
     }
 }
