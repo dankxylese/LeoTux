@@ -1,7 +1,10 @@
-//! The route playback's pure pieces (s36 L4b, L4c, L4e): the recorded CSV track,
-//! its cursor and interpolation, teleport and vehicle-transition detection,
-//! the recorded pad buttons replayed at the nearest row, the steering geometry
-//! the reference's `walk`/`drive` use, the re-sync rule, the lane corridor
+//! The route playback's pure pieces (s36 L4b, L4c, L4e, L4f): the recorded
+//! CSV track, its cursor and interpolation, teleport and vehicle-transition
+//! detection, the recorded pad buttons replayed at the nearest row, the
+//! waiting state at recorded jumps over 50 m (match/adopt within 30 m and
+//! 30 s of recorded time, 10 s wall timeout), the in-vehicle re-sync
+//! threshold (100 m, one re-sync per divergence episode; 15 m on foot), the
+//! steering geometry the reference's `walk`/`drive` use, the lane corridor
 //! test and the traffic switch's rules (`Traffic`: off, density, the default
 //! moving-only in-car 20 m corridor), the inner interpreter-call tick gate and
 //! the existing-vehicle choice.
@@ -70,6 +73,26 @@ pub const ADOPT_ERROR_M: f32 = 100.0;
 pub const ADOPT_RADIUS_M: f32 = 25.0;
 /// ... searched this far ahead in the recorded track (seconds).
 pub const ADOPT_WINDOW_S: f64 = 120.0;
+/// A recorded step whose ped moved further than this between consecutive
+/// rows is a mission transition the playback yields to: the title's own
+/// transition owns the player until it lands on the track again (s36 L4f;
+/// the brief's jumps > 50 m, state changes included — play-5's 440.3 m
+/// veh 1 -> 0 jump at t=439.53 and 878.3 m at t=517.24 are wait sites,
+/// while the 44.8 m and 42.4 m steps are not).
+pub const WAIT_JUMP_M: f32 = 50.0;
+/// While waiting, a recorded pose at or after the jump row within this
+/// distance of the actual position is where the title's transition landed.
+pub const WAIT_MATCH_RADIUS_M: f32 = 30.0;
+/// While waiting, search this far forward from the jump row (recorded
+/// seconds) for the pose the title's transition landed on.
+pub const WAIT_WINDOW_S: f64 = 30.0;
+/// Waiting this long (wall seconds) with no match falls back to the recorded
+/// teleport.
+pub const WAIT_TIMEOUT_S: f64 = 10.0;
+/// In a vehicle the follower's systematic 20-40 m lag at speed is not a
+/// divergence to snap away: re-sync only above this error. On foot the
+/// threshold stays [`RESYNC_ERROR_M`].
+pub const VEHICLE_RESYNC_ERROR_M: f32 = 100.0;
 /// How near the car the ped must be for the title's seat to hold (the
 /// reference's `board`: "Missed the driver's door" beyond 4 m).
 pub const SEAT_RADIUS_M: f32 = 4.0;
@@ -816,6 +839,147 @@ pub fn adopt_teleport(
     best
 }
 
+/// A recorded jump the playback yields to: the pre-jump row (the cursor's
+/// frozen row), the first row after the jump, their recorded times and the
+/// ped's displacement between them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JumpSite {
+    /// Row index of the pre-jump sample.
+    pub before_row: usize,
+    /// Row index of the first sample after the jump.
+    pub jump_row: usize,
+    /// Recorded time of the pre-jump row (the frozen route time).
+    pub from_time: f64,
+    /// Recorded time of the jump row.
+    pub jump_time: f64,
+    /// Ped displacement between the two rows (m).
+    pub jump_m: f32,
+}
+
+/// The first recorded jump over [`WAIT_JUMP_M`] whose jump row is at or
+/// after `from_row`: the next mission transition the playback waits at. The
+/// distance is the **ped** position between consecutive rows, so a state
+/// transition that moved the ped is a wait site too (play-5's veh 1 -> 0
+/// jump at t=439.53) and a transition in place is not; the small (< 50 m)
+/// speed-coverage teleports are not wait sites (they stay teleports).
+pub fn next_wait_jump(track: &Track, from_row: usize) -> Option<JumpSite> {
+    let rows = track.rows();
+    for jump_row in from_row.max(1)..rows.len() {
+        let (a, b) = (rows[jump_row - 1], rows[jump_row]);
+        let jump_m = distance3(a.ped, b.ped);
+        if jump_m > WAIT_JUMP_M {
+            return Some(JumpSite {
+                before_row: jump_row - 1,
+                jump_row,
+                from_time: a.seconds,
+                jump_time: b.seconds,
+                jump_m,
+            });
+        }
+    }
+    None
+}
+
+/// The waiting state at a recorded jump: the route time is frozen at the
+/// pre-jump row, every write to the player stops and the recorded pad
+/// buttons keep replaying, while the title's own transition owns the player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waiting {
+    pub jump: JumpSite,
+    /// Wall time (seconds, any monotonic base) the wait began.
+    pub since_s: f64,
+}
+
+impl Waiting {
+    pub fn begin(jump: JumpSite, now_s: f64) -> Self {
+        Self { jump, since_s: now_s }
+    }
+
+    /// Wall seconds spent waiting at `now_s` (never negative).
+    pub fn waited_s(&self, now_s: f64) -> f64 {
+        (now_s - self.since_s).max(0.0)
+    }
+}
+
+/// What one tick in the waiting state decides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaitStep {
+    /// No recorded pose matched yet and the timeout has not passed: stay
+    /// waiting, write nothing, keep replaying the recorded buttons.
+    KeepWaiting,
+    /// The title's own transition landed on the recorded row at `time`:
+    /// move the cursor and clock there and resume following.
+    Adopt { time: f64, error_m: f32 },
+    /// No match within [`WAIT_TIMEOUT_S`] wall seconds: fall back to the
+    /// recorded teleport.
+    Timeout,
+}
+
+/// The recorded pose at or after `jump_row` that the title's own transition
+/// landed on: rows from the jump row forward while `seconds <= jump_time +
+/// WAIT_WINDOW_S` whose pose is within [`WAIT_MATCH_RADIUS_M`] of `actual`;
+/// the nearest row (the earliest on a tie) wins. In a vehicle
+/// (`in_vehicle`) an in-vehicle row is its vehicle column and a post-exit
+/// on-foot row the ped column (the exit transition the title did itself);
+/// on foot only on-foot rows are candidates and the pose is the ped's.
+pub fn match_transition_pose(
+    track: &Track,
+    jump_row: usize,
+    actual: [f32; 3],
+    in_vehicle: bool,
+) -> Option<Adopted> {
+    let rows = track.rows();
+    let first = rows.get(jump_row)?;
+    let until = first.seconds + WAIT_WINDOW_S;
+    let mut best: Option<Adopted> = None;
+    for row in rows.iter().skip(jump_row) {
+        if row.seconds > until {
+            break;
+        }
+        if !in_vehicle && row.in_vehicle {
+            continue;
+        }
+        let pose = if row.in_vehicle { row.vehicle } else { row.ped };
+        let distance = distance3(pose, actual);
+        if !distance.is_finite() || distance > WAIT_MATCH_RADIUS_M {
+            continue;
+        }
+        if best.is_none_or(|found| distance < found.error_m) {
+            best = Some(Adopted { time: row.seconds, error_m: distance });
+        }
+    }
+    best
+}
+
+/// One tick of the waiting state's pure rule: `Adopt` when the actual
+/// position matches a recorded pose at/after the jump (a match wins over
+/// the timeout on the same tick), `Timeout` after [`WAIT_TIMEOUT_S`] wall
+/// seconds with no match, `KeepWaiting` otherwise.
+pub fn wait_step(
+    track: &Track,
+    waiting: &Waiting,
+    actual: [f32; 3],
+    in_vehicle: bool,
+    now_s: f64,
+) -> WaitStep {
+    if let Some(adopted) =
+        match_transition_pose(track, waiting.jump.jump_row, actual, in_vehicle)
+    {
+        return WaitStep::Adopt { time: adopted.time, error_m: adopted.error_m };
+    }
+    if waiting.waited_s(now_s) >= WAIT_TIMEOUT_S {
+        return WaitStep::Timeout;
+    }
+    WaitStep::KeepWaiting
+}
+
+/// The re-sync threshold for the current mode: in a vehicle
+/// [`VEHICLE_RESYNC_ERROR_M`] (the follower's systematic 20-40 m lag at
+/// speed is not divergence), on foot [`RESYNC_ERROR_M`].
+pub fn resync_threshold(in_vehicle: bool) -> f32 {
+    if in_vehicle { VEHICLE_RESYNC_ERROR_M } else { RESYNC_ERROR_M }
+}
+
 /// Wraps an angle in radians to `[-pi, pi)`.
 pub fn wrap_radians(angle: f32) -> f32 {
     (angle + PI).rem_euclid(TAU) - PI
@@ -937,18 +1101,25 @@ pub fn drive_command(
     }
 }
 
-/// The divergence re-sync rule: error above [`RESYNC_ERROR_M`] for longer
-/// than [`RESYNC_HOLD_S`] asks for one re-snap, at most `limit` times.
+/// The divergence re-sync rule: error above [`resync_threshold`] for longer
+/// than [`RESYNC_HOLD_S`] asks for one re-snap, at most `limit` times. In a
+/// vehicle the threshold is [`VEHICLE_RESYNC_ERROR_M`] and a re-snap is one
+/// per divergence episode (re-armed only once the error comes back under
+/// the threshold); on foot it is [`RESYNC_ERROR_M`] and the re-sync repeats
+/// after each hold up to the limit, as before.
 #[derive(Debug, Clone)]
 pub struct Resync {
     limit: u32,
     over_since: Option<f64>,
     count: u32,
+    /// A vehicle re-sync has fired in this divergence episode: another
+    /// waits until the error comes back under the vehicle threshold.
+    vehicle_spent: bool,
 }
 
 impl Resync {
     pub fn new(limit: u32) -> Self {
-        Self { limit, over_since: None, count: 0 }
+        Self { limit, over_since: None, count: 0, vehicle_spent: false }
     }
 
     pub fn count(&self) -> u32 {
@@ -959,20 +1130,36 @@ impl Resync {
         self.limit
     }
 
-    /// Feeds one tick's `t` and position error (m); true asks for a re-snap
-    /// this tick.
+    /// Feeds one tick's `t` and position error (m) on foot (the
+    /// [`RESYNC_ERROR_M`] threshold); true asks for a re-snap this tick.
     pub fn update(&mut self, t: f64, error_m: f32) -> bool {
-        if error_m <= RESYNC_ERROR_M {
+        self.update_for(t, error_m, false)
+    }
+
+    /// Feeds one tick's `t` and position error (m) in the current mode: the
+    /// threshold is [`resync_threshold`]`(in_vehicle)`; in a vehicle at most
+    /// one re-snap per divergence episode; true asks for a re-snap this
+    /// tick.
+    pub fn update_for(&mut self, t: f64, error_m: f32, in_vehicle: bool) -> bool {
+        let threshold = resync_threshold(in_vehicle);
+        if error_m <= threshold {
             self.over_since = None;
+            self.vehicle_spent = false;
             return false;
         }
         if self.count >= self.limit {
+            return false;
+        }
+        if in_vehicle && self.vehicle_spent {
             return false;
         }
         match self.over_since {
             Some(since) if t - since > RESYNC_HOLD_S => {
                 self.count += 1;
                 self.over_since = Some(t);
+                if in_vehicle {
+                    self.vehicle_spent = true;
+                }
                 true
             }
             Some(_) => false,
@@ -987,6 +1174,7 @@ impl Resync {
     /// re-snap).
     pub fn reset(&mut self) {
         self.over_since = None;
+        self.vehicle_spent = false;
     }
 }
 
