@@ -2093,4 +2093,193 @@ mod tests {
         assert_eq!(scout_goal(&[], LANE_SAMPLES / 2), None);
         assert_eq!(scout_goal(&[], LANE_SAMPLES - 1), None);
     }
+
+    #[test]
+    fn a_recorded_jump_over_fifty_metres_is_a_wait_site_and_smaller_jumps_are_not() {
+        // far_track: the jump is between rows 1 (t=2) and 2 (t=4), 1990 m.
+        let track = far_track();
+        let jump = next_wait_jump(&track, 1).expect("the 1990 m jump is a wait site");
+        assert_eq!(jump.before_row, 1);
+        assert_eq!(jump.jump_row, 2);
+        assert_eq!(jump.from_time, 2.0);
+        assert_eq!(jump.jump_time, 4.0);
+        assert!((jump.jump_m - 1990.0).abs() < 1e-3, "{}", jump.jump_m);
+        assert_eq!(next_wait_jump(&track, 3), None, "the short walk steps are not wait sites");
+
+        // A state transition whose ped moved more than 50 m is a wait site
+        // too (play-5's veh 1 -> 0 jump at t=439.53, 440.3 m), while a
+        // transition with the ped in place is not.
+        let mut text = header();
+        for (t, x, in_vehicle, vx) in [
+            (0.0, 0.0, true, 0.0),
+            (1.0, 0.2, false, 0.0),
+            (2.0, 100.0, true, 100.0),
+            (3.0, 600.0, false, 0.0),
+        ] {
+            text += &row(t, [x, 0.0, 0.0], 0.0, in_vehicle, [vx, 0.0, 0.0], 0.0, [0.0; 3]);
+            text += "\n";
+        }
+        let track = Track::parse(&text).unwrap();
+        let first = next_wait_jump(&track, 1).expect("the 99.8 m jump");
+        assert_eq!((first.before_row, first.jump_row), (1, 2));
+        let second = next_wait_jump(&track, first.jump_row + 1).expect("the 500 m transition");
+        assert_eq!((second.before_row, second.jump_row), (2, 3));
+        assert_eq!(second.jump_m, 500.0);
+
+        // The threshold is strictly greater than 50 m: 50.0 m is not a wait
+        // site, 50.1 m is.
+        let mut text = header();
+        for (t, x) in [(0.0, 0.0), (1.0, 50.0), (2.0, 100.1)] {
+            text += &row(t, [x, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+            text += "\n";
+        }
+        let edge = Track::parse(&text).unwrap();
+        let jump = next_wait_jump(&edge, 1).expect("only the 50.1 m step is a wait site");
+        assert_eq!(jump.jump_row, 2);
+        assert!(jump.jump_m > WAIT_JUMP_M && jump.jump_m < 50.2, "{}", jump.jump_m);
+    }
+
+    #[test]
+    fn the_waiting_state_adopts_a_recorded_pose_after_the_jump_and_times_out() {
+        // far_track: jump row 2 at t=4; rows after it: (4, 2000), (6, 2005),
+        // (8, 2010).
+        let track = far_track();
+        let jump = next_wait_jump(&track, 1).unwrap();
+        let waiting = Waiting::begin(jump, 100.0);
+        // Actual still at the pre-jump pose: nothing to adopt yet.
+        assert_eq!(
+            wait_step(&track, &waiting, [10.0, 0.0, 0.0], false, 100.5),
+            WaitStep::KeepWaiting
+        );
+        // The title's transition landed 1 m from the t=6 row (4 m from t=4):
+        // the nearest row is adopted.
+        assert_eq!(
+            wait_step(&track, &waiting, [2004.0, 0.0, 0.0], false, 101.0),
+            WaitStep::Adopt { time: 6.0, error_m: 1.0 }
+        );
+        assert_eq!(
+            wait_step(&track, &waiting, [2009.0, 0.0, 0.0], false, 101.0),
+            WaitStep::Adopt { time: 8.0, error_m: 1.0 }
+        );
+        // The 30 m radius: at 30 m from the last row in; a hair beyond out.
+        assert_eq!(
+            match_transition_pose(&track, 2, [2040.0, 0.0, 0.0], false),
+            Some(Adopted { time: 8.0, error_m: 30.0 })
+        );
+        assert_eq!(match_transition_pose(&track, 2, [2040.1, 0.0, 0.0], false), None);
+        // The 10 s wall timeout with no match; a match on the timeout tick
+        // wins over the timeout.
+        assert_eq!(
+            wait_step(&track, &waiting, [10.0, 0.0, 0.0], false, 109.99),
+            WaitStep::KeepWaiting
+        );
+        assert_eq!(
+            wait_step(&track, &waiting, [10.0, 0.0, 0.0], false, 110.0),
+            WaitStep::Timeout
+        );
+        assert_eq!(
+            wait_step(&track, &waiting, [2004.0, 0.0, 0.0], false, 110.0),
+            WaitStep::Adopt { time: 6.0, error_m: 1.0 }
+        );
+
+        // The 30 s recorded window from the jump row: a row at
+        // jump_time + 30 s is in, one past it is not.
+        let mut text = header();
+        for (t, x) in [(0.0, 0.0), (1.0, 1000.0), (31.0, 1500.0), (32.0, 1800.0)] {
+            text += &row(t, [x, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+            text += "\n";
+        }
+        let window = Track::parse(&text).unwrap();
+        assert_eq!(
+            match_transition_pose(&window, 1, [1500.0, 0.0, 0.0], false),
+            Some(Adopted { time: 31.0, error_m: 0.0 })
+        );
+        assert_eq!(match_transition_pose(&window, 1, [1800.0, 0.0, 0.0], false), None);
+
+        // Same-state rules: on foot only on-foot rows are candidates; in a
+        // vehicle an in-vehicle row is the vehicle column and a post-exit
+        // on-foot row the ped column (the transition the title did itself).
+        let mut text = header();
+        text += &row(0.0, [0.0; 3], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(1.0, [500.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(2.0, [500.0, 0.0, 0.0], 0.0, true, [800.0, 0.0, 0.0], 0.0, [0.0; 3]);
+        text += "\n";
+        text += &row(3.0, [900.0, 0.0, 0.0], 0.0, false, [0.0; 3], 0.0, [0.0; 3]);
+        text += "\n";
+        let mixed = Track::parse(&text).unwrap();
+        assert_eq!(
+            match_transition_pose(&mixed, 1, [800.0, 0.0, 0.0], true),
+            Some(Adopted { time: 2.0, error_m: 0.0 })
+        );
+        assert_eq!(
+            match_transition_pose(&mixed, 1, [900.0, 0.0, 0.0], true),
+            Some(Adopted { time: 3.0, error_m: 0.0 })
+        );
+        assert_eq!(match_transition_pose(&mixed, 1, [800.0, 0.0, 0.0], false), None);
+        assert_eq!(
+            match_transition_pose(&mixed, 1, [900.0, 0.0, 0.0], false),
+            Some(Adopted { time: 3.0, error_m: 0.0 })
+        );
+    }
+
+    #[test]
+    fn an_in_vehicle_lag_below_the_vehicle_threshold_never_snaps_but_a_real_divergence_snaps_once() {
+        assert_eq!(resync_threshold(false), RESYNC_ERROR_M);
+        assert_eq!(resync_threshold(true), VEHICLE_RESYNC_ERROR_M);
+        assert_eq!(VEHICLE_RESYNC_ERROR_M, 100.0);
+
+        // Play-5's in-vehicle follower lag: 34-39 m held for 20 s never
+        // snaps.
+        let mut vehicle = Resync::new(RESYNC_LIMIT);
+        for step in 0..200 {
+            let t = step as f64 * 0.1;
+            assert!(!vehicle.update_for(t, 39.0, true), "lag at {t:.1} s must not snap");
+        }
+        assert_eq!(vehicle.count(), 0);
+
+        // At exactly 100 m no snap; a hair over held more than 1 s snaps
+        // once, and the vehicle re-sync is one per divergence episode: still
+        // over the threshold, no second snap until the error recovers.
+        assert!(!vehicle.update_for(20.0, 100.0, true));
+        assert!(!vehicle.update_for(21.0, 100.0, true));
+        assert!(!vehicle.update_for(22.0, 100.1, true), "the clock starts");
+        assert!(!vehicle.update_for(23.0, 100.1, true), "held exactly 1 s: not more than 1 s");
+        assert!(vehicle.update_for(23.01, 100.1, true));
+        assert_eq!(vehicle.count(), 1);
+        for step in 0..50 {
+            assert!(
+                !vehicle.update_for(24.0 + step as f64, 500.0, true),
+                "no snap storm while still divergent"
+            );
+        }
+        assert_eq!(vehicle.count(), 1);
+        // Recovery under the vehicle threshold re-arms it (and the limit
+        // still bounds the run).
+        assert!(!vehicle.update_for(100.0, 50.0, true));
+        assert!(!vehicle.update_for(101.0, 400.0, true));
+        assert!(vehicle.update_for(102.01, 400.0, true));
+        assert_eq!(vehicle.count(), 2);
+
+        // On foot the 15 m threshold stays as it was (repeating re-syncs,
+        // held 1 s, bounded by the limit).
+        let mut foot = Resync::new(RESYNC_LIMIT);
+        assert!(!foot.update_for(0.0, 39.0, false));
+        assert!(!foot.update_for(1.0, 39.0, false));
+        assert!(foot.update_for(1.01, 39.0, false));
+        assert_eq!(foot.count(), 1);
+        assert!(foot.update_for(2.02, 39.0, false), "on foot keeps the repeating re-sync");
+        assert_eq!(foot.count(), 2);
+        assert!(!foot.update(0.0, RESYNC_ERROR_M), "at the foot threshold: no snap");
+    }
+
+    #[test]
+    fn the_wait_and_vehicle_resync_constants_are_the_brief_values() {
+        assert_eq!(WAIT_JUMP_M, 50.0);
+        assert_eq!(WAIT_MATCH_RADIUS_M, 30.0);
+        assert_eq!(WAIT_WINDOW_S, 30.0);
+        assert_eq!(WAIT_TIMEOUT_S, 10.0);
+        assert_eq!(VEHICLE_RESYNC_ERROR_M, 100.0);
+    }
 }
