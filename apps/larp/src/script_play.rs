@@ -2,7 +2,12 @@
 //! replays a recording made by the route recorder — pad steering plus the
 //! reference's velocity/heading/angular writes on foot and in a vehicle,
 //! entering an existing vehicle near the recorded pose or spawning one at
-//! each recorded `in_vehicle` 0 -> 1 transition, teleports at recorded jumps,
+//! each recorded `in_vehicle` 0 -> 1 transition, a waiting state at recorded
+//! jumps over 50 m (the title's own transition owns the player; freeze the
+//! route time, write nothing to the player, keep replaying the recorded
+//! buttons, adopt a matching recorded pose within 30 m and 30 s of the jump
+//! or fall back to the recorded teleport after 10 s wall), teleports at the
+//! other recorded jumps,
 //! the recorded pad buttons replayed on top of the follower's pad (the
 //! recording's prompt presses, e.g. the mission start), traffic clearing by
 //! `LARP_SCRIPT_ROUTE_TRAFFIC` (off | density | moving, default moving:
@@ -85,11 +90,12 @@ use larp_game::hooks::{
 use larp_game::script_play::{
     CorridorPoint, Cursor, DRIVE_LOOKAHEAD_S, ENTER_RADIUS_M, EXIT_HOLD_LIMIT, EXIT_HOLD_M,
     EXIT_RELEASE_LIMIT, EventKind, ExitRelease, ExitStep, InnerGate, LANE_SAMPLES, LANE_STEP_S,
-    LOG_TICKS, PIN_RVA, Pose, RESYNC_ERROR_M, RESYNC_LIMIT, Resync, SEAT_RETRIES,
+    LOG_TICKS, PIN_RVA, Pose, RESYNC_LIMIT, Resync, SEAT_RETRIES,
     SPAWN_TASK_HASH, SPAWN_WAIT_S, Seat, TEMPESTA, TRAFFIC_WORDS, Track, Traffic, UNPIN_RVA,
-    WALK_LOOKAHEAD_S, adopt_teleport, choose_vehicle, corridor_ahead, decide_inner, distance3,
-    drive_command, exit_hold_again, foot_command, intercepts, lane_may_defer, next_event_after,
-    scout_goal, seat_plan, spawn_cells, tracked_position,
+    WALK_LOOKAHEAD_S, Waiting, WaitStep, adopt_teleport, choose_vehicle, corridor_ahead,
+    decide_inner, distance3, drive_command, exit_hold_again, foot_command, intercepts,
+    lane_may_defer, next_event_after, next_wait_jump, resync_threshold, scout_goal, seat_plan,
+    spawn_cells, tracked_position, wait_step,
 };
 use larp_game::script_probe::{Cells, call, unpack};
 use larp_game::script_route::check_input_path;
@@ -355,6 +361,14 @@ impl Clock {
         first + active.as_secs_f64() + self.skipped
     }
 
+    /// Wall seconds since the playback clock started (0 before it starts):
+    /// the monotonic base the waiting state's timeout is measured on.
+    fn wall_s(&self) -> f64 {
+        self.started
+            .map(|started| started.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
     /// Moves the route clock forward by `seconds` (an adopted teleport: the
     /// cursor and the clock carry on from the matched recorded time).
     fn skip(&mut self, seconds: f64) {
@@ -487,6 +501,17 @@ struct State {
     /// and whether the current occurrence has been logged.
     fallbacks: u32,
     fallback_open: bool,
+    /// The waiting state at a recorded jump over 50 m: the title's own
+    /// transition owns the player; route time is frozen at the pre-jump row
+    /// and no write to the player is made until the adoption or timeout.
+    waiting: Option<Waiting>,
+    /// Row index after which the next wait site is searched: a jump already
+    /// waited at (adopted or timed out) is never waited at twice.
+    wait_after: usize,
+    /// Wait sites entered, transition adoptions made and waiting timeouts.
+    waits: u32,
+    wait_adopted: u32,
+    wait_timeouts: u32,
     last_error_m: f32,
     last_actual: [f32; 3],
     last_recorded: [f32; 3],
@@ -514,6 +539,11 @@ impl State {
             seat_gave_up: false,
             fallbacks: 0,
             fallback_open: false,
+            waiting: None,
+            wait_after: 0,
+            waits: 0,
+            wait_adopted: 0,
+            wait_timeouts: 0,
             last_error_m: 0.0,
             last_actual: [0.0; 3],
             last_recorded: [0.0; 3],
@@ -623,6 +653,9 @@ pub fn report() {
         teleports = state.teleports,
         adoptions = state.adoptions,
         fallbacks = state.fallbacks,
+        waits = state.waits,
+        wait_adopted = state.wait_adopted,
+        wait_timeouts = state.wait_timeouts,
         resyncs = state.resync.count(),
         failed_spawns = state.failed_spawns,
         path = %play.path.display(),
@@ -1073,6 +1106,11 @@ fn clear_world(play: &Play, state: &mut State, ped: [u64; 2], t: f64) {
         Mode::InVehicle(car) | Mode::Exiting { car, .. } => Some(car),
         _ => None,
     };
+    if state.waiting.is_some() {
+        // While waiting at a recorded transition the title owns the player:
+        // the density write stays, the lane is not touched at all.
+        return;
+    }
     let in_vehicle = matches!(state.mode, Mode::InVehicle(_));
     lane_reserve(
         handlers,
@@ -1262,7 +1300,156 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
         play.handlers.call(NATIVE_SET_MAX_WANTED_LEVEL, &[0], 0);
     }
     let mut t = state.clock.t(first);
+    let now_s = state.clock.wall_s();
+
+    // Yield at the next recorded jump over 50 m: when the cursor reaches the
+    // row before it, freeze route time there before the jump's teleport or
+    // transition can fire. The title's own transition owns the player until
+    // the actual position matches a recorded pose at/after the jump (adopt)
+    // or the wait times out (the recorded teleport is the fallback). A spawn
+    // in progress has its own clock pause and is never interrupted.
+    if state.waiting.is_none() && !matches!(state.mode, Mode::Spawning) {
+        let from = state.wait_after.max(state.cursor.index() + 1);
+        if let Some(jump) = next_wait_jump(&play.track, from)
+            && t >= jump.from_time
+        {
+            state.cursor.seek(&play.track, jump.from_time);
+            state.clock.pause_at(first, jump.from_time);
+            state.waiting = Some(Waiting::begin(jump, now_s));
+            state.waits += 1;
+            state.running = false;
+            state.resync.reset();
+            t = jump.from_time;
+            tracing::info!(
+                target: LOG_TARGET,
+                t = format_args!("{t:.2}"),
+                row = jump.jump_row,
+                before_row = jump.before_row,
+                jump_m = format_args!("{:.1}", jump.jump_m),
+                jump_t = format_args!("{:.2}", jump.jump_time),
+                waits = state.waits,
+                "script play: waiting at the recorded jump"
+            );
+        }
+    }
+
     clear_world(play, &mut state, ped, t);
+
+    // The waiting state: no write to the player at all (no teleport,
+    // re-sync, seat/re-seat, exit placement or lane); the recorded pad
+    // buttons keep replaying so the title's own prompts and cutscene skips
+    // still reach it. Each tick checks the actual position for a recorded
+    // pose at/after the jump.
+    if let Some(wait) = state.waiting {
+        let handlers = &play.handlers;
+        let in_vehicle = matches!(state.mode, Mode::InVehicle(_));
+        let tracked_car = match state.mode {
+            Mode::InVehicle(car) if car_resolves(handlers, car) => Some(car),
+            _ => None,
+        };
+        let actual = match tracked_car {
+            Some(car) => coords_of(handlers, car),
+            None => coords_of(handlers, ped),
+        };
+        match wait_step(&play.track, &wait, actual, in_vehicle, now_s) {
+            WaitStep::KeepWaiting => {
+                let mut pad = larp_hle::modules::gameinput::RoutePad::default();
+                pad.buttons |= play.track.buttons_at(t);
+                larp_hle::modules::gameinput::set_route_pad(Some(pad));
+                let pose = play.track.row_pose(wait.jump.before_row);
+                let recorded = if pose.in_vehicle { pose.vehicle } else { pose.ped };
+                let error_m = distance3(actual, recorded);
+                state.last_error_m = error_m;
+                state.last_actual = actual;
+                state.last_recorded = recorded;
+                state.ticks += 1;
+                if state.ticks.is_multiple_of(LOG_TICKS) {
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        frame,
+                        t = format_args!("{t:.2}"),
+                        recorded = format_args!("({:.2}, {:.2}, {:.2})", recorded[0], recorded[1], recorded[2]),
+                        actual = format_args!("({:.2}, {:.2}, {:.2})", actual[0], actual[1], actual[2]),
+                        error_m = format_args!("{error_m:.2}"),
+                        cleared = state.lane.cleared.len(),
+                        teleports = state.teleports,
+                        adoptions = state.adoptions,
+                        fallbacks = state.fallbacks,
+                        waits = state.waits,
+                        wait_adopted = state.wait_adopted,
+                        wait_timeouts = state.wait_timeouts,
+                        resyncs = state.resync.count(),
+                        waiting = true,
+                        "script play: ticks"
+                    );
+                }
+                return;
+            }
+            WaitStep::Adopt { time, error_m } => {
+                state.waiting = None;
+                state.wait_after = wait.jump.jump_row + 1;
+                state.clock.resume();
+                state.clock.skip(time - wait.jump.from_time);
+                state.cursor.seek(&play.track, time);
+                state.next_event = next_event_after(&play.track, time);
+                let pose = play.track.row_pose(state.cursor.index());
+                match state.mode {
+                    Mode::InVehicle(car) if !pose.in_vehicle => {
+                        state.mode = Mode::OnFoot;
+                        state.previous_car = Some(car);
+                        state.seat_tries = 0;
+                        state.seat_gave_up = false;
+                        state.running = false;
+                        state.fallback_open = false;
+                    }
+                    Mode::Exiting { car, .. } if !pose.in_vehicle => {
+                        state.mode = Mode::OnFoot;
+                        state.previous_car = Some(car);
+                        state.running = false;
+                        state.fallback_open = false;
+                    }
+                    Mode::Exiting { car, .. } => {
+                        state.mode = Mode::InVehicle(car);
+                        state.seat_tries = 0;
+                        state.seat_gave_up = false;
+                    }
+                    _ => {}
+                }
+                state.exit_hold = None;
+                state.resync.reset();
+                state.wait_adopted += 1;
+                tracing::info!(
+                    target: LOG_TARGET,
+                    from = format_args!("{:.2}", wait.jump.from_time),
+                    t = format_args!("{time:.2}"),
+                    row = wait.jump.jump_row,
+                    jump_m = format_args!("{:.1}", wait.jump.jump_m),
+                    matched_m = format_args!("{error_m:.1}"),
+                    in_vehicle = pose.in_vehicle,
+                    waits = state.waits,
+                    wait_adopted = state.wait_adopted,
+                    "script play: adopted the title's transition"
+                );
+                t = state.clock.t(first);
+            }
+            WaitStep::Timeout => {
+                state.waiting = None;
+                state.wait_after = wait.jump.jump_row + 1;
+                state.clock.resume();
+                state.wait_timeouts += 1;
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    t = format_args!("{:.2}", wait.jump.from_time),
+                    row = wait.jump.jump_row,
+                    jump_m = format_args!("{:.1}", wait.jump.jump_m),
+                    waited_s = format_args!("{:.1}", wait.waited_s(now_s)),
+                    wait_timeouts = state.wait_timeouts,
+                    "script play: waiting timed out; falling back to the recorded teleport"
+                );
+                t = state.clock.t(first);
+            }
+        }
+    }
 
     // Events crossed up to t, in row order.
     while state.next_event < play.track.events().len()
@@ -1656,6 +1843,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
     state.last_error_m = error_m;
     state.last_actual = actual;
     state.last_recorded = recorded;
+    let in_vehicle_mode = matches!(state.mode, Mode::InVehicle(_));
     if let Some(adopted) = adopt_teleport(&play.track, t, error_m, actual, pose.in_vehicle) {
         // The title moved the player itself: move the cursor and the clock to
         // the recorded time it landed on, skip the events jumped over and
@@ -1681,7 +1869,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
         let pose = state.cursor.at(&play.track, t);
         recorded = if pose.in_vehicle { pose.vehicle } else { pose.ped };
         error_m = distance3(actual, recorded);
-    } else if state.resync.update(t, error_m) {
+    } else if state.resync.update_for(t, error_m, in_vehicle_mode) {
         match state.mode {
             Mode::InVehicle(car) => {
                 snap_to(handlers, car, pose.vehicle, pose.vehicle_heading);
@@ -1698,7 +1886,7 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             resyncs = state.resync.count(),
             "script play: re-sync to the recorded pose"
         );
-    } else if error_m > RESYNC_ERROR_M
+    } else if error_m > resync_threshold(in_vehicle_mode)
         && state.resync.count() >= state.resync.limit()
         && !state.limit_warned
     {
@@ -1749,6 +1937,9 @@ unsafe fn tick(play: &Play, thread: usize, frame: u32, ped: [u64; 2]) {
             teleports = state.teleports,
             adoptions = state.adoptions,
             fallbacks = state.fallbacks,
+            waits = state.waits,
+            wait_adopted = state.wait_adopted,
+            wait_timeouts = state.wait_timeouts,
             resyncs = state.resync.count(),
             "script play: ticks"
         );
@@ -1768,6 +1959,9 @@ fn finish(state: &mut State, t: f64, reason: &str) {
         teleports = state.teleports,
         adoptions = state.adoptions,
         fallbacks = state.fallbacks,
+        waits = state.waits,
+        wait_adopted = state.wait_adopted,
+        wait_timeouts = state.wait_timeouts,
         resyncs = state.resync.count(),
         failed_spawns = state.failed_spawns,
         reason,
